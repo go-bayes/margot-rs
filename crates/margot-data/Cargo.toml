@@ -1,0 +1,13 @@
+[package]
+name = "margot-data"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+margot-core.workspace = true
+serde.workspace = true

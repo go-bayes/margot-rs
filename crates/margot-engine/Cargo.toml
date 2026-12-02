@@ -1,0 +1,22 @@
+[package]
+name = "margot-engine"
+default-run = "margot-run"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+sha2.workspace = true
+margot-core.workspace = true
+margot-data.workspace = true
+margot-learners.workspace = true
+margot-sdr.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+
+[build-dependencies]
+sha2.workspace = true

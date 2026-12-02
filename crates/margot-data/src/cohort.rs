@@ -1,0 +1,828 @@
+use crate::{DataError, PolicySpec, Result};
+use margot_core::{
+    encoding::{ordered_digest, ordered_sequence},
+    partitions::assign_units,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Missingness {
+    Recorded,
+    ItemMissing,
+    AfterDropout,
+    Administrative,
+    Unknown,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationReason {
+    NotReached,
+    Observed,
+    Lost,
+    ItemMissing,
+    Administrative,
+    Death,
+    CompetingEvent,
+    Unknown,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stage {
+    First,
+    Second,
+}
+impl Stage {
+    fn index(self) -> usize {
+        match self {
+            Self::First => 0,
+            Self::Second => 1,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role<S = Stage> {
+    Exposure(S),
+    Observation(S),
+    Outcome(S),
+}
+impl Role {
+    fn stage(self) -> usize {
+        match self {
+            Self::Exposure(t) | Self::Observation(t) | Self::Outcome(t) => t.index(),
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Covariate {
+    pub available: Stage,
+    pub values: Vec<Option<f64>>,
+}
+
+/// A1, A2 and Y are reserved source names. Histories describe H_t, excluding A_t.
+/// Observation and outcome views append the current exposure automatically.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CohortColumns {
+    pub participant_id: Vec<String>,
+    pub cluster_id: Option<Vec<String>>,
+    pub baseline_population_weight: Vec<f64>,
+    pub exposure_domain: Vec<i32>,
+    pub exposure: [Vec<Option<i32>>; 2],
+    pub covariates: BTreeMap<String, Covariate>,
+    pub history_map: [Vec<String>; 2],
+    pub weight_dependencies: Vec<String>,
+    pub observation_masks: [Vec<bool>; 3],
+    pub original_missingness: BTreeMap<String, Vec<Missingness>>,
+    pub observation_reason: [Vec<ObservationReason>; 2],
+    pub outcome: Vec<Option<f64>>,
+}
+
+#[derive(Clone)]
+pub struct PreparedCohort {
+    columns: CohortColumns,
+    canonical_rows: Vec<usize>,
+}
+const EXPOSURES: [&str; 2] = ["A1", "A2"];
+
+pub(crate) fn check_transition(
+    reached: bool,
+    observed: bool,
+    reason: ObservationReason,
+) -> Result<()> {
+    if matches!(
+        reason,
+        ObservationReason::Death | ObservationReason::CompetingEvent
+    ) {
+        return Err(DataError("death or competing event outside profile"));
+    }
+    if (reason == ObservationReason::NotReached) == reached
+        || (reason == ObservationReason::Observed) != observed
+    {
+        return Err(DataError("observation reason conflicts with transition"));
+    }
+    Ok(())
+}
+
+/// Validate an endpoint against the shared second-occasion risk set before fitting.
+pub fn validate_terminal_observations(
+    r2: &[bool],
+    r3: &[bool],
+    reasons: &[ObservationReason],
+    outcome: &[Option<f64>],
+    missingness: &[Missingness],
+) -> Result<()> {
+    validate_endpoint(
+        r2,
+        r3,
+        reasons,
+        outcome,
+        missingness,
+        "outcome present on a row with R3 = 0",
+    )
+}
+
+pub(crate) fn validate_endpoint(
+    reached: &[bool],
+    observed: &[bool],
+    reasons: &[ObservationReason],
+    outcome: &[Option<f64>],
+    missingness: &[Missingness],
+    masked_value_error: &'static str,
+) -> Result<()> {
+    if [
+        observed.len(),
+        reasons.len(),
+        outcome.len(),
+        missingness.len(),
+    ]
+    .iter()
+    .any(|&n| n != reached.len())
+    {
+        return Err(DataError("incomplete columns or source missingness"));
+    }
+    for i in 0..reached.len() {
+        if observed[i] && !reached[i] {
+            return Err(DataError("non-monotone observation"));
+        }
+        check_transition(reached[i], observed[i], reasons[i])?;
+        if !observed[i] && outcome[i].is_some() {
+            return Err(DataError(masked_value_error));
+        }
+        if outcome[i].is_some_and(|v| !v.is_finite())
+            || observed[i] && (outcome[i].is_none() || missingness[i] != Missingness::Recorded)
+        {
+            return Err(DataError("invalid or missing observed outcome"));
+        }
+    }
+    Ok(())
+}
+
+impl PreparedCohort {
+    pub fn new(c: CohortColumns) -> Result<Self> {
+        let n = c.participant_id.len();
+        let ids: BTreeSet<_> = c.participant_id.iter().collect();
+        if n == 0 || ids.len() != n || ids.iter().any(|id| id.is_empty()) {
+            return Err(DataError("empty or duplicate participant identity"));
+        }
+        if c.cluster_id
+            .as_ref()
+            .is_some_and(|v| v.len() != n || v.iter().any(String::is_empty))
+        {
+            return Err(DataError("invalid cluster identity"));
+        }
+        if c.baseline_population_weight.len() != n
+            || c.baseline_population_weight
+                .iter()
+                .any(|w| !w.is_finite() || *w <= 0.0)
+        {
+            return Err(DataError("invalid baseline population weight"));
+        }
+        let domain: BTreeSet<_> = c.exposure_domain.iter().collect();
+        if domain.len() != c.exposure_domain.len() || domain.is_empty() {
+            return Err(DataError("empty or duplicated exposure domain"));
+        }
+        let mut sources = BTreeSet::from(["A1", "A2", "Y"]);
+        for (name, column) in &c.covariates {
+            if name.is_empty()
+                || [
+                    "R1",
+                    "R2",
+                    "R3",
+                    "participant_id",
+                    "cluster_id",
+                    "baseline_population_weight",
+                ]
+                .contains(&name.as_str())
+                || !sources.insert(name.as_str())
+                || column.values.len() != n
+                || column.values.iter().flatten().any(|v| !v.is_finite())
+            {
+                return Err(DataError("invalid covariate column"));
+            }
+        }
+        if c.original_missingness
+            .keys()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>()
+            != sources
+            || c.original_missingness.values().any(|v| v.len() != n)
+            || c.observation_masks.iter().any(|v| v.len() != n)
+            || c.exposure.iter().any(|v| v.len() != n)
+            || c.observation_reason.iter().any(|v| v.len() != n)
+            || c.outcome.len() != n
+        {
+            return Err(DataError("incomplete columns or source missingness"));
+        }
+        for (t, history) in c.history_map.iter().enumerate() {
+            if history.iter().collect::<BTreeSet<_>>().len() != history.len()
+                || history.iter().any(|name| {
+                    !(t == 1 && name == "A1"
+                        || c.covariates
+                            .get(name)
+                            .is_some_and(|col| col.available.index() <= t))
+                })
+            {
+                return Err(DataError("duplicate, future or unknown history column"));
+            }
+        }
+        if !c.history_map[1].iter().any(|s| s == "A1")
+            || c.history_map[0]
+                .iter()
+                .any(|s| !c.history_map[1].contains(s))
+            || c.weight_dependencies
+                .iter()
+                .any(|name| !c.history_map[0].contains(name))
+        {
+            return Err(DataError(
+                "prior exposure, baseline history or weight dependency missing",
+            ));
+        }
+        validate_terminal_observations(
+            &c.observation_masks[1],
+            &c.observation_masks[2],
+            &c.observation_reason[1],
+            &c.outcome,
+            c.original_missingness
+                .get("Y")
+                .ok_or(DataError("missing source missingness for Y"))?,
+        )?;
+        for i in 0..n {
+            if !c.observation_masks[0][i] {
+                return Err(DataError("non-monotone observation"));
+            }
+            check_transition(true, c.observation_masks[1][i], c.observation_reason[0][i])?;
+            for (t, name) in EXPOSURES.iter().enumerate() {
+                let value = c.exposure[t][i];
+                if value.is_some_and(|v| !domain.contains(&v))
+                    || c.observation_masks[t][i]
+                        && (value.is_none()
+                            || c.original_missingness[*name][i] != Missingness::Recorded)
+                {
+                    return Err(DataError("invalid or missing observed exposure"));
+                }
+                if c.observation_masks[t][i]
+                    && c.history_map[t]
+                        .iter()
+                        .filter_map(|name| c.covariates.get(name))
+                        .any(|col| col.values[i].is_none())
+                {
+                    return Err(DataError("missing reached history"));
+                }
+            }
+        }
+        let mut canonical_rows: Vec<_> = (0..n).collect();
+        canonical_rows.sort_unstable_by_key(|&i| &c.participant_id[i]);
+        Ok(Self {
+            columns: c,
+            canonical_rows,
+        })
+    }
+    /// Retain validated histories, row order and weights when advancing to another endpoint.
+    pub fn with_terminal(
+        mut self,
+        observed: Vec<bool>,
+        reasons: Vec<ObservationReason>,
+        outcome: Vec<Option<f64>>,
+        missingness: Vec<Missingness>,
+    ) -> Result<Self> {
+        validate_terminal_observations(
+            &self.columns.observation_masks[1],
+            &observed,
+            &reasons,
+            &outcome,
+            &missingness,
+        )?;
+        self.columns.observation_masks[2] = observed;
+        self.columns.observation_reason[1] = reasons;
+        self.columns.outcome = outcome;
+        self.columns
+            .original_missingness
+            .insert("Y".into(), missingness);
+        Ok(self)
+    }
+
+    pub fn exposure_domain(&self) -> &[i32] {
+        &self.columns.exposure_domain
+    }
+    pub fn canonical_ids(&self) -> impl Iterator<Item = &str> {
+        self.canonical_rows
+            .iter()
+            .map(|&i| self.columns.participant_id[i].as_str())
+    }
+    pub fn original_missingness(&self) -> &BTreeMap<String, Vec<Missingness>> {
+        &self.columns.original_missingness
+    }
+    pub fn observation_reason(&self) -> &[Vec<ObservationReason>; 2] {
+        &self.columns.observation_reason
+    }
+}
+
+/// Only participant and independent-unit identities enter a fold assignment.
+pub trait CohortIdentity: Sync {
+    type Occasion: Copy + Sync;
+    fn participant_ids(&self) -> &[String];
+    fn cluster_ids(&self) -> Option<&[String]>;
+    fn unit(&self, i: usize) -> &str {
+        &self.cluster_ids().unwrap_or(self.participant_ids())[i]
+    }
+}
+impl CohortIdentity for PreparedCohort {
+    type Occasion = Stage;
+    fn participant_ids(&self) -> &[String] {
+        &self.columns.participant_id
+    }
+    fn cluster_ids(&self) -> Option<&[String]> {
+        self.columns.cluster_id.as_deref()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FoldCount {
+    pub rows: usize,
+    pub units: usize,
+}
+pub struct FoldAssignment<'a, C = PreparedCohort> {
+    cohort: &'a C,
+    rows: Vec<usize>,
+    assignments: Vec<u16>,
+    counts: Vec<FoldCount>,
+    digest: String,
+    row_digest: String,
+    seed: u64,
+}
+pub fn assign_folds(cohort: &PreparedCohort, folds: u16, seed: u64) -> Result<FoldAssignment<'_>> {
+    split(cohort, &cohort.canonical_rows, folds, seed, "outer")
+}
+pub(crate) fn split<'a, C: CohortIdentity>(
+    cohort: &'a C,
+    rows: &[usize],
+    folds: u16,
+    root_seed: u64,
+    context: &str,
+) -> Result<FoldAssignment<'a, C>> {
+    let units: Vec<_> = rows
+        .iter()
+        .map(|&i| cohort.unit(i))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let (seed, labels, digest) = assign_units(&units, folds, root_seed, context)
+        .map_err(|_| DataError("insufficient independent units for requested folds"))?;
+    let mut counts: Vec<_> = (0..folds)
+        .map(|_| FoldCount { rows: 0, units: 0 })
+        .collect();
+    for &label in &labels {
+        counts[usize::from(label)].units += 1;
+    }
+    let lookup: BTreeMap<_, _> = units.into_iter().zip(labels).collect();
+    let assignments: Vec<_> = rows
+        .iter()
+        .map(|&i| {
+            let label = lookup[cohort.unit(i)];
+            counts[usize::from(label)].rows += 1;
+            label
+        })
+        .collect();
+    let row_membership: Vec<_> = rows
+        .iter()
+        .zip(&assignments)
+        .map(|(&i, &fold)| (&cohort.participant_ids()[i], cohort.unit(i), fold))
+        .collect();
+    // Tuples contain only ordered scalars, so streaming produces the canonical JSON bytes.
+    let row_digest = ordered_digest(&row_membership);
+    Ok(FoldAssignment {
+        cohort,
+        rows: rows.to_vec(),
+        assignments,
+        counts,
+        digest,
+        row_digest,
+        seed,
+    })
+}
+impl<'a, C: CohortIdentity> FoldAssignment<'a, C> {
+    /// Reuse the realised split for another endpoint on the same ordered participants and units.
+    pub fn for_cohort<'b>(&self, cohort: &'b C) -> Result<FoldAssignment<'b, C>> {
+        if cohort.participant_ids() != self.cohort.participant_ids()
+            || cohort.cluster_ids() != self.cohort.cluster_ids()
+        {
+            return Err(DataError(
+                "fold reuse requires identical participant and cluster order",
+            ));
+        }
+        Ok(FoldAssignment {
+            cohort,
+            rows: self.rows.clone(),
+            assignments: self.assignments.clone(),
+            counts: self.counts.clone(),
+            digest: self.digest.clone(),
+            row_digest: self.row_digest.clone(),
+            seed: self.seed,
+        })
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+    /// Includes the mapping from participant to independent unit as well as each fold label.
+    pub fn row_digest(&self) -> &str {
+        &self.row_digest
+    }
+    pub fn seed(&self) -> u64 {
+        self.seed
+    }
+    pub fn counts(&self) -> &[FoldCount] {
+        &self.counts
+    }
+    pub fn membership(&self) -> impl Iterator<Item = (&str, u16)> {
+        self.rows
+            .iter()
+            .zip(&self.assignments)
+            .map(|(&i, &f)| (self.cohort.participant_ids()[i].as_str(), f))
+    }
+    pub fn partition(&self, held_out: u16) -> Result<Partition<'a, C>> {
+        if usize::from(held_out) >= self.counts.len() {
+            return Err(DataError("unknown fold"));
+        }
+        let mut train = Vec::new();
+        let mut validation = Vec::new();
+        for (&i, &label) in self.rows.iter().zip(&self.assignments) {
+            if held_out == label {
+                validation.push(i);
+            } else {
+                train.push(i);
+            }
+        }
+        Ok(Partition {
+            cohort: self.cohort,
+            train,
+            validation,
+        })
+    }
+}
+
+pub struct Partition<'a, C = PreparedCohort> {
+    pub(crate) cohort: &'a C,
+    train: Vec<usize>,
+    validation: Vec<usize>,
+}
+pub(crate) enum Column<'a> {
+    Real(&'a [Option<f64>]),
+    Exposure(&'a [Option<i32>]),
+}
+
+/// Contains predictor columns and selected rows only.
+/// ```compile_fail
+/// fn leak(view: &margot_data::PredictionView<'_>) { let _ = view.response(0); }
+/// ```
+pub struct PredictionView<'a> {
+    pub(crate) is_outcome: bool,
+    pub(crate) domain: &'a [i32],
+    pub(crate) ids: &'a [String],
+    pub(crate) rows: Vec<usize>,
+    pub(crate) columns: Vec<Column<'a>>,
+    pub(crate) names: Vec<String>,
+}
+impl<'a> PredictionView<'a> {
+    /// Evaluate Q at the shifted exposure while retaining the observed history.
+    pub fn shifted_features(&self, position: usize, policy: &PolicySpec) -> Result<Vec<f64>> {
+        if !self.is_outcome || self.domain != policy.domain() {
+            return Err(DataError(
+                "shift requires an outcome regression and a matching policy domain",
+            ));
+        }
+        let mut features = self
+            .features(position)
+            .ok_or(DataError("unknown prediction row"))?;
+        let current = features
+            .last_mut()
+            .expect("outcome history includes current exposure");
+        *current = f64::from(policy.assign(*current as i32)?);
+        Ok(features)
+    }
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+    pub fn row_id(&self, position: usize) -> Option<&'a str> {
+        self.rows.get(position).map(|&i| self.ids[i].as_str())
+    }
+    pub fn row_ids(&self) -> impl ExactSizeIterator<Item = &'a str> + Clone + '_ {
+        self.rows.iter().map(|&i| self.ids[i].as_str())
+    }
+    pub fn features(&self, position: usize) -> Option<Vec<f64>> {
+        let i = *self.rows.get(position)?;
+        self.columns
+            .iter()
+            .map(|col| match col {
+                Column::Real(v) => v[i],
+                Column::Exposure(v) => v[i].map(f64::from),
+            })
+            .collect()
+    }
+}
+
+pub struct TrainingView<'a, S = Stage> {
+    pub(crate) role: Role<S>,
+    pub(crate) terminal: bool,
+    pub(crate) predictors: PredictionView<'a>,
+    pub(crate) response: Vec<f64>,
+    pub(crate) weights: Vec<f64>,
+}
+impl<'a, S: Copy> TrainingView<'a, S> {
+    pub fn is_terminal(&self) -> bool {
+        self.terminal
+    }
+    pub fn role(&self) -> Role<S> {
+        self.role
+    }
+    pub fn exposure_domain(&self) -> &[i32] {
+        self.predictors.domain
+    }
+    pub fn predictors(&self) -> &PredictionView<'a> {
+        &self.predictors
+    }
+    pub fn response(&self) -> &[f64] {
+        &self.response
+    }
+    pub fn weights(&self) -> &[f64] {
+        &self.weights
+    }
+}
+pub struct ScoringView<'a, S = Stage>(pub(crate) TrainingView<'a, S>);
+
+#[derive(Clone, Copy)]
+enum StageOneTargets<'a> {
+    ById(&'a BTreeMap<String, f64>),
+    Ordered(&'a [f64], &'a str),
+}
+impl<'a, S: Copy> ScoringView<'a, S> {
+    pub fn predictors(&self) -> &PredictionView<'a> {
+        self.0.predictors()
+    }
+    pub fn response(&self) -> &[f64] {
+        self.0.response()
+    }
+    pub fn weights(&self) -> &[f64] {
+        self.0.weights()
+    }
+}
+
+impl<'a, C: CohortIdentity> Partition<'a, C> {
+    pub fn nested_folds(
+        &self,
+        folds: u16,
+        root_seed: u64,
+        context: &str,
+    ) -> Result<FoldAssignment<'a, C>> {
+        split(self.cohort, &self.train, folds, root_seed, context)
+    }
+}
+impl<'a> Partition<'a> {
+    fn features(
+        &self,
+        rows: &[usize],
+        role: Role,
+        require_response: bool,
+        allow_empty: bool,
+    ) -> Result<PredictionView<'a>> {
+        let c = &self.cohort.columns;
+        let t = role.stage();
+        let mut names = c.history_map[t].clone();
+        if !matches!(role, Role::Exposure(_)) {
+            names.push(EXPOSURES[t].into());
+        }
+        let cols = names
+            .iter()
+            .map(|name| match EXPOSURES.iter().position(|x| x == name) {
+                Some(stage) => Column::Exposure(&c.exposure[stage]),
+                None => Column::Real(&c.covariates[name].values),
+            })
+            .collect();
+        let risk = t + usize::from(require_response && matches!(role, Role::Outcome(_)));
+        let rows: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|&i| c.observation_masks[risk][i])
+            .collect();
+        if rows.is_empty() && !allow_empty {
+            return Err(DataError("empty risk set in partition"));
+        }
+        Ok(PredictionView {
+            is_outcome: matches!(role, Role::Outcome(_)),
+            domain: &c.exposure_domain,
+            ids: &c.participant_id,
+            rows,
+            columns: cols,
+            names,
+        })
+    }
+    pub fn prediction(&self, role: Role) -> Result<PredictionView<'a>> {
+        self.features(&self.validation, role, false, false)
+    }
+    /// Q1 requires explicit downstream targets keyed by participant in this partition.
+    fn labelled(
+        &self,
+        rows: &[usize],
+        role: Role,
+        targets: Option<StageOneTargets<'_>>,
+        allow_empty: bool,
+    ) -> Result<TrainingView<'a>> {
+        if targets.is_some() != (role == Role::Outcome(Stage::First)) {
+            return Err(DataError("wrong target source for role"));
+        }
+        let predictors = self.features(rows, role, true, allow_empty)?;
+        if let Some(StageOneTargets::Ordered(values, row_id_digest)) = targets {
+            if values.len() != predictors.len()
+                || ordered_digest(&ordered_sequence(predictors.row_ids())) != row_id_digest
+            {
+                return Err(DataError(
+                    "stage-one targets differ from the partition risk set",
+                ));
+            }
+        }
+        let c = &self.cohort.columns;
+        let mut response = Vec::with_capacity(predictors.len());
+        let mut weights = Vec::with_capacity(predictors.len());
+        for (position, &i) in predictors.rows.iter().enumerate() {
+            let value = match role {
+                Role::Exposure(t) => c.exposure[t.index()][i].map(f64::from),
+                Role::Observation(t) => Some(if c.observation_masks[t.index() + 1][i] {
+                    1.0
+                } else {
+                    0.0
+                }),
+                Role::Outcome(Stage::Second) => c.outcome[i],
+                Role::Outcome(Stage::First) => match targets {
+                    Some(StageOneTargets::ById(v)) => v.get(&c.participant_id[i]).copied(),
+                    Some(StageOneTargets::Ordered(v, _)) => Some(v[position]),
+                    None => None,
+                },
+            }
+            .filter(|x| x.is_finite())
+            .ok_or(DataError("missing or nonfinite task response"))?;
+            response.push(value);
+            weights.push(c.baseline_population_weight[i]);
+        }
+        Ok(TrainingView {
+            role,
+            terminal: role == Role::Outcome(Stage::Second),
+            predictors,
+            response,
+            weights,
+        })
+    }
+    pub fn training(
+        &self,
+        role: Role,
+        targets: Option<&BTreeMap<String, f64>>,
+    ) -> Result<TrainingView<'a>> {
+        self.labelled(&self.train, role, targets.map(StageOneTargets::ById), false)
+    }
+    /// Stage-one targets for this training partition, in canonical reached-row order.
+    pub fn stage_one_training(
+        &self,
+        targets: &[f64],
+        row_id_digest: &str,
+    ) -> Result<TrainingView<'a>> {
+        self.labelled(
+            &self.train,
+            Role::Outcome(Stage::First),
+            Some(StageOneTargets::Ordered(targets, row_id_digest)),
+            false,
+        )
+    }
+    pub fn scoring(
+        &self,
+        role: Role,
+        targets: Option<&BTreeMap<String, f64>>,
+    ) -> Result<ScoringView<'a>> {
+        self.labelled(
+            &self.validation,
+            role,
+            targets.map(StageOneTargets::ById),
+            false,
+        )
+        .map(ScoringView)
+    }
+}
+
+/// Select a side of an already realised split for prediction or SDR assembly.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    Training,
+    Validation,
+}
+
+#[derive(Clone, Copy)]
+pub struct BaselineRow<'a> {
+    pub id: &'a str,
+    pub cluster: Option<&'a str>,
+    pub weight: f64,
+    pub observed: [bool; 3],
+    pub exposure: [Option<i32>; 2],
+    pub outcome: Option<f64>,
+}
+impl PreparedCohort {
+    fn baseline_row(&self, i: usize) -> BaselineRow<'_> {
+        let c = &self.columns;
+        let observed = c.observation_masks.each_ref().map(|m| m[i]);
+        BaselineRow {
+            id: &c.participant_id[i],
+            cluster: c.cluster_id.as_ref().map(|v| v[i].as_str()),
+            weight: c.baseline_population_weight[i],
+            observed,
+            exposure: std::array::from_fn(|t| if observed[t] { c.exposure[t][i] } else { None }),
+            outcome: if observed[2] { c.outcome[i] } else { None },
+        }
+    }
+    pub fn baseline_rows(&self) -> impl Iterator<Item = BaselineRow<'_>> {
+        self.canonical_rows.iter().map(|&i| self.baseline_row(i))
+    }
+    /// Include even masked source values, with every column aligned by participant identity.
+    pub fn canonical_content_digest(&self) -> String {
+        fn column<T: Serialize>(values: &[T], order: &[usize]) -> String {
+            ordered_digest(&order.iter().map(|&i| &values[i]).collect::<Vec<_>>())
+        }
+        let c = &self.columns;
+        let order = &self.canonical_rows;
+        ordered_digest(&(
+            column(&c.participant_id, order),
+            c.cluster_id.as_ref().map(|v| column(v, order)),
+            column(&c.baseline_population_weight, order),
+            &c.exposure_domain,
+            c.exposure.each_ref().map(|v| column(v, order)),
+            c.covariates
+                .iter()
+                .map(|(name, v)| (name, v.available, column(&v.values, order)))
+                .collect::<Vec<_>>(),
+            &c.history_map,
+            &c.weight_dependencies,
+            c.observation_masks.each_ref().map(|v| column(v, order)),
+            c.original_missingness
+                .iter()
+                .map(|(name, v)| (name, column(v, order)))
+                .collect::<Vec<_>>(),
+            c.observation_reason.each_ref().map(|v| column(v, order)),
+            column(&c.outcome, order),
+        ))
+    }
+
+    pub fn content_digest(&self) -> String {
+        ordered_digest(&self.columns)
+    }
+}
+impl<'a, C: CohortIdentity> Partition<'a, C> {
+    pub(crate) fn rows(&self, side: Side) -> &[usize] {
+        match side {
+            Side::Training => &self.train,
+            Side::Validation => &self.validation,
+        }
+    }
+    pub fn row_ids(&self, side: Side) -> impl ExactSizeIterator<Item = &'a str> + Clone + '_ {
+        self.rows(side)
+            .iter()
+            .map(|&i| self.cohort.participant_ids()[i].as_str())
+    }
+}
+impl<'a> Partition<'a> {
+    pub fn baseline_rows(
+        &self,
+        side: Side,
+    ) -> impl ExactSizeIterator<Item = BaselineRow<'a>> + Clone + '_ {
+        self.rows(side).iter().map(|&i| self.cohort.baseline_row(i))
+    }
+    /// An empty prediction risk set emits zero rows. Training still requires a nonempty risk set.
+    pub fn predict_on(&self, side: Side, role: Role) -> Result<PredictionView<'a>> {
+        self.features(self.rows(side), role, false, true)
+    }
+    pub fn score_rows(
+        &self,
+        role: Role,
+        targets: Option<&BTreeMap<String, f64>>,
+    ) -> Result<ScoringView<'a>> {
+        self.labelled(
+            &self.validation,
+            role,
+            targets.map(StageOneTargets::ById),
+            true,
+        )
+        .map(ScoringView)
+    }
+}
+pub fn assign_nested_folds<'a, C: CohortIdentity>(
+    partition: &Partition<'a, C>,
+    folds: u16,
+    seed: u64,
+    context: &str,
+) -> Result<FoldAssignment<'a, C>> {
+    partition.nested_folds(folds, seed, context)
+}

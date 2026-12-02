@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "cohort": {
+    "participant_id": ["p00", "p01", "p02", "p03", "p04", "p05", "p06", "p07", "p08", "p09", "p10", "p11", "p12", "p13", "p14", "p15", "p16", "p17", "p18", "p19", "p20", "p21", "p22", "p23", "p24", "p25", "p26", "p27", "p28", "p29", "p30", "p31"],
+    "cluster_id": ["c0", "c0", "c0", "c0", "c1", "c1", "c1", "c1", "c2", "c2", "c2", "c2", "c3", "c3", "c3", "c3", "c4", "c4", "c4", "c4", "c5", "c5", "c5", "c5", "c6", "c6", "c6", "c6", "c7", "c7", "c7", "c7"],
+    "baseline_population_weight": [1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2],
+    "exposure_domain": [0, 1],
+    "exposure": [
+      [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1],
+      [null, 1, 0, 1, 0, 1, 0, null, 0, 1, null, 1, 0, null, 0, 1, null, 1, 0, 1, 0, 1, 0, null, 0, 1, null, 1, 0, null, 0, 1]
+    ],
+    "covariates": {
+      "W": {
+        "available": "first",
+        "values": [0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1]
+      }
+    },
+    "history_map": [
+      ["W"],
+      ["W", "A1"]
+    ],
+    "weight_dependencies": ["W"],
+    "observation_masks": [
+      [true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true],
+      [false, true, true, true, true, true, true, false, true, true, false, true, true, false, true, true, false, true, true, true, true, true, true, false, true, true, false, true, true, false, true, true],
+      [false, false, true, true, false, true, true, false, true, true, false, false, true, false, false, true, false, false, true, true, false, true, true, false, true, true, false, false, true, false, false, true]
+    ],
+    "original_missingness": {
+      "A1": ["recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded"],
+      "A2": ["after_dropout", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "after_dropout", "recorded", "recorded", "after_dropout", "recorded", "recorded", "after_dropout", "recorded", "recorded", "after_dropout", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "after_dropout", "recorded", "recorded", "after_dropout", "recorded", "recorded", "after_dropout", "recorded", "recorded"],
+      "W": ["recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded", "recorded"],
+      "Y": ["after_dropout", "after_dropout", "recorded", "recorded", "after_dropout", "recorded", "recorded", "after_dropout", "recorded", "recorded", "after_dropout", "after_dropout", "recorded", "after_dropout", "after_dropout", "recorded", "after_dropout", "after_dropout", "recorded", "recorded", "after_dropout", "recorded", "recorded", "after_dropout", "recorded", "recorded", "after_dropout", "after_dropout", "recorded", "after_dropout", "after_dropout", "recorded"]
+    },
+    "observation_reason": [
+      ["lost", "observed", "observed", "observed", "observed", "observed", "observed", "lost", "observed", "observed", "lost", "observed", "observed", "lost", "observed", "observed", "lost", "observed", "observed", "observed", "observed", "observed", "observed", "lost", "observed", "observed", "lost", "observed", "observed", "lost", "observed", "observed"],
+      ["not_reached", "lost", "observed", "observed", "lost", "observed", "observed", "not_reached", "observed", "observed", "not_reached", "lost", "observed", "not_reached", "lost", "observed", "not_reached", "lost", "observed", "observed", "lost", "observed", "observed", "not_reached", "observed", "observed", "not_reached", "lost", "observed", "not_reached", "lost", "observed"]
+    ],
+    "outcome": [null, null, 2, 3, null, 3, 3, null, 1, 2, null, null, 2, null, null, 4, null, null, 2, 3, null, 3, 3, null, 1, 2, null, null, 2, null, null, 4]
+  },
+  "natural": [0, 1],
+  "shift": [1, 1],
+  "config": {
+    "outer_folds": 2,
+    "inner_folds": 2,
+    "root_seed": 42,
+    "exposure": [
+      {
+        "algorithm": "proportional_odds"
+      }
+    ],
+    "observation": [
+      {
+        "algorithm": "mean"
+      }
+    ],
+    "terminal": [
+      {
+        "algorithm": "ridge"
+      }
+    ],
+    "stage_one": [
+      {
+        "algorithm": {
+          "elastic_net": {
+            "alpha": 0.5,
+            "standardize": true
+          }
+        }
+      }
+    ],
+    "outcome_kind": "continuous",
+    "combiner": "simplex",
+    "profile": "uncapped_reference",
+    "inference": "interval_required",
+    "weight_mechanism": "known_baseline_rule"
+  }
+}

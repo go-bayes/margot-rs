@@ -1,0 +1,305 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const SCHEMA_VERSION: u32 = 1;
+pub const MAX_INPUT_BYTES: usize = 1_048_576;
+pub const MAX_UNITS: u64 = 100_000;
+pub const MAX_TASKS: usize = 50_000;
+
+fn required_option<'de, D, T>(de: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(de)
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanRequest {
+    pub schema_version: u32,
+    pub study: StudySpec,
+    pub execution: ExecutionSpec,
+    pub data: DataManifest,
+    pub capabilities: CapabilityManifest,
+    pub evidence: EvidenceManifest,
+    pub inventory: ComponentInventory,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Profile {
+    PooledQuantile99,
+    UncappedReference,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeKind {
+    Continuous,
+    Binary,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SamplingUnit {
+    Participant,
+    Cluster,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WeightMechanism {
+    KnownBaselineRule,
+    Estimated,
+    Unknown,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceRequest {
+    PointOnly,
+    PointAllowed,
+    IntervalRequired,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Ascertainment {
+    DeclaredAbsent,
+    Unknown,
+    DeathOrCompetingEvent,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudySpec {
+    pub occasions: u8,
+    pub exposure_domain: Vec<u8>,
+    pub policies: Vec<Policy>,
+    pub target_id: String,
+    pub outcome: String,
+    pub outcome_kind: OutcomeKind,
+    pub outcome_scale: String,
+    pub exposures: [String; 2],
+    pub observations: [String; 2],
+    pub histories: [Vec<String>; 2],
+    pub weight: String,
+    pub weight_dependencies: Vec<String>,
+    pub weight_mechanism: WeightMechanism,
+    pub baseline_eligibility: String,
+    pub sampling_unit: SamplingUnit,
+    pub profile: Profile,
+    pub inference: InferenceRequest,
+    pub ascertainment: Ascertainment,
+    pub observation_order: Vec<String>,
+    pub allow_reentry: bool,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    pub id: String,
+    pub maps: [[u8; 3]; 2],
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutionSpec {
+    pub mode: String,
+    pub seed: u64,
+    pub outer_folds: u16,
+    pub tuning: Tuning,
+    pub libraries: BTreeMap<String, Vec<String>>,
+    pub losses: BTreeMap<String, String>,
+    pub combiner: String,
+    pub root_child_reuse: bool,
+    pub terminal_q_sharing: bool,
+    pub requested_workers: u16,
+    pub thread_tokens: u16,
+    pub io_concurrency: u16,
+    pub memory_budget_bytes: u64,
+    pub storage_budget_bytes: u64,
+    pub existing_storage_bytes: u64,
+    pub retention: String,
+    pub max_attempts: u8,
+    pub numeric: NumericControls,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Tuning {
+    Tuned { inner_folds: u16 },
+    Fixed { combination_weights: Vec<f64> },
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct NumericControls {
+    pub precision: String,
+    pub probability_sum_tolerance: f64,
+    pub quantile: String,
+    pub reduction: String,
+}
+
+/// These are summaries of invented independent units, never participant records.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DataManifest {
+    pub provenance: String,
+    pub input_identity: String,
+    #[serde(deserialize_with = "required_option")]
+    pub encoded_columns: Option<u64>,
+    /// Latest temporal block when a predictor is available: baseline=0, later=1.
+    pub columns: BTreeMap<String, u8>,
+    pub unit_templates: Vec<UnitTemplate>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnitTemplate {
+    pub id_prefix: String,
+    pub copies: u32,
+    pub rows: u64,
+    pub observed_block: u64,
+    pub observed_outcome: u64,
+    pub weight_totals: [f64; 3],
+    pub exposure_counts: [[u64; 3]; 2],
+    pub outcome_exposure_counts: [[u64; 3]; 2],
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityManifest {
+    pub provenance: String,
+    pub candidates: Vec<Candidate>,
+    #[serde(deserialize_with = "required_option")]
+    pub envelope: Option<AdapterEnvelope>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candidate {
+    pub id: String,
+    pub algorithm_version: String,
+    pub responses: Vec<String>,
+    pub categorical_domain: Vec<u8>,
+    pub normalised_baseline_weights: bool,
+    pub deterministic_seed: bool,
+    pub handles_missing_classes: bool,
+    pub handles_one_class_binary: bool,
+    pub controls: BTreeMap<String, serde_json::Value>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdapterEnvelope {
+    pub dense_matrices: u64,
+    pub model_bytes_per_candidate: u64,
+    pub serialised_model_bytes: u64,
+    pub worker_io_bytes: u64,
+    pub worker_overhead_bytes: u64,
+    pub runner_bytes: u64,
+    pub reserve_percent: u8,
+    pub threads_per_fit: u16,
+    pub cancellation: bool,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceManifest {
+    #[serde(deserialize_with = "required_option")]
+    pub causal_justification: Option<String>,
+    #[serde(deserialize_with = "required_option")]
+    pub data_validation: Option<String>,
+    #[serde(deserialize_with = "required_option")]
+    pub inference_theorem: Option<String>,
+    #[serde(deserialize_with = "required_option")]
+    pub numerical_validation: Option<String>,
+    #[serde(deserialize_with = "required_option")]
+    pub execution_authority: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentInventory {
+    pub mode: String,
+    pub entries: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub code: String,
+    pub severity: String,
+    pub path: String,
+    pub context: Option<String>,
+    pub evidence_source: String,
+    pub observed: String,
+    pub required: String,
+    pub remedy: String,
+}
+pub type Failure = Box<Diagnostic>;
+
+impl Diagnostic {
+    pub fn error(code: &str, path: &str, observed: impl ToString, required: &str) -> Failure {
+        Box::new(Self {
+            code: code.into(),
+            severity: "error".into(),
+            path: path.into(),
+            context: Some(path.strip_prefix("partitions.").unwrap_or("request").into()),
+            evidence_source: "invented_metadata".into(),
+            observed: observed.to_string(),
+            required: required.into(),
+            remedy: match code {
+                "future_or_unknown_predictor" => "remove the predictor from the named history or correct its declared measurement time".into(),
+                "post_assignment_weight" | "weight_dependency_invalid" => "specify a baseline weight with dependencies retained in each history".into(),
+                "candidate_missing" => "declare the requested candidate and its capabilities".into(),
+                "causal_interval_basis_unknown" | "causal_interval_unavailable_regularisation" | "causal_interval_unavailable_weight_mechanism" => "request point estimation or document a separately justified interval method".into(),
+                _ => format!("provide {required} at {path}"),
+            },
+        })
+    }
+    pub fn unknown(code: &str, path: &str, required: &str) -> Failure {
+        let mut d = Self::error(code, path, "not verified by invented metadata", required);
+        d.severity = "prerequisite".into();
+        d
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AxisStatus {
+    Satisfied,
+    Failed,
+    Unknown,
+    NotApplicable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IntervalBasis {
+    Available,
+    Unavailable,
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Axis {
+    pub status: AxisStatus,
+    pub scope: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct InferenceStatus {
+    pub causal_interval: IntervalBasis,
+    pub reasons: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverallStatus {
+    Invalid,
+    ConditionalPlan,
+    ExecutionCandidate,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PlanReport {
+    pub schema_version: u32,
+    pub planner_version: String,
+    pub canonical_encoding: String,
+    pub request_digest: Option<String>,
+    pub canonical_request: serde_json::Value,
+    pub status: OverallStatus,
+    pub axes: BTreeMap<String, Axis>,
+    pub diagnostics: Vec<Failure>,
+    pub inference: InferenceStatus,
+    pub graph: Option<crate::graph::Graph>,
+    pub resources: Option<crate::resources::ResourcePlan>,
+    pub execution_available: bool,
+}

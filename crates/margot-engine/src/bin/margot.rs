@@ -1,0 +1,285 @@
+#![forbid(unsafe_code)]
+
+use margot_core::{
+    encoding::canonical, schema::MAX_INPUT_BYTES, validate_request_str, OverallStatus, PlanReport,
+};
+use margot_engine::{
+    report_export, BatchRunInput, EngineError, MultiWaveBatchRunInput, MultiWaveRunInput,
+    PipelineOptions, ReportDetail, RunConfig, RunInput,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, BufReader, BufWriter, Read, Seek, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
+
+const HELP: &str = "margot plan REQUEST.json|- [--out FILE] [--overwrite]
+margot run INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
+margot run-batch INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
+margot inspect REPORT.json|- [--format text|json]
+margot export RUN_REPORT.json|- --out-dir DIR [--overwrite]
+margot --version | -V";
+
+#[derive(Default)]
+struct Options {
+    out: Option<PathBuf>,
+    checkpoint_dir: Option<PathBuf>,
+    threads: Option<usize>,
+    report_detail: Option<ReportDetail>,
+    format: Option<String>,
+    out_dir: Option<PathBuf>,
+    overwrite: bool,
+}
+
+fn invalid(error: impl std::fmt::Display) -> EngineError {
+    EngineError::Invalid(error.to_string())
+}
+
+impl Options {
+    fn parse(command: &str, mut args: impl Iterator<Item = String>) -> Result<Self, EngineError> {
+        let mut opts = Self::default();
+        while let Some(flag) = args.next() {
+            let mut value = || {
+                args.next()
+                    .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                    .ok_or_else(|| invalid(format!("expected a value for {flag}")))
+            };
+            match (command, flag.as_str()) {
+                ("plan" | "run" | "run-batch", "--out") if opts.out.is_none() => {
+                    opts.out = Some(value()?.into())
+                }
+                ("plan" | "run" | "run-batch" | "export", "--overwrite") if !opts.overwrite => {
+                    opts.overwrite = true
+                }
+                ("run" | "run-batch", "--checkpoint-dir") if opts.checkpoint_dir.is_none() => {
+                    opts.checkpoint_dir = Some(value()?.into())
+                }
+                ("run" | "run-batch", "--threads") if opts.threads.is_none() => {
+                    opts.threads = Some(
+                        value()?
+                            .parse::<usize>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .ok_or_else(|| invalid("--threads requires a positive integer"))?,
+                    );
+                }
+                ("run" | "run-batch", "--report-detail") if opts.report_detail.is_none() => {
+                    opts.report_detail = Some(match value()?.as_str() {
+                        "full" => ReportDetail::Full,
+                        "compact" => ReportDetail::Compact,
+                        _ => return Err(invalid("expected --report-detail full or compact")),
+                    });
+                }
+                ("inspect", "--format") if opts.format.is_none() => {
+                    let format = value()?;
+                    if !matches!(format.as_str(), "text" | "json") {
+                        return Err(invalid("expected --format text or json"));
+                    }
+                    opts.format = Some(format);
+                }
+                ("export", "--out-dir") if opts.out_dir.is_none() => {
+                    opts.out_dir = Some(value()?.into())
+                }
+                _ => {
+                    return Err(invalid(format!(
+                        "unexpected or repeated option {flag} for {command}"
+                    )))
+                }
+            }
+        }
+        if command == "export" && opts.out_dir.is_none() {
+            return Err(invalid("export requires --out-dir DIR"));
+        }
+        if let Some(path) = &opts.out {
+            report_export::check_destination(path, opts.overwrite).map_err(invalid)?;
+        }
+        Ok(opts)
+    }
+
+    fn configure_run(&self, config: &mut RunConfig) {
+        if let Some(n) = self.threads {
+            config.max_threads = n;
+        }
+        if let Some(detail) = self.report_detail {
+            config.report_detail = detail;
+        }
+    }
+
+    fn emit(&self, value: &impl Serialize) -> Result<(), EngineError> {
+        if let Some(path) = &self.out {
+            return report_export::save_json(path, self.overwrite, value).map_err(invalid);
+        }
+        let mut out = BufWriter::new(io::stdout().lock());
+        serde_json::to_writer(&mut out, value).map_err(invalid)?;
+        writeln!(out).and_then(|()| out.flush()).map_err(invalid)
+    }
+}
+
+fn reader(path: &str) -> io::Result<Box<dyn Read>> {
+    if path == "-" {
+        Ok(Box::new(io::stdin().lock()))
+    } else {
+        Ok(Box::new(BufReader::new(File::open(path)?)))
+    }
+}
+
+// Keep stdin replayable even when schema_version follows the cohort.
+struct StdinSpool(PathBuf);
+
+impl Drop for StdinSpool {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn open_run_input(path: &str) -> io::Result<(Option<StdinSpool>, BufReader<File>)> {
+    if path != "-" {
+        return Ok((None, BufReader::new(File::open(path)?)));
+    }
+    let mut options = OpenOptions::new();
+    options.create_new(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut index = 0;
+    let (spool, mut file) = loop {
+        let path = env::temp_dir().join(format!("margot-stdin-{}-{index}", std::process::id()));
+        match options.open(&path) {
+            Ok(file) => {
+                // Unlink before copying the cohort where open files can be unlinked.
+                // Otherwise the guard removes the spool after the reader closes.
+                let spool = fs::remove_file(&path).err().map(|_| StdinSpool(path));
+                break (spool, file);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => index += 1,
+            Err(error) => return Err(error),
+        }
+    };
+    io::copy(&mut io::stdin().lock(), &mut file)?;
+    file.rewind()?;
+    Ok((spool, BufReader::new(file)))
+}
+
+fn execute() -> Result<ExitCode, EngineError> {
+    let mut args = env::args().skip(1);
+    let command = args.next().ok_or_else(|| invalid(HELP))?;
+    if matches!(command.as_str(), "--version" | "-V") {
+        println!(
+            "margot {} (schema {})",
+            env!("CARGO_PKG_VERSION"),
+            margot_core::SCHEMA_VERSION
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if matches!(command.as_str(), "--help" | "-h") {
+        println!("{HELP}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !matches!(
+        command.as_str(),
+        "plan" | "run" | "run-batch" | "inspect" | "export"
+    ) {
+        return Err(invalid(HELP));
+    }
+    let path = args
+        .next()
+        .filter(|s| !s.starts_with("--"))
+        .ok_or_else(|| invalid("expected an input file or - for stdin"))?;
+    let opts = Options::parse(&command, args)?;
+    match command.as_str() {
+        "plan" => {
+            let mut input = String::new();
+            let report = match reader(&path).and_then(|r| {
+                r.take(MAX_INPUT_BYTES as u64 + 1)
+                    .read_to_string(&mut input)
+            }) {
+                Ok(_) => validate_request_str(&input),
+                Err(e) => PlanReport::parse_failure(e.to_string()),
+            };
+            opts.emit(&canonical(&report))?;
+            if report.status == OverallStatus::Invalid {
+                return Ok(ExitCode::from(2));
+            }
+        }
+        "run" | "run-batch" => {
+            #[derive(Deserialize)]
+            struct Version {
+                schema_version: u32,
+            }
+            let (spool, mut input) = open_run_input(&path).map_err(invalid)?;
+            let version = serde_json::from_reader::<_, Version>(&mut input)
+                .map_err(invalid)?
+                .schema_version;
+            input.rewind().map_err(invalid)?;
+            let options = PipelineOptions {
+                checkpoint_dir: opts.checkpoint_dir.clone(),
+            };
+            match (command.as_str(), version) {
+                ("run", 1) => {
+                    let mut input: RunInput = serde_json::from_reader(input).map_err(invalid)?;
+                    drop(spool);
+                    opts.configure_run(&mut input.config);
+                    opts.emit(&input.run_with_options(&options)?)?;
+                }
+                ("run", 2) => {
+                    if opts.checkpoint_dir.is_some() {
+                        return Err(invalid(
+                            "--checkpoint-dir is unsupported for schema_version 2",
+                        ));
+                    }
+                    let mut input: MultiWaveRunInput =
+                        serde_json::from_reader(input).map_err(invalid)?;
+                    drop(spool);
+                    opts.configure_run(&mut input.config.fitting);
+                    opts.emit(&input.run()?)?;
+                }
+                ("run-batch", 1) => {
+                    let mut input: BatchRunInput =
+                        serde_json::from_reader(input).map_err(invalid)?;
+                    drop(spool);
+                    opts.configure_run(&mut input.config);
+                    opts.emit(&input.run_with_options(&options)?)?;
+                }
+                ("run-batch", 2) => {
+                    let mut input: MultiWaveBatchRunInput =
+                        serde_json::from_reader(input).map_err(invalid)?;
+                    drop(spool);
+                    opts.configure_run(&mut input.config.fitting);
+                    opts.emit(&input.run_with_options(&options)?)?;
+                }
+                _ => return Err(invalid("unsupported run input schema")),
+            }
+        }
+        _ => {
+            let mut bytes = Vec::new();
+            reader(&path)
+                .and_then(|mut r| r.read_to_end(&mut bytes))
+                .map_err(invalid)?;
+            let summary = report_export::summary(&bytes).map_err(invalid)?;
+            if let Some(dir) = opts.out_dir {
+                report_export::export(&dir, opts.overwrite, &summary).map_err(invalid)?;
+            } else if opts.format.as_deref() == Some("json") {
+                opts.emit(&summary)?;
+            } else {
+                let mut out = BufWriter::new(io::stdout().lock());
+                report_export::write_text(&mut out, &summary)
+                    .and_then(|()| out.flush())
+                    .map_err(invalid)?;
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn main() -> ExitCode {
+    execute().unwrap_or_else(|error| {
+        let _ = Options::default()
+            .emit(&serde_json::json!({"schema_version":1,"status":"failed","error":error}));
+        ExitCode::from(2)
+    })
+}

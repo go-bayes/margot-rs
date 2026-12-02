@@ -1,0 +1,15 @@
+Package: margotrs
+Title: Command-Line Client for the Pure-Rust 'Margot' LMTP Engine
+Version: 0.1.0
+Authors@R: person("Joseph A", "Bulbulia", role = c("aut", "cre"), email = "joseph.bulbulia@gmail.com")
+Description: Prepare data and learner libraries for longitudinal modified
+    treatment policy analyses. Run a separately installed 'margot' executable
+    for one or more outcomes, inspect reports and read exported tables.
+License: MIT + file LICENSE
+Depends: R (>= 4.1.0)
+Imports: jsonlite (>= 1.8.0), stats, utils
+URL: https://github.com/go-bayes/margot-rs
+BugReports: https://github.com/go-bayes/margot-rs/issues
+SystemRequirements: margot command-line executable (for planning, fitting and report inspection)
+Encoding: UTF-8
+NeedsCompilation: no

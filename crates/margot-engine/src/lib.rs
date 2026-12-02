@@ -1,0 +1,90 @@
+#![forbid(unsafe_code)]
+//! Cluster-disjoint learning and paired, two-occasion SDR on an immutable cohort.
+pub mod batch;
+mod checkpoint;
+pub mod ensemble;
+pub mod multi_wave;
+pub use multi_wave::*;
+pub mod pipeline;
+pub mod report_export;
+pub use batch::*;
+pub use pipeline::*;
+pub use pipeline::{LmtpRunReport as RunReport, PipelineConfig as RunConfig};
+use serde::Serialize;
+
+#[derive(Clone, Debug, Serialize)]
+pub enum EngineError {
+    Invalid(String),
+    BatchOutcome {
+        name: String,
+        cause: Box<EngineError>,
+    },
+    IncompatibleCheckpoint {
+        expected: String,
+        found: String,
+    },
+    Checkpoint {
+        component: String,
+        cause: String,
+    },
+    AllCandidatesFailed {
+        task: String,
+        candidates: Vec<ensemble::CandidateRecord>,
+    },
+    CombinationFailed {
+        task: String,
+        cause: String,
+        candidates: Vec<ensemble::CandidateRecord>,
+    },
+    IntervalUnavailable(Vec<String>),
+}
+impl std::fmt::Display for EngineError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BatchOutcome { name, cause } => write!(f, "outcome {name:?}: {cause}"),
+            Self::IncompatibleCheckpoint { expected, found } => write!(
+                f,
+                "incompatible checkpoint: expected {expected}, found {found}"
+            ),
+            Self::Checkpoint { component, cause } => write!(f, "checkpoint {component}: {cause}"),
+            Self::Invalid(cause) => write!(f, "Invalid: {cause}"),
+            Self::AllCandidatesFailed { task, candidates } => {
+                let cause = candidates
+                    .iter()
+                    .find_map(|c| c.failure.as_deref())
+                    .unwrap_or("empty library");
+                write!(
+                    f,
+                    "AllCandidatesFailed: {task} (candidates: {}): {cause}",
+                    candidates.len()
+                )
+            }
+            Self::CombinationFailed {
+                task,
+                cause,
+                candidates,
+            } => {
+                write!(
+                    f,
+                    "CombinationFailed: {task} (candidates: {}): {cause}",
+                    candidates.len()
+                )
+            }
+            Self::IntervalUnavailable(reasons) => {
+                write!(f, "IntervalUnavailable: {}", reasons.join(", "))
+            }
+        }
+    }
+}
+impl std::error::Error for EngineError {}
+impl From<margot_data::DataError> for EngineError {
+    fn from(e: margot_data::DataError) -> Self {
+        Self::Invalid(e.to_string())
+    }
+}
+impl From<margot_learners::Failure> for EngineError {
+    fn from(e: margot_learners::Failure) -> Self {
+        Self::Invalid(e.to_string())
+    }
+}
+pub type Result<T> = std::result::Result<T, EngineError>;

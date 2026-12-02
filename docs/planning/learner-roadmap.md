@@ -1,0 +1,46 @@
+# Early, extensible Rust learner development
+
+Regularised regression, forests and gradient boosting should develop alongside the LMTP core. A small regression library establishes arithmetic and integration, while the practical comparison with `lmtp` needs a library that also includes regularised regression and trees. Each additional learner can join as its response, weight, numerical and resource contracts are verified; the whole engine need not wait for every learner.
+
+## L1. Separate learners from their combiner
+
+The proposed comparison library contains `SL.mean`, `SL.ranger`, `SL.xgboost` and `SL.glmnet`, with `method.NNLS` as the combiner. The pinned [SuperLearner source snapshot](https://github.com/ecpolley/SuperLearner/tree/583dbb9b1c83bc36b3079c516fc7321e636c1da4) confirms the distinct roles.
+
+| Component | Role | Rust development target |
+|---|---|---|
+| Weighted mean/intercept | Simple reference prediction and ensemble candidate | Weighted scalar averages and domain-aligned categorical probabilities |
+| `SL.glmnet` | Penalised regression; its default alpha=1 specifies lasso, with ridge and elastic net available at other alpha values | Weighted linear and logistic regularisation paths, followed by separately checked categorical probability support |
+| `SL.ranger` | Random forests for regression and probability prediction | Rust regression and probability forests with explicit split, sampling and weight semantics |
+| `SL.xgboost` | Gradient-boosted trees with task-specific objectives | Rust boosting for unrestricted regression and binary probabilities, then declared multiclass probabilities |
+| `method.NNLS` | Combines candidate predictions using non-negative least squares | A separate combiner with declared constraints, loss, convergence and failure behaviour |
+
+NNLS is not lasso. The pinned [combiner source](https://github.com/ecpolley/SuperLearner/blob/583dbb9b1c83bc36b3079c516fc7321e636c1da4/R/method.R) solves weighted non-negative least squares and then normalises positive coefficients to sum to one. Solving a least-squares problem subject to a sum-to-one constraint from the outset is generally a different optimisation. G1/G2 require a declared convex combination but have not selected that exact optimiser. Keep normalised-NNLS compatibility and a simplex-constrained solver as separately named proposals until a combination rule is adopted. G6 owns adoption and validation of the core combination rule, including all-zero failure handling; silent zero predictions cannot stand in for a successful convex ensemble. G12 can add a separately versioned NNLS-compatibility variant. Upstream `lmtp` hardcodes NNLS in the audited ensemble route. Its stacked binary classifier provides no direct counterpart for a Rust combiner of categorical probability vectors; that combiner needs its own loss and simplex-preservation checks.
+
+## L2. Start the richer work early
+
+Begin learner specifications with the G1 contracts and G2 planner, then numerical prototypes when G3 supplies stable row/history/weight views. G4's simple learners provide independent reference cases, and shared numerical kernels can support regularised regression, tree splitting and combination weights. G12 completion also requires G2 schemas for any learner-internal search and stopping subgraphs. G12 is an early parallel development goal; it does not depend on G8, G9 or a release.
+
+Prioritise regularised regression, regression/probability forests and gradient boosting as three parallel capabilities rather than requiring all forests to finish before boosting can start. Shared data layouts, weighted losses and tree structures are reuse candidates, subject to each algorithm's actual requirements. G6 can accept each completed capability, and G9 expands the `lmtp` comparison library as evidence accumulates. G8's small successful pipeline remains an integration milestone; it does not establish performance parity with the practical ensemble.
+
+Later candidates, including other modern learners or combination rules, use the same versioned extension contract. Admission depends on measurable contribution to the prespecified LMTP benchmarks, reproducibility, fitting cost and memory requirements. General predictive popularity is insufficient. HAL remains a distinct capability if literal reproduction of the published LMTP simulations is pursued.
+
+## L3. Extension contract and acceptance
+
+A learner specification declares six groups of capabilities before admission:
+
+1. Responses and predictions: unrestricted real targets, binary probabilities or complete categorical probability vectors with stable domain order. A binary outcome at the last occasion does not make earlier augmented responses binary. Multiclass labels cannot substitute for probabilities.
+2. Weight meaning: normalised baseline-weighted loss where required by G1, penalties on that scale, and separately specified sampling/splitting weights. A forest's weighted bootstrap is not automatically equivalent to a weighted split loss. Verify positive weight-rescaling invariance under the chosen contract.
+3. Training information: training-only transformations and bins, explicit feature construction, inner splits, early-stopping data and random streams. Whole independent clusters stay together in every selection layer. Outer-held-out data cannot decide stopping rounds or hyperparameters.
+4. Costs and ownership: encoded width, sparse/dense storage, fit and prediction allocations, histogram/bin storage, retained trees, model size, thread tokens, checkpoints and cancellation points. Shared buffers need explicit ownership; hidden copies remain charged.
+5. Numerical behaviour: convergence/optimality criteria where applicable, objective/deviance checks, deterministic small references, extreme weights, empty or rare classes, singular designs and inspectable failure. Reproducibility states its build/architecture scope.
+6. Identity and evidence: versioned algorithm/controls, component tests, resolved dependency features and unsafe-code boundaries, fit-key inputs and prediction schema. Missing capabilities fail validation; a requested strong learner is never silently replaced by a mean or GLM.
+
+G1 M6 states a normalised weighted objective; greedy forests and finite-round boosting need a reviewed algorithmic refinement rather than a claim that they solve its global argmin. The proposed refinement defines each applicable loss-based step on the declared normalised training-weight scale: split gains, leaf values, gradient/Hessian sums, penalties, stopping thresholds and validation/early-stopping loss. Specify whether node calculations retain the training-set scale or renormalise locally, and preserve positive weight-rescaling invariance. Bootstrap or subsampling probabilities have a separate contract. This refinement is proposed for G12 specifications; it does not silently amend G1 or admit a learner. Any different objective or scale-dependent rule is a recorded method change requiring review before admission. The [ranger documentation](https://imbs-hl.github.io/ranger/reference/ranger.html) describes `case.weights` as sampling weights, so a parameter name alone does not establish parity of weighted objectives. XGBoost-style training and Rust histogram/tree buffers likewise need explicit algorithmic and allocation definitions.
+
+## L4. Expose tuning hidden inside wrappers
+
+The pinned [SL.glmnet wrapper](https://github.com/ecpolley/SuperLearner/blob/583dbb9b1c83bc36b3079c516fc7321e636c1da4/R/SL.glmnet.R) internally calls `cv.glmnet`; its default uses ten folds and a regularisation path. The wrapper's `id` argument is documented as unused. A future Rust analogue must expose every nested split and preserve cluster isolation rather than treating a wrapper call as an opaque single fit. Early stopping, internal cross-validation and learner-owned parallelism also require declared tasks and bounds. The pinned ranger wrapper defaults `mtry` to `floor(sqrt(ncol(X)))`, using the predictor columns actually passed to that ranger fit. This role-specific input count need not equal the programme's maximum encoded width p; record the resolved mtry in each configuration identity.
+
+G2's C=3 examples count fully specified candidates whose fit operation has no hidden resampling search. They are not counts for the practical four-family library or for a wrapper that internally tunes many penalties. A future plan can expose each candidate configuration to the shared tuner or represent an internal path/search as a bounded subgraph with explicit fit/path-step and selection counts. Warm-start reuse is permissible only with the same declared solution and verified task dependencies. Until those subgraphs and their costs are specified, exact fit totals and strict resource admission remain conditional.
+
+The extension interface must preserve an existing study specification when a new learner is added. Library growth creates a new method/configuration identity and new validation evidence. Compare the reference and expanded libraries on the same generated datasets; include joint failures, Monte Carlo uncertainty and incremental time/memory. Adopt a learner for its contribution to the two project objectives, with neither quality nor resource efficiency hidden by an aggregate ranking.

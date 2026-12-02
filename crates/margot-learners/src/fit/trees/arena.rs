@@ -1,0 +1,1104 @@
+//! Training-only column bins and contiguous trees. Prediction uses the original feature units.
+use super::{validate_request, Failure, FitRequest, ForestConfig, Weights};
+use crate::DesignMatrix;
+use serde::Serialize;
+use std::mem::size_of;
+
+pub(super) struct SplitMix64(u64);
+
+impl SplitMix64 {
+    const STEP: u64 = 0x9e3779b97f4a7c15;
+
+    pub(super) fn for_tree(stream: u64, index: usize) -> Self {
+        let mut seed = Self(stream.wrapping_add(Self::STEP.wrapping_mul(index as u64)));
+        Self(seed.next())
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(Self::STEP);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        z ^ (z >> 31)
+    }
+
+    /// 52 random bits at the midpoint of an equal-width cell in (0, 1).
+    pub(super) fn uniform(&mut self) -> f64 {
+        ((self.next() >> 12) as f64 + 0.5) / ((1u64 << 52) as f64)
+    }
+
+    pub(super) fn index(&mut self, len: usize) -> usize {
+        let range = len as u64;
+        let reject = range.wrapping_neg() % range;
+        loop {
+            let value = self.next();
+            if value >= reject {
+                return (value % range) as usize;
+            }
+        }
+    }
+}
+
+/// Quantile cuts and column-major bin codes for one immutable training design.
+pub struct BinnedFeatures<'a> {
+    features: &'a DesignMatrix,
+    positive: Vec<usize>,
+    layouts: Vec<HistogramBinner>,
+}
+
+impl<'a> BinnedFeatures<'a> {
+    /// Use the default tree resolution (64 bins).
+    pub fn from_training(r: &FitRequest<'a>) -> Result<Self, Failure> {
+        Self::with_bin_counts(r, &[ForestConfig::default().max_bins])
+    }
+
+    /// Sort each positive-weight training column once for all requested resolutions.
+    pub fn with_bin_counts(r: &FitRequest<'a>, counts: &[usize]) -> Result<Self, Failure> {
+        validate_request(r)?;
+        if counts.is_empty() {
+            return Err(Failure::InvalidControls);
+        }
+        let mut requested = [false; 257];
+        for &k in counts {
+            if !(2..=256).contains(&k) {
+                return Err(Failure::InvalidControls);
+            }
+            requested[k] = true;
+        }
+        let resolutions = (2..=256).filter(|&k| requested[k]);
+        let count = resolutions.clone().count();
+        let n = r.features.rows();
+        let p = r.features.names().len();
+        // Bound the shared allocation before materialising any layout or sort buffer.
+        let scratch = n
+            .checked_mul(2 * size_of::<f64>() + size_of::<usize>())
+            .ok_or(Failure::WorkspaceExceeded)?;
+        let bytes = resolutions
+            .clone()
+            .try_fold(scratch, |sum, k| {
+                let column = n.checked_add(
+                    (k - 1) * size_of::<f64>() + size_of::<Vec<f64>>() + size_of::<usize>(),
+                )?;
+                sum.checked_add(p.checked_mul(column)?)?
+                    .checked_add(size_of::<usize>() + size_of::<HistogramBinner>())
+            })
+            .and_then(|bytes| bytes.checked_add(count * size_of::<usize>()))
+            .ok_or(Failure::WorkspaceExceeded)?;
+        if bytes > r.workspace_bytes || bytes > isize::MAX as usize {
+            return Err(Failure::WorkspaceExceeded);
+        }
+        let mut sizes = Vec::with_capacity(count);
+        sizes.extend(resolutions);
+        let weights = Weights::new(r.case_weights, n)?;
+        let mut positive = Vec::with_capacity(n);
+        positive.extend(
+            weights
+                .values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &w)| (w > 0.0).then_some(i)),
+        );
+        drop(weights);
+        Ok(Self {
+            features: r.features,
+            layouts: HistogramBinner::fit_many(r, &positive, &sizes)?,
+            positive,
+        })
+    }
+
+    fn layout(
+        &self,
+        r: &FitRequest<'_>,
+        positive: &[usize],
+        max_bins: usize,
+    ) -> Result<&HistogramBinner, Failure> {
+        if !std::ptr::eq(self.features, r.features) || self.positive != positive {
+            return Err(Failure::InvalidDesign);
+        }
+        self.layouts
+            .iter()
+            .find(|b| b.max_bins == max_bins)
+            .ok_or(Failure::InvalidControls)
+    }
+}
+
+pub(super) struct HistogramBinner {
+    pub(super) cuts: Vec<Vec<f64>>,
+    pub(super) offsets: Vec<usize>,
+    codes: Vec<u8>,
+    n: usize,
+    max_bins: usize,
+    has_constant: bool,
+}
+
+impl HistogramBinner {
+    pub(super) fn for_fit<'a>(
+        r: &FitRequest<'_>,
+        positive: &[usize],
+        max_bins: usize,
+        shared: Option<&'a BinnedFeatures<'_>>,
+        local: &'a mut Option<Self>,
+    ) -> Result<&'a Self, Failure> {
+        if let Some(binned) = shared {
+            return binned.layout(r, positive, max_bins);
+        }
+        Ok(local.insert(Self::fit_many(r, positive, &[max_bins])?.pop().unwrap()))
+    }
+
+    fn fit_many(
+        r: &FitRequest<'_>,
+        positive: &[usize],
+        sizes: &[usize],
+    ) -> Result<Vec<Self>, Failure> {
+        let n = r.features.rows();
+        let p = r.features.names().len();
+        let mut layouts: Vec<_> = sizes
+            .iter()
+            .map(|&max_bins| {
+                let mut offsets = Vec::with_capacity(p + 1);
+                offsets.push(0);
+                Self {
+                    cuts: Vec::with_capacity(p),
+                    offsets,
+                    codes: vec![0; n * p],
+                    n,
+                    max_bins,
+                    has_constant: false,
+                }
+            })
+            .collect();
+        let mut values = Vec::with_capacity(positive.len());
+        for j in 0..p {
+            r.active()?;
+            values.clear();
+            values.extend(positive.iter().map(|&i| r.features.row(i)[j]));
+            values.sort_unstable_by(f64::total_cmp);
+            for layout in &mut layouts {
+                let thresholds = Self::thresholds(&values, layout.max_bins);
+                if thresholds.is_empty() {
+                    layout.has_constant = true;
+                } else {
+                    let column = &mut layout.codes[j * n..(j + 1) * n];
+                    for &i in positive {
+                        let value = r.features.row(i)[j];
+                        column[i] = thresholds.partition_point(|&cut| cut < value) as u8;
+                    }
+                }
+                layout
+                    .offsets
+                    .push(layout.offsets[j] + thresholds.len() + 1);
+                layout.cuts.push(thresholds);
+            }
+        }
+        Ok(layouts)
+    }
+
+    fn thresholds(values: &[f64], max_bins: usize) -> Vec<f64> {
+        let last = values[values.len() - 1];
+        let mut thresholds = Vec::with_capacity(max_bins - 1);
+        // Retain rare levels of low-cardinality features. For wider features use
+        // empirical quantiles of the positive-weight training rows, counting each once.
+        let distinct = 1 + values
+            .windows(2)
+            .filter(|v| v[0] != v[1])
+            .take(max_bins)
+            .count();
+        if distinct <= max_bins {
+            thresholds.extend(values.windows(2).filter(|v| v[0] != v[1]).map(|v| v[0]));
+        } else {
+            for k in 1..max_bins {
+                let rank = (k as u128 * values.len() as u128).div_ceil(max_bins as u128) as usize;
+                let cut = values[rank - 1];
+                if cut < last && thresholds.last() != Some(&cut) {
+                    thresholds.push(cut);
+                }
+            }
+        }
+        if thresholds.is_empty() && distinct > 1 {
+            // Every requested quantile can equal a repeated maximum.
+            let first_max = values.partition_point(|&value| value < last);
+            thresholds.push(values[first_max - 1]);
+        }
+        thresholds
+    }
+
+    pub(super) fn column(&self, feature: usize) -> &[u8] {
+        &self.codes[feature * self.n..(feature + 1) * self.n]
+    }
+
+    pub(super) fn partition<'a>(
+        &self,
+        rows: &'a mut [usize],
+        feature: usize,
+        cut: usize,
+    ) -> (&'a mut [usize], &'a mut [usize]) {
+        let codes = self.column(feature);
+        let mut pivot = 0;
+        for i in 0..rows.len() {
+            if usize::from(codes[rows[i]]) <= cut {
+                rows.swap(pivot, i);
+                pivot += 1;
+            }
+        }
+        rows.split_at_mut(pivot)
+    }
+
+    pub(super) fn histogram(
+        &self,
+        rows: &[usize],
+        terms: &[Totals],
+        r: &FitRequest<'_>,
+        hist: &mut Vec<Totals>,
+    ) -> Result<(), Failure> {
+        hist.clear();
+        hist.resize(*self.offsets.last().unwrap(), Totals::default());
+        // Constant columns have the same single bin. Preserve its contribution to the
+        // sibling cancellation check, which can trigger a recount of *all* columns.
+        if self.has_constant {
+            let mut constant = Totals::default();
+            for &i in rows {
+                constant.add(terms[i]);
+            }
+            for (feature, cuts) in self.cuts.iter().enumerate() {
+                if cuts.is_empty() {
+                    hist[self.offsets[feature]] = constant;
+                }
+            }
+        }
+        // Revisit the same block of row terms across features while it is in cache.
+        // Each bin still receives rows in their original order, including bootstrap repeats.
+        for block in rows.chunks(256) {
+            r.active()?;
+            for (feature, offsets) in self.offsets.windows(2).enumerate() {
+                let cells = &mut hist[offsets[0]..offsets[1]];
+                if cells.len() == 1 {
+                    continue;
+                }
+                let codes = self.column(feature);
+                for &i in block {
+                    cells[usize::from(codes[i])].add(terms[i]);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+enum TreeNode {
+    Leaf {
+        leaf_value: f64,
+    },
+    ProbabilityLeaf {
+        offset: usize,
+    },
+    Split {
+        feature: usize,
+        threshold: f64,
+        left: usize,
+        right: usize,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub(super) struct FlatTree<P: AsRef<[f64]> = [f64; 0]> {
+    nodes: Vec<TreeNode>,
+    // The scalar tree carries a zero-sized pool and keeps its original serialisation.
+    #[serde(skip_serializing_if = "empty_pool")]
+    leaf_probs: P,
+}
+
+fn empty_pool<P: AsRef<[f64]>>(pool: &P) -> bool {
+    pool.as_ref().is_empty()
+}
+
+pub(super) type ProbabilityTree = FlatTree<Vec<f64>>;
+
+impl<P: Default + AsRef<[f64]>> FlatTree<P> {
+    pub(super) fn with_capacity(nodes: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(nodes),
+            leaf_probs: P::default(),
+        }
+    }
+
+    pub(super) fn push_leaf(&mut self, leaf_value: f64) -> usize {
+        let node = self.nodes.len();
+        self.nodes.push(TreeNode::Leaf { leaf_value });
+        node
+    }
+
+    pub(super) fn set_split(
+        &mut self,
+        node: usize,
+        feature: usize,
+        threshold: f64,
+        left: usize,
+        right: usize,
+    ) {
+        self.nodes[node] = TreeNode::Split {
+            feature,
+            threshold,
+            left,
+            right,
+        };
+    }
+
+    pub(super) fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    fn leaf(&self, x: &[f64]) -> Result<&TreeNode, Failure> {
+        let mut at = 0;
+        loop {
+            let node = self.nodes.get(at).ok_or(Failure::NumericalFailure)?;
+            match *node {
+                TreeNode::Leaf { .. } | TreeNode::ProbabilityLeaf { .. } => return Ok(node),
+                TreeNode::Split {
+                    feature,
+                    threshold,
+                    left,
+                    right,
+                } => {
+                    let value = x.get(feature).ok_or(Failure::InvalidDesign)?;
+                    at = if *value <= threshold { left } else { right };
+                }
+            }
+        }
+    }
+}
+
+impl FlatTree {
+    pub(super) fn clear(&mut self) {
+        self.nodes.clear();
+    }
+
+    pub(super) fn retain_nodes(&mut self, last_tree: bool) -> Self {
+        // Move the growth buffer into the last tree to stay within the admitted bound.
+        let nodes = if last_tree {
+            std::mem::take(&mut self.nodes)
+        } else {
+            self.nodes.clone()
+        };
+        Self {
+            nodes,
+            leaf_probs: [],
+        }
+    }
+
+    pub(super) fn predict(&self, x: &[f64]) -> Result<f64, Failure> {
+        let TreeNode::Leaf { leaf_value } = self.leaf(x)? else {
+            return Err(Failure::NumericalFailure);
+        };
+        Ok(*leaf_value)
+    }
+}
+
+impl ProbabilityTree {
+    pub(super) fn probabilities(&self, x: &[f64], k: usize) -> Result<&[f64], Failure> {
+        let TreeNode::ProbabilityLeaf { offset } = *self.leaf(x)? else {
+            return Err(Failure::NumericalFailure);
+        };
+        self.leaf_probs
+            .get(offset..)
+            .and_then(|tail| tail.get(..k))
+            .ok_or(Failure::NumericalFailure)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Totals {
+    pub(super) g: f64,
+    pub(super) h: f64,
+    pub(super) count: usize,
+}
+
+impl Totals {
+    pub(super) fn row(g: f64, h: f64) -> Self {
+        Self { g, h, count: 1 }
+    }
+    pub(super) fn add(&mut self, other: Self) {
+        self.g += other.g;
+        self.h += other.h;
+        self.count += other.count;
+    }
+    fn score(self, lambda: f64) -> f64 {
+        self.g / (self.h + lambda) * self.g
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Growth {
+    pub(super) depth: usize,
+    pub(super) min_size: usize,
+    pub(super) mtry: usize,
+    pub(super) l2: f64,
+    pub(super) min_h: f64,
+    pub(super) min_gain: f64,
+    pub(super) forest: bool,
+}
+
+impl Growth {
+    pub(super) fn relative_to_root(self, root_hessian: f64) -> Self {
+        Self {
+            l2: self.l2 * root_hessian,
+            min_h: self.min_h * root_hessian,
+            ..self
+        }
+    }
+
+    fn gain(&self, left: Totals, right: Totals, parent: Totals) -> (f64, f64) {
+        // Compare gains at the precision of their operands. This retains the first
+        // candidate when rescaling weights only changes floating-point roundoff.
+        let eps = 64.0 * f64::EPSILON;
+        if self.forest {
+            // Equivalent to the weighted squared-error reduction using the three scores.
+            let a = left.g / left.h;
+            let b = right.g / right.h;
+            let difference = a - b;
+            let factor = left.h / parent.h * right.h;
+            let gain = factor * difference * difference;
+            return (gain, eps * factor * difference.abs() * (a.abs() + b.abs()));
+        }
+        let children = left.score(self.l2) + right.score(self.l2);
+        let root = parent.score(self.l2);
+        let gain = 0.5 * (children - root) - self.min_gain;
+        (gain, eps * (0.5 * children + 0.5 * root + self.min_gain))
+    }
+
+    fn admits(&self, child: Totals) -> bool {
+        // Count is exact. A Hessian equal to the threshold can round to either side.
+        child.count >= self.min_size
+            && child.h > 0.0
+            && self.min_h - child.h <= 32.0 * f64::EPSILON * self.min_h
+    }
+
+    pub(super) fn max_nodes(&self, rows: usize) -> usize {
+        let leaves = (rows / self.min_size)
+            .max(1)
+            .min(1usize.checked_shl(self.depth as u32).unwrap_or(usize::MAX));
+        leaves.saturating_mul(2) - 1
+    }
+
+    // Admit the retained ensemble, row workspaces and one sibling histogram per
+    // active depth before allocation. Scalar trees need no class storage.
+    pub(super) fn workspace(
+        &self,
+        n: usize,
+        p: usize,
+        bins: usize,
+        draws: usize,
+        rounds: usize,
+        classes: Option<usize>,
+    ) -> Result<usize, Failure> {
+        let k = classes.unwrap_or(0);
+        let trees = match classes {
+            Some(0 | 1) => return Err(Failure::InvalidResponse),
+            Some(k) if !self.forest => rounds.checked_mul(k).ok_or(Failure::WorkspaceExceeded)?,
+            _ => rounds,
+        };
+        let mut bytes = 0usize;
+        let mut charge = |factors: &[usize]| -> Option<()> {
+            bytes =
+                bytes.checked_add(factors.iter().try_fold(1usize, |a, &b| a.checked_mul(b))?)?;
+            Some(())
+        };
+        let bound = (|| {
+            charge(&[n, p])?; // column codes
+            charge(&[p, bins - 1, size_of::<f64>()])?; // thresholds
+            charge(&[p, size_of::<Vec<f64>>() + 4 * size_of::<usize>()])?; // offsets, feature order and diagnostics
+            charge(&[n, size_of::<Totals>() + size_of::<[u64; 8]>()])?; // weights, labels, indices, sort scratch and margins
+            charge(&[self.depth + 1, p, bins, size_of::<Totals>()])?;
+            charge(&[bins, size_of::<Totals>()])?; // suffix scan
+            charge(&[trees, size_of::<FlatTree>()])?;
+            charge(&[trees, self.max_nodes(draws), size_of::<TreeNode>()])?;
+            charge(&[128])?; // offsets sentinel and binary class vectors
+            if classes.is_some() {
+                charge(&[k, 128])?; // class lookup, supports, priors and per-row prediction
+                if self.forest {
+                    charge(&[trees, size_of::<Vec<f64>>()])?;
+                    let leaves = self.max_nodes(draws).div_ceil(2);
+                    charge(&[trees, leaves, k, size_of::<f64>()])?;
+                    charge(&[self.depth + 1, p, bins, k, size_of::<ClassCell>()])?;
+                    charge(&[bins + 1, k, size_of::<f64>()])?; // suffix and left scan
+                } else {
+                    charge(&[2, n, k, size_of::<f64>()])?; // margins and frozen probabilities
+                }
+            }
+            Some(())
+        })();
+        bound
+            .map(|()| bytes)
+            .filter(|&b| b <= isize::MAX as usize)
+            .ok_or(Failure::WorkspaceExceeded)
+    }
+}
+
+// Return true when cancellation requires a direct count of the remaining rows.
+fn subtract_histogram(parent: &mut [Totals], small: &[Totals], root_mass: f64) -> bool {
+    let mut recount = false;
+    for (bin, sub) in parent.iter_mut().zip(small) {
+        bin.count -= sub.count;
+        if bin.count == 0 {
+            *bin = Totals::default();
+        } else {
+            bin.g -= sub.g;
+            bin.h -= sub.h;
+            recount |= (sub.h > 0.0 && bin.h < 1e-8 * root_mass)
+                || (sub.g != 0.0 && bin.g.abs() < 1e-8 * sub.g.abs());
+        }
+    }
+    recount
+}
+
+struct Split {
+    feature: usize,
+    cut: usize,
+    gain: f64,
+    roundoff: f64,
+}
+
+#[derive(Default)]
+struct Histogram {
+    totals: Vec<Totals>,
+    // Counts distinguish empty class cells from tiny masses lost to cancellation.
+    classes: Vec<ClassCell>,
+}
+
+#[derive(Default, Clone, Copy)]
+struct ClassCell {
+    mass: f64,
+    count: usize,
+}
+
+impl Histogram {
+    /// Subtract the directly counted child. A tiny nonempty remainder can retain
+    /// rounding error from the root even when its immediate parent is small.
+    fn subtract(&mut self, child: &Self, root_mass: f64) -> bool {
+        let mut recount = subtract_histogram(&mut self.totals, &child.totals, root_mass);
+        for (cell, sub) in self.classes.iter_mut().zip(&child.classes) {
+            cell.count -= sub.count;
+            if cell.count == 0 {
+                cell.mass = 0.0;
+            } else if sub.count > 0 {
+                cell.mass -= sub.mass;
+                recount |= cell.mass < 1e-8 * root_mass;
+            }
+        }
+        recount
+    }
+}
+
+#[derive(Default)]
+struct GiniScan {
+    suffix: Vec<f64>,
+    left: Vec<f64>,
+}
+
+impl GiniScan {
+    fn reset(&mut self, bins: &[ClassCell], k: usize) {
+        self.left.clear();
+        self.left.resize(k, 0.0);
+        self.suffix.clear();
+        self.suffix.reserve_exact(bins.len());
+        self.suffix.resize(bins.len(), 0.0);
+        // Inclusive suffixes keep a rare right child independent of left-child roundoff.
+        for bin in (0..bins.len() / k).rev() {
+            for c in 0..k {
+                let i = bin * k + c;
+                self.suffix[i] = bins[i].mass + self.suffix.get(i + k).copied().unwrap_or(0.0);
+            }
+        }
+    }
+
+    fn gain(&self, cut: usize, node_mass: f64) -> (f64, f64) {
+        let start = (cut + 1) * self.left.len();
+        let right = &self.suffix[start..start + self.left.len()];
+        let left_mass: f64 = self.left.iter().sum();
+        let right_mass: f64 = right.iter().sum();
+        // the Gini reduction is the product of the child mass fractions times
+        // the squared distance between their class probabilities.
+        let mass = left_mass + right_mass;
+        // 52 bits lift a subnormal weight into the normal range. A node has at most
+        // 2^64 draws of weight at most one, so 64 more bits cover division by its mass.
+        const GAIN_SCALE: f64 = (1_u128 << (52 + 64)) as f64;
+        let scaled_small_share = (left_mass.min(right_mass) * GAIN_SCALE) / node_mass;
+        let factor = scaled_small_share * (left_mass.max(right_mass) / mass);
+        let mut squared = 0.0;
+        let mut error = 0.0;
+        for (&a, &b) in self.left.iter().zip(right) {
+            let (a, b) = (a / left_mass, b / right_mass);
+            squared += (a - b) * (a - b);
+            error += (a - b).abs() * (a + b);
+        }
+        (factor * squared, 64.0 * f64::EPSILON * factor * error)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct TreeScratch {
+    histograms: Vec<Histogram>,
+    gini: GiniScan,
+    features: Vec<usize>,
+    suffix: Vec<Totals>,
+}
+
+pub(super) struct TreeBuilder<'a> {
+    pub(super) scratch: &'a mut TreeScratch,
+    pub(super) bins: &'a HistogramBinner,
+    pub(super) terms: &'a [Totals],
+    pub(super) classes: Option<&'a super::Classes>,
+    pub(super) growth: &'a Growth,
+    pub(super) rng: &'a mut SplitMix64,
+    pub(super) request: &'a FitRequest<'a>,
+}
+
+impl TreeBuilder<'_> {
+    pub(super) fn build(
+        &mut self,
+        rows: &mut [usize],
+        tree: &mut FlatTree,
+        mut on_leaf: impl FnMut(&[usize], f64) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        tree.clear();
+        self.build_with(rows, tree, |_, _, rows, value| on_leaf(rows, value))
+    }
+
+    pub(super) fn build_probabilities(
+        &mut self,
+        rows: &mut [usize],
+    ) -> Result<ProbabilityTree, Failure> {
+        let classes = self.classes.ok_or(Failure::InvalidResponse)?;
+        let k = classes.domain.len();
+        let terms = self.terms;
+        let nodes = self.growth.max_nodes(rows.len());
+        let mut tree = ProbabilityTree {
+            nodes: Vec::with_capacity(nodes),
+            leaf_probs: Vec::with_capacity(nodes.div_ceil(2) * k),
+        };
+        self.build_with(rows, &mut tree, |tree, node, rows, _| {
+            let offset = tree.leaf_probs.len();
+            tree.leaf_probs.resize(offset + k, 0.0);
+            let probs = &mut tree.leaf_probs[offset..];
+            for &i in rows {
+                probs[classes.labels[i]] += terms[i].h;
+            }
+            super::link::normalise(probs)?;
+            tree.nodes[node] = TreeNode::ProbabilityLeaf { offset };
+            Ok(())
+        })?;
+        Ok(tree)
+    }
+
+    fn histogram(&self, rows: &[usize], hist: &mut Histogram) -> Result<(), Failure> {
+        let Some(classes) = self.classes else {
+            return self
+                .bins
+                .histogram(rows, self.terms, self.request, &mut hist.totals);
+        };
+        let k = classes.domain.len();
+        let bins = *self.bins.offsets.last().unwrap();
+        hist.totals.clear();
+        hist.totals.resize(bins, Totals::default());
+        hist.classes.clear();
+        hist.classes.resize(bins * k, ClassCell::default());
+        for block in rows.chunks(256) {
+            self.request.active()?;
+            for (feature, offsets) in self.bins.offsets.windows(2).enumerate() {
+                let totals = &mut hist.totals[offsets[0]..offsets[1]];
+                let cells = &mut hist.classes[offsets[0] * k..offsets[1] * k];
+                let codes = self.bins.column(feature);
+                for &i in block {
+                    let bin = usize::from(codes[i]);
+                    totals[bin].add(self.terms[i]);
+                    let cell = &mut cells[bin * k + classes.labels[i]];
+                    cell.mass += self.terms[i].h;
+                    cell.count += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn build_with<P: Default + AsRef<[f64]>>(
+        &mut self,
+        rows: &mut [usize],
+        tree: &mut FlatTree<P>,
+        mut on_leaf: impl FnMut(&mut FlatTree<P>, usize, &[usize], f64) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let mut hist = self.scratch.histograms.pop().unwrap_or_default();
+        self.histogram(rows, &mut hist)?;
+        self.scratch.features.clear();
+        self.scratch.features.extend(0..self.bins.cuts.len());
+        self.grow(tree, rows, &mut hist, 0, None, &mut on_leaf)?;
+        self.scratch.histograms.push(hist);
+        Ok(())
+    }
+
+    fn split(&mut self, hist: &Histogram, parent: Totals) -> Result<Option<Split>, Failure> {
+        let mut best: Option<Split> = None;
+        let features = &mut self.scratch.features;
+        let suffix = &mut self.scratch.suffix;
+        for j in 0..self.growth.mtry.min(features.len()) {
+            // In boosting all features compete. The stream orders ties. In a forest
+            // the first mtry positions are a uniform sample without replacement.
+            let other = j + self.rng.index(features.len() - j);
+            features.swap(j, other);
+            let feature = features[j];
+            let start = self.bins.offsets[feature];
+            let end = self.bins.offsets[feature + 1];
+            let bins = &hist.totals[start..end];
+            if bins.len() < 2 {
+                continue;
+            }
+            let k = self.classes.map_or(0, |c| c.domain.len());
+            let class_bins = &hist.classes[start * k..end * k];
+            let gini = &mut self.scratch.gini;
+            if k > 0 {
+                gini.reset(class_bins, k);
+            }
+            suffix.clear();
+            suffix.reserve_exact(bins.len());
+            let mut right = Totals::default();
+            for &bin in bins.iter().rev() {
+                suffix.push(right);
+                right.add(bin);
+            }
+            let mut left = Totals::default();
+            for (cut, (&bin, &right)) in bins.iter().zip(suffix.iter().rev()).enumerate() {
+                left.add(bin);
+                for (mass, cell) in gini
+                    .left
+                    .iter_mut()
+                    .zip(&class_bins[cut * k..(cut + 1) * k])
+                {
+                    *mass += cell.mass;
+                }
+                if bin.count == 0 || !self.growth.admits(left) || !self.growth.admits(right) {
+                    continue;
+                }
+                let (gain, roundoff) = if k > 0 {
+                    gini.gain(cut, parent.h)
+                } else {
+                    self.growth.gain(left, right, parent)
+                };
+                if !gain.is_finite() || !roundoff.is_finite() {
+                    return Err(Failure::NumericalFailure);
+                }
+                let improves = best.as_ref().map_or(gain > roundoff, |s| {
+                    gain - s.gain > roundoff.max(s.roundoff)
+                });
+                if improves {
+                    best = Some(Split {
+                        feature,
+                        cut,
+                        gain,
+                        roundoff,
+                    });
+                }
+            }
+        }
+        Ok(best)
+    }
+
+    fn leaf<P: Default + AsRef<[f64]>>(
+        &self,
+        tree: &mut FlatTree<P>,
+        rows: &[usize],
+    ) -> Result<(usize, Totals, f64), Failure> {
+        // Compute the actual leaf on its rows, including bootstrap multiplicity.
+        let mut total = Totals::default();
+        for &i in rows {
+            total.add(self.terms[i]);
+        }
+        let denom = total.h + self.growth.l2;
+        let leaf_value = if denom == 0.0 && total.g == 0.0 {
+            0.0
+        } else {
+            -total.g / denom
+        };
+        if !leaf_value.is_finite() {
+            return Err(Failure::NumericalFailure);
+        }
+        Ok((tree.push_leaf(leaf_value), total, leaf_value))
+    }
+
+    fn grow<P: Default + AsRef<[f64]>>(
+        &mut self,
+        tree: &mut FlatTree<P>,
+        rows: &mut [usize],
+        hist: &mut Histogram,
+        depth: usize,
+        root_mass: Option<f64>,
+        on_leaf: &mut impl FnMut(&mut FlatTree<P>, usize, &[usize], f64) -> Result<(), Failure>,
+    ) -> Result<usize, Failure> {
+        self.request.active()?;
+        let (node, total, value) = self.leaf(tree, rows)?;
+        let root_mass = root_mass.unwrap_or(total.h);
+        let stop = depth == self.growth.depth
+            || rows.len() / 2 < self.growth.min_size
+            || (self.growth.forest
+                && rows
+                    .iter()
+                    .all(|&i| self.request.response[i] == self.request.response[rows[0]]));
+        let split = if stop { None } else { self.split(hist, total)? };
+        let Some(split) = split else {
+            on_leaf(tree, node, rows, value)?;
+            return Ok(node);
+        };
+        let (left, right) = self.bins.partition(rows, split.feature, split.cut);
+        let threshold = self.bins.cuts[split.feature][split.cut];
+        if depth + 1 == self.growth.depth || left.len().max(right.len()) / 2 < self.growth.min_size
+        {
+            let (l, _, left_value) = self.leaf(tree, left)?;
+            let (r, _, right_value) = self.leaf(tree, right)?;
+            on_leaf(tree, l, left, left_value)?;
+            on_leaf(tree, r, right, right_value)?;
+            tree.set_split(node, split.feature, threshold, l, r);
+            return Ok(node);
+        }
+        let left_smaller = left.len() <= right.len();
+        let (small, large) = if left_smaller {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        let mut small_hist = self.scratch.histograms.pop().unwrap_or_default();
+        self.histogram(small, &mut small_hist)?;
+        if hist.subtract(&small_hist, root_mass) {
+            self.histogram(large, hist)?;
+        }
+        let small_node = self.grow(
+            tree,
+            small,
+            &mut small_hist,
+            depth + 1,
+            Some(root_mass),
+            on_leaf,
+        )?;
+        self.scratch.histograms.push(small_hist);
+        let large_node = self.grow(tree, large, hist, depth + 1, Some(root_mass), on_leaf)?;
+        let (left, right) = if left_smaller {
+            (small_node, large_node)
+        } else {
+            (large_node, small_node)
+        };
+        tree.set_split(node, split.feature, threshold, left, right);
+        Ok(node)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{DesignMatrix, ResponseKind};
+
+    #[test]
+    fn gini_gain_is_scale_invariant_with_a_subnormal_child_on_either_side() {
+        let pure_split = |left, right| {
+            let scan = GiniScan {
+                left: vec![left, 0.0],
+                suffix: vec![left, right, 0.0, right],
+            };
+            scan.gain(0, left + right)
+        };
+        let eps = f64::from_bits(1);
+        assert_eq!(pure_split(eps, eps), pure_split(1.0, 1.0));
+        let (gain, roundoff) = pure_split(eps, 3.0);
+        assert!(gain > roundoff);
+        assert_eq!((gain, roundoff), pure_split(3.0, eps));
+        assert_eq!((gain, roundoff), pure_split(2.0 * eps, 6.0));
+    }
+
+    #[test]
+    fn sibling_recount_compares_a_rare_class_to_the_root() {
+        let histogram = |rare, common, count| Histogram {
+            totals: vec![Totals {
+                g: 0.0,
+                h: rare + common,
+                count: 2 * count,
+            }],
+            classes: vec![
+                ClassCell { mass: rare, count },
+                ClassCell {
+                    mass: common,
+                    count,
+                },
+            ],
+        };
+        let mut parent = histogram(1e-6, 0.3, 2);
+        let small = histogram(9.95e-7, 0.1, 1);
+        assert!(parent.subtract(&small, 1.0));
+    }
+
+    #[test]
+    fn prediction_rejects_mismatched_leaf_storage() {
+        let mut scalar = FlatTree::with_capacity(1);
+        scalar.nodes.push(TreeNode::ProbabilityLeaf { offset: 0 });
+        assert_eq!(scalar.predict(&[]), Err(Failure::NumericalFailure));
+        let mut forest = ProbabilityTree::with_capacity(1);
+        forest.push_leaf(1.0);
+        assert_eq!(forest.probabilities(&[], 3), Err(Failure::NumericalFailure));
+        forest.nodes[0] = TreeNode::ProbabilityLeaf { offset: usize::MAX };
+        assert_eq!(forest.probabilities(&[], 3), Err(Failure::NumericalFailure));
+    }
+
+    #[test]
+    fn mixed_resolutions_retain_quantiles_signed_zero_and_rare_levels() {
+        let x = DesignMatrix::new(
+            (0..9).map(|i| i.to_string()).collect(),
+            ["wide", "signed", "rare", "constant"]
+                .map(str::to_owned)
+                .to_vec(),
+            [
+                [-0., -0., 1., 4.],
+                [0., -0., 2., 4.],
+                [1., 1., 9., 4.],
+                [2., 1., 9., 4.],
+                [9., 1., 9., 4.],
+                [9., 1., 9., 4.],
+                [9., 1., 9., 4.],
+                [9., 1., 9., 4.],
+                [-75., 20., 0., 8.],
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+        )
+        .unwrap();
+        let weights = [1., 1., 1., 1., 1., 1., 1., 1., 0.];
+        let request = FitRequest::unchecked_for_benchmark(
+            "quantiles",
+            &ResponseKind::Real,
+            &x,
+            &[0.; 9],
+            &weights,
+        );
+        let shared = BinnedFeatures::with_bin_counts(&request, &[4, 2, 4]).unwrap();
+        let positive = [0, 1, 2, 3, 4, 5, 6, 7];
+        // Even the same matrix and weights cannot reuse bins for a filtered support.
+        assert!(matches!(
+            HistogramBinner::for_fit(&request, &positive[1..], 2, Some(&shared), &mut None),
+            Err(Failure::InvalidDesign)
+        ));
+        let coarse = shared.layout(&request, &positive, 2).unwrap();
+        assert_eq!(coarse.cuts[0], [2.0]);
+        assert_eq!(coarse.column(0), [0, 0, 0, 0, 1, 1, 1, 1, 0]);
+        // The median is the repeated maximum, so the last smaller value is the sole cut.
+        assert_eq!(coarse.cuts[2], [2.0]);
+        assert_eq!(coarse.column(2), [0, 0, 1, 1, 1, 1, 1, 1, 0]);
+        let fine = shared.layout(&request, &positive, 4).unwrap();
+        assert_eq!(
+            fine.cuts[0]
+                .iter()
+                .copied()
+                .map(f64::to_bits)
+                .collect::<Vec<_>>(),
+            [0.0_f64.to_bits(), 1.0_f64.to_bits(), 2.0_f64.to_bits()]
+        );
+        assert_eq!(fine.column(0), [0, 0, 1, 2, 3, 3, 3, 3, 0]);
+        for layout in [coarse, fine] {
+            assert_eq!(layout.cuts[1][0].to_bits(), (-0.0_f64).to_bits());
+            assert!(layout.cuts[3].is_empty());
+            assert_eq!(layout.column(3), [0; 9]);
+        }
+    }
+
+    #[test]
+    fn extreme_weight_sibling_recount_agrees_with_direct_split() {
+        // Feature zero isolates the heavy row. Both children occupy bin zero of feature one.
+        let x = DesignMatrix::new(
+            (0..4).map(|i| i.to_string()).collect(),
+            vec!["group".into(), "level".into()],
+            vec![0., 0., 1., 0., 1., 1., 1., 2.],
+        )
+        .unwrap();
+        let y = [10., 0., 1., 2.00000001];
+        let w = [1., 1e-10, 1e-10, 1e-10];
+        let r = FitRequest::unchecked_for_benchmark("recount", &ResponseKind::Real, &x, &y, &w);
+        let all = [0, 1, 2, 3];
+        let mut local = None;
+        let bins = HistogramBinner::for_fit(&r, &all, 8, None, &mut local).unwrap();
+        let terms: Vec<_> = y
+            .iter()
+            .zip(w)
+            .map(|(y, w)| Totals::row(-y * w, w))
+            .collect();
+        let mut small = Vec::new();
+        let mut parent = Vec::new();
+        bins.histogram(&all[..1], &terms, &r, &mut small).unwrap();
+        bins.histogram(&all, &terms, &r, &mut parent).unwrap();
+        assert!(subtract_histogram(&mut parent, &small, w.iter().sum()));
+        let growth = Growth {
+            depth: 2,
+            min_size: 1,
+            mtry: 2,
+            l2: 0.,
+            min_h: 0.,
+            min_gain: 0.,
+            forest: true,
+        };
+        let mut rng = SplitMix64::for_tree(3, 0);
+        let mut scratch = TreeScratch::default();
+        let mut builder = TreeBuilder {
+            scratch: &mut scratch,
+            bins,
+            terms: &terms,
+            classes: None,
+            growth: &growth,
+            rng: &mut rng,
+            request: &r,
+        };
+        let mut rows = all;
+        let mut direct = FlatTree::with_capacity(builder.growth.max_nodes(rows.len()));
+        builder
+            .build(&mut rows, &mut direct, |_, _| Ok(()))
+            .unwrap();
+        let tree = direct.retain_nodes(false);
+        let child_growth = Growth { depth: 1, ..growth };
+        builder.growth = &child_growth;
+        builder
+            .build(&mut [1, 2, 3], &mut direct, |_, _| Ok(()))
+            .unwrap();
+        let mut total = Totals::default();
+        for &term in &terms[1..] {
+            total.add(term);
+        }
+        // Subtraction alone changes the preferred threshold from 1 to 0.
+        builder.scratch.features.copy_from_slice(&[0, 1]);
+        assert_eq!(
+            builder
+                .split(
+                    &Histogram {
+                        totals: parent,
+                        ..Default::default()
+                    },
+                    total
+                )
+                .unwrap()
+                .unwrap()
+                .cut,
+            0
+        );
+        let TreeNode::Split {
+            feature: 0, right, ..
+        } = tree.nodes[0]
+        else {
+            panic!("expected heavy-row split")
+        };
+        let split = |node: &TreeNode| match node {
+            TreeNode::Split {
+                feature, threshold, ..
+            } => (*feature, *threshold),
+            _ => panic!("expected a split"),
+        };
+        assert_eq!(split(&direct.nodes[0]), (1, 1.0));
+        assert_eq!(split(&tree.nodes[right]), split(&direct.nodes[0]));
+        for &i in &all[1..] {
+            assert_eq!(
+                tree.predict(x.row(i)).unwrap(),
+                direct.predict(x.row(i)).unwrap()
+            );
+        }
+    }
+}

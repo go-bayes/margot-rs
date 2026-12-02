@@ -1,0 +1,962 @@
+use super::*;
+mod elastic;
+mod ordinal;
+pub(crate) mod trees;
+use crate::numeric::{
+    cholesky, factor_cholesky, finite, inner, norm, relative_norm, solve_factored, Weights,
+};
+pub use elastic::{CvPenaltyGrid, WeightedElasticNetLearner};
+pub(crate) use ordinal::probabilities as ordinal_probabilities;
+use std::{collections::BTreeMap, time::Instant};
+
+#[derive(Clone, Copy, Debug)]
+enum Method<'a> {
+    Ordinal,
+    Elastic {
+        alpha: f64,
+        standardize: bool,
+        start: Option<&'a [f64]>,
+    },
+    Mean,
+    Ridge,
+    Logistic,
+    Multinomial,
+}
+macro_rules! learner {
+    ($name:ident,$method:ident) => {
+        pub struct $name;
+        impl Learner for $name {
+            fn fit(&self, r: FitRequest<'_>) -> FitOutcome {
+                fit(r, Method::$method).map_err(|failure| FitError {
+                    task_identity: r.task_identity.into(),
+                    failure,
+                })
+            }
+        }
+    };
+}
+learner!(WeightedProportionalOddsLearner, Ordinal);
+learner!(WeightedMeanLearner, Mean);
+learner!(WeightedRidgeLearner, Ridge);
+learner!(WeightedLogisticRidgeLearner, Logistic);
+learner!(WeightedMultinomialRidgeLearner, Multinomial);
+
+struct Classes {
+    labels: Vec<usize>,
+    counts: Vec<usize>,
+    mass: Vec<f64>,
+    domain: Vec<i32>,
+}
+impl Classes {
+    fn missing_error(self, missing: Vec<i32>) -> Failure {
+        Failure::MissingClasses {
+            domain: self.domain,
+            counts: self.counts,
+            missing,
+        }
+    }
+
+    fn new(r: &FitRequest<'_>, w: &Weights) -> Result<Self, Failure> {
+        // A binary success has the first logit and failure is its reference.
+        let domain = match r.response_kind {
+            ResponseKind::Real => Vec::new(),
+            ResponseKind::Binary => vec![1, 0],
+            ResponseKind::Categorical(levels) => levels.clone(),
+        };
+        let mut labels = Vec::new();
+        let mut mass = vec![0.0; domain.len()];
+        let counts = if matches!(r.response_kind, ResponseKind::Real) {
+            Vec::new()
+        } else {
+            class_counts(&domain, r.response, &w.values, |class, weight| {
+                labels.push(class);
+                mass[class] += weight;
+            })?
+        };
+        Ok(Self {
+            labels,
+            counts,
+            mass,
+            domain,
+        })
+    }
+}
+
+fn class_counts(
+    domain: &[i32],
+    response: &[f64],
+    weights: &[f64],
+    mut record: impl FnMut(usize, f64),
+) -> Result<Vec<usize>, Failure> {
+    let lookup: BTreeMap<_, _> = domain
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, x)| (x, i))
+        .collect();
+    if domain.len() < 2 || lookup.len() != domain.len() {
+        return Err(Failure::InvalidResponse);
+    }
+    let mut counts = vec![0; domain.len()];
+    for (&y, &weight) in response.iter().zip(weights) {
+        let code = y as i32;
+        if f64::from(code) != y {
+            return Err(Failure::InvalidResponse);
+        }
+        let &class = lookup.get(&code).ok_or(Failure::InvalidResponse)?;
+        counts[class] += usize::from(weight > 0.0);
+        record(class, weight);
+    }
+    Ok(counts)
+}
+
+fn missing_classes(domain: &[i32], counts: &[usize]) -> Vec<i32> {
+    domain
+        .iter()
+        .zip(counts)
+        .filter_map(|(&level, &n)| (n == 0).then_some(level))
+        .collect()
+}
+
+fn admit_workspace(
+    r: &FitRequest<'_>,
+    bound: Result<usize, Failure>,
+    required_domain: Option<&[i32]>,
+) -> Result<usize, Failure> {
+    match bound {
+        Ok(bytes) if bytes <= r.workspace_bytes => return Ok(bytes),
+        Ok(_) | Err(Failure::WorkspaceExceeded) => {}
+        Err(error) => return Err(error),
+    }
+    // On rejection, only the per-class counts are needed to report support errors.
+    if let Some(domain) = required_domain {
+        Weights::scale(r.case_weights, r.features.rows())?;
+        let counts = class_counts(domain, r.response, r.case_weights, |_, _| {})?;
+        let missing = missing_classes(domain, &counts);
+        if !missing.is_empty() {
+            return Err(Failure::MissingClasses {
+                domain: domain.to_vec(),
+                counts,
+                missing,
+            });
+        }
+    }
+    Err(Failure::WorkspaceExceeded)
+}
+
+struct Solution {
+    coefficients: Vec<f64>,
+    iterations: usize,
+    loss: f64,
+    gradient: f64,
+    relative_gradient: f64,
+}
+
+fn validate_request(r: &FitRequest<'_>) -> Result<(), Failure> {
+    r.active()?;
+    let n = r.features.rows();
+    if n == 0 {
+        return Err(Failure::EmptyRiskSet);
+    }
+    if r.task_identity.is_empty()
+        || r.response.len() != n
+        || r.response.iter().any(|v| !v.is_finite())
+    {
+        return Err(Failure::InvalidResponse);
+    }
+    let controls = r.controls;
+    if !controls.tolerance.is_finite()
+        || controls.tolerance <= 0.0
+        || controls.max_iterations == 0
+        || !controls.penalty.is_finite()
+        || controls.penalty < 0.0
+    {
+        return Err(Failure::InvalidControls);
+    }
+    Ok(())
+}
+
+fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
+    let started = Instant::now();
+    validate_request(&r)?;
+    let n = r.features.rows();
+    let controls = r.controls;
+    if !matches!(method, Method::Mean | Method::Ordinal | Method::Multinomial)
+        && controls.penalty == 0.0
+    {
+        return Err(Failure::InvalidControls);
+    }
+    let (form, algorithm, objective) = match (method, r.response_kind) {
+        (Method::Ordinal, ResponseKind::Categorical(domain)) if domain.len() >= 2 => (
+            ModelForm::Ordinal(domain.len() - 1),
+            "proportional_odds_newton_v1",
+            "normalised cumulative-logit negative log likelihood + lambda/2 times squared slopes",
+        ),
+        (Method::Elastic { alpha, .. }, ResponseKind::Real) => {
+            if !(alpha > 0.0 && alpha <= 1.0) {
+                return Err(Failure::InvalidControls);
+            }
+            (
+                ModelForm::Linear,
+                "elastic_net_coordinate_descent_v1",
+                "normalised half squared error + elastic-net penalty on fitted-coordinate slopes",
+            )
+        }
+        (Method::Mean, ResponseKind::Real) => (
+            ModelForm::Constant,
+            "weighted_mean_v1",
+            "normalised weighted half squared error",
+        ),
+        (Method::Mean, _) => (
+            ModelForm::Constant,
+            "weighted_frequencies_v1",
+            "normalised weighted log loss",
+        ),
+        (Method::Ridge, ResponseKind::Real) => (
+            ModelForm::Linear,
+            "weighted_ridge_v1",
+            "normalised weighted half squared error + lambda/2 times squared slopes",
+        ),
+        (Method::Logistic, ResponseKind::Binary) => (
+            ModelForm::Softmax,
+            "binary_logistic_ridge_v1",
+            "normalised weighted log loss + lambda/2 times squared log-odds slopes",
+        ),
+        (Method::Multinomial, ResponseKind::Categorical(_)) => (
+            ModelForm::Softmax,
+            "multinomial_ridge_v1",
+            "normalised weighted log loss + lambda/2 times squared class-centred slopes",
+        ),
+        _ => return Err(Failure::UnsupportedResponse),
+    };
+    let k = match r.response_kind {
+        ResponseKind::Categorical(domain) => domain.len(),
+        ResponseKind::Binary => 2,
+        _ => 1,
+    };
+    let p = r.features.names().len() + 1;
+    let d = if matches!(method, Method::Ordinal) {
+        (p - 1)
+            .checked_add(k - 1)
+            .ok_or(Failure::WorkspaceExceeded)?
+    } else if matches!(method, Method::Mean) {
+        0
+    } else {
+        p.saturating_mul(k.saturating_sub(1).max(1))
+    };
+    let limited_memory = match method {
+        Method::Multinomial | Method::Logistic => d > CLASSIFICATION_NEWTON_LIMIT,
+        Method::Ordinal => d > ORDINAL_NEWTON_LIMIT,
+        _ => false,
+    };
+    // Both current and trial gradients, scales and the ten curvature pairs fit within this bound.
+    let solver_words = if matches!(method, Method::Elastic { .. }) {
+        n.checked_mul(p)
+            .and_then(|v| v.checked_add(14usize.checked_mul(p)?))
+    } else if limited_memory {
+        d.checked_mul(2 * HISTORY + 18)
+            .and_then(|v| v.checked_add(p))
+    } else {
+        d.checked_mul(d)
+            .and_then(|v| {
+                v.checked_mul(if matches!(method, Method::Ordinal) {
+                    2
+                } else {
+                    1
+                })
+            })
+            .and_then(|v| v.checked_add(d.checked_mul(14)?))
+    };
+    let bound = solver_words
+        .and_then(|v| v.checked_add(n.checked_mul(3)?))
+        .and_then(|v| v.checked_add(k.checked_mul(16)?))
+        .and_then(|v| v.checked_mul(8))
+        .ok_or(Failure::WorkspaceExceeded);
+    let required_domain = match (method, r.response_kind) {
+        (Method::Multinomial, ResponseKind::Categorical(domain)) => Some(domain.as_slice()),
+        _ => None,
+    };
+    let bound = admit_workspace(&r, bound, required_domain)?;
+    let weights = Weights::new(r.case_weights, n)?;
+    let classes = Classes::new(&r, &weights)?;
+    let missing = missing_classes(&classes.domain, &classes.counts);
+    if !missing.is_empty() {
+        match method {
+            Method::Multinomial | Method::Ordinal => return Err(classes.missing_error(missing)),
+            Method::Logistic => {
+                return Err(Failure::OneClassBinary {
+                    observed: u8::from(classes.counts[0] > 0),
+                })
+            }
+            _ => {}
+        }
+    }
+    let solution = match method {
+        Method::Mean => mean(&r, &weights, &classes)?,
+        Method::Ordinal => ordinal::solve(&r, &weights, &classes, limited_memory)?,
+        Method::Elastic {
+            alpha,
+            standardize,
+            start,
+        } => elastic::solve(&r, &weights, alpha, standardize, start)?,
+        Method::Ridge => ridge(&r, &weights)?,
+        _ => Classification {
+            r: &r,
+            w: &weights,
+            classes: &classes,
+            p,
+            k,
+            d,
+        }
+        .solve(limited_memory)?,
+    };
+    finite(&solution.coefficients)?;
+    finite(&[solution.loss, solution.gradient, solution.relative_gradient])?;
+    Ok(FittedModel {
+        form,
+        kind: r.response_kind.clone(),
+        names: r.features.names.clone(),
+        coefficients: solution.coefficients,
+        diagnostics: FitDiagnostics {
+            task_identity: r.task_identity.into(),
+            request_source: r.request_source,
+            algorithm: if limited_memory {
+                match method {
+                    Method::Ordinal => "proportional_odds_lbfgs_v1",
+                    Method::Logistic => "binary_logistic_ridge_lbfgs_v1",
+                    _ => "multinomial_ridge_lbfgs_v1",
+                }
+            } else {
+                algorithm
+            },
+            trees: None,
+            elastic_net: match method {
+                Method::Elastic {
+                    alpha, standardize, ..
+                } => Some(ElasticNetSettings { alpha, standardize }),
+                _ => None,
+            },
+            objective_definition: objective,
+            controls,
+            iterations: solution.iterations,
+            objective: solution.loss,
+            gradient_inf_norm: solution.gradient,
+            relative_gradient_norm: solution.relative_gradient,
+            class_domain: classes.domain,
+            class_counts: classes.counts,
+            missing_classes: missing,
+            weight_scale: weights.scale,
+            scaled_weight_total: weights.scaled_total,
+            workspace_bound_bytes: bound,
+            elapsed_seconds: started.elapsed().as_secs_f64(),
+            random_stream: r.random_stream,
+            threads: 1,
+        },
+    })
+}
+fn mean(r: &FitRequest<'_>, w: &Weights, c: &Classes) -> Result<Solution, Failure> {
+    let (coefficients, loss) = if *r.response_kind == ResponseKind::Real {
+        let mean: f64 = r.response.iter().zip(&w.values).map(|(y, w)| y * w).sum();
+        let loss = r
+            .response
+            .iter()
+            .zip(&w.values)
+            .filter(|(_, w)| **w > 0.0)
+            .map(|(y, w)| 0.5 * w * (y - mean).powi(2))
+            .sum();
+        (vec![mean], loss)
+    } else {
+        // Divide by the total in the same accumulation order as the class masses.
+        let total: f64 = c.mass.iter().sum();
+        let p: Vec<_> = c.mass.iter().map(|m| m / total).collect();
+        check_probabilities(&p).map_err(|_| Failure::InvalidProbability)?;
+        let loss = p
+            .iter()
+            .zip(&c.mass)
+            .filter(|(_, m)| **m > 0.0)
+            .map(|(p, m)| -m * p.ln())
+            .sum();
+        let coefficients = if *r.response_kind == ResponseKind::Binary {
+            vec![p[0]]
+        } else {
+            p
+        };
+        (coefficients, loss)
+    };
+    Ok(Solution {
+        coefficients,
+        loss,
+        iterations: 0,
+        gradient: 0.0,
+        relative_gradient: 0.0,
+    })
+}
+fn predictor(x: &[f64], j: usize) -> f64 {
+    if j == 0 {
+        1.0
+    } else {
+        x[j - 1]
+    }
+}
+fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
+    let p = r.features.names.len() + 1;
+    let mut gram = vec![0.0; p * p];
+    let mut rhs = vec![0.0; p];
+    for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+        if i.is_multiple_of(256) {
+            r.active()?;
+        }
+        let x = r.features.row(i);
+        for j in 0..p {
+            let wx = weight * predictor(x, j);
+            rhs[j] += wx * r.response[i];
+            for l in 0..=j {
+                gram[j * p + l] += wx * predictor(x, l);
+            }
+        }
+    }
+    for j in 1..p {
+        gram[j * p + j] += r.controls.penalty;
+    }
+    factor_cholesky(&mut gram, p)?;
+    let mut beta = solve_factored(&gram, rhs)?;
+    let evaluate = |beta: &[f64]| -> Result<_, Failure> {
+        let mut gradient: Vec<_> = beta.iter().map(|b| b * r.controls.penalty).collect();
+        gradient[0] = 0.0;
+        let mut scales: Vec<_> = gradient.iter().map(|g| g.abs()).collect();
+        let mut loss = 0.5 * r.controls.penalty * inner(&beta[1..], &beta[1..]);
+        for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+            if i.is_multiple_of(256) {
+                r.active()?;
+            }
+            let x = r.features.row(i);
+            let residual = dot(beta, x) - r.response[i];
+            loss += 0.5 * weight * residual * residual;
+            for j in 0..p {
+                let term = weight * residual * predictor(x, j);
+                gradient[j] += term;
+                scales[j] += term.abs();
+            }
+        }
+        let relative = relative_norm(&gradient, &scales)?;
+        Ok((gradient, loss, relative))
+    };
+    let (g, _, _) = evaluate(&beta)?;
+    let correction = solve_factored(&gram, g)?;
+    for (b, delta) in beta.iter_mut().zip(correction) {
+        *b -= delta;
+    }
+    let (g, loss, relative_gradient) = evaluate(&beta)?;
+    if relative_gradient > r.controls.tolerance {
+        return Err(Failure::DidNotConverge);
+    }
+    Ok(Solution {
+        coefficients: beta,
+        iterations: 1,
+        loss,
+        gradient: norm(&g),
+        relative_gradient,
+    })
+}
+
+const CLASSIFICATION_NEWTON_LIMIT: usize = 64;
+const ORDINAL_NEWTON_LIMIT: usize = 24;
+const HISTORY: usize = 10;
+
+struct Classification<'a> {
+    r: &'a FitRequest<'a>,
+    w: &'a Weights,
+    classes: &'a Classes,
+    p: usize,
+    k: usize,
+    d: usize,
+}
+struct Evaluation {
+    loss: f64,
+    gradient: Vec<f64>,
+    relative_gradient: f64,
+    hessian: Vec<f64>,
+}
+impl Classification<'_> {
+    fn evaluate(&self, beta: &[f64], with_hessian: bool) -> Result<Evaluation, Failure> {
+        let Self {
+            r,
+            w,
+            classes,
+            p,
+            k,
+            d,
+        } = *self;
+        let mut loss = 0.0;
+        let mut rounding = 0.0;
+        let mut gradient = vec![0.0; d];
+        let mut scales = vec![0.0; d];
+        let mut hessian = vec![0.0; if with_hessian { d * d } else { 0 }];
+        let mut logits = vec![0.0; k];
+        for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+            if i.is_multiple_of(256) {
+                r.active()?;
+            }
+            let x = r.features.row(i);
+            for (v, block) in logits.iter_mut().zip(beta.chunks_exact(p)) {
+                *v = dot(block, x);
+            }
+            let label = classes.labels[i];
+            logits[k - 1] = 0.0;
+            let nll = softmax(&mut logits, label)?;
+            let prob = &logits;
+            // Armijo compares losses near machine precision even on long training partitions.
+            let increment = weight * nll - rounding;
+            let next_loss = loss + increment;
+            rounding = (next_loss - loss) - increment;
+            loss = next_loss;
+
+            for a in 0..k - 1 {
+                let other_mass = if prob[a] > 0.5 {
+                    prob.iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != a)
+                        .map(|(_, v)| v)
+                        .sum()
+                } else {
+                    1.0 - prob[a]
+                };
+                let error = if a == label { -other_mass } else { prob[a] };
+                let offset = a * p;
+                let residual = weight * error;
+                gradient[offset] += residual;
+                scales[offset] += residual.abs();
+                let g = &mut gradient[offset + 1..offset + p];
+                let scale = &mut scales[offset + 1..offset + p];
+                for ((g, s), feature) in g.iter_mut().zip(scale).zip(x) {
+                    let term = residual * feature;
+                    *g += term;
+                    *s += term.abs();
+                }
+                if !with_hessian {
+                    continue;
+                }
+                for j in 0..p {
+                    let row = offset + j;
+                    let wx = weight * predictor(x, j);
+                    for b in 0..=a {
+                        let covariance = if a == b {
+                            prob[a] * other_mass
+                        } else {
+                            -prob[a] * prob[b]
+                        };
+                        let end = if b == a { j + 1 } else { p };
+                        for l in 0..end {
+                            hessian[row * d + b * p + l] += wx * covariance * predictor(x, l);
+                        }
+                    }
+                }
+            }
+        }
+        let multinomial = matches!(r.response_kind, ResponseKind::Categorical(_));
+        let lambda = r.controls.penalty;
+        for j in 1..p {
+            let centre = if multinomial {
+                (0..k - 1).map(|a| beta[a * p + j]).sum::<f64>() / k as f64
+            } else {
+                0.0
+            };
+            // Include the reference class's centred slope as well.
+            loss += 0.5 * lambda * centre * centre;
+            for a in 0..k - 1 {
+                let row = a * p + j;
+                let deviation = beta[row] - centre;
+                loss += 0.5 * lambda * deviation * deviation;
+                gradient[row] += lambda * deviation;
+                scales[row] += (lambda * deviation).abs();
+                if with_hessian {
+                    hessian[row * d + row] += lambda;
+                    if multinomial {
+                        for b in 0..=a {
+                            hessian[row * d + b * p + j] -= lambda / k as f64;
+                        }
+                    }
+                }
+            }
+        }
+        finite(&[loss])?;
+        let relative_gradient = relative_norm(&gradient, &scales)?;
+        Ok(Evaluation {
+            loss,
+            gradient,
+            hessian,
+            relative_gradient,
+        })
+    }
+    fn solve(&self, limited_memory: bool) -> Result<Solution, Failure> {
+        let mut beta = vec![0.0; self.d];
+        let reference = self.classes.mass[self.k - 1].ln();
+        for (a, b) in beta.chunks_exact_mut(self.p).enumerate() {
+            b[0] = self.classes.mass[a].ln() - reference;
+        }
+        let lbfgs = if limited_memory {
+            Some(Lbfgs::new(self)?)
+        } else {
+            None
+        };
+        minimise(self.r, beta, lbfgs, false, |b, h| self.evaluate(b, h))
+    }
+}
+
+fn newton_step(matrix: Vec<f64>, gradient: &[f64], damp: bool) -> Result<Vec<f64>, Failure> {
+    if !damp {
+        return cholesky(matrix, gradient.to_vec());
+    }
+    // Cutpoint reparameterisation can make the observed Hessian indefinite away from the solution.
+    let d = gradient.len();
+    let mut shift = 0.0;
+    for _ in 0..20 {
+        let mut trial = matrix.clone();
+        for j in 0..d {
+            trial[j * d + j] += shift;
+        }
+        if let Ok(step) = cholesky(trial, gradient.to_vec()) {
+            return Ok(step);
+        }
+        shift = if shift == 0.0 {
+            1e-8 * norm(&matrix).max(1.0)
+        } else {
+            10.0 * shift
+        };
+    }
+    Err(Failure::SingularSystem)
+}
+
+fn minimise(
+    request: &FitRequest<'_>,
+    mut beta: Vec<f64>,
+    mut lbfgs: Option<Lbfgs>,
+    damp: bool,
+    evaluate: impl Fn(&[f64], bool) -> Result<Evaluation, Failure>,
+) -> Result<Solution, Failure> {
+    let limited_memory = lbfgs.is_some();
+    let mut state = evaluate(&beta, !limited_memory)?;
+    for iteration in 0..=request.controls.max_iterations {
+        request.active()?;
+        if state.relative_gradient <= request.controls.tolerance {
+            return Ok(Solution {
+                coefficients: beta,
+                iterations: iteration,
+                loss: state.loss,
+                gradient: norm(&state.gradient),
+                relative_gradient: state.relative_gradient,
+            });
+        }
+        if iteration == request.controls.max_iterations {
+            break;
+        }
+        let step = match &lbfgs {
+            Some(memory) => memory.step(&state.gradient),
+            None => newton_step(std::mem::take(&mut state.hessian), &state.gradient, damp)?,
+        };
+        let descent = inner(&state.gradient, &step);
+        if descent <= 0.0 || !descent.is_finite() {
+            return Err(Failure::NumericalFailure);
+        }
+        let (trial, value) = line_search(&evaluate, &beta, &step, state.loss, descent)?;
+        if let Some(memory) = &mut lbfgs {
+            memory.update(&beta, &trial, &state.gradient, &value.gradient);
+            state = value;
+        } else if value.relative_gradient <= request.controls.tolerance {
+            state = value;
+        } else {
+            state = evaluate(&trial, true)?;
+        }
+        beta = trial;
+    }
+    Err(Failure::DidNotConverge)
+}
+fn line_search(
+    evaluate: &impl Fn(&[f64], bool) -> Result<Evaluation, Failure>,
+    beta: &[f64],
+    step: &[f64],
+    loss: f64,
+    descent: f64,
+) -> Result<(Vec<f64>, Evaluation), Failure> {
+    let mut scale = 1.0;
+    let slack = 8.0 * f64::EPSILON * loss.abs().max(1.0);
+    for _ in 0..50 {
+        let trial: Vec<_> = beta.iter().zip(step).map(|(b, s)| b - scale * s).collect();
+        match evaluate(&trial, false) {
+            Ok(value) if value.loss <= loss - 1e-4 * scale * descent + slack => {
+                return Ok((trial, value))
+            }
+            Err(Failure::Cancelled) => return Err(Failure::Cancelled),
+            _ => scale *= 0.5,
+        }
+    }
+    Err(Failure::DidNotConverge)
+}
+
+struct Curvature {
+    s: Vec<f64>,
+    y: Vec<f64>,
+    sy: f64,
+}
+struct Lbfgs {
+    pairs: std::collections::VecDeque<Curvature>,
+    // centred location = raw location + offsets · slopes. Log gaps are invariant.
+    offsets: Vec<f64>,
+    slope_start: usize,
+    inverse_diag: Vec<f64>,
+    gamma: f64,
+}
+
+fn column_moments(r: &FitRequest<'_>, weights: &Weights) -> Result<(Vec<f64>, Vec<f64>), Failure> {
+    let total = weights.values.iter().sum::<f64>();
+    // Accumulating deviations preserves an exactly constant column at any weight scale.
+    let anchor = r.features.row(
+        weights
+            .values
+            .iter()
+            .position(|&w| w > 0.0)
+            .expect("validated weights"),
+    );
+    let mut means = vec![0.0; anchor.len()];
+    for (i, &w) in weights.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+        if i.is_multiple_of(256) {
+            r.active()?;
+        }
+        for ((mean, &x), &base) in means.iter_mut().zip(r.features.row(i)).zip(anchor) {
+            *mean += w * (x - base);
+        }
+    }
+    for (mean, &base) in means.iter_mut().zip(anchor) {
+        *mean = base + *mean / total;
+    }
+    let mut squares = vec![0.0; means.len()];
+    for (i, &w) in weights.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+        if i.is_multiple_of(256) {
+            r.active()?;
+        }
+        for ((s, &mean), &raw) in squares.iter_mut().zip(&means).zip(r.features.row(i)) {
+            let x = raw - mean;
+            *s += (w * x) * x;
+        }
+    }
+    Ok((means, squares))
+}
+
+fn inverse_curvature(diagonal: f64) -> f64 {
+    // A flat, unpenalised direction needs no rescaling.
+    if diagonal == 0.0 {
+        1.0
+    } else {
+        diagonal.max(f64::EPSILON).recip()
+    }
+}
+
+impl Lbfgs {
+    fn new(model: &Classification<'_>) -> Result<Self, Failure> {
+        let total = model.classes.mass.iter().sum::<f64>();
+        let (means, squares) = column_moments(model.r, model.w)?;
+        let penalty = if matches!(model.r.response_kind, ResponseKind::Binary) {
+            model.r.controls.penalty
+        } else {
+            model.r.controls.penalty * (1.0 - 1.0 / model.k as f64)
+        };
+        let mut inverse_diag = Vec::with_capacity(model.d);
+        for (a, &mass) in model.classes.mass[..model.k - 1].iter().enumerate() {
+            let fraction = mass / total;
+            let complement = if fraction > 0.5 {
+                model
+                    .classes
+                    .mass
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, _)| *j != a)
+                    .map(|(_, v)| v)
+                    .sum::<f64>()
+                    / total
+            } else {
+                1.0 - fraction
+            };
+            let curvature = fraction * complement;
+            inverse_diag.push(inverse_curvature(curvature));
+            inverse_diag.extend(
+                squares
+                    .iter()
+                    .map(|s| inverse_curvature(curvature * s + penalty)),
+            );
+        }
+
+        Ok(Self {
+            pairs: Default::default(),
+            offsets: means,
+            slope_start: 1,
+            inverse_diag,
+            gamma: 1.0,
+        })
+    }
+    fn centre_gradient(&self, gradient: &mut [f64]) {
+        for block in gradient.chunks_exact_mut(self.offsets.len() + self.slope_start) {
+            let intercept = block[0];
+            for (slope, mean) in block[self.slope_start..].iter_mut().zip(&self.offsets) {
+                *slope -= mean * intercept;
+            }
+        }
+    }
+    fn translate_intercepts(&self, step: &mut [f64], sign: f64) {
+        for block in step.chunks_exact_mut(self.offsets.len() + self.slope_start) {
+            let offset = inner(&self.offsets, &block[self.slope_start..]);
+            block[0] += sign * offset;
+        }
+    }
+    fn step(&self, gradient: &[f64]) -> Vec<f64> {
+        let mut q = gradient.to_owned();
+        self.centre_gradient(&mut q);
+        let mut alphas = [0.0; HISTORY];
+        for (i, pair) in self.pairs.iter().enumerate().rev() {
+            alphas[i] = inner(&pair.s, &q) / pair.sy;
+            for (v, y) in q.iter_mut().zip(&pair.y) {
+                *v -= alphas[i] * y;
+            }
+        }
+        for (v, h) in q.iter_mut().zip(&self.inverse_diag) {
+            *v *= self.gamma * h;
+        }
+        for (i, pair) in self.pairs.iter().enumerate() {
+            let factor = alphas[i] - inner(&pair.y, &q) / pair.sy;
+            for (v, s) in q.iter_mut().zip(&pair.s) {
+                *v += factor * s;
+            }
+        }
+        self.translate_intercepts(&mut q, -1.0);
+        q
+    }
+    fn update(&mut self, old: &[f64], new: &[f64], g_old: &[f64], g_new: &[f64]) {
+        let mut s: Vec<_> = new.iter().zip(old).map(|(a, b)| a - b).collect();
+        let mut y: Vec<_> = g_new.iter().zip(g_old).map(|(a, b)| a - b).collect();
+        self.translate_intercepts(&mut s, 1.0);
+        self.centre_gradient(&mut y);
+        let sy = inner(&s, &y);
+        let yhy: f64 = y
+            .iter()
+            .zip(&self.inverse_diag)
+            .map(|(y, h)| y * h * y)
+            .sum();
+        let gamma = sy / yhy;
+        if gamma.is_finite() && gamma > 0.0 {
+            if self.pairs.len() == HISTORY {
+                self.pairs.pop_front();
+            }
+            self.pairs.push_back(Curvature { s, y, sy });
+            self.gamma = gamma;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn large_multinomial_matches_dense_newton_under_linear_workspace_budget() {
+        let n = 210;
+        let p = 12;
+        let k = 7;
+        let d = (k - 1) * p;
+        let x = DesignMatrix::new(
+            (0..n).map(|i| i.to_string()).collect(),
+            (1..p).map(|j| format!("x{j}")).collect(),
+            (0..n)
+                // Two null columns retain the external reference predictions above the Newton limit.
+                .flat_map(|i| {
+                    (1..p).map(move |j| {
+                        if j < 10 {
+                            ((i * j + j * j + i / 7) as f64).sin()
+                        } else {
+                            0.0
+                        }
+                    })
+                })
+                .collect(),
+        )
+        .unwrap();
+        let w: Vec<_> = (0..n).map(|i| 1.0 + (i % 4) as f64).collect();
+        let labels: Vec<_> = (0..n).map(|i| (i % k) as f64).collect();
+        let kind = ResponseKind::Categorical((0..k as i32).collect());
+        let r = FitRequest::unchecked_for_benchmark("comparison", &kind, &x, &labels, &w)
+            .with_workspace_bytes(8 * (d * (2 * HISTORY + 18) + p + 3 * n + 16 * k));
+        assert!(r.workspace_bytes < 8 * d * d);
+        let model = WeightedMultinomialRidgeLearner.fit(r).unwrap();
+        assert_eq!(model.diagnostics.algorithm, "multinomial_ridge_lbfgs_v1");
+        let w = Weights::new(&w, n).unwrap();
+        let classes = Classes::new(&r, &w).unwrap();
+        let problem = Classification {
+            r: &r,
+            w: &w,
+            classes: &classes,
+            p,
+            k,
+            d,
+        };
+        let reference = problem.solve(false).unwrap();
+        let at_fit = problem.evaluate(model.coefficients(), false).unwrap();
+        assert!(at_fit.hessian.is_empty());
+        assert!(norm(&at_fit.gradient) < 1e-10);
+        assert!((reference.loss - model.diagnostics.objective).abs() < 1e-10);
+        let predictions = model.predict(PredictRequest { features: &x }).unwrap();
+        // glmnet 5.2, alpha=0, lambda=.1, standardize=FALSE, control=list(thresh=1e-20).
+        // Class order and weights match the fixture above. The largest score at the R fit was 8.0e-12.
+        for (i, expected) in [
+            (
+                0,
+                [
+                    0.1762349129075745,
+                    0.1707710496178924,
+                    0.1374560546088733,
+                    0.150452394786,
+                    0.1289498203536922,
+                    0.1016451494484863,
+                    0.1344906182774814,
+                ],
+            ),
+            (
+                76,
+                [
+                    0.1512658693100193,
+                    0.1249680109792596,
+                    0.1569524702932997,
+                    0.145842667193279,
+                    0.1396169492420108,
+                    0.1539742388161794,
+                    0.1273797941659522,
+                ],
+            ),
+            (
+                209,
+                [
+                    0.1104492088217991,
+                    0.1273924674250206,
+                    0.1209856899083118,
+                    0.1547055940219136,
+                    0.1557922656299424,
+                    0.1448872277793939,
+                    0.1857875464136185,
+                ],
+            ),
+        ] {
+            for (actual, want) in predictions.values[i].iter().zip(expected) {
+                assert!((actual - want).abs() < 1e-7);
+            }
+        }
+        for (i, row) in predictions.values.iter().enumerate() {
+            let mut logits: Vec<_> = reference
+                .coefficients
+                .chunks_exact(p)
+                .map(|b| dot(b, x.row(i)))
+                .collect();
+            logits.push(0.0);
+            softmax(&mut logits, 0).unwrap();
+            for (&actual, want) in row.iter().zip(logits) {
+                assert!((actual - want).abs() < 1e-10);
+            }
+        }
+    }
+}

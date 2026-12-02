@@ -1,0 +1,920 @@
+#![forbid(unsafe_code)]
+pub mod common;
+use margot_data::{
+    Missingness, MultiWaveCohort, MultiWaveCohortColumns, ObservationReason, Role, Side,
+};
+use margot_engine::{MultiWavePolicyImages, MultiWaveRunInput, MultiWaveRunReport, RunInput};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs,
+    process::{Command, Stdio},
+};
+
+use common::multi_wave::{input, input_atoms};
+
+fn payload(input: &MultiWaveRunInput) -> Value {
+    serde_json::to_value(input).unwrap()
+}
+fn run(v: Value) -> MultiWaveRunReport {
+    serde_json::from_value::<MultiWaveRunInput>(v)
+        .unwrap()
+        .run()
+        .unwrap()
+}
+fn close(x: f64, y: f64) {
+    assert!((x - y).abs() < 1e-10, "{x} vs {y}");
+}
+
+#[test]
+fn two_wave_reader_preserves_learning_support_and_paired_inference() {
+    for binary in [false, true] {
+        let mut v2 = payload(&input(2, binary, 8));
+        v2["config"]["nesting_depth_limit"] = json!(1);
+        v2["config"]["stage_one"] = json!([{"algorithm":"mean"},{"algorithm":{"forest":{"n_trees":3,"max_depth":2,"min_node_size":2}}}]);
+        let mut v1 = v2.clone();
+        v1["schema_version"] = json!(1);
+        v1["config"]
+            .as_object_mut()
+            .unwrap()
+            .remove("nesting_depth_limit");
+        let col = v1["cohort"]["covariates"]["W"].as_object_mut().unwrap();
+        col.remove("available_occasion");
+        col.insert("available".into(), json!("first"));
+        let old = serde_json::from_value::<RunInput>(v1)
+            .unwrap()
+            .run()
+            .unwrap();
+        let new = run(v2);
+        close(new.contrast.point, if binary { 0.5 } else { 1. });
+        if binary {
+            close(new.risk_ratio.as_ref().unwrap().ratio.unwrap(), 2.);
+        }
+        let a = serde_json::to_value(old).unwrap();
+        let b = serde_json::to_value(new).unwrap();
+        for k in [
+            "natural",
+            "shift",
+            "contrast",
+            "arm_covariance",
+            "risk_ratio",
+            "outer_membership",
+            "cross_fitted_laws",
+            "fold_digest",
+        ] {
+            assert_eq!(a[k], b[k], "{k}");
+        }
+        for arm in ["natural_factors", "shift_factors"] {
+            for k in ["support", "raw_joint", "raw_exposure_ratios", "threshold"] {
+                assert_eq!(a[arm][k], b[arm][k], "{arm} {k}");
+            }
+        }
+        let records = |v: &Value| {
+            v["learning"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| (r["task"].as_str().unwrap().to_owned(), r.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let mut expected = records(&a);
+        // The uncapped suffix uses only the second occasion's laws.
+        for fold in 0..2 {
+            for inner in 0..2 {
+                for role in ["g1", "q1"] {
+                    assert!(expected
+                        .remove(&format!("outer/{fold}/m1/inner/{inner}/{role}"))
+                        .is_some());
+                }
+            }
+        }
+        assert_eq!(expected, records(&b));
+    }
+}
+
+#[test]
+fn three_wave_factorial_recovers_both_policies_with_dropout() {
+    for binary in [false, true] {
+        for identity_first in [false, true] {
+            let mut input = input(3, binary, 16);
+            if identity_first {
+                input.shift =
+                    MultiWavePolicyImages::ByOccasion(vec![vec![0, 1], vec![1, 1], vec![1, 1]]);
+            }
+            input.config.fitting.skip_identity_exposure_laws = true;
+            let report = input.run().unwrap();
+            assert_eq!(
+                (report.nesting_mode, report.effective_nesting_depth),
+                ("full", 2)
+            );
+            let serialised = serde_json::to_value(&report).unwrap();
+            let fixed = serialised["learning"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| {
+                    r["task"].as_str().unwrap().ends_with("/shift")
+                        && r["validation_metric"] == "weighted_squared_error"
+                        && r["candidates"][0]["validation_loss"].is_null()
+                })
+                .unwrap();
+            assert_eq!(fixed["inner_membership"], json!({}));
+            assert_eq!(fixed["candidates"][0]["validation_predictions"], json!({}));
+            let means = if binary {
+                (0.5, 1.)
+            } else {
+                (2.5, if identity_first { 3.5 } else { 4. })
+            };
+            close(report.natural.point, means.0);
+            close(report.shift.point, means.1);
+            close(report.contrast.point, means.1 - means.0);
+            if binary {
+                close(report.risk_ratio.unwrap().ratio.unwrap(), 2.);
+            }
+            for (t, stats) in report.shift_factors.support.iter().enumerate() {
+                assert_eq!(stats.reached, 16 * 8 * (4 - t));
+                assert_eq!(stats.reached_censored, 16 * 8);
+                assert_eq!(stats.unreached, 16 * 8 * t);
+                assert_eq!(
+                    stats.skipped_identity_exposure_law,
+                    identity_first && t == 0
+                );
+            }
+            assert_eq!(
+                report.shift_factors.raw_exposure_ratios["p0-0-0"][0],
+                Some(if identity_first { 1. } else { 0. })
+            );
+            assert_eq!(
+                report.shift_factors.raw_exposure_ratios["p0-0-0"][1..],
+                [None, None]
+            );
+        }
+    }
+}
+
+#[test]
+fn four_wave_full_and_capped_nesting_replay_across_budgets() {
+    let base = payload(&input(4, false, 32));
+    for depth in [2, 3] {
+        let mut v = base.clone();
+        v["config"]["nesting_depth_limit"] = json!(depth);
+        let mut projection = None;
+        for detail in ["full", "compact"] {
+            v["config"]["report_detail"] = json!(detail);
+            v["config"]["max_threads"] = json!(1);
+            let fit = run(v.clone());
+            close(fit.contrast.point, 2.0);
+            assert_eq!(fit.effective_nesting_depth, depth);
+            assert_eq!(
+                fit.nesting_mode,
+                if depth == 3 {
+                    "full"
+                } else {
+                    "capped_in_sample"
+                }
+            );
+            let bytes = serde_json::to_vec(&fit).unwrap();
+            v["config"]["max_threads"] = json!(8);
+            assert!(
+                bytes == serde_json::to_vec(&run(v.clone())).unwrap(),
+                "thread-dependent report at depth {depth}, {detail}"
+            );
+            let summary = margot_engine::report_export::summary(&bytes).unwrap();
+            let result = json!([
+                summary,
+                fit.training_factors,
+                fit.shared_law_digest,
+                fit.arm_covariance,
+                fit.interval_unavailable_reasons
+            ]);
+            if detail == "compact" {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                for name in [
+                    "outer_membership",
+                    "cross_fitted_laws",
+                    "participant_d",
+                    "inner_membership",
+                    "validation_predictions",
+                    "fold_membership",
+                    "raw_exposure_ratios",
+                ] {
+                    assert!(!text.contains(&format!("\"{name}\"")), "{name}");
+                }
+            }
+            if let Some(full) = projection.take() {
+                assert_eq!(result, full);
+            } else {
+                projection = Some(result);
+            }
+            assert_eq!(fit.outer_membership.is_empty(), detail == "compact");
+        }
+    }
+}
+
+#[test]
+fn late_holdout_mutations_leave_all_outer_training_fits_and_caps_unchanged() {
+    for depth in [0, 2] {
+        let mut x = if depth == 0 {
+            selection_input(3, Some(0), 32)
+        } else {
+            input(3, false, 16)
+        };
+        x.config.fitting.profile = margot_core::Profile::PooledQuantile99;
+        x.config.fitting.inference = margot_core::InferenceRequest::PointAllowed;
+        let a = run(payload(&x));
+        let c = &mut x.cohort;
+        for (i, id) in c.participant_id.iter().enumerate() {
+            if a.outer_membership[id] != 0 || !c.observation_masks[2][i] {
+                continue;
+            }
+            c.exposure[2][i] = c.exposure[2][i].map(|v| 1 - v);
+            c.covariates.get_mut("L3").unwrap().values[i] = Some(7.0);
+            let observed = !c.observation_masks[3][i];
+            c.observation_masks[3][i] = observed;
+            c.observation_reason[2][i] = if observed {
+                ObservationReason::Observed
+            } else {
+                ObservationReason::Lost
+            };
+            c.original_missingness.get_mut("Y").unwrap()[i] = if observed {
+                Missingness::Recorded
+            } else {
+                Missingness::AfterDropout
+            };
+            c.outcome[i] = observed.then_some(17.);
+        }
+        let b = x.run().unwrap();
+        let records = |r: &MultiWaveRunReport| {
+            serde_json::to_vec(
+                &r.learning
+                    .iter()
+                    .filter(|v| v.task.starts_with("outer/0/"))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let caps = |r: &MultiWaveRunReport| {
+            serde_json::to_vec(
+                &r.training_factors
+                    .iter()
+                    .filter(|v| v.context == "outer/0" || v.context.starts_with("outer/0/"))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        assert_eq!(records(&a), records(&b));
+        if depth == 0 {
+            assert_eq!(
+                a.training_factors
+                    .iter()
+                    .filter(|r| r.context == "outer/0" && r.threshold.is_some())
+                    .count(),
+                2
+            );
+        }
+        assert_eq!(caps(&a), caps(&b));
+        assert_ne!(a.natural.point, b.natural.point);
+        for fit in [&a, &b] {
+            assert!(fit.contrast.confidence_interval.is_none());
+            assert!(fit
+                .interval_unavailable_reasons
+                .contains(&"causal_interval_unavailable_regularisation"));
+            for arm in [&fit.natural_factors, &fit.shift_factors] {
+                let mut pool = arm
+                    .raw_joint
+                    .values()
+                    .flatten()
+                    .copied()
+                    .collect::<Vec<_>>();
+                assert_eq!(pool.len(), 3 * fit.outer_membership.len());
+                pool.sort_by(f64::total_cmp);
+                let index = 1. + (pool.len() - 1) as f64 * 0.99;
+                let (lo, hi) = (
+                    pool[index.floor() as usize - 1],
+                    pool[index.ceil() as usize - 1],
+                );
+                let h = index.fract();
+                assert_eq!(
+                    arm.threshold.unwrap().to_bits(),
+                    if lo == hi { lo } else { (1. - h) * lo + h * hi }.to_bits()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn indexed_histories_masks_and_split_feasibility_fail_closed() {
+    let x = input(3, false, 8);
+    let reject = |change: fn(&mut MultiWaveCohortColumns)| {
+        let mut c = x.cohort.clone();
+        change(&mut c);
+        assert!(MultiWaveCohort::new(c).is_err());
+    };
+    reject(|c| c.history_map[1].push("L3".into()));
+    reject(|c| c.history_map[1].push("A2".into()));
+    reject(|c| c.history_map[2].retain(|v| v != "A1"));
+    reject(|c| c.observation_masks[3][0] = true);
+    reject(|c| c.outcome[0] = Some(3.));
+    reject(|c| c.weight_dependencies.push("L3".into()));
+    reject(|c| c.observation_reason[2][0] = ObservationReason::Observed);
+    reject(|c| {
+        let col = c.covariates.remove("W").unwrap();
+        c.covariates.insert("R4".into(), col);
+    });
+    let cohort = MultiWaveCohort::new(x.cohort.clone()).unwrap();
+    let fold = cohort.assign_folds(2, 42).unwrap().partition(0).unwrap();
+    let view = fold
+        .predict_on(Side::Validation, Role::Exposure(1))
+        .unwrap();
+    assert_eq!(view.names(), ["W", "A1"]);
+    assert!(fold.training(Role::Outcome(1), None).is_err());
+    assert!(fold
+        .predict_on(Side::Training, Role::Observation(3))
+        .is_err());
+    let bad = input(3, false, 2).run().unwrap_err().to_string();
+    assert!(bad.contains("units"), "{bad}");
+}
+
+#[test]
+fn three_wave_cli_inspects_and_exports_each_occasion() {
+    let dir = common::Directory::create();
+    let path = dir.0.join("input.json");
+    let mut x = input(3, false, 16);
+    x.config.fitting.record_timings = true;
+    fs::write(&path, serde_json::to_vec(&x).unwrap()).unwrap();
+    let cli = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_margot"))
+            .args(args)
+            .current_dir(&dir.0)
+            .output()
+            .unwrap()
+    };
+    let rejected = cli(&["run", "input.json", "--checkpoint-dir", "checkpoint"]);
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8(rejected.stdout)
+        .unwrap()
+        .contains("--checkpoint-dir"));
+    assert!(!dir.0.join("checkpoint").exists());
+    for args in [
+        &[
+            "run",
+            "input.json",
+            "--threads",
+            "2",
+            "--report-detail",
+            "compact",
+            "--out",
+            "fit.json",
+        ][..],
+        &["inspect", "fit.json"],
+        &["export", "fit.json", "--out-dir", "tables"],
+    ] {
+        let out = cli(args);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        if args[0] == "inspect" {
+            let text = String::from_utf8(out.stdout).unwrap();
+            assert!(text.contains("shift 3: reached"));
+            assert!(text.contains("fitting_seconds"));
+        }
+    }
+    let support = fs::read_to_string(dir.0.join("tables/support.csv")).unwrap();
+    assert_eq!(support.lines().count(), 7);
+    assert!(dir.0.join("tables/estimates.csv").is_file());
+    let timings = fs::read_to_string(dir.0.join("tables/timings.csv")).unwrap();
+    let fit: Value = serde_json::from_slice(&fs::read(dir.0.join("fit.json")).unwrap()).unwrap();
+    assert_eq!(timings.lines().count(), 4);
+    let phases = ["fitting", "paired_sdr", "total"];
+    for (row, phase) in timings.lines().skip(1).zip(phases) {
+        let cells = row.split(',').collect::<Vec<_>>();
+        assert_eq!(cells.len(), 3);
+        assert_eq!(cells[0], phase);
+        assert_eq!(
+            cells[1].parse::<f64>().unwrap(),
+            fit["timings"][format!("{}_seconds", cells[0])]
+                .as_f64()
+                .unwrap()
+        );
+        assert_eq!(cells[2], "");
+    }
+}
+
+#[test]
+fn version_two_inspection_requires_a_non_null_effective_depth() {
+    let mut x = input(2, false, 4);
+    x.config.nesting_depth_limit = Some(0);
+    let mut report = serde_json::to_value(x.run().unwrap()).unwrap();
+    let inspect =
+        |v: &Value| margot_engine::report_export::summary(&serde_json::to_vec(v).unwrap());
+    let summary = serde_json::to_value(inspect(&report).unwrap()).unwrap();
+    assert_eq!(summary["effective_nesting_depth"], 0);
+    let requires_depth = |v: &Value| {
+        let error = inspect(v).err().expect("v2 requires a depth");
+        assert!(
+            error.to_string().contains("effective_nesting_depth"),
+            "{error}"
+        );
+    };
+    report
+        .as_object_mut()
+        .unwrap()
+        .remove("effective_nesting_depth");
+    requires_depth(&report);
+    report["effective_nesting_depth"] = Value::Null;
+    requires_depth(&report);
+    report["schema_version"] = json!(1);
+    assert!(inspect(&report).is_ok());
+}
+
+#[test]
+fn run_replays_a_piped_cohort_that_precedes_the_schema_version() {
+    let mut x = input(2, false, 4);
+    x.config.nesting_depth_limit = Some(0);
+    x.config.fitting.report_detail = margot_engine::ReportDetail::Compact;
+    // Serialising this ordered map puts the cohort before schema_version.
+    let input = payload(&x);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_margot"))
+        .args(["run", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    serde_json::to_writer(child.stdin.take().unwrap(), &input).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report, serde_json::to_value(x.run().unwrap()).unwrap());
+}
+
+#[test]
+fn indexed_exposure_laws_retain_multiclass_tree_predictions() {
+    let mut x = input(3, false, 16);
+    x.cohort.exposure_domain = vec![2, 0, 1];
+    x.cohort.baseline_population_weight.fill(1.0);
+    for column in &mut x.cohort.exposure {
+        for (i, value) in column.iter_mut().enumerate() {
+            // Eight exposure combinations per unit, each repeated for four dropout times.
+            *value = value.map(|_| [0, 0, 0, 0, 1, 1, 1, 2][i / 4 % 8]);
+        }
+    }
+    x.natural = MultiWavePolicyImages::Shared(vec![2, 0, 1]);
+    x.shift = x.natural.clone();
+    x.config.fitting.exposure = serde_json::from_value(json!([
+        {"algorithm":{"forest":{"n_trees":3,"min_node_size":1000}}},
+        {"algorithm":{"hist_gbm":{"n_rounds":3,"min_child_weight":1.0}}}
+    ]))
+    .unwrap();
+    let fit = x.run().unwrap();
+    close(fit.contrast.point, 0.);
+    // Both learners have a single leaf. These counts tally exposure labels 0, 1, 2
+    // in the three seeded bootstrap samples, by occasion and held-out inner fold.
+    let forest_counts = [
+        [[172, 155, 57], [219, 125, 40]],
+        [[136, 116, 36], [153, 104, 31]],
+        [[85, 80, 27], [96, 69, 27]],
+    ];
+    let mut seen = [false; 3];
+    for task in &fit.learning {
+        if let Some(t) = task.task.strip_prefix("outer/0/g/") {
+            let t = t.parse::<usize>().unwrap() - 1;
+            seen[t] = true;
+            assert_eq!(task.candidates.len(), 2);
+            for (j, c) in task.candidates.iter().enumerate() {
+                assert!(c.failure.is_none(), "{:?}", c.failure);
+                assert!(!c.validation_predictions.is_empty());
+                for (id, p) in &c.validation_predictions {
+                    assert_eq!(p.len(), 3);
+                    let fold = usize::from(task.inner_membership[id]);
+                    let counts = if j == 0 {
+                        forest_counts[t][fold]
+                    } else {
+                        [4, 3, 1]
+                    };
+                    let total = f64::from(counts.iter().sum::<i32>());
+                    for (&probability, label) in p.iter().zip([2, 0, 1]) {
+                        close(probability, f64::from(counts[label]) / total);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(seen, [true; 3]);
+    for law in fit.cross_fitted_laws.values().flatten().flatten() {
+        assert_eq!(law.g.len(), 3);
+        margot_data::check_probabilities(&law.g).unwrap();
+    }
+}
+
+#[test]
+fn outcome_three_shifts_only_the_current_exposure() {
+    let x = input(3, false, 4);
+    let cohort = MultiWaveCohort::new(x.cohort).unwrap();
+    let fold = cohort.assign_folds(2, 42).unwrap().partition(0).unwrap();
+    let view = fold.predict_on(Side::Validation, Role::Outcome(2)).unwrap();
+    assert_eq!(view.names(), ["W", "A1", "A2", "L3", "A3"]);
+    let swap = margot_data::PolicySpec::new(vec![0, 1], vec![1, 0]).unwrap();
+    assert!(!view.is_empty());
+    for i in 0..view.len() {
+        let observed = view.features(i).unwrap();
+        let shifted = view.shifted_features(i, &swap).unwrap();
+        assert_eq!(shifted[..4], observed[..4]);
+        assert_eq!(shifted[4], 1. - observed[4]);
+    }
+}
+
+fn selection_input(waves: usize, depth: Option<usize>, clusters: usize) -> MultiWaveRunInput {
+    let mut x = input_atoms(waves, false, clusters, &[0, 1, 2, (1 << waves) - 1]);
+    x.config.nesting_depth_limit = depth;
+    x.config.fitting.stage_one = serde_json::from_value(json!([
+        {"algorithm":"mean"},
+        {"algorithm":"ridge","penalty_grid":{"folds":2,"penalties":[0.1,0.001]}},
+        {"algorithm":{"forest":{"n_trees":2,"max_depth":2,"min_node_size":2}}},
+        {"algorithm":{"hist_gbm":{"n_rounds":2,"max_depth":2}}}
+    ]))
+    .unwrap();
+    x
+}
+
+fn target_depth(r: &MultiWaveRunReport) -> usize {
+    // Terminal regressions are fitted exactly once per target chain. Learner
+    // scoring and penalty CV have their own internal splits within those chains.
+    let suffix = format!("/m/{}", r.occasions);
+    r.learning
+        .iter()
+        .filter(|r| r.task.ends_with(&suffix))
+        .map(|r| r.task.matches("/inner/").count() + r.task.matches("/penalty/").count())
+        .max()
+        .unwrap()
+}
+
+#[test]
+fn depth_one_stage_one_penalties_score_with_their_own_terminal_fit() {
+    let mut x = input(2, false, 16);
+    x.config.nesting_depth_limit = Some(1);
+    x.config.fitting.stage_one = serde_json::from_value(json!([
+        {"algorithm":"ridge","penalty_grid":{"folds":2,"penalties":[0.1,0.001]}}
+    ]))
+    .unwrap();
+    x.cohort.baseline_population_weight.fill(1.0);
+    let seed = x.config.fitting.root_seed;
+    let cohort = MultiWaveCohort::new(x.cohort.clone()).unwrap();
+    let outer = cohort.assign_folds(2, seed).unwrap().partition(0).unwrap();
+    let inner = outer
+        .nested_folds(2, seed, "outer/0/m1")
+        .unwrap()
+        .partition(0)
+        .unwrap();
+    let context = "outer/0/m1/inner/0/penalty/2";
+    let splits = inner.nested_folds(2, seed, context).unwrap();
+    let membership: BTreeMap<_, _> = splits.membership().collect();
+    for (id, outcome) in x.cohort.participant_id.iter().zip(&mut x.cohort.outcome) {
+        if let Some(y) = outcome {
+            *y = if membership.get(id.as_str()) == Some(&0) {
+                10.0
+            } else {
+                0.0
+            };
+        }
+    }
+    let fit = x.run().unwrap();
+    let stage_one = fit
+        .learning
+        .iter()
+        .find(|r| r.task == "outer/0/m1/natural")
+        .unwrap();
+    let tuning = stage_one.candidates[0]
+        .tuning
+        .iter()
+        .find(|p| p.context == context)
+        .unwrap();
+    // Each penalty fold trains on a constant outcome (0 or 10). Half the held-out
+    // targets equal that training mean. The other half have residual +20 or -20
+    // because the observation factor is 2. Using the pooled mean of 5 gives 125.
+    assert_eq!(tuning.losses.len(), 2);
+    for &loss in &tuning.losses {
+        close(loss, 200.0);
+    }
+}
+
+#[test]
+fn penalised_libraries_replay_at_zero_and_one_target_levels() {
+    for waves in [3, 4] {
+        for depth in [0, 1] {
+            let mut x = selection_input(waves, Some(depth), 32);
+            let mut full = None;
+            for detail in [
+                margot_engine::ReportDetail::Full,
+                margot_engine::ReportDetail::Compact,
+            ] {
+                x.config.fitting.report_detail = detail;
+                x.config.fitting.max_threads = 1;
+                let serial = run(payload(&x));
+                assert_eq!(serial.effective_nesting_depth, depth);
+                // Penalty scoring at depth one fits a depth-zero suffix within the inner fold.
+                assert_eq!(target_depth(&serial), if depth == 0 { 0 } else { 2 });
+                let tuned = serial
+                    .learning
+                    .iter()
+                    .filter(|r| r.library.len() == 4)
+                    .collect::<Vec<_>>();
+                assert!(!tuned.is_empty());
+                for r in tuned {
+                    for candidate in &r.candidates {
+                        assert!(
+                            candidate.failure.is_none(),
+                            "{}: {:?}",
+                            r.task,
+                            candidate.failure
+                        );
+                    }
+                    assert!(r.candidates[1].tuning.iter().any(|p| p.selected.is_some()));
+                }
+                let bytes = serde_json::to_vec(&serial).unwrap();
+                let text = std::str::from_utf8(&bytes).unwrap();
+                for field in [
+                    "inner_membership",
+                    "validation_predictions",
+                    "fold_membership",
+                ] {
+                    assert_eq!(
+                        text.contains(&format!("\"{field}\"")),
+                        detail == margot_engine::ReportDetail::Full
+                    );
+                }
+                x.config.fitting.max_threads = 8;
+                let parallel = run(payload(&x));
+                assert!(
+                    bytes == serde_json::to_vec(&parallel).unwrap(),
+                    "T={waves}, D={depth}, detail={detail:?}"
+                );
+                let summary = margot_engine::report_export::summary(&bytes).unwrap();
+                assert!(serial.contrast.confidence_interval.is_some());
+                let projection = serde_json::to_vec(&(
+                    summary,
+                    serial.training_factors,
+                    serial.arm_covariance,
+                    serial.shared_law_digest,
+                    serial
+                        .learning
+                        .iter()
+                        .map(|r| r.combination.weights())
+                        .collect::<Vec<_>>(),
+                ))
+                .unwrap();
+                if let Some(expected) = &full {
+                    assert!(&projection == expected, "T={waves}, D={depth}");
+                } else {
+                    full = Some(projection);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn six_occasions_share_one_tree_at_the_default_depth() {
+    let mut x = selection_input(6, None, 64);
+    x.config.fitting.report_detail = margot_engine::ReportDetail::Compact;
+    let fit = x.run().unwrap();
+    assert_eq!(fit.effective_nesting_depth, 2);
+    assert_eq!(target_depth(&fit), 3);
+    for fold in 0..fit.config.fitting.outer_folds {
+        let prefix = format!("outer/{fold}/");
+        let terminals = fit
+            .learning
+            .iter()
+            .filter(|r| r.task.starts_with(&prefix) && r.task.ends_with("/m/6"))
+            .count();
+        // Four direct children of at most nine chains each, plus four depth-zero penalty chains.
+        assert!(
+            terminals <= 1 + 4 * 9 + 4,
+            "{terminals} terminal fits in fold {fold}"
+        );
+    }
+    assert!(fit
+        .learning
+        .iter()
+        .filter(|r| r.library.len() == 4)
+        .all(|r| r.candidates.iter().all(|c| c.failure.is_none())));
+}
+
+#[test]
+fn rejects_oversized_target_tree_before_checking_fit_feasibility() {
+    let mut x = input_atoms(16, false, 2, &[0, 1]);
+    x.config.nesting_depth_limit = Some(15);
+    assert!(
+        matches!(x.run(), Err(margot_engine::EngineError::Invalid(message)) if message.contains("1024"))
+    );
+}
+
+#[test]
+fn depth_one_budget_counts_candidate_penalty_folds() {
+    // 1 outer + 31 inner + p refit folds + 31*p candidate penalty folds.
+    for (penalty_folds, expected_error) in [(31, "insufficient independent units"), (32, "1024")] {
+        let mut x = input(2, false, 2);
+        x.config.nesting_depth_limit = Some(1);
+        x.config.fitting.inner_folds = 31;
+        x.config.fitting.stage_one = serde_json::from_value(json!([
+            {"algorithm":"ridge","penalty_grid":{"folds":penalty_folds,"penalties":[0.1, 0.001]}}
+        ]))
+        .unwrap();
+        let error = x.run().unwrap_err().to_string();
+        assert!(error.contains(expected_error), "{error}");
+    }
+}
+
+#[test]
+fn rejects_unknown_version_two_configuration_field() {
+    let mut v = payload(&input(3, false, 2));
+    v["config"]["nesting_dept_limit"] = json!(1);
+    let err = serde_json::from_value::<MultiWaveRunInput>(v)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("nesting_dept_limit"), "{err}");
+}
+
+fn confounded_population() -> MultiWaveRunInput {
+    // Each cluster is one exact copy of the finite population. Every training
+    // and validation fold therefore has the population conditional frequencies.
+    let mut x = input(3, false, 0);
+    x.config.nesting_depth_limit = Some(1);
+    let c = &mut x.cohort;
+    let mut add = |unit: usize, w: i32, exposures: [i32; 3], l3: i32, last: usize, count: usize| {
+        let [a1, a2, a3] = exposures;
+        // Balance a nonzero terminal residual within every observed cell.
+        for replicate in 0..2 * count {
+            let noise = if replicate % 2 == 0 { -1 } else { 1 };
+            c.participant_id.push(format!("p{}", c.outcome.len()));
+            c.cluster_id.as_mut().unwrap().push(format!("u{unit}"));
+            c.baseline_population_weight.push(1.);
+            c.covariates
+                .get_mut("W")
+                .unwrap()
+                .values
+                .push(Some(w.into()));
+            c.covariates
+                .get_mut("L3")
+                .unwrap()
+                .values
+                .push((last >= 2).then_some(l3.into()));
+            for (t, a) in exposures.iter().enumerate() {
+                c.exposure[t].push((t <= last).then_some(*a));
+                c.observation_reason[t].push(if t > last {
+                    ObservationReason::NotReached
+                } else if t == last {
+                    ObservationReason::Lost
+                } else {
+                    ObservationReason::Observed
+                });
+            }
+            for (t, mask) in c.observation_masks.iter_mut().enumerate() {
+                mask.push(t <= last);
+            }
+            c.outcome.push(
+                (last == 3).then_some(f64::from(1 + 2 * w + a1 + 2 * a2 + 3 * l3 + 4 * a3 + noise)),
+            );
+        }
+    };
+    for unit in 0..8 {
+        for w in 0..=1 {
+            for a1 in 0..=1 {
+                add(unit, w, [a1, 0, 0], 0, 0, 8);
+                for a2 in 0..=1 {
+                    add(unit, w, [a1, a2, 0], 0, 1, 4);
+                    for l3 in 0..=1 {
+                        // P(L3=1 | A2) = 1/4 + A2/2. The log odds for A3 and R4 are
+                        // (W + L3 - 1) log(2) and (W - L3) log(2), respectively.
+                        let reached = if l3 == a2 { 18 } else { 6 };
+                        let probability = |log2_odds| match log2_odds {
+                            -1 => (1, 3),
+                            0 => (1, 2),
+                            1 => (2, 3),
+                            _ => unreachable!(),
+                        };
+                        let (g, g_den) = probability(w + l3 - 1);
+                        let (q, q_den) = probability(w - l3);
+                        for a3 in 0..=1 {
+                            let exposed = reached * if a3 == 1 { g } else { g_den - g } / g_den;
+                            assert_eq!(exposed * q % q_den, 0);
+                            let observed = exposed * q / q_den;
+                            add(unit, w, [a1, a2, a3], l3, 2, exposed - observed);
+                            add(unit, w, [a1, a2, a3], l3, 3, observed);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (name, t) in [
+        ("W", 0),
+        ("A1", 0),
+        ("A2", 1),
+        ("A3", 2),
+        ("L3", 2),
+        ("Y", 3),
+    ] {
+        c.original_missingness.insert(
+            name.into(),
+            c.observation_masks[t]
+                .iter()
+                .map(|&seen| {
+                    if seen {
+                        Missingness::Recorded
+                    } else {
+                        Missingness::AfterDropout
+                    }
+                })
+                .collect(),
+        );
+    }
+    x
+}
+
+#[test]
+fn confounded_three_wave_population_is_doubly_robust() {
+    let mut x = confounded_population();
+    let learner = |algorithm| {
+        serde_json::from_value(json!([{"algorithm": algorithm, "controls":
+        {"penalty": 1e-12, "tolerance": 1e-12, "max_iterations": 200}}]))
+        .unwrap()
+    };
+    // Naturally each binary covariate and exposure has mean 1/2. Setting
+    // all exposures to 1 also raises mean L3 to 3/4 via A2.
+    let truth = |r: &MultiWaveRunReport| {
+        for (value, expected) in [
+            (r.natural.point, 7.),
+            (r.shift.point, 11.25),
+            (r.contrast.point, 4.25),
+        ] {
+            assert!((value - expected).abs() < 1e-8, "{value} vs {expected}");
+        }
+    };
+    let misspecified = run(payload(&x));
+    assert!((misspecified.shift.point - 11.25).abs() > 0.1);
+    x.config.fitting.terminal = learner("ridge");
+    x.config.fitting.stage_one = learner("ridge");
+    truth(&run(payload(&x)));
+
+    x.config.fitting.exposure = learner("proportional_odds");
+    x.config.fitting.observation = learner("logistic");
+    x.config.fitting.terminal = learner("mean");
+    x.config.fitting.stage_one = learner("mean");
+    truth(&run(payload(&x)));
+
+    let trees = serde_json::from_value::<Vec<_>>(json!([
+        {"algorithm":{"forest":{"n_trees":2,"max_depth":2,"min_node_size":2}}},
+        {"algorithm":{"hist_gbm":{"n_rounds":2,"max_depth":2}}}
+    ]))
+    .unwrap();
+    x.config.fitting.terminal = trees.clone();
+    x.config.fitting.stage_one = trees;
+    let flexible = x.run().unwrap();
+    truth(&flexible);
+    for task in flexible.learning.iter().filter(|r| r.library.len() == 2) {
+        for candidate in &task.candidates {
+            assert!(
+                candidate.failure.is_none(),
+                "{}: {:?}",
+                task.task,
+                candidate.failure
+            );
+            let mut scores = candidate.validation_predictions.values().map(|v| v[0]);
+            let first = scores.next().unwrap();
+            assert!(
+                scores.any(|p| p != first),
+                "constant predictions in {}",
+                task.task
+            );
+        }
+    }
+}
+
+#[test]
+fn preflight_names_the_empty_terminal_validation_fold() {
+    let mut x = input(3, false, 8);
+    let cohort = MultiWaveCohort::new(x.cohort.clone()).unwrap();
+    let part = cohort.assign_folds(2, 42).unwrap().partition(0).unwrap();
+    let folds = part.nested_folds(2, 42, "outer/0/m/3").unwrap();
+    let split = folds.partition(0).unwrap();
+    let ids: std::collections::BTreeSet<_> = split.row_ids(Side::Validation).collect();
+    for (i, id) in x.cohort.participant_id.iter().enumerate() {
+        if ids.contains(id.as_str()) && x.cohort.observation_masks[3][i] {
+            x.cohort.observation_masks[3][i] = false;
+            x.cohort.observation_reason[2][i] = ObservationReason::Lost;
+            x.cohort.outcome[i] = None;
+            x.cohort.original_missingness.get_mut("Y").unwrap()[i] = Missingness::AfterDropout;
+        }
+    }
+    assert!(
+        matches!(x.run(), Err(margot_engine::EngineError::Invalid(message))
+        if message == "outer/0/m/3/inner/0: empty terminal validation risk set")
+    );
+}

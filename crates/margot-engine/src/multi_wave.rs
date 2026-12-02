@@ -1,0 +1,1443 @@
+//! Schema-v2 split-local backward regression and held-out SDR.
+use crate::checkpoint::ReportLabel;
+use crate::ensemble::{
+    fit_fixed_target, fit_with, map_ordered, Ensemble, EnsembleSpec, FitOptions, LearningRecord,
+    Views,
+};
+use crate::pipeline::{
+    ensemble_spec, predict, thread_budget, validate_outcome, LawFit, LawPredictions, SharedLawCache,
+};
+use crate::{EngineError, Estimate, PipelineConfig, ReportDetail, Result};
+use margot_core::{
+    encoding::{ordered_digest, ordered_sequence},
+    OutcomeKind, Profile, SamplingUnit, WeightMechanism,
+};
+use margot_data::*;
+use margot_learners::ResponseKind;
+use margot_sdr::{
+    backward_step, evaluate_multi_wave, MultiWaveArmPredictions, MultiWaveParticipant,
+    Specification, StepFactor,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::{collections::BTreeMap, sync::Arc, time::Instant};
+
+const ARMS: [&str; 2] = ["natural", "shift"];
+const SIDES: [Side; 2] = [Side::Training, Side::Validation];
+type Laws = BTreeMap<String, Vec<Option<Law>>>;
+type Targets = BTreeMap<String, f64>;
+type ArmTargets = [Targets; 2];
+// Partition side, arm, canonical baseline row, then occasion.
+type StepRows = [[Vec<Vec<f64>>; 2]; 2];
+// For each occasion and side, the two arms' V_t on reached participants.
+type SplitTargets = Vec<[ArmTargets; 2]>;
+type Evaluation = [f64; 2]; // observed and assigned exposure
+type Predictions = BTreeMap<String, Vec<[Option<Evaluation>; 2]>>;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum MultiWavePolicyImages {
+    Shared(Vec<i32>),
+    ByOccasion(Vec<Vec<i32>>),
+}
+impl MultiWavePolicyImages {
+    fn resolve(&self, domain: &[i32], waves: usize) -> Result<Vec<PolicySpec>> {
+        match self {
+            Self::Shared(map) => Ok(vec![PolicySpec::new(domain.to_vec(), map.clone())?; waves]),
+            Self::ByOccasion(maps) if maps.len() == waves => maps
+                .iter()
+                .map(|m| Ok(PolicySpec::new(domain.to_vec(), m.clone())?))
+                .collect(),
+            _ => Err(DataError("expected one policy map per occasion").into()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiWaveRunConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nesting_depth_limit: Option<usize>,
+    #[serde(flatten)]
+    pub fitting: PipelineConfig,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MultiWaveRunInput {
+    pub schema_version: u32,
+    pub cohort: MultiWaveCohortColumns,
+    pub natural: MultiWavePolicyImages,
+    pub shift: MultiWavePolicyImages,
+    pub config: MultiWaveRunConfig,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MultiWaveFactorReport {
+    pub threshold: Option<f64>,
+    pub support: Vec<Support>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub raw_joint: BTreeMap<String, Vec<f64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub raw_exposure_ratios: BTreeMap<String, Vec<Option<f64>>>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MultiWaveTrainingFactors {
+    pub first_occasion: usize,
+    pub context: String,
+    #[serde(deserialize_with = "crate::pipeline::arm_label")]
+    pub arm: ReportLabel,
+    pub threshold: Option<f64>,
+    pub raw_digest: String,
+    pub support: Vec<Support>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "ReportWire")]
+pub struct MultiWaveRunReport {
+    pub schema_version: u32,
+    pub status: ReportLabel,
+    pub engine_version: ReportLabel,
+    pub occasions: usize,
+    pub nesting_mode: ReportLabel,
+    pub effective_nesting_depth: usize,
+    pub recursion: ReportLabel,
+    pub config: MultiWaveRunConfig,
+    pub cohort_digest: String,
+    pub domain: Vec<i32>,
+    pub policy_images: [MultiWavePolicyImages; 2],
+    pub sampling_unit: SamplingUnit,
+    pub independent_units: usize,
+    pub fold_digest: String,
+    pub outer_membership: BTreeMap<String, u16>,
+    pub cross_fitted_laws: Laws,
+    pub shared_law_digest: String,
+    pub natural_factors: MultiWaveFactorReport,
+    pub shift_factors: MultiWaveFactorReport,
+    pub training_factors: Vec<MultiWaveTrainingFactors>,
+    pub learning: Vec<LearningRecord>,
+    pub natural: Estimate,
+    pub shift: Estimate,
+    pub contrast: Estimate,
+    pub arm_covariance: Option<f64>,
+    pub risk_ratio: Option<margot_sdr::RiskRatioEstimate>,
+    pub interval_unavailable_reasons: Vec<&'static str>,
+    pub timings: Option<MultiWaveTimings>,
+}
+
+// JSON object fields may precede config. Defer detail-dependent decoding until it is known.
+#[derive(Deserialize)]
+struct ReportWire {
+    schema_version: u32,
+    #[serde(deserialize_with = "crate::checkpoint::report_label")]
+    status: ReportLabel,
+    #[serde(deserialize_with = "crate::checkpoint::report_label")]
+    engine_version: ReportLabel,
+    occasions: usize,
+    #[serde(deserialize_with = "crate::checkpoint::report_label")]
+    nesting_mode: ReportLabel,
+    effective_nesting_depth: usize,
+    #[serde(deserialize_with = "crate::checkpoint::report_label")]
+    recursion: ReportLabel,
+    config: MultiWaveRunConfig,
+    cohort_digest: String,
+    domain: Vec<i32>,
+    policy_images: [MultiWavePolicyImages; 2],
+    sampling_unit: SamplingUnit,
+    independent_units: usize,
+    fold_digest: String,
+    #[serde(default, deserialize_with = "present_map")]
+    outer_membership: Option<BTreeMap<String, u16>>,
+    #[serde(default, deserialize_with = "present_map")]
+    cross_fitted_laws: Option<Laws>,
+    shared_law_digest: String,
+    natural_factors: Box<RawValue>,
+    shift_factors: Box<RawValue>,
+    training_factors: Vec<MultiWaveTrainingFactors>,
+    learning: Vec<Box<RawValue>>,
+    natural: Box<RawValue>,
+    shift: Box<RawValue>,
+    contrast: Box<RawValue>,
+    arm_covariance: Option<f64>,
+    risk_ratio: Option<margot_sdr::RiskRatioEstimate>,
+    #[serde(deserialize_with = "margot_sdr::read_interval_reasons")]
+    interval_unavailable_reasons: Vec<&'static str>,
+    timings: Option<MultiWaveTimings>,
+}
+
+impl TryFrom<ReportWire> for MultiWaveRunReport {
+    type Error = serde_json::Error;
+
+    fn try_from(wire: ReportWire) -> serde_json::Result<Self> {
+        let detail = wire.config.fitting.report_detail;
+        let factors = |raw: Box<RawValue>| {
+            if detail.is_full() {
+                FullFactors::deserialize(&*raw)
+            } else {
+                MultiWaveFactorReport::deserialize(&*raw)
+            }
+        };
+        let estimate = |raw: Box<RawValue>| {
+            if detail.is_full() {
+                FullEstimate::deserialize(&*raw)
+            } else {
+                Estimate::deserialize(&*raw)
+            }
+        };
+        Ok(Self {
+            schema_version: wire.schema_version,
+            status: wire.status,
+            engine_version: wire.engine_version,
+            occasions: wire.occasions,
+            nesting_mode: wire.nesting_mode,
+            effective_nesting_depth: wire.effective_nesting_depth,
+            recursion: wire.recursion,
+            config: wire.config,
+            cohort_digest: wire.cohort_digest,
+            domain: wire.domain,
+            policy_images: wire.policy_images,
+            sampling_unit: wire.sampling_unit,
+            independent_units: wire.independent_units,
+            fold_digest: wire.fold_digest,
+            outer_membership: resolve_map(wire.outer_membership, detail, "outer_membership")?,
+            cross_fitted_laws: resolve_map(wire.cross_fitted_laws, detail, "cross_fitted_laws")?,
+            shared_law_digest: wire.shared_law_digest,
+            natural_factors: factors(wire.natural_factors)?,
+            shift_factors: factors(wire.shift_factors)?,
+            training_factors: wire.training_factors,
+            learning: wire
+                .learning
+                .into_iter()
+                .map(|raw| read_learning_row(&raw, detail))
+                .collect::<serde_json::Result<_>>()?,
+            natural: estimate(wire.natural)?,
+            shift: estimate(wire.shift)?,
+            contrast: estimate(wire.contrast)?,
+            arm_covariance: wire.arm_covariance,
+            risk_ratio: wire.risk_ratio,
+            interval_unavailable_reasons: wire.interval_unavailable_reasons,
+            timings: wire.timings,
+        })
+    }
+}
+
+// Strict schema-v2 views keep shared estimate and factor readers compatible with compact input.
+#[derive(Deserialize, Serialize)]
+#[serde(remote = "MultiWaveFactorReport")]
+struct FullFactors {
+    threshold: Option<f64>,
+    support: Vec<Support>,
+    raw_joint: BTreeMap<String, Vec<f64>>,
+    raw_exposure_ratios: BTreeMap<String, Vec<Option<f64>>>,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "Estimate")]
+struct FullEstimate {
+    point: f64,
+    variance: Option<f64>,
+    standard_error: Option<f64>,
+    confidence_interval: Option<[f64; 2]>,
+    augmented_outcome: BTreeMap<String, f64>,
+    participant_d: BTreeMap<String, f64>,
+    unit_u: BTreeMap<String, f64>,
+}
+
+// A present map must decode as a map, even when a compact report permits omission.
+fn present_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> std::result::Result<Option<BTreeMap<String, T>>, D::Error> {
+    BTreeMap::deserialize(de).map(Some)
+}
+
+fn resolve_map<T>(
+    map: Option<BTreeMap<String, T>>,
+    detail: ReportDetail,
+    name: &'static str,
+) -> serde_json::Result<BTreeMap<String, T>> {
+    match map {
+        Some(map) => Ok(map),
+        None if detail.is_full() => Err(serde::de::Error::missing_field(name)),
+        None => Ok(BTreeMap::new()),
+    }
+}
+
+fn write_config<S: serde::Serializer>(
+    config: &MultiWaveRunConfig,
+    out: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    if config.fitting.record_timings {
+        return config.serialize(out);
+    }
+    let mut scientific = config.clone();
+    scientific.fitting.max_threads = 1;
+    scientific.serialize(out)
+}
+
+// Preserve v1's serialisation of empty maps. Version two omits participant fields
+// from compact reports, including nested candidate and penalty records.
+fn write_estimate<S: serde::Serializer>(
+    est: &Estimate,
+    out: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    if !est.augmented_outcome.is_empty() {
+        return est.serialize(out);
+    }
+    let mut row = out.serialize_struct("Estimate", 4)?;
+    row.serialize_field("point", &est.point)?;
+    row.serialize_field("variance", &est.variance)?;
+    row.serialize_field("standard_error", &est.standard_error)?;
+    row.serialize_field("confidence_interval", &est.confidence_interval)?;
+    row.end()
+}
+
+impl Serialize for MultiWaveRunReport {
+    fn serialize<S: serde::Serializer>(&self, out: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        #[derive(Serialize)]
+        #[serde(transparent)]
+        struct ConfigView<'a>(#[serde(serialize_with = "write_config")] &'a MultiWaveRunConfig);
+        #[derive(Serialize)]
+        #[serde(transparent)]
+        struct CompactEstimate<'a>(#[serde(serialize_with = "write_estimate")] &'a Estimate);
+
+        #[derive(Serialize)]
+        #[serde(transparent)]
+        struct FullFactorView<'a>(
+            #[serde(serialize_with = "FullFactors::serialize")] &'a MultiWaveFactorReport,
+        );
+
+        let full = self.config.fitting.report_detail.is_full();
+        let mut row = out.serialize_map(None)?;
+        row.serialize_entry("schema_version", &self.schema_version)?;
+        row.serialize_entry("status", self.status)?;
+        row.serialize_entry("engine_version", self.engine_version)?;
+        row.serialize_entry("occasions", &self.occasions)?;
+        row.serialize_entry("nesting_mode", self.nesting_mode)?;
+        row.serialize_entry("effective_nesting_depth", &self.effective_nesting_depth)?;
+        row.serialize_entry("recursion", self.recursion)?;
+        row.serialize_entry("config", &ConfigView(&self.config))?;
+        row.serialize_entry("cohort_digest", &self.cohort_digest)?;
+        row.serialize_entry("domain", &self.domain)?;
+        row.serialize_entry("policy_images", &self.policy_images)?;
+        row.serialize_entry("sampling_unit", &self.sampling_unit)?;
+        row.serialize_entry("independent_units", &self.independent_units)?;
+        row.serialize_entry("fold_digest", &self.fold_digest)?;
+        if full {
+            row.serialize_entry("outer_membership", &self.outer_membership)?;
+            row.serialize_entry("cross_fitted_laws", &self.cross_fitted_laws)?;
+            row.serialize_entry("learning", &self.learning)?;
+        } else {
+            row.serialize_entry("learning", &CompactLearning(&self.learning))?;
+        }
+        row.serialize_entry("shared_law_digest", &self.shared_law_digest)?;
+        for (key, factors) in [
+            ("natural_factors", &self.natural_factors),
+            ("shift_factors", &self.shift_factors),
+        ] {
+            if full {
+                row.serialize_entry(key, &FullFactorView(factors))?;
+            } else {
+                row.serialize_entry(key, factors)?;
+            }
+        }
+        row.serialize_entry("training_factors", &self.training_factors)?;
+        for (key, est) in [
+            ("natural", &self.natural),
+            ("shift", &self.shift),
+            ("contrast", &self.contrast),
+        ] {
+            if full {
+                row.serialize_entry(key, est)?;
+            } else {
+                row.serialize_entry(key, &CompactEstimate(est))?;
+            }
+        }
+        row.serialize_entry("arm_covariance", &self.arm_covariance)?;
+        row.serialize_entry("risk_ratio", &self.risk_ratio)?;
+        row.serialize_entry(
+            "interval_unavailable_reasons",
+            &self.interval_unavailable_reasons,
+        )?;
+        row.serialize_entry("timings", &self.timings)?;
+        row.end()
+    }
+}
+
+struct CompactLearning<'a>(&'a [LearningRecord]);
+
+impl Serialize for CompactLearning<'_> {
+    fn serialize<S: serde::Serializer>(&self, out: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::{Error, SerializeSeq};
+        let mut seq = out.serialize_seq(Some(self.0.len()))?;
+        for record in self.0 {
+            // Project one compact record at a time.
+            let mut row = serde_json::to_value(record).map_err(S::Error::custom)?;
+            audit_fields(&mut row, |fields, key| {
+                fields.remove(key);
+            });
+            seq.serialize_element(&row)?;
+        }
+        seq.end()
+    }
+}
+
+// Only the indexed compact format omits these maps. Legacy checkpoint readers
+// still require every audit field, including an explicitly empty map.
+fn audit_fields(
+    row: &mut serde_json::Value,
+    mut visit: impl FnMut(&mut serde_json::Map<String, serde_json::Value>, &str),
+) {
+    if let Some(fields) = row.as_object_mut() {
+        visit(fields, "inner_membership");
+    }
+    for candidate in row
+        .get_mut("candidates")
+        .and_then(serde_json::Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(fields) = candidate.as_object_mut() {
+            visit(fields, "validation_predictions");
+        }
+        for penalty in candidate
+            .get_mut("tuning")
+            .and_then(serde_json::Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(fields) = penalty.as_object_mut() {
+                visit(fields, "fold_membership");
+            }
+        }
+    }
+}
+
+fn read_learning_row(raw: &RawValue, detail: ReportDetail) -> serde_json::Result<LearningRecord> {
+    // Full records decode directly, including the required maps in candidates and tuning.
+    match serde_json::from_str(raw.get()) {
+        Ok(record) => Ok(record),
+        Err(error) if detail.is_full() => Err(error),
+        Err(error) => {
+            let mut row = serde_json::from_str(raw.get())?;
+            let mut filled_map = false;
+            audit_fields(&mut row, |fields, key| {
+                fields.entry(key).or_insert_with(|| {
+                    filled_map = true;
+                    serde_json::json!({})
+                });
+            });
+            if filled_map {
+                serde_json::from_value(row)
+            } else {
+                Err(error)
+            }
+        }
+    }
+}
+
+struct Runner<'a> {
+    shared_cache: &'a mut SharedLawCache,
+    final_observation_cache: SharedLawCache,
+    max_depth_built: usize,
+    config: &'a PipelineConfig,
+    policies: &'a [Vec<PolicySpec>; 2],
+    skip: &'a [bool],
+    options: FitOptions,
+    learning: Vec<LearningRecord>,
+    thresholds: Vec<MultiWaveTrainingFactors>,
+}
+
+fn ordinary_fit(
+    part: &MultiWavePartition<'_>,
+    role: MultiWaveRole,
+    spec: EnsembleSpec<'_>,
+    task: &str,
+    options: FitOptions,
+) -> Result<(Ensemble, LearningRecord)> {
+    fit_with(part, spec, task, task, options, &mut |p, _, score| {
+        Ok(Views {
+            train: p.training(role, None)?,
+            score: score.then(|| p.score_rows(role, None)).transpose()?,
+        })
+    })
+}
+
+impl Runner<'_> {
+    fn task(&self, path: &str, role: &str, t: usize) -> String {
+        if self.skip.len() == 2 {
+            format!("{path}/{role}{}", t + 1)
+        } else {
+            format!("{path}/{role}/{}", t + 1)
+        }
+    }
+
+    fn laws(
+        &mut self,
+        part: &MultiWavePartition<'_>,
+        path: &str,
+        include_training: bool,
+        start: usize,
+    ) -> Result<[Laws; 2]> {
+        let waves = self.skip.len();
+        let domain = self.policies[0][0].domain();
+        let mut laws: [Laws; 2] = Default::default();
+        let sides = SIDES
+            .into_iter()
+            .enumerate()
+            .skip(usize::from(!include_training));
+        for (s, side) in sides.clone() {
+            laws[s] = part
+                .row_ids(side)
+                .map(|id| (id.into(), vec![None; waves]))
+                .collect();
+        }
+        let partition_digest = ordered_digest(&SIDES.map(|s| ordered_sequence(part.row_ids(s))));
+        for t in start..waves {
+            let g_task = self.task(path, "g", t);
+            let q_task = self.task(path, "q", t);
+            let mut masses = None;
+            for role in [Role::Exposure(t), Role::Observation(t)] {
+                let (task, kind, library) = match role {
+                    Role::Exposure(_) if self.skip[t] => continue,
+                    Role::Exposure(_) => (
+                        &g_task,
+                        ResponseKind::Categorical(domain.to_vec()),
+                        &self.config.exposure,
+                    ),
+                    _ => (
+                        &q_task,
+                        ResponseKind::Binary,
+                        if t + 1 == waves {
+                            self.config
+                                .observation_r3
+                                .as_ref()
+                                .unwrap_or(&self.config.observation)
+                        } else {
+                            &self.config.observation
+                        },
+                    ),
+                };
+                let spec = ensemble_spec(self.config, &kind, library);
+                let spec_digest = ordered_digest(&(spec, self.options.detail, self.skip[t]));
+                let cache = if role == Role::Observation(waves - 1) {
+                    &mut self.final_observation_cache
+                } else {
+                    &mut *self.shared_cache
+                };
+                let fit = cache.get_or_fit(
+                    task,
+                    include_training,
+                    &partition_digest,
+                    spec_digest,
+                    || {
+                        let (model, record) = ordinary_fit(part, role, spec, task, self.options)?;
+                        let mut predictions: [LawPredictions; 2] = Default::default();
+                        for (s, side) in sides.clone() {
+                            let view = part.predict_on(side, role)?;
+                            predictions[s] = LawPredictions {
+                                row_digest: ordered_digest(&ordered_sequence(view.row_ids())),
+                                values: predict(&model, &view, None)?,
+                            };
+                        }
+                        Ok(LawFit {
+                            record,
+                            predictions: Arc::new(predictions),
+                        })
+                    },
+                )?;
+                let mut record = fit.record;
+                if role == Role::Exposure(t) {
+                    masses = Some(fit.predictions);
+                } else {
+                    record.skipped_identity_exposure_law = self.skip[t].then(|| g_task.clone());
+                    for (s, side) in sides.clone() {
+                        let view = part.predict_on(side, role)?;
+                        let ids = ordered_digest(&ordered_sequence(view.row_ids()));
+                        let q = &fit.predictions[s];
+                        let g = masses.as_ref().map(|p| &p[s]);
+                        if ids != q.row_digest
+                            || q.values.len() != view.len()
+                            || g.is_some_and(|g| {
+                                g.row_digest != ids || g.values.len() != view.len() * domain.len()
+                            })
+                        {
+                            return Err(DataError(
+                                "law predictions differ from the partition risk set",
+                            )
+                            .into());
+                        }
+                        for (i, id) in view.row_ids().enumerate() {
+                            let g = g
+                                .map(|g| {
+                                    g.values[i * domain.len()..(i + 1) * domain.len()].to_vec()
+                                })
+                                .unwrap_or_default();
+                            laws[s].get_mut(id).expect("partition row")[t] =
+                                Some(Law { g, q: q.values[i] });
+                        }
+                    }
+                }
+                self.learning.push(record);
+            }
+        }
+        Ok(laws)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TargetPlan {
+    start: usize,
+    depth: usize,
+    level: usize,
+    outer: bool,
+}
+
+impl TargetPlan {
+    fn fixed_tail(self, config: &PipelineConfig) -> bool {
+        self.depth == 0 && matches!(config.stage_one.as_slice(), [c] if c.penalty_grid.is_none())
+    }
+
+    fn child(self, waves: usize) -> Option<Self> {
+        let depth = self.depth.checked_sub(1)?;
+        let start = self.start + usize::from(self.outer);
+        (start < waves).then_some(Self {
+            start,
+            depth,
+            level: self.level + 1,
+            outer: false,
+        })
+    }
+}
+
+/// Bound target-chain invocations, including distinct tuning folds during
+/// candidate scoring and the final refit. Different penalties share each split.
+fn check_chain_budget(config: &PipelineConfig, depth: usize) -> Result<()> {
+    const LIMIT: usize = 1024;
+    let inner = usize::from(config.inner_folds);
+    let penalty: usize = config
+        .stage_one
+        .iter()
+        .filter_map(|c| c.penalty_grid.as_ref())
+        .map(|g| usize::from(g.folds))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .sum();
+    // Even at depth one, each candidate's penalty fold fits its own depth-zero suffix.
+    let mut previous = 1usize;
+    let mut count = 1usize; // the outer partition
+    for _ in 0..depth {
+        let next = 1usize
+            .saturating_add((inner + penalty).saturating_mul(count))
+            .saturating_add(inner.saturating_mul(penalty).saturating_mul(previous));
+        if next > LIMIT {
+            return Err(EngineError::Invalid(format!(
+                "planned target chains exceed {LIMIT} per outer fold at nesting depth {depth}"
+            )));
+        }
+        previous = count;
+        count = next;
+    }
+    Ok(())
+}
+
+struct Chain {
+    targets: SplitTargets,
+    laws: Laws,
+    predictions: Predictions,
+}
+
+fn task_views<'a>(
+    p: &MultiWavePartition<'a>,
+    t: usize,
+    arm: usize,
+    train: &ArmTargets,
+    valid: Option<&ArmTargets>,
+) -> Result<Views<'a, usize>> {
+    let role = Role::Outcome(t);
+    Ok(Views {
+        train: p.training(role, Some(&train[arm]))?,
+        score: valid
+            .map(|v| p.score_rows(role, Some(&v[arm])))
+            .transpose()?,
+    })
+}
+
+/// Join disjoint child validation responses using the canonical participant identities.
+fn join_targets(
+    children: &BTreeMap<String, SplitTargets>,
+    path: &str,
+    folds: u16,
+    t: usize,
+) -> Result<ArmTargets> {
+    let mut joined: ArmTargets = Default::default();
+    for f in 0..folds {
+        let child = children
+            .get(&format!("{path}/inner/{f}"))
+            .ok_or(DataError("missing nested target split"))?;
+        for (out, held_out) in joined.iter_mut().zip(&child[t][1]) {
+            for (id, &v) in held_out {
+                if out.insert(id.clone(), v).is_some() {
+                    return Err(DataError("duplicate nested target participant").into());
+                }
+            }
+        }
+    }
+    Ok(joined)
+}
+
+impl Runner<'_> {
+    fn target_steps(
+        &mut self,
+        rows: &[Vec<MultiWaveRow<'_>>; 2],
+        laws: &[Laws; 2],
+        path: &str,
+        plan: TargetPlan,
+        start: usize,
+    ) -> Result<StepRows> {
+        let scope = CapScope::Training(path.into());
+        let mut steps: StepRows = Default::default();
+        for (a, &arm) in ARMS.iter().enumerate() {
+            let pooled = self.config.profile == Profile::PooledQuantile99;
+            let window = |fit_cap| {
+                if pooled {
+                    FactorWindow::Whole { fit_cap }
+                } else {
+                    FactorWindow::UncappedFrom(start)
+                }
+            };
+            let train = multi_wave_factor_window(
+                &rows[0],
+                &laws[0],
+                &self.policies[a],
+                self.skip,
+                arm,
+                &scope,
+                window(true),
+            )?;
+            let cap = train.cap.as_ref();
+            let apply = |raw: &MultiWaveArmFactors<'_>| -> Result<Vec<Vec<f64>>> {
+                raw.steps
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|&v| match cap {
+                                Some(c) => Ok(c.apply(v)?.value()),
+                                None => Ok(v.value()),
+                            })
+                            .collect()
+                    })
+                    .collect()
+            };
+            if plan.depth == 0 {
+                steps[0][a] = apply(&train)?;
+            }
+            if !plan.outer {
+                let valid = multi_wave_factor_window(
+                    &rows[1],
+                    &laws[1],
+                    &self.policies[a],
+                    self.skip,
+                    arm,
+                    &scope,
+                    window(false),
+                )?;
+                steps[1][a] = apply(&valid)?;
+            }
+            self.thresholds.push(MultiWaveTrainingFactors {
+                first_occasion: start + 1,
+                context: path.into(),
+                arm,
+                threshold: cap.map(PooledCap::threshold),
+                raw_digest: ordered_digest(&ordered_sequence(
+                    rows[0].iter().zip(&train.steps).map(|(r, steps)| {
+                        (r.id, ordered_sequence(steps.iter().map(|s| s.value())))
+                    }),
+                )),
+                support: train.support,
+            });
+        }
+        Ok(steps)
+    }
+
+    // Preflight both sides of terminal learner folds throughout the mandatory
+    // target tree. Additional penalty partitions are checked when requested.
+    fn check_splits(
+        &self,
+        part: &MultiWavePartition<'_>,
+        path: &str,
+        plan: TargetPlan,
+    ) -> Result<()> {
+        let waves = self.skip.len();
+        let terminal = self.task(path, "m", waves - 1);
+        let splits = part
+            .nested_folds(self.config.inner_folds, self.config.root_seed, &terminal)
+            .map_err(|e| EngineError::Invalid(format!("{terminal}: {e}")))?;
+        for f in 0..self.config.inner_folds {
+            let split = splits.partition(f)?;
+            for (side, label) in [
+                (Side::Training, "training"),
+                (Side::Validation, "validation"),
+            ] {
+                if !split.has_terminal_response(side) {
+                    return Err(EngineError::Invalid(format!(
+                        "{terminal}/inner/{f}: empty terminal {label} risk set"
+                    )));
+                }
+            }
+        }
+        if let Some(child) = plan.child(waves) {
+            let splits = part.nested_folds(self.config.inner_folds, self.config.root_seed, path)?;
+            for f in 0..self.config.inner_folds {
+                self.check_splits(&splits.partition(f)?, &format!("{path}/inner/{f}"), child)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fit_earlier(
+        &mut self,
+        part: &MultiWavePartition<'_>,
+        path: &str,
+        plan: TargetPlan,
+        t: usize,
+        train: &ArmTargets,
+        children: &mut BTreeMap<String, SplitTargets>,
+    ) -> Result<Vec<(Ensemble, LearningRecord)>> {
+        let config = self.config;
+        let waves = self.skip.len();
+        let role = Role::Outcome(t);
+        let spec = ensemble_spec(config, &ResponseKind::Real, &config.stage_one);
+        let names = ARMS.map(|arm| {
+            if waves == 2 {
+                format!("{path}/{arm}")
+            } else {
+                format!("{}/{arm}", self.task(path, "m", t))
+            }
+        });
+        let options = self.options;
+        let fits = if plan.fixed_tail(config) {
+            map_ordered(vec![0, 1], options.threads, |a| {
+                fit_fixed_target(&part.training(role, Some(&train[a]))?, spec, &names[a])
+            })?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+        } else if plan.depth == 0 || config.stage_one.iter().all(|c| c.penalty_grid.is_none()) {
+            let threads = options.threads.min(2);
+            map_ordered(vec![0, 1], threads, |a| {
+                fit_with(
+                    part,
+                    spec,
+                    path,
+                    &names[a],
+                    FitOptions {
+                        threads: thread_budget(options.threads, threads, a),
+                        ..options
+                    },
+                    &mut |p, key, score| {
+                        if !score {
+                            return task_views(p, t, a, train, None);
+                        }
+                        if plan.depth == 0 {
+                            return task_views(p, t, a, train, Some(train));
+                        }
+                        let pair = &children[key][t + 1];
+                        task_views(p, t, a, &pair[0], Some(&pair[1]))
+                    },
+                )
+            })?
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?
+        } else {
+            let mut fits = Vec::new();
+            for (a, name) in names.iter().enumerate() {
+                fits.push(fit_with(
+                    part,
+                    spec,
+                    path,
+                    name,
+                    options,
+                    &mut |p, key, score| {
+                        if !score {
+                            return task_views(p, t, a, train, None);
+                        }
+                        if !children.contains_key(key) {
+                            let owner = key
+                                .rsplit_once("/penalty/")
+                                .ok_or(DataError("unknown target split"))?
+                                .0;
+                            let mut child =
+                                plan.child(waves).ok_or(DataError("missing target plan"))?;
+                            if owner != path {
+                                // Fit on the penalty training side even when nesting ends here.
+                                if !children.contains_key(owner) {
+                                    return Err(DataError("missing candidate split").into());
+                                }
+                                child = child.child(waves).unwrap_or(child);
+                            }
+                            self.check_splits(p, key, child)?;
+                            let next = self.chain(p, key, child)?;
+                            children.insert(key.into(), next.targets);
+                        }
+                        let pair = &children[key][t + 1];
+                        task_views(p, t, a, &pair[0], Some(&pair[1]))
+                    },
+                )?);
+            }
+            fits
+        };
+        Ok(fits)
+    }
+
+    /// Fit the suffix on one training partition. All scoring responses, including
+    /// responses used to choose penalties, are constructed within this split tree.
+    fn chain(
+        &mut self,
+        part: &MultiWavePartition<'_>,
+        path: &str,
+        plan: TargetPlan,
+    ) -> Result<Chain> {
+        let TargetPlan {
+            start,
+            depth,
+            outer,
+            level,
+        } = plan;
+        self.max_depth_built = self.max_depth_built.max(level);
+        let waves = self.skip.len();
+        let config = self.config;
+        let train_predictions = depth == 0;
+        let rows = SIDES.map(|s| part.baseline_rows(s).collect::<Vec<_>>());
+        if !rows[0].iter().any(|r| r.observed[waves]) {
+            return Err(EngineError::Invalid(format!(
+                "{path}: empty terminal training risk set"
+            )));
+        }
+        let law_start = if config.profile == Profile::UncappedReference {
+            start
+        } else {
+            0
+        };
+        let need_steps = train_predictions || !outer;
+        let mut laws = self.laws(part, path, need_steps, law_start)?;
+        let steps = if need_steps {
+            self.target_steps(&rows, &laws, path, plan, law_start)?
+        } else {
+            StepRows::default()
+        };
+        let held_out_laws = if outer {
+            std::mem::take(&mut laws[1])
+        } else {
+            Laws::new()
+        };
+        drop(laws);
+        // One suffix per child supplies targets for all earlier regressions and both arms.
+        let child_plan = plan.child(waves);
+        let mut children = BTreeMap::new();
+        if let Some(child_plan) = child_plan {
+            let splits = part.nested_folds(config.inner_folds, config.root_seed, path)?;
+            for f in 0..config.inner_folds {
+                let key = format!("{path}/inner/{f}");
+                let next = self.chain(&splits.partition(f)?, &key, child_plan)?;
+                children.insert(key, next.targets);
+            }
+        }
+        let mut targets: SplitTargets = (0..=waves).map(|_| Default::default()).collect();
+        let mut predictions: Predictions = if outer {
+            rows[1]
+                .iter()
+                .map(|r| (r.id.into(), vec![[None; 2]; waves]))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+        for (s, side_rows) in rows.iter().enumerate() {
+            if (s == 0 && train_predictions) || (s == 1 && !outer) {
+                for row in side_rows {
+                    if let Some(y) = row.outcome {
+                        for arm in &mut targets[waves][s] {
+                            arm.insert(row.id.into(), y);
+                        }
+                    }
+                }
+            }
+        }
+        for t in (start..waves).rev() {
+            let role = Role::Outcome(t);
+            let terminal = t + 1 == waves;
+            let joined = (!terminal && depth > 0)
+                .then(|| join_targets(&children, path, config.inner_folds, t + 1))
+                .transpose()?;
+            let mut models = Vec::new();
+            if terminal {
+                let kind = match config.outcome_kind {
+                    OutcomeKind::Continuous => ResponseKind::Real,
+                    OutcomeKind::Binary => ResponseKind::Binary,
+                };
+                let (model, record) = ordinary_fit(
+                    part,
+                    role,
+                    ensemble_spec(config, &kind, &config.terminal),
+                    &self.task(path, "m", t),
+                    self.options,
+                )?;
+                self.learning.push(record);
+                models.push(model);
+            } else {
+                let train = joined.as_ref().unwrap_or(&targets[t + 1][0]);
+                let fits = self.fit_earlier(part, path, plan, t, train, &mut children)?;
+                for (model, record) in fits {
+                    models.push(model);
+                    self.learning.push(record);
+                }
+            }
+            for (s, side) in SIDES
+                .into_iter()
+                .enumerate()
+                .skip(usize::from(!train_predictions || (outer && t == start)))
+            {
+                let view = part.predict_on(side, role)?;
+                let reached = rows[s].iter().enumerate().filter(|(_, r)| r.observed[t]);
+                if reached.clone().map(|(_, row)| row.id).ne(view.row_ids()) {
+                    return Err(
+                        DataError("prediction rows differ from the occasion risk set").into(),
+                    );
+                }
+                let mut observed = Vec::new();
+                for a in 0..2 {
+                    let model = &models[if terminal { 0 } else { a }];
+                    if !terminal || a == 0 {
+                        observed = predict(model, &view, None)?;
+                    }
+                    let assigned = if self.policies[a][t].is_identity() {
+                        None
+                    } else {
+                        Some(predict(model, &view, Some(&self.policies[a][t]))?)
+                    };
+                    for (j, (i, row)) in reached.clone().enumerate() {
+                        let id = row.id;
+                        let natural = observed[j];
+                        let shift = assigned.as_ref().map_or(natural, |v| v[j]);
+                        if outer && s == 1 {
+                            predictions.get_mut(id).expect("held-out row")[t][a] =
+                                Some([natural, shift]);
+                        } else {
+                            let next = targets[t + 1][s][a].get(id).copied();
+                            let value = backward_step(
+                                Some(shift),
+                                steps[s][a][i][t - law_start],
+                                next,
+                                Some(natural),
+                            )?;
+                            targets[t][s][a].insert(id.into(), value);
+                        }
+                    }
+                }
+            }
+
+            // Child V_(t+1) has served the last regression that can use it.
+            if let Some(joined) = joined.filter(|_| !outer) {
+                targets[t + 1][0] = joined;
+            }
+            for split in children.values_mut() {
+                if let Some(used) = split.get_mut(t + 1) {
+                    *used = Default::default();
+                }
+            }
+        }
+        if !outer && depth > 0 {
+            targets[start][0] = join_targets(&children, path, config.inner_folds, start)?;
+        }
+        targets.truncate(waves); // the terminal response is local to this regression chain
+        Ok(Chain {
+            targets,
+            predictions,
+            laws: held_out_laws,
+        })
+    }
+}
+
+impl MultiWaveRunInput {
+    pub fn run(self) -> Result<MultiWaveRunReport> {
+        if self.schema_version != 2 {
+            return Err(DataError("unsupported multi-wave schema").into());
+        }
+        let started = Instant::now();
+        let cohort = MultiWaveCohort::new(self.cohort)?;
+        let config = &self.config.fitting;
+        let plan = MultiWavePlan::new(&cohort, [&self.natural, &self.shift], &self.config)?;
+        plan.check_budget(config)?;
+        validate_outcome(config, cohort.observed_outcomes())?;
+        let folds = cohort.assign_folds(config.outer_folds, config.root_seed)?;
+        let mut caches: Vec<_> = (0..config.outer_folds).map(|_| None).collect();
+        self.config
+            .run_on_folds(&cohort, &plan, &folds, &mut caches, started)
+            .map(|(report, _, _)| report)
+    }
+}
+
+pub(crate) struct MultiWavePlan<'a> {
+    images: [&'a MultiWavePolicyImages; 2],
+    policies: [Vec<PolicySpec>; 2],
+    skip: Vec<bool>,
+    depth: usize,
+}
+
+impl<'a> MultiWavePlan<'a> {
+    pub(crate) fn new(
+        cohort: &MultiWaveCohort,
+        images: [&'a MultiWavePolicyImages; 2],
+        settings: &MultiWaveRunConfig,
+    ) -> Result<Self> {
+        let waves = cohort.occasions();
+        let config = &settings.fitting;
+        let depth = settings.nesting_depth_limit.unwrap_or((waves - 1).min(2));
+        if depth >= waves {
+            return Err(DataError("nesting depth must be between zero and T minus one").into());
+        }
+        let domain = cohort.exposure_domain();
+        let policies = [
+            images[0].resolve(domain, waves)?,
+            images[1].resolve(domain, waves)?,
+        ];
+        if domain.len() < 2 || policies[0].iter().any(|p| !p.is_identity()) {
+            return Err(
+                DataError("expected two or more levels and an identity natural policy").into(),
+            );
+        }
+        let skip: Vec<_> = policies[1]
+            .iter()
+            .map(|p| config.skip_identity_exposure_laws && p.is_identity())
+            .collect();
+        if config.max_threads == 0
+            || config.inner_folds < 2
+            || config.observation.is_empty()
+            || config.exposure.is_empty() && skip.contains(&false)
+        {
+            return Err(DataError(
+                "expected positive thread budget, feasible folds and nonempty learner libraries",
+            )
+            .into());
+        }
+        Ok(Self {
+            images,
+            policies,
+            skip,
+            depth,
+        })
+    }
+
+    pub(crate) fn check_budget(&self, config: &PipelineConfig) -> Result<()> {
+        check_chain_budget(config, self.depth)
+    }
+}
+
+impl MultiWaveRunConfig {
+    pub(crate) fn run_on_folds(
+        &self,
+        cohort: &MultiWaveCohort,
+        plan: &MultiWavePlan<'_>,
+        folds: &FoldAssignment<'_, MultiWaveCohort>,
+        caches: &mut [Option<SharedLawCache>],
+        started: Instant,
+    ) -> Result<(MultiWaveRunReport, String, f64)> {
+        let waves = cohort.occasions();
+        let domain = cohort.exposure_domain();
+        let config = &self.fitting;
+        let baseline: Vec<_> = cohort.baseline_rows().collect();
+        let mut fold_seconds = 0.0;
+        let workers = config.max_threads.min(usize::from(config.outer_folds));
+        let mut laws = Laws::new();
+        let mut predictions = Predictions::new();
+        let mut learning = Vec::new();
+        let mut training_factors = Vec::new();
+        let mut effective_nesting_depth = 0;
+        for (group_index, group) in caches.chunks_mut(workers).enumerate() {
+            let group_len = group.len();
+            let results = map_ordered(
+                group.iter_mut().enumerate().collect(),
+                group_len,
+                |(i, cache)| {
+                    let fold_started = Instant::now();
+                    let f = (group_index * workers + i) as u16;
+                    let mut local = SharedLawCache::default();
+                    let mut runner = Runner {
+                        shared_cache: cache.as_mut().unwrap_or(&mut local),
+                        final_observation_cache: SharedLawCache::default(),
+                        max_depth_built: 0,
+                        config,
+                        policies: &plan.policies,
+                        skip: &plan.skip,
+                        options: FitOptions {
+                            detail: config.report_detail,
+                            threads: thread_budget(config.max_threads, group_len, i),
+                        },
+                        learning: Vec::new(),
+                        thresholds: Vec::new(),
+                    };
+                    let path = if waves == 2 {
+                        format!("outer/{f}/m1")
+                    } else {
+                        format!("outer/{f}")
+                    };
+                    let part = folds.partition(f)?;
+                    let plan = TargetPlan {
+                        start: 0,
+                        depth: plan.depth,
+                        level: 0,
+                        outer: true,
+                    };
+                    runner.check_splits(&part, &path, plan)?;
+                    let fit = runner.chain(&part, &path, plan)?;
+                    Ok::<_, EngineError>((
+                        fit,
+                        runner.learning,
+                        runner.thresholds,
+                        runner.max_depth_built,
+                        fold_started.elapsed().as_secs_f64(),
+                    ))
+                },
+            )?;
+            for result in results {
+                let (mut fit, records, thresholds, built, elapsed) = result?;
+                fold_seconds += elapsed;
+                effective_nesting_depth = effective_nesting_depth.max(built);
+                laws.append(&mut fit.laws);
+                predictions.append(&mut fit.predictions);
+                learning.extend(records);
+                training_factors.extend(thresholds);
+            }
+        }
+        let fitted = Instant::now();
+        let scope = CapScope::FinalCohort;
+        let factors = |a: usize| {
+            compute_multi_wave_factors(
+                &baseline,
+                &laws,
+                &plan.policies[a],
+                &plan.skip,
+                ARMS[a],
+                &scope,
+                config.profile == Profile::PooledQuantile99,
+            )
+        };
+        let raw = [factors(0)?, factors(1)?];
+        let sampling_unit = if baseline[0].cluster.is_some() {
+            SamplingUnit::Cluster
+        } else {
+            SamplingUnit::Participant
+        };
+        let detail = config.report_detail;
+        let mut participants = Vec::with_capacity(baseline.len());
+        for (i, row) in baseline.iter().enumerate() {
+            let evaluations = predictions
+                .get(row.id)
+                .ok_or(DataError("missing held-out predictions"))?;
+            let arm = |a: usize| -> Result<_> {
+                let factors = raw[a].steps[i]
+                    .iter()
+                    .map(|&step| match &raw[a].cap {
+                        Some(c) => Ok(StepFactor::Capped(c.apply(step)?)),
+                        None => Ok(StepFactor::Uncapped(step)),
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(MultiWaveArmPredictions {
+                    factors,
+                    m_natural: evaluations.iter().map(|p| p[a].map(|v| v[0])).collect(),
+                    m_shifted: evaluations.iter().map(|p| p[a].map(|v| v[1])).collect(),
+                })
+            };
+            participants.push(MultiWaveParticipant {
+                id: row.id,
+                cluster: row.cluster,
+                baseline_population_weight: row.weight,
+                observed: row.observed.clone(),
+                outcome: row.outcome,
+                natural: arm(0)?,
+                shifted: arm(1)?,
+            });
+        }
+        let result = evaluate_multi_wave(
+            Specification {
+                natural_arm: ARMS[0],
+                shifted_arm: ARMS[1],
+                profile: config.profile,
+                sampling_unit,
+                weight_mechanism: config.weight_mechanism.unwrap_or(WeightMechanism::Unknown),
+            },
+            &participants,
+            config.inference,
+            config.outcome_kind,
+            config.request_risk_ratio,
+            detail.is_full(),
+        )?;
+        drop(participants);
+        drop(predictions);
+        let [natural_factors, shift_factors] = raw.map(|f| {
+            let ids = baseline.iter().map(|r| r.id.to_owned());
+            MultiWaveFactorReport {
+                threshold: f.cap.as_ref().map(PooledCap::threshold),
+                raw_joint: if detail.is_full() {
+                    ids.clone().zip(f.raw_joint_steps()).collect()
+                } else {
+                    BTreeMap::new()
+                },
+                raw_exposure_ratios: if detail.is_full() {
+                    ids.zip(f.raw_exposure_ratios).collect()
+                } else {
+                    BTreeMap::new()
+                },
+                support: f.support,
+            }
+        });
+        let shared_law_digest = ordered_digest(&laws);
+        // The individual report covers all laws. The batch identity excludes the final q.
+        let batch_digest = if caches.first().is_some_and(Option::is_some) {
+            ordered_digest(&ordered_sequence(laws.iter().map(|(id, row)| {
+                (
+                    id,
+                    &row[..waves - 1],
+                    row[waves - 1].as_ref().map(|law| &law.g),
+                )
+            })))
+        } else {
+            String::new()
+        };
+        let timings = config.record_timings.then(|| MultiWaveTimings {
+            fitting_seconds: fitted.duration_since(started).as_secs_f64(),
+            paired_sdr_seconds: fitted.elapsed().as_secs_f64(),
+            total_seconds: started.elapsed().as_secs_f64(),
+        });
+
+        let measured_seconds =
+            fold_seconds + timings.as_ref().map_or(0.0, |t| t.paired_sdr_seconds);
+        Ok((
+            MultiWaveRunReport {
+                schema_version: 2,
+                status: if result.contrast.standard_error.is_some() {
+                    "completed_with_interval"
+                } else {
+                    "completed_point_only"
+                },
+                engine_version: env!("CARGO_PKG_VERSION"),
+                occasions: waves,
+                effective_nesting_depth,
+                nesting_mode: if effective_nesting_depth == waves - 1 {
+                    "full"
+                } else {
+                    "capped_in_sample"
+                },
+                recursion: "indexed_backward_sdr_v2",
+                config: self.clone(),
+                cohort_digest: cohort.content_digest(),
+                domain: domain.to_vec(),
+                policy_images: plan.images.map(Clone::clone),
+                sampling_unit,
+                independent_units: result.independent_units,
+                fold_digest: folds.row_digest().into(),
+                outer_membership: if detail.is_full() {
+                    folds.membership().map(|(id, f)| (id.into(), f)).collect()
+                } else {
+                    BTreeMap::new()
+                },
+                cross_fitted_laws: if detail.is_full() {
+                    laws
+                } else {
+                    BTreeMap::new()
+                },
+                shared_law_digest,
+                natural_factors,
+                shift_factors,
+                training_factors,
+                learning,
+                natural: Estimate::from_sdr(result.natural),
+                shift: Estimate::from_sdr(result.shifted),
+                contrast: Estimate::from_sdr(result.contrast),
+                arm_covariance: result.arm_covariance,
+                risk_ratio: result.risk_ratio,
+                interval_unavailable_reasons: result.interval_unavailable_reasons,
+                timings,
+            },
+            batch_digest,
+            measured_seconds,
+        ))
+    }
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct MultiWaveTimings {
+    pub fitting_seconds: f64,
+    pub paired_sdr_seconds: f64,
+    pub total_seconds: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    #[test]
+    fn audit_maps_may_be_omitted_only_from_compact_reports() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/lmtp-two-wave-synthetic.json"
+        ))
+        .unwrap();
+        let factors = json!({"support": [], "raw_joint": {}, "raw_exposure_ratios": {}});
+        let estimate =
+            json!({"point": 1.0, "augmented_outcome": {}, "participant_d": {}, "unit_u": {}});
+        let learning = json!([{
+            "task": "terminal", "response_kind": "real", "library": [], "combiner": "simplex",
+            "inner_membership": {}, "combination": {"method": "single_candidate_direct", "weights": [1.0]},
+            "all_zero_fallback_reason": null, "validation_metric": "weighted_squared_error",
+            "candidates": [{"validation_predictions": {}, "fits": [], "weight": 1.0, "tuning": [{
+                "context": "inner", "fold_membership": {}, "losses": [], "failed_penalties": []
+            }]}]
+        }]);
+        let full = json!({
+            "schema_version": 2, "status": "completed_point_only", "engine_version": env!("CARGO_PKG_VERSION"),
+            "occasions": 2, "nesting_mode": "full", "effective_nesting_depth": 1, "recursion": "indexed_backward_sdr_v2",
+            "config": fixture["config"], "cohort_digest": "", "domain": [0, 1], "policy_images": [[0, 1], [1, 1]],
+            "sampling_unit": "participant", "independent_units": 1, "fold_digest": "", "shared_law_digest": "",
+            "outer_membership": {}, "cross_fitted_laws": {}, "natural_factors": factors, "shift_factors": factors,
+            "training_factors": [], "natural": estimate, "shift": estimate, "contrast": estimate,
+            "interval_unavailable_reasons": [], "learning": learning
+        });
+        let decode = |value| serde_json::from_value::<MultiWaveRunReport>(value);
+        let encoded = serde_json::to_value(decode(full.clone()).unwrap()).unwrap();
+        for path in [
+            "/outer_membership",
+            "/cross_fitted_laws",
+            "/natural_factors/raw_joint",
+            "/natural_factors/raw_exposure_ratios",
+            "/shift_factors/raw_joint",
+            "/shift_factors/raw_exposure_ratios",
+            "/natural/augmented_outcome",
+            "/natural/participant_d",
+            "/natural/unit_u",
+            "/shift/augmented_outcome",
+            "/shift/participant_d",
+            "/shift/unit_u",
+            "/contrast/augmented_outcome",
+            "/contrast/participant_d",
+            "/contrast/unit_u",
+            "/learning/0/inner_membership",
+            "/learning/0/candidates/0/validation_predictions",
+            "/learning/0/candidates/0/tuning/0/fold_membership",
+        ] {
+            assert_eq!(encoded.pointer(path), Some(&json!({})), "{path}");
+            let mut partial = full.clone();
+            let (parent, field) = path.rsplit_once('/').unwrap();
+            partial
+                .pointer_mut(parent)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(field)
+                .unwrap();
+            let error = decode(partial.clone()).unwrap_err();
+            assert!(error.to_string().contains(field), "{path}: {error}");
+            partial["config"]["report_detail"] = json!("compact");
+            let mut restored = decode(partial).unwrap();
+            restored.config.fitting.report_detail = ReportDetail::Full;
+            assert_eq!(serde_json::to_value(restored).unwrap(), encoded, "{path}");
+        }
+    }
+}

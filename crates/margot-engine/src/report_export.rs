@@ -1,0 +1,1161 @@
+//! Projections of planning, individual and batch reports. Participant records and fitted models are skipped
+//! during deserialisation. Inspection and export use only quantities saved by the engine.
+use crate::{
+    pipeline::RUN_SCHEMA, BatchTimings, MultiWavePolicyImages, MultiWaveTimings, Support, Timings,
+};
+use margot_core::{
+    resources::ResourcePlan, Axis, Diagnostic, InferenceStatus, OutcomeKind, OverallStatus,
+    TaskCountLedger,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{self, BufWriter, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+#[derive(Deserialize)]
+struct Header {
+    schema_version: u32,
+    planner_version: Option<String>,
+    outcomes: Option<serde::de::IgnoredAny>,
+    engine_version: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct PlanView {
+    status: OverallStatus,
+    request_digest: Option<String>,
+    axes: BTreeMap<String, Axis>,
+    inference: InferenceStatus,
+    graph: Option<PlanGraph>,
+    resources: Option<ResourcePlan>,
+    diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Deserialize)]
+struct PlanGraph {
+    ledger: TaskCountLedger,
+}
+
+#[derive(Deserialize)]
+struct RunView<T> {
+    schema_version: u32,
+    occasions: Option<usize>,
+    nesting_mode: Option<String>,
+    effective_nesting_depth: Option<usize>,
+    status: String,
+    config: OutcomeConfig,
+    policy_images: [MultiWavePolicyImages; 2],
+    domain: Vec<i32>,
+    natural: Point,
+    shift: Point,
+    contrast: Point,
+    risk_ratio: Option<Ratio>,
+    interval_unavailable_reasons: Vec<String>,
+    natural_factors: Factors,
+    shift_factors: Factors,
+    learning: Vec<Learning>,
+    timings: Option<T>,
+}
+
+#[derive(Deserialize)]
+struct OutcomeConfig {
+    outcome_kind: OutcomeKind,
+    #[serde(default)]
+    request_risk_ratio: bool,
+}
+
+#[derive(Deserialize)]
+struct Point {
+    point: f64,
+    standard_error: Option<f64>,
+    confidence_interval: Option<[f64; 2]>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Ratio {
+    ratio: Option<f64>,
+    log_ratio: Option<f64>,
+    log_variance: Option<f64>,
+    log_standard_error: Option<f64>,
+    confidence_interval: Option<[f64; 2]>,
+    interval_unavailable_reasons: Vec<String>,
+}
+
+#[derive(Deserialize)]
+struct Factors {
+    threshold: Option<f64>,
+    support: Vec<Support>,
+}
+
+#[derive(Deserialize)]
+struct Learning {
+    task: String,
+    #[serde(default, deserialize_with = "skipped_task")]
+    skipped_identity_exposure_law: bool,
+    library: Vec<crate::ensemble::Candidate>,
+    candidates: Vec<CandidateScore>,
+}
+
+// The engine records the companion task name. The tabular projection uses a flag.
+fn skipped_task<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+    match Value::deserialize(de)? {
+        Value::String(_) => Ok(true),
+        Value::Bool(skipped) => Ok(skipped),
+        Value::Null => Ok(false),
+        _ => Err(serde::de::Error::custom(
+            "expected a skipped task name or flag",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct CandidateScore {
+    weight: f64,
+    validation_loss: Option<f64>,
+    failure: Option<String>,
+}
+
+const ESTIMATES: &[&str] = &[
+    "estimand",
+    "point",
+    "standard_error",
+    "ci_low",
+    "ci_high",
+    "scale",
+    "interval_available",
+    "unavailable_reasons",
+];
+const SUPPORT: &[&str] = &[
+    "arm",
+    "occasion",
+    "reached",
+    "unreached",
+    "reached_censored",
+    "policy_zero",
+    "positive",
+    "exposure_outside_fraction",
+    "raw_joint_outside_fraction",
+    "effective_sample_size",
+    "cap_threshold",
+    "fraction_positive_above_cap",
+    "observed",
+    "zero_observed_mass",
+    "positive_above_cap",
+    "skipped_identity_exposure_law",
+];
+const LEARNING: &[&str] = &[
+    "fold",
+    "role",
+    "arm",
+    "candidate",
+    "weight",
+    "validation_loss",
+    "skipped_identity_exposure_law",
+    "failed",
+    "failure_reason",
+];
+const TIMINGS: &[&str] = &["phase", "seconds", "resumed_component"];
+
+fn estimate(
+    name: &str,
+    point: Option<f64>,
+    se: Option<f64>,
+    ci: Option<[f64; 2]>,
+    scale: &str,
+    reasons: &[String],
+) -> Value {
+    json!({
+        "estimand": name,
+        "point": point,
+        "standard_error": se,
+        "ci_low": ci.map(|interval| interval[0]),
+        "ci_high": ci.map(|interval| interval[1]),
+        "scale": scale,
+        "interval_available": ci.is_some(),
+        "unavailable_reasons": reasons,
+    })
+}
+
+fn learning_rows(records: &[Learning]) -> io::Result<Vec<Value>> {
+    let mut rows = Vec::new();
+    for record in records {
+        let path = record
+            .task
+            .strip_prefix("outer/")
+            .and_then(|s| s.split_once('/'));
+        let (fold, role) = path
+            .and_then(|(f, r)| Some((f.parse::<u16>().ok()?, r)))
+            .ok_or_else(|| io::Error::other(format!("invalid learning task {}", record.task)))?;
+        let (role, arm) = match role.rsplit_once('/') {
+            Some((role, arm @ ("natural" | "shift"))) => (role, arm),
+            _ => (role.strip_prefix("m1/").unwrap_or(role), "shared"),
+        };
+        if record.library.len() != record.candidates.len() {
+            return Err(io::Error::other(format!(
+                "candidate count differs from library for {}",
+                record.task
+            )));
+        }
+        for (index, (spec, score)) in record.library.iter().zip(&record.candidates).enumerate() {
+            let algorithm = serde_json::to_value(spec.algorithm)?;
+            let name = algorithm
+                .as_str()
+                .or_else(|| algorithm.as_object()?.keys().next().map(String::as_str))
+                .ok_or_else(|| io::Error::other("missing learner name"))?;
+            rows.push(json!({
+                "fold": fold,
+                "role": role,
+                "arm": arm,
+                "candidate": format!("{index}/{name}"),
+                "weight": score.weight,
+                "validation_loss": score.validation_loss,
+                "skipped_identity_exposure_law": record.skipped_identity_exposure_law,
+                "failed": score.failure.is_some(),
+                "failure_reason": score.failure,
+            }));
+        }
+    }
+    Ok(rows)
+}
+
+impl<T: Serialize> RunView<T> {
+    fn summary(&self) -> io::Result<Value> {
+        let mut estimates = Vec::new();
+        for (name, point) in [
+            ("natural", &self.natural),
+            ("shift", &self.shift),
+            ("contrast", &self.contrast),
+        ] {
+            let scale = match (self.config.outcome_kind, name) {
+                (OutcomeKind::Binary, "contrast") => "risk_difference",
+                (OutcomeKind::Binary, _) => "risk",
+                (OutcomeKind::Continuous, "contrast") => "difference",
+                _ => "outcome",
+            };
+            estimates.push(estimate(
+                name,
+                Some(point.point),
+                point.standard_error,
+                point.confidence_interval,
+                scale,
+                &self.interval_unavailable_reasons,
+            ));
+        }
+        if let Some(rr) = &self.risk_ratio {
+            let (ratio, log_ratio) = match self.config.outcome_kind {
+                OutcomeKind::Binary => ("risk_ratio", "log_risk_ratio"),
+                OutcomeKind::Continuous => ("mean_ratio", "log_mean_ratio"),
+            };
+            estimates.push(estimate(
+                ratio,
+                rr.ratio,
+                None,
+                rr.confidence_interval,
+                "ratio",
+                &rr.interval_unavailable_reasons,
+            ));
+            let log_interval = rr
+                .confidence_interval
+                .filter(|ci| ci.iter().all(|&v| v.is_finite() && v > 0.0))
+                .map(|ci| ci.map(f64::ln));
+            estimates.push(estimate(
+                log_ratio,
+                rr.log_ratio,
+                rr.log_standard_error,
+                log_interval,
+                "log_ratio",
+                &rr.interval_unavailable_reasons,
+            ));
+        }
+        let mut support = Vec::new();
+        for (arm, factors) in [
+            ("natural", &self.natural_factors),
+            ("shift", &self.shift_factors),
+        ] {
+            for (i, s) in factors.support.iter().enumerate() {
+                support.push(json!({
+                    "arm": arm,
+                    "occasion": i + 1,
+                    "reached": s.reached,
+                    "observed": s.observed,
+                    "zero_observed_mass": s.zero_observed_mass,
+                    "positive_above_cap": s.positive_above_cap,
+                    "unreached": s.unreached,
+                    "reached_censored": s.reached_censored,
+                    "policy_zero": s.policy_zero_on_observed,
+                    "positive": s.positive,
+                    "exposure_outside_fraction": s.exposure_ratio_outside_fraction,
+                    "raw_joint_outside_fraction": s.raw_joint_outside_fraction,
+                    "effective_sample_size": s.effective_sample_size,
+                    "cap_threshold": factors.threshold,
+                    "fraction_positive_above_cap": s.fraction_positive_above_cap,
+                    "skipped_identity_exposure_law": s.skipped_identity_exposure_law,
+                }));
+            }
+        }
+        let ratio_absence = self.risk_ratio.is_none().then_some(
+            if self.config.outcome_kind == OutcomeKind::Binary || self.config.request_risk_ratio {
+                "ratio_missing_from_report"
+            } else {
+                "ratio_not_requested"
+            },
+        );
+        let waves = match self.schema_version {
+            1 => 2,
+            2 => self
+                .occasions
+                .filter(|t| (2..=margot_data::MAX_OCCASIONS).contains(t))
+                .ok_or_else(|| io::Error::other("invalid report occasion count"))?,
+            _ => return Err(io::Error::other("unsupported run report version")),
+        };
+        if [
+            self.natural_factors.support.len(),
+            self.shift_factors.support.len(),
+        ] != [waves; 2]
+            || self
+                .policy_images
+                .iter()
+                .any(|p| matches!(p,MultiWavePolicyImages::ByOccasion(v) if v.len()!=waves))
+        {
+            return Err(io::Error::other(
+                "occasion count differs from report dimensions",
+            ));
+        }
+        let mut summary = json!({
+            "report_type": "run",
+            "schema_version": self.schema_version,
+            "status": self.status,
+            "domain": self.domain,
+            "policy_images": self.policy_images,
+            "estimates": estimates,
+            "risk_ratio": self.risk_ratio,
+            "risk_ratio_absence_reason": ratio_absence,
+            "support": support,
+            "learning": learning_rows(&self.learning)?,
+            "timings": self.timings,
+        });
+        if self.schema_version == 2 {
+            summary["occasions"] = json!(waves);
+            summary["nesting_mode"] = json!(self.nesting_mode);
+            let depth = self.effective_nesting_depth.ok_or_else(|| {
+                io::Error::other("schema-v2 run report requires effective_nesting_depth")
+            })?;
+            summary["effective_nesting_depth"] = json!(depth);
+        }
+        Ok(summary)
+    }
+}
+
+#[derive(Deserialize)]
+struct BatchView<T> {
+    shared_laws_digest: String,
+    waves: Option<usize>,
+    outcomes: BTreeMap<String, RunView<T>>,
+    batch_timings: Option<BatchTimings>,
+}
+
+impl<T: Serialize> BatchView<T> {
+    fn summary(self, version: u32) -> io::Result<Value> {
+        let waves = if version == 1 {
+            2
+        } else {
+            self.waves
+                .ok_or_else(|| io::Error::other("missing batch wave count"))?
+        };
+        if self.outcomes.is_empty() {
+            return Err(io::Error::other("batch has no outcomes"));
+        }
+        let mut outcomes = BTreeMap::new();
+        for (name, run) in self.outcomes {
+            if run.schema_version != version || (version == 2 && run.occasions != Some(waves)) {
+                return Err(io::Error::other(format!(
+                    "inconsistent report dimensions for {name:?}"
+                )));
+            }
+            outcomes.insert(name, run.summary()?);
+        }
+        Ok(json!({
+            "report_type": "batch", "status": "completed", "schema_version": version, "waves": waves,
+            "shared_laws_digest": self.shared_laws_digest, "outcomes": outcomes, "batch_timings": self.batch_timings,
+        }))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(transparent)]
+pub struct Summary(Value);
+
+/// Read only the reporting fields. Reject unknown versions before interpreting them.
+pub fn summary(bytes: &[u8]) -> io::Result<Summary> {
+    let header: Header = serde_json::from_slice(bytes)?;
+    match (header.planner_version, header.engine_version) {
+        (Some(_), None) if header.schema_version == margot_core::SCHEMA_VERSION => {
+            let p: PlanView = serde_json::from_slice(bytes)?;
+            Ok(json!({
+                "report_type": "plan",
+                "schema_version": header.schema_version,
+                "status": p.status,
+                "request_digest": p.request_digest,
+                "axes": p.axes,
+                "inference": p.inference,
+                "task_counts": p.graph.map(|g| g.ledger),
+                "memory_envelope": p.resources,
+                "diagnostics": p.diagnostics,
+            }))
+        }
+        (None, Some(_)) if header.outcomes.is_some() && header.schema_version == RUN_SCHEMA => {
+            serde_json::from_slice::<BatchView<Timings>>(bytes)?.summary(RUN_SCHEMA)
+        }
+        (None, Some(_)) if header.outcomes.is_some() && header.schema_version == 2 => {
+            serde_json::from_slice::<BatchView<MultiWaveTimings>>(bytes)?.summary(2)
+        }
+        (None, Some(_)) if header.schema_version == RUN_SCHEMA => {
+            serde_json::from_slice::<RunView<Timings>>(bytes)?.summary()
+        }
+        (None, Some(_)) if header.schema_version == 2 => {
+            serde_json::from_slice::<RunView<MultiWaveTimings>>(bytes)?.summary()
+        }
+        _ => Err(io::Error::other(
+            "expected a version-1 plan or a version-1 or version-2 run report",
+        )),
+    }
+    .map(Summary)
+}
+
+fn field(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Array(a) if a.iter().all(Value::is_string) => {
+            a.iter().map(field).collect::<Vec<_>>().join(" | ")
+        }
+        v => v.to_string(),
+    }
+}
+
+fn show(row: &Value, key: &str) -> String {
+    if row[key].is_null() {
+        "unavailable".into()
+    } else {
+        field(&row[key])
+    }
+}
+
+fn table_text(out: &mut impl Write, rows: &Value, columns: &[&str]) -> io::Result<()> {
+    writeln!(out, "{}", columns.join("  "))?;
+    for row in rows.as_array().expect("internal table") {
+        let fields: Vec<_> = columns
+            .iter()
+            .map(|c| {
+                if row[c].is_null() {
+                    "—".into()
+                } else {
+                    field(&row[c])
+                }
+            })
+            .collect();
+        writeln!(out, "{}", fields.join("  "))?;
+    }
+    Ok(())
+}
+
+pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> {
+    writeln!(
+        out,
+        "{} · {}",
+        field(&s["report_type"]),
+        field(&s["status"])
+    )?;
+    if s["report_type"] == "batch" {
+        writeln!(
+            out,
+            "Outcome  Estimand  Point  SE (log SE for ratios)  95% CI"
+        )?;
+        for (name, run) in s["outcomes"].as_object().expect("batch outcomes") {
+            let label = if name.chars().any(char::is_control) {
+                format!("{name:?}")
+            } else {
+                name.clone()
+            };
+            for row in run["estimates"].as_array().expect("estimates") {
+                let se = match row["estimand"].as_str() {
+                    Some("contrast") => show(row, "standard_error"),
+                    Some("risk_ratio" | "mean_ratio") => {
+                        show(&run["risk_ratio"], "log_standard_error")
+                    }
+                    _ => continue,
+                };
+                let ci = if row["interval_available"] == true {
+                    format!("[{}, {}]", field(&row["ci_low"]), field(&row["ci_high"]))
+                } else {
+                    show(row, "unavailable_reasons")
+                };
+                writeln!(
+                    out,
+                    "{label}  {}  {}  {se}  {ci}",
+                    field(&row["estimand"]),
+                    show(row, "point")
+                )?;
+            }
+        }
+        let timings = &s["batch_timings"];
+        if timings.is_null() {
+            writeln!(out, "Timings were not recorded.")?;
+        } else {
+            writeln!(
+                out,
+                "Shared fits: {}. Shared fitting time: {} seconds. Resumed outcomes: {}.",
+                timings["shared_fit_count"],
+                timings["shared_laws_seconds"],
+                timings["resumed_outcomes"]
+                    .as_array()
+                    .expect("resumed outcomes")
+                    .len()
+            )?;
+        }
+    } else if s["report_type"] == "plan" {
+        writeln!(out, "Request digest: {}", show(s, "request_digest"))?;
+        for (name, axis) in s["axes"].as_object().expect("plan axes") {
+            writeln!(
+                out,
+                "  {name}: {} ({})",
+                field(&axis["status"]),
+                field(&axis["scope"])
+            )?;
+        }
+        writeln!(
+            out,
+            "Causal interval: {}  {}",
+            show(&s["inference"], "causal_interval"),
+            field(&s["inference"]["reasons"])
+        )?;
+        let counts = &s["task_counts"];
+        writeln!(
+            out,
+            "Fits: {} logical, {} unique",
+            show(counts, "logical_fits"),
+            show(counts, "unique_fits")
+        )?;
+        let m = &s["memory_envelope"];
+        writeln!(out, "Memory envelope (bytes): {}. Shared {}, per worker {}, final phase {}, reserve {}. Workers admitted: {} of {}.",
+            show(m, "status"), show(m, "shared_bytes"), show(m, "worker_bytes"), show(m, "final_phase_bytes"),
+            show(m, "reserve_bytes"), show(m, "admitted_workers"), show(m, "requested_workers"))?;
+        for d in s["diagnostics"].as_array().expect("plan diagnostics") {
+            writeln!(
+                out,
+                "  {} {} ({}): {}. {}",
+                field(&d["severity"]),
+                field(&d["code"]),
+                field(&d["path"]),
+                field(&d["observed"]),
+                field(&d["remedy"])
+            )?;
+        }
+    } else {
+        writeln!(
+            out,
+            "Exposure domain: {}\nPolicy images (natural, shift): {}",
+            s["domain"], s["policy_images"]
+        )?;
+        if s["schema_version"] == 2 {
+            writeln!(
+                out,
+                "Exposure occasions: {}. Nesting: {} (depth {}).",
+                s["occasions"],
+                field(&s["nesting_mode"]),
+                s["effective_nesting_depth"]
+            )?;
+        }
+        writeln!(out, "Estimates and 95% confidence intervals")?;
+        for row in s["estimates"].as_array().expect("estimate rows") {
+            write!(
+                out,
+                "  {}: {} (SE {}, {})",
+                field(&row["estimand"]),
+                show(row, "point"),
+                show(row, "standard_error"),
+                field(&row["scale"])
+            )?;
+            if row["interval_available"].as_bool() == Some(true) {
+                writeln!(
+                    out,
+                    "  95% CI [{}, {}]",
+                    show(row, "ci_low"),
+                    show(row, "ci_high")
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "  95% CI unavailable: {}",
+                    field(&row["unavailable_reasons"])
+                )?;
+            }
+        }
+        if s["risk_ratio"].is_null() {
+            writeln!(out, "Ratio: {}", field(&s["risk_ratio_absence_reason"]))?;
+        }
+        writeln!(out, "Support by arm and occasion (outside [0.1, 10])")?;
+        for row in s["support"].as_array().expect("support rows") {
+            writeln!(out, "  {} {}: reached {}, unreached {}, reached censored {}, policy zero {}, positive {}",
+                field(&row["arm"]), row["occasion"], row["reached"], row["unreached"],
+                row["reached_censored"], row["policy_zero"], row["positive"])?;
+            writeln!(out, "    observed {}, zero observed mass {}, positive above cap {}, skipped identity exposure law {}",
+                row["observed"], row["zero_observed_mass"], row["positive_above_cap"], row["skipped_identity_exposure_law"])?;
+            writeln!(out, "    outside fractions: exposure {}, raw joint {}; ESS {}; cap threshold {}; fraction above cap {}",
+                show(row, "exposure_outside_fraction"), show(row, "raw_joint_outside_fraction"),
+                show(row, "effective_sample_size"), show(row, "cap_threshold"), show(row, "fraction_positive_above_cap"))?;
+        }
+        writeln!(out, "Learners by outer fold")?;
+        table_text(out, &s["learning"], LEARNING)?;
+        if let Some(t) = s["timings"].as_object() {
+            writeln!(out, "Timings (seconds)")?;
+            for (name, value) in t {
+                writeln!(out, "  {name}: {value}")?;
+            }
+        } else {
+            writeln!(out, "Timings were not recorded.")?;
+        }
+    }
+    Ok(())
+}
+
+// create_new reserves a same-directory staging name even across concurrent processes.
+static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+enum FileAccess {
+    Report,
+    Private,
+}
+
+impl FileAccess {
+    fn create_new(self, path: &Path) -> io::Result<File> {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Self::Private = self {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    }
+}
+
+struct Staged(PathBuf);
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+}
+impl Staged {
+    fn persist(mut self) -> PathBuf {
+        std::mem::take(&mut self.0)
+    }
+
+    fn temporary_path(destination: &Path) -> io::Result<PathBuf> {
+        let parent = output_parent(destination)?;
+        loop {
+            let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+            let path = parent.join(format!(".margot-{}-{id}.tmp", std::process::id()));
+            if path.file_name() != destination.file_name() {
+                return Ok(path);
+            }
+        }
+    }
+
+    fn backup(destination: &Path) -> io::Result<Self> {
+        loop {
+            let path = Self::temporary_path(destination)?;
+            match fs::hard_link(destination, &path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) if link_unavailable(&e) => {
+                    let (backup, file) = Self::create(destination, FileAccess::Report)?;
+                    fs::copy(destination, &backup.0)?;
+                    file.sync_all()?;
+                    return Ok(backup);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn create(destination: &Path, access: FileAccess) -> io::Result<(Self, File)> {
+        loop {
+            let path = Self::temporary_path(destination)?;
+            let file = match access.create_new(&path) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => result?,
+            };
+            return Ok((Self(path), file));
+        }
+    }
+
+    fn new(
+        destination: &Path,
+        access: FileAccess,
+        write: impl FnOnce(&mut BufWriter<File>) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        let (staged, file) = Self::create(destination, access)?;
+        let mut writer = BufWriter::new(file);
+        write(&mut writer)?;
+        writer.flush()?;
+        writer.get_ref().sync_all()?;
+        Ok(staged)
+    }
+
+    fn publish(&self, destination: &Path, overwrite: bool, access: FileAccess) -> io::Result<()> {
+        if overwrite {
+            return fs::rename(&self.0, destination);
+        }
+        match fs::hard_link(&self.0, destination) {
+            Err(e) if link_unavailable(&e) => {
+                access.create_new(destination)?;
+                if let Err(e) = fs::rename(&self.0, destination) {
+                    fs::remove_file(destination).map_err(|cleanup| {
+                        io::Error::other(format!(
+                            "{e}; could not remove reservation {}: {cleanup}",
+                            destination.display()
+                        ))
+                    })?;
+                    return Err(e);
+                }
+                Ok(())
+            }
+            result => result,
+        }
+    }
+}
+
+fn link_unavailable(e: &io::Error) -> bool {
+    // Darwin distinguishes EOPNOTSUPP (102) from ENOTSUP.
+    matches!(
+        e.kind(),
+        io::ErrorKind::Unsupported
+            | io::ErrorKind::PermissionDenied
+            | io::ErrorKind::CrossesDevices
+    ) || (cfg!(target_vendor = "apple") && e.raw_os_error() == Some(102))
+        || (cfg!(windows) && e.raw_os_error() == Some(1)) // ERROR_INVALID_FUNCTION
+}
+
+fn output_parent(path: &Path) -> io::Result<&Path> {
+    match path.parent() {
+        Some(p) if p.as_os_str().is_empty() => Ok(Path::new(".")),
+        Some(p) => Ok(p),
+        None => Err(io::Error::other("expected an output filename")),
+    }
+}
+
+fn sync_directory(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn check_file(path: &Path, overwrite: bool) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(m) if overwrite && m.is_file() => Ok(()),
+        Ok(_) if overwrite => Err(io::Error::other(format!(
+            "output is a symlink or non-regular file: {}",
+            path.display()
+        ))),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("output exists: {}", path.display()),
+        )),
+    }
+}
+
+fn report_parent(path: &Path) -> io::Result<&Path> {
+    if path == Path::new("-") {
+        return Err(io::Error::other("--out cannot be '-'"));
+    }
+    output_parent(path)
+}
+
+pub fn check_destination(path: &Path, overwrite: bool) -> io::Result<()> {
+    let parent = report_parent(path)?;
+    check_file(path, overwrite)?;
+    Staged::create(path, FileAccess::Report)
+        .and_then(|(staged, file)| {
+            drop(file);
+            fs::remove_file(staged.persist())
+        })
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot stage output in {}: {e}", parent.display()),
+            )
+        })
+}
+
+pub fn save_json(path: &Path, overwrite: bool, value: &impl Serialize) -> io::Result<()> {
+    save_json_with_access(path, overwrite, value, FileAccess::Report)
+}
+
+pub(crate) fn save_private_json(
+    path: &Path,
+    overwrite: bool,
+    value: &impl Serialize,
+) -> io::Result<()> {
+    save_json_with_access(path, overwrite, value, FileAccess::Private)
+}
+
+fn save_json_with_access(
+    path: &Path,
+    overwrite: bool,
+    value: &impl Serialize,
+    access: FileAccess,
+) -> io::Result<()> {
+    let parent = report_parent(path)?;
+    let staged = Staged::new(path, access, |out| {
+        serde_json::to_writer(&mut *out, value)?;
+        writeln!(out)
+    })?;
+    if overwrite {
+        check_file(path, true)?;
+    }
+    if let Err(e) = staged.publish(path, overwrite, access) {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            let saved = staged.persist();
+            let mut message = format!(
+                "output exists: {}; completed JSON retained at {}",
+                path.display(),
+                saved.display()
+            );
+            if let Err(sync) = sync_directory(parent) {
+                message.push_str(&format!(" (directory sync failed: {sync})"));
+            }
+            return Err(io::Error::new(e.kind(), message));
+        }
+        return Err(e);
+    }
+    drop(staged);
+    sync_directory(parent)
+}
+
+fn csv_row(out: &mut impl Write, cells: impl IntoIterator<Item = String>) -> io::Result<()> {
+    for (i, cell) in cells.into_iter().enumerate() {
+        if i != 0 {
+            write!(out, ",")?;
+        }
+        if cell.contains([',', '"', '\r', '\n']) {
+            write!(out, "\"{}\"", cell.replace('"', "\"\""))?;
+        } else {
+            write!(out, "{cell}")?;
+        }
+    }
+    write!(out, "\r\n")
+}
+
+fn timing_rows(timings: &Value) -> Vec<Value> {
+    let mut rows = Vec::new();
+    if let Some(t) = timings.as_object() {
+        for (phase, seconds) in t {
+            if let Some(components) = seconds.as_array() {
+                for component in components {
+                    rows.push(json!({"phase":phase,"resumed_component":component}));
+                }
+            } else {
+                rows.push(json!({"phase":phase.trim_end_matches("_seconds"),"seconds":seconds}));
+            }
+        }
+    }
+    rows
+}
+
+#[cfg(not(unix))]
+fn lock_export_destination(dir: &Path) -> io::Result<File> {
+    let name = dir.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "export directory needs a final name for its sibling lock file",
+        )
+    })?;
+    let parent = output_parent(dir)?;
+    fs::create_dir_all(parent)?;
+    let mut lock_name = std::ffi::OsString::from(".");
+    lock_name.push(name);
+    lock_name.push(".margot-export.lock");
+    let path = parent.join(lock_name);
+    check_file(&path, true)?;
+
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the link itself if it appears between the metadata check and open.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let lock = options.open(path)?;
+    if !lock.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular export lock file"));
+    }
+    lock.try_lock()?;
+    Ok(lock)
+}
+
+pub fn export(dir: &Path, overwrite: bool, Summary(s): &Summary) -> io::Result<()> {
+    if s["report_type"] != "run" && s["report_type"] != "batch" {
+        return Err(io::Error::other("export requires a run report"));
+    }
+    // Both paths use the same persistent sibling lock, including during rollback.
+    #[cfg(not(unix))]
+    let _lock = lock_export_destination(dir)?;
+    if dir.try_exists()? {
+        return export_into(dir, overwrite, s).map(drop);
+    }
+    export_fresh(dir, s, sync_directory)
+}
+
+fn export_fresh(
+    dir: &Path,
+    s: &Value,
+    sync_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    // Publish a fresh directory in one rename, so even an interrupted export is invisible.
+    let parent = output_parent(dir)?;
+    fs::create_dir_all(parent)?;
+    let staged = loop {
+        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".margot-tables-{}-{id}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => break path,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    // On Unix the directory lock follows the rename and covers sync and rollback.
+    let _lock = export_into(&staged, false, s)
+        .and_then(|lock| {
+            fs::rename(&staged, dir)?;
+            Ok(lock)
+        })
+        .inspect_err(|_| {
+            let _ = fs::remove_dir_all(&staged);
+        })?;
+    if let Err(sync) = sync_parent(parent) {
+        if let Err(cleanup) = fs::remove_dir_all(dir) {
+            return Err(io::Error::new(
+                sync.kind(),
+                format!("{sync}; could not remove {}: {cleanup}", dir.display()),
+            ));
+        }
+        return Err(sync);
+    }
+    Ok(())
+}
+
+fn write_table_row(
+    out: &mut impl Write,
+    columns: &[&str],
+    outcome: Option<&str>,
+    row: &Value,
+) -> io::Result<()> {
+    csv_row(
+        out,
+        columns.iter().map(|&column| match (column, outcome) {
+            ("outcome", Some(name)) => name.to_owned(),
+            _ => field(&row[column]),
+        }),
+    )
+}
+
+fn write_run_rows(
+    out: &mut impl Write,
+    table: &str,
+    columns: &[&str],
+    run: &Value,
+    outcome: Option<&str>,
+) -> io::Result<()> {
+    let timings;
+    let rows = if table == "timings" {
+        timings = timing_rows(&run["timings"]);
+        &timings
+    } else {
+        run[table].as_array().expect("internal table")
+    };
+    for row in rows {
+        write_table_row(out, columns, outcome, row)?;
+    }
+    Ok(())
+}
+
+fn export_into(dir: &Path, overwrite: bool, s: &Value) -> io::Result<Option<File>> {
+    #[cfg(unix)]
+    let lock = {
+        let directory = File::open(dir)?;
+        directory.try_lock()?;
+        Some(directory)
+    };
+    #[cfg(not(unix))]
+    let lock = None;
+    let batch = s["outcomes"].as_object();
+    let tables = [
+        ("estimates", ESTIMATES),
+        ("support", SUPPORT),
+        ("learning", LEARNING),
+        ("timings", TIMINGS),
+    ];
+    let mut files = Vec::new();
+    for (name, columns) in tables {
+        let path = dir.join(format!("{name}.csv"));
+        check_file(&path, overwrite)?;
+        let staged = Staged::new(&path, FileAccess::Report, |out| {
+            let mut header = columns.to_vec();
+            if batch.is_some() {
+                header.insert(0, "outcome");
+                if name == "timings" {
+                    header.push("count");
+                }
+            }
+            csv_row(out, header.iter().map(|c| c.to_string()))?;
+            if let Some(outcomes) = batch {
+                let timings = &s["batch_timings"];
+                for (outcome, run) in outcomes {
+                    write_run_rows(out, name, &header, run, Some(outcome))?;
+                    if name == "timings" {
+                        if let Some(seconds) = timings["per_outcome_seconds"].get(outcome) {
+                            write_table_row(
+                                out,
+                                &header,
+                                Some(outcome),
+                                &json!({"phase":"outcome_specific","seconds":seconds}),
+                            )?;
+                        }
+                    }
+                }
+                if name == "timings" && !timings.is_null() {
+                    let resumed = timings["resumed_outcomes"].as_array();
+                    for row in [
+                        json!({"phase":"shared_laws","seconds":timings["shared_laws_seconds"]}),
+                        json!({"phase":"shared_fit_count","count":timings["shared_fit_count"]}),
+                        json!({"phase":"resumed_outcomes","count":resumed.map(Vec::len)}),
+                    ] {
+                        write_table_row(out, &header, Some("__batch__"), &row)?;
+                    }
+                    for outcome in resumed.into_iter().flatten() {
+                        write_table_row(
+                            out,
+                            &header,
+                            Some("__batch__"),
+                            &json!({"phase":"resumed_outcomes","resumed_component":outcome}),
+                        )?;
+                    }
+                }
+            } else {
+                write_run_rows(out, name, &header, s, None)?;
+            }
+            Ok(())
+        })?;
+        files.push((path, staged));
+    }
+    // Keep each original until all four publications are durable.
+    let mut backups = Vec::new();
+    for (path, _) in &files {
+        let backup = if overwrite && path.try_exists()? {
+            Some(Staged::backup(path)?)
+        } else {
+            None
+        };
+        backups.push(backup);
+    }
+    let mut published = 0;
+    let result = files
+        .iter()
+        .try_for_each(|(path, staged)| {
+            staged.publish(path, overwrite, FileAccess::Report)?;
+            published += 1;
+            Ok(())
+        })
+        .and_then(|()| sync_directory(dir));
+    if let Err(e) = result {
+        let mut failures = Vec::new();
+        for ((dest, _), backup) in files[..published].iter().zip(backups) {
+            if let Some(old) = backup {
+                if let Err(restore) = fs::rename(&old.0, dest) {
+                    failures.push(format!(
+                        "{}: {restore} (backup at {})",
+                        dest.display(),
+                        old.persist().display()
+                    ));
+                }
+            } else if let Err(remove) = fs::remove_file(dest) {
+                failures.push(format!("{}: {remove}", dest.display()));
+            }
+        }
+        if let Err(sync) = sync_directory(dir) {
+            failures.push(format!("directory sync: {sync}"));
+        }
+        if failures.is_empty() {
+            return Err(e);
+        }
+        return Err(io::Error::new(
+            e.kind(),
+            format!("{e}; rollback failed: {}", failures.join("; ")),
+        ));
+    }
+    Ok(lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_export_rolls_back_after_parent_sync_fails() -> io::Result<()> {
+        let parent =
+            std::env::temp_dir().join(format!("margot-export-sync-{}", std::process::id()));
+        fs::create_dir(&parent)?;
+        let dir = parent.join("tables");
+        let summary = json!({"report_type": "run", "estimates": [], "support": [], "learning": []});
+
+        #[cfg(not(unix))]
+        let lock = {
+            let lock = lock_export_destination(&dir)?;
+            let contention = export(&dir, false, &Summary(summary.clone()))
+                .expect_err("competing fresh export succeeded");
+            assert_eq!(contention.kind(), io::ErrorKind::WouldBlock);
+            lock
+        };
+        let error = export_fresh(&dir, &summary, |path| {
+            assert_eq!(path, parent.as_path());
+            assert!(dir.join("estimates.csv").is_file());
+            let contention = export(&dir, true, &Summary(summary.clone()))
+                .expect_err("competing overwrite succeeded during parent sync");
+            assert_eq!(contention.kind(), io::ErrorKind::WouldBlock);
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "injected parent sync failure",
+            ))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(error.to_string(), "injected parent sync failure");
+        assert!(!dir.try_exists()?);
+        #[cfg(not(unix))]
+        {
+            drop(lock);
+            fs::remove_file(parent.join(".tables.margot-export.lock"))?;
+        }
+        assert!(
+            fs::read_dir(&parent)?.next().is_none(),
+            "staging directory left behind"
+        );
+        fs::remove_dir(parent)
+    }
+}

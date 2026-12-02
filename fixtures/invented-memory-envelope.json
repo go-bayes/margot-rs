@@ -1,0 +1,294 @@
+{
+  "schema_version": 1,
+  "study": {
+    "occasions": 2,
+    "exposure_domain": [
+      0,
+      1,
+      2
+    ],
+    "policies": [
+      {
+        "id": "natural",
+        "maps": [
+          [
+            0,
+            1,
+            2
+          ],
+          [
+            0,
+            1,
+            2
+          ]
+        ]
+      },
+      {
+        "id": "lower",
+        "maps": [
+          [
+            0,
+            0,
+            1
+          ],
+          [
+            0,
+            0,
+            1
+          ]
+        ]
+      }
+    ],
+    "target_id": "invented-baseline-population-v1",
+    "outcome": "Y",
+    "outcome_kind": "continuous",
+    "outcome_scale": "invented continuous units",
+    "exposures": [
+      "A1",
+      "A2"
+    ],
+    "observations": [
+      "R2",
+      "R3"
+    ],
+    "histories": [
+      [
+        "W"
+      ],
+      [
+        "W",
+        "A1",
+        "L2"
+      ]
+    ],
+    "weight": "weight",
+    "weight_dependencies": [
+      "W"
+    ],
+    "weight_mechanism": "known_baseline_rule",
+    "baseline_eligibility": "observed_a1_positive_baseline_weight",
+    "sampling_unit": "cluster",
+    "profile": "pooled_quantile99",
+    "inference": "point_allowed",
+    "ascertainment": "declared_absent",
+    "observation_order": [
+      "baseline",
+      "A1",
+      "R2",
+      "later_history",
+      "A2",
+      "R3",
+      "Y"
+    ],
+    "allow_reentry": false
+  },
+  "execution": {
+    "mode": "explain_only",
+    "seed": 20261107,
+    "outer_folds": 5,
+    "tuning": {
+      "kind": "tuned",
+      "inner_folds": 5
+    },
+    "libraries": {
+      "g1": [
+        "candidate-a",
+        "candidate-b",
+        "candidate-c"
+      ],
+      "q1": [
+        "candidate-a",
+        "candidate-b",
+        "candidate-c"
+      ],
+      "g2": [
+        "candidate-a",
+        "candidate-b",
+        "candidate-c"
+      ],
+      "q2": [
+        "candidate-a",
+        "candidate-b",
+        "candidate-c"
+      ],
+      "Q1": [
+        "candidate-a",
+        "candidate-b",
+        "candidate-c"
+      ],
+      "Q2": [
+        "candidate-a",
+        "candidate-b",
+        "candidate-c"
+      ]
+    },
+    "losses": {
+      "g1": "weighted_log_loss",
+      "q1": "weighted_log_loss",
+      "g2": "weighted_log_loss",
+      "q2": "weighted_log_loss",
+      "Q1": "weighted_squared_error",
+      "Q2": "weighted_squared_error"
+    },
+    "combiner": "proposed_convex_weighted_loss_v1",
+    "root_child_reuse": true,
+    "terminal_q_sharing": false,
+    "requested_workers": 4,
+    "thread_tokens": 4,
+    "memory_budget_bytes": 2147483648,
+    "storage_budget_bytes": 68719476736,
+    "existing_storage_bytes": 0,
+    "retention": "all_unique_models_and_logical_arrays_v1",
+    "max_attempts": 1,
+    "numeric": {
+      "precision": "float64",
+      "probability_sum_tolerance": 1e-12,
+      "quantile": "type7_exact",
+      "reduction": "canonical_unit_order_v1"
+    },
+    "io_concurrency": 1
+  },
+  "data": {
+    "provenance": "invented",
+    "input_identity": "invented-equal-cluster-memory-envelope-v1",
+    "encoded_columns": 80,
+    "columns": {
+      "W": 0,
+      "A1": 0,
+      "R2": 1,
+      "L2": 1,
+      "A2": 1,
+      "R3": 2,
+      "Y": 3,
+      "weight": 0
+    },
+    "unit_templates": [
+      {
+        "id_prefix": "invented-cluster",
+        "copies": 100,
+        "rows": 1000,
+        "observed_block": 1000,
+        "observed_outcome": 1000,
+        "weight_totals": [
+          1000,
+          1000,
+          1000
+        ],
+        "exposure_counts": [
+          [
+            400,
+            300,
+            300
+          ],
+          [
+            400,
+            300,
+            300
+          ]
+        ],
+        "outcome_exposure_counts": [
+          [
+            400,
+            300,
+            300
+          ],
+          [
+            400,
+            300,
+            300
+          ]
+        ]
+      }
+    ]
+  },
+  "capabilities": {
+    "provenance": "invented",
+    "candidates": [
+      {
+        "id": "candidate-a",
+        "algorithm_version": "hypothetical-a-v1",
+        "responses": [
+          "real",
+          "binary",
+          "categorical"
+        ],
+        "categorical_domain": [
+          0,
+          1,
+          2
+        ],
+        "normalised_baseline_weights": true,
+        "deterministic_seed": true,
+        "handles_missing_classes": true,
+        "handles_one_class_binary": true,
+        "controls": {
+          "penalty": 0
+        }
+      },
+      {
+        "id": "candidate-b",
+        "algorithm_version": "hypothetical-b-v1",
+        "responses": [
+          "real",
+          "binary",
+          "categorical"
+        ],
+        "categorical_domain": [
+          0,
+          1,
+          2
+        ],
+        "normalised_baseline_weights": true,
+        "deterministic_seed": true,
+        "handles_missing_classes": true,
+        "handles_one_class_binary": true,
+        "controls": {
+          "penalty": 1
+        }
+      },
+      {
+        "id": "candidate-c",
+        "algorithm_version": "hypothetical-c-v1",
+        "responses": [
+          "real",
+          "binary",
+          "categorical"
+        ],
+        "categorical_domain": [
+          0,
+          1,
+          2
+        ],
+        "normalised_baseline_weights": true,
+        "deterministic_seed": true,
+        "handles_missing_classes": true,
+        "handles_one_class_binary": true,
+        "controls": {
+          "penalty": 2
+        }
+      }
+    ],
+    "envelope": {
+      "dense_matrices": 3,
+      "model_bytes_per_candidate": 33554432,
+      "serialised_model_bytes": 8388608,
+      "worker_io_bytes": 67108864,
+      "worker_overhead_bytes": 33554432,
+      "runner_bytes": 134217728,
+      "reserve_percent": 20,
+      "threads_per_fit": 1,
+      "cancellation": true
+    }
+  },
+  "evidence": {
+    "causal_justification": null,
+    "data_validation": null,
+    "inference_theorem": null,
+    "numerical_validation": null,
+    "execution_authority": null
+  },
+  "inventory": {
+    "mode": "plan_fits",
+    "entries": []
+  }
+}

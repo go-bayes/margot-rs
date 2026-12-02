@@ -1,0 +1,58 @@
+\name{margot_rs_prepare_input}
+\alias{margot_rs_prepare_input}
+\alias{margot_rs_prepare_multi_wave_input}
+\alias{margot_rs_prepare_multi_wave_batch_input}
+\title{Prepare cohort data for a longitudinal policy comparison}
+\description{Specify the exposure histories, observation masks and two policies for the same baseline participants. Prepare a version-1 input for two exposures, or a version-2 input for two to 64 exposures and one or more outcomes. Preparation takes place in R.}
+\usage{
+margot_rs_prepare_input(data, id, weight, exposures, baseline = character(),
+  concurrent = character(), outcome, cluster = NULL, masks,
+  exposure_domain, natural, shift, outcome_kind = c("continuous", "binary"),
+  config, weight_dependencies = NULL, original_missingness = NULL,
+  observation_reason = NULL)
+
+margot_rs_prepare_multi_wave_input(data, id, weight, exposures,
+  covariates_by_occasion, outcome, cluster = NULL, masks, exposure_domain,
+  natural, shift, outcome_kind = c("continuous", "binary"), config,
+  weight_dependencies = NULL, original_missingness = NULL,
+  observation_reason = NULL)
+
+margot_rs_prepare_multi_wave_batch_input(data, id, weight, exposures,
+  covariates_by_occasion, outcomes, cluster = NULL, masks, exposure_domain,
+  natural, shift, config, weight_dependencies, original_missingness = NULL,
+  observation_reason = NULL)
+}
+\arguments{
+\item{data}{A data frame with one row per baseline participant.}
+\item{id, weight}{Names of the unique participant identifier and positive, finite baseline weight columns.}
+\item{exposures}{Names of the integer-valued exposure columns, in chronological order.}
+\item{baseline, concurrent}{Names of numeric covariates first available before the first and second exposures, respectively.}
+\item{covariates_by_occasion}{List of character vectors, one per exposure. Each vector names the covariates first available on that occasion. Earlier exposures and covariates remain in the history. Use \code{character()} for an occasion with no new covariates.}
+\item{outcome}{Name of the numeric outcome column. Use \code{NA} for participants outside the final observation mask.}
+\item{cluster}{Optional name of the cluster identifier column. Members of a cluster stay in the same fold.}
+\item{masks}{Names of complete, monotone logical or 0/1 columns in time order. For one outcome, supply one column per exposure, indicating observation through the next exposure or the final outcome. For a batch, supply only the transitions between exposures. The baseline mask includes every participant.}
+\item{exposure_domain}{Distinct integer exposure levels in the order used by the policy maps and categorical predictions.}
+\item{natural, shift}{For each exposure level in \code{exposure_domain}, give the assigned level under each policy. Supply one vector for a shared map or a list with one vector per occasion. Use the domain itself for the natural course.}
+\item{outcome_kind}{Response type for the terminal regression. Observed binary outcomes must be 0 or 1. Defaults to the setting in \code{config}, otherwise to continuous.}
+\item{config}{Named list of engine settings. Supply \code{outer_folds}, \code{inner_folds}, \code{root_seed}, \code{combiner}, \code{profile}, \code{inference} and the \code{exposure}, \code{observation}, \code{terminal} and \code{stage_one} candidate libraries. Earlier outcome regressions use continuous responses even for a binary endpoint. See \code{\link{margot_rs_library}}.}
+\item{weight_dependencies}{Names of baseline covariates used to construct the weights. Use \code{character()} for weights independent of baseline covariates. Required for batches and for a known or estimated weight mechanism.}
+\item{observation_reason}{Optional list with one character vector per supplied transition, each in participant order. Allowed reasons are \code{observed}, \code{not_reached}, \code{lost}, \code{item_missing}, \code{administrative} and \code{unknown}. By default the masks determine who was reached and observed, and the cause of loss is unknown.}
+\item{original_missingness}{Optional named list of character vectors in participant order for the exposure fields (\code{A1}, \code{A2}, etc.), named covariates and, for one outcome, \code{Y}. Allowed values are \code{recorded}, \code{unknown}, \code{after_dropout}, \code{item_missing} and \code{administrative}. By default missing causes are unknown.}
+\item{outcomes}{List of endpoint specifications. Each supplies a unique \code{name}, an \code{outcome_kind} and column names for \code{outcome} and \code{final_mask}. Optional fields are \code{request_risk_ratio}, \code{terminal}, \code{stage_one}, \code{observation_final}, \code{final_observation_reason} and \code{outcome_original_missingness}. The last two fields take participant-level vectors. Each endpoint inherits the shared terminal library unless it supplies its own. Every terminal candidate must support the endpoint's outcome kind. For example, if the shared terminal library uses ridge regression, supply a binary terminal library for each binary endpoint. The \code{stage_one} library must support real responses and \code{observation_final} must support binary masks.}
+}
+\value{A list ready for \code{\link{margot_rs_run}} or \code{\link{margot_rs_run_batch}}. A single-outcome input contains \code{schema_version}, \code{cohort}, \code{natural}, \code{shift} and \code{config}. A batch stores shared cohort fields in \code{shared} and endpoint-specific fields in \code{outcomes}.}
+\examples{
+d <- data.frame(id = 1:4, w = 1, a = c(0, 0, 1, 1), b = c(0, 1, 0, 1),
+                observed_b = TRUE, observed_y = c(TRUE, TRUE, FALSE, TRUE),
+                score = c(3, 5, NA, 7))
+cfg <- list(outer_folds = 2L, inner_folds = 2L, root_seed = 42L,
+            combiner = "simplex", profile = "uncapped_reference",
+            inference = "point_only", exposure = margot_rs_library("exposure_linear"),
+            observation = margot_rs_library("observation_linear"),
+            terminal = margot_rs_library("linear", "continuous"),
+            stage_one = margot_rs_library("linear", "continuous"))
+input <- margot_rs_prepare_input(d, "id", "w", c("a", "b"), outcome = "score",
+    masks = c("observed_b", "observed_y"), exposure_domain = 0:1,
+    natural = 0:1, shift = c(1L, 1L), config = cfg)
+input$cohort$history_map
+}

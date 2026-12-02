@@ -1,0 +1,21 @@
+[workspace]
+members = ["crates/margot-core", "crates/margot-data", "crates/margot-learners", "crates/margot-sdr", "crates/margot-engine"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.dependencies]
+serde = { version = "=1.0.228", features = ["derive"] }
+serde_json = { version = "=1.0.149", features = ["float_roundtrip"] }
+sha2 = { version = "=0.10.9", default-features = false, features = ["std", "force-soft"] }
+margot-core = { path = "crates/margot-core" }
+margot-data = { path = "crates/margot-data" }
+margot-learners = { path = "crates/margot-learners" }
+margot-sdr = { path = "crates/margot-sdr" }

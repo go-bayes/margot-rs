@@ -1,0 +1,1415 @@
+//! Pool inner validation rows with their baseline weights. Penalty selection uses squared error
+//! for real responses and log loss for probabilities. Stacking uses weighted least squares
+//! (one-hot, unscaled multiclass Brier loss for ordered probability vectors). Each active
+//! candidate is refitted, including its penalty selection, on the complete training split.
+use crate::{
+    checkpoint::{label, ReportLabel},
+    EngineError, ReportDetail, Result,
+};
+use margot_core::encoding::{digest, ordered_digest, ordered_sequence, seed};
+use margot_data::{
+    assign_nested_folds, check_probabilities, CohortIdentity, DataError, Partition, PolicySpec,
+    PredictionView, PreparedCohort, Role, ScoringView, TrainingView,
+};
+use margot_learners::*;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    sync::{Mutex, OnceLock},
+    thread,
+};
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Algorithm {
+    Mean,
+    Ridge,
+    Logistic,
+    Multinomial,
+    ProportionalOdds,
+    Forest(ForestConfig),
+    HistGbm(HistGbmConfig),
+    Xbart(XbartConfig),
+    Lasso { standardize: bool },
+    ElasticNet { alpha: f64, standardize: bool },
+}
+impl Algorithm {
+    fn elastic(self) -> Option<WeightedElasticNetLearner> {
+        match self {
+            Self::Lasso { standardize } => Some(WeightedElasticNetLearner {
+                alpha: 1.0,
+                standardize,
+            }),
+            Self::ElasticNet { alpha, standardize } => {
+                Some(WeightedElasticNetLearner { alpha, standardize })
+            }
+            _ => None,
+        }
+    }
+    fn bin_count(self) -> Option<usize> {
+        match self {
+            Self::Forest(c) => Some(c.max_bins),
+            Self::HistGbm(c) => Some(c.max_bins),
+            Self::Xbart(c) => Some(c.max_bins),
+            _ => None,
+        }
+    }
+
+    fn fit(self, r: FitRequest<'_>, bins: Option<&BinnedFeatures<'_>>) -> FitOutcome {
+        match self {
+            Self::Mean => WeightedMeanLearner.fit(r),
+            Self::Forest(config) => {
+                let learner = WeightedForestLearner { config };
+                match bins {
+                    Some(b) => learner.fit_binned(r, b),
+                    None => learner.fit(r),
+                }
+            }
+            Self::HistGbm(config) => {
+                let learner = WeightedHistGbmLearner { config };
+                match bins {
+                    Some(b) => learner.fit_binned(r, b),
+                    None => learner.fit(r),
+                }
+            }
+            Self::Xbart(config) => {
+                let learner = WeightedXbartLearner { config };
+                match bins {
+                    Some(b) => learner.fit_binned(r, b),
+                    None => learner.fit(r),
+                }
+            }
+            Self::Ridge => WeightedRidgeLearner.fit(r),
+            Self::Logistic => WeightedLogisticRidgeLearner.fit(r),
+            Self::Multinomial => WeightedMultinomialRidgeLearner.fit(r),
+            Self::ProportionalOdds => WeightedProportionalOddsLearner.fit(r),
+            Self::ElasticNet { .. } | Self::Lasso { .. } => self.elastic().unwrap().fit(r),
+        }
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Candidate {
+    pub algorithm: Algorithm,
+    #[serde(default)]
+    pub controls: Controls,
+    pub penalty_grid: Option<CvPenaltyGrid>,
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Combiner {
+    NormalisedNnls,
+    Simplex,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AllZeroPolicy {
+    #[default]
+    Fail,
+    BestValidationLoss,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "method", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EnsembleCombination {
+    SingleCandidateDirect { weights: Vec<f64> },
+    BestValidationLoss { weights: Vec<f64> },
+    Optimised(Combination),
+}
+impl EnsembleCombination {
+    pub fn weights(&self) -> &[f64] {
+        match self {
+            Self::SingleCandidateDirect { weights } | Self::BestValidationLoss { weights } => {
+                weights
+            }
+            Self::Optimised(c) => &c.weights,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CandidateRecord {
+    #[serde(deserialize_with = "crate::checkpoint::participant_map")]
+    pub validation_predictions: BTreeMap<String, Vec<f64>>,
+    pub validation_loss: Option<f64>,
+    pub fits: Vec<FitRecord>,
+    pub tuning: Vec<PenaltySelection>,
+    pub failure: Option<String>,
+    pub weight: f64,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FitRecord {
+    /// Deterministic fit diagnostics; phase timings are stored in the execution record.
+    pub diagnostics: serde_json::Value,
+    pub training_digest: String,
+    /// Linear coefficients or the complete tree ensemble, including its aggregation rule.
+    pub coefficient_digest: String,
+    pub feature_schema: Vec<String>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PenaltySelection {
+    pub context: String,
+    #[serde(deserialize_with = "crate::checkpoint::participant_map")]
+    pub fold_membership: BTreeMap<String, u16>,
+    /// Grid order. A failed penalty has infinite loss (JSON null), with its cause below.
+    #[serde(deserialize_with = "penalty_losses")]
+    pub losses: Vec<f64>,
+    pub selected: Option<f64>,
+    pub failed_penalties: Vec<FailedPenalty>,
+}
+fn penalty_losses<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Vec<f64>, D::Error> {
+    Ok(Vec::<Option<f64>>::deserialize(de)?
+        .into_iter()
+        .map(|loss| loss.unwrap_or(f64::INFINITY))
+        .collect())
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FailedPenalty {
+    pub penalty: f64,
+    pub fold: u16,
+    pub cause: String,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LearningRecord {
+    pub task: String,
+    /// The companion exposure task omitted when both policies use the identity map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skipped_identity_exposure_law: Option<String>,
+    pub response_kind: ResponseKind,
+    pub library: Vec<Candidate>,
+    pub combiner: Combiner,
+    #[serde(deserialize_with = "crate::checkpoint::participant_map")]
+    pub inner_membership: BTreeMap<String, u16>,
+    pub candidates: Vec<CandidateRecord>,
+    pub combination: EnsembleCombination,
+    #[serde(deserialize_with = "fallback_reason")]
+    pub all_zero_fallback_reason: Option<ReportLabel>,
+    #[serde(deserialize_with = "validation_metric")]
+    pub validation_metric: ReportLabel,
+}
+fn validation_metric<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<ReportLabel, D::Error> {
+    label(
+        &String::deserialize(de)?,
+        &["weighted_squared_error", "weighted_brier_score"],
+    )
+}
+fn fallback_reason<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<ReportLabel>, D::Error> {
+    Option::<String>::deserialize(de)?
+        .as_deref()
+        .map(|value| label(value, &["normalised_nnls_all_zero_solution"]))
+        .transpose()
+}
+pub struct Ensemble {
+    models: Vec<(FittedModel, f64)>,
+    kind: ResponseKind,
+}
+
+// Scoring only needs the current rows. Limit the predictor matrix live alongside a fit.
+pub(crate) fn prediction_batches<'a>(
+    view: &'a PredictionView<'a>,
+    policy: Option<&'a PolicySpec>,
+) -> impl Iterator<Item = Result<DesignMatrix>> + 'a {
+    prediction_batches_of(view, policy, 1024)
+}
+
+fn prediction_batches_of<'a>(
+    view: &'a PredictionView<'a>,
+    policy: Option<&'a PolicySpec>,
+    batch_size: usize,
+) -> impl Iterator<Item = Result<DesignMatrix>> + 'a {
+    (0..view.len()).step_by(batch_size).map(move |start| {
+        let end = (start + batch_size).min(view.len());
+        let mut ids = Vec::with_capacity(end - start);
+        let mut values = Vec::with_capacity((end - start) * view.names().len());
+        for i in start..end {
+            ids.push(view.row_id(i).unwrap().to_owned());
+            let row = match policy {
+                Some(p) => view.shifted_features(i, p)?,
+                None => view
+                    .features(i)
+                    .ok_or(DataError("missing prediction row"))?,
+            };
+            values.extend(row);
+        }
+        Ok(DesignMatrix::new(ids, view.names().to_vec(), values)?)
+    })
+}
+
+fn response_width(kind: &ResponseKind) -> usize {
+    match kind {
+        ResponseKind::Categorical(domain) => domain.len(),
+        _ => 1,
+    }
+}
+
+fn check_prediction_count(len: usize, start: usize, rows: usize, width: usize) -> Result<()> {
+    if rows.checked_mul(width).and_then(|n| start.checked_add(n)) != Some(len) {
+        return Err(EngineError::Invalid(
+            "prediction count differs from the scoring rows".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn append_predictions(
+    model: &FittedModel,
+    x: &DesignMatrix,
+    width: usize,
+    values: &mut Vec<f64>,
+) -> Result<()> {
+    let start = values.len();
+    model.predict_rows(PredictRequest { features: x }, |_, row| {
+        if row.len() != width {
+            return Err(Failure::InvalidResponse);
+        }
+        values.extend(row);
+        Ok(())
+    })?;
+    check_prediction_count(values.len(), start, x.rows(), width)
+}
+
+impl Ensemble {
+    pub(crate) fn prediction_width(&self) -> usize {
+        response_width(&self.kind)
+    }
+
+    pub fn predict(&self, x: &DesignMatrix) -> Result<Vec<Vec<f64>>> {
+        Ok(self
+            .predict_dense(x)?
+            .chunks_exact(self.prediction_width())
+            .map(<[f64]>::to_vec)
+            .collect())
+    }
+
+    pub(crate) fn predict_dense(&self, x: &DesignMatrix) -> Result<Vec<f64>> {
+        let width = self.prediction_width();
+        let mut result = vec![0.0; width * x.rows()];
+        for (model, weight) in &self.models {
+            let mut rows = result.chunks_exact_mut(width);
+            model.predict_rows(PredictRequest { features: x }, |_, values| {
+                if values.len() != width {
+                    return Err(Failure::InvalidResponse);
+                }
+                let row = rows.next().ok_or(Failure::InvalidResponse)?;
+                for (out, v) in row.iter_mut().zip(values) {
+                    *out += weight * v;
+                }
+                Ok(())
+            })?;
+            if rows.len() != 0 {
+                return Err(Failure::InvalidResponse.into());
+            }
+        }
+        for row in result.chunks_exact(width) {
+            match &self.kind {
+                ResponseKind::Categorical(_) => check_probabilities(row)?,
+                ResponseKind::Real if !row[0].is_finite() => {
+                    return Err(Failure::NumericalFailure.into())
+                }
+                ResponseKind::Binary if !(0.0..=1.0).contains(&row[0]) => {
+                    return Err(Failure::InvalidProbability.into())
+                }
+                _ => {}
+            }
+        }
+        Ok(result)
+    }
+}
+#[derive(Clone, Copy, Serialize)]
+pub struct EnsembleSpec<'a> {
+    pub kind: &'a ResponseKind,
+    pub library: &'a [Candidate],
+    pub combiner: Combiner,
+    pub all_zero_policy: AllZeroPolicy,
+    pub inner_folds: u16,
+    pub root_seed: u64,
+}
+pub(crate) struct Views<'a, S = margot_data::Stage> {
+    pub train: TrainingView<'a, S>,
+    pub score: Option<ScoringView<'a, S>>,
+}
+pub(crate) type Prepare<'s, 'a, C = PreparedCohort> = dyn FnMut(&Partition<'a, C>, &str, bool) -> Result<Views<'a, <C as CohortIdentity>::Occasion>>
+    + 's;
+
+/// Fit an ordinary exposure, observation or terminal-outcome ensemble. Recursive targets
+/// use the same split-and-refit routine with partition-specific target construction.
+pub fn fit_ensemble(
+    part: &Partition<'_>,
+    role: Role,
+    spec: EnsembleSpec<'_>,
+    task: &str,
+) -> Result<(Ensemble, LearningRecord)> {
+    fit_ensemble_budgeted(
+        part,
+        role,
+        spec,
+        task,
+        FitOptions {
+            detail: ReportDetail::Full,
+            threads: 1,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct FitOptions {
+    pub detail: ReportDetail,
+    pub threads: usize,
+}
+
+pub(crate) fn fit_ensemble_budgeted(
+    part: &Partition<'_>,
+    role: Role,
+    spec: EnsembleSpec<'_>,
+    task: &str,
+    options: FitOptions,
+) -> Result<(Ensemble, LearningRecord)> {
+    fit_with(part, spec, task, task, options, &mut |p, _, score| {
+        Ok(Views {
+            train: p.training(role, None)?,
+            score: score.then(|| p.score_rows(role, None)).transpose()?,
+        })
+    })
+}
+/// At the in-sample depth boundary, a single fixed regression has no learner
+/// weight or penalty to select. Fit it directly to that split's training targets.
+pub(crate) fn fit_fixed_target(
+    view: &TrainingView<'_, usize>,
+    spec: EnsembleSpec<'_>,
+    task: &str,
+) -> Result<(Ensemble, LearningRecord)> {
+    let [candidate] = spec.library else {
+        return Err(DataError("expected one fixed target learner").into());
+    };
+    if candidate.penalty_grid.is_some() {
+        return Err(DataError("a fixed target learner cannot select a penalty").into());
+    }
+    let matrix = DesignMatrix::from_view(view.predictors())?;
+    let id = format!("{task}/candidate/0");
+    let request = FitRequest::from_training(&id, spec.kind, &matrix, view)?
+        .with_controls(candidate.controls)
+        .with_random_stream(seed(&(spec.root_seed, &id)));
+    let model = candidate
+        .algorithm
+        .fit(request, None)
+        .map_err(|e| EngineError::Invalid(format!("{}: {}", e.task_identity, e.failure)))?;
+    let mut out = CandidateRecord {
+        weight: 1.0,
+        ..Default::default()
+    };
+    record(&model, &training_digest(request), &mut out);
+    Ok((
+        Ensemble {
+            models: vec![(model, 1.0)],
+            kind: spec.kind.clone(),
+        },
+        LearningRecord {
+            task: task.into(),
+            skipped_identity_exposure_law: None,
+            response_kind: spec.kind.clone(),
+            library: spec.library.to_vec(),
+            combiner: spec.combiner,
+            inner_membership: BTreeMap::new(),
+            candidates: vec![out],
+            combination: EnsembleCombination::SingleCandidateDirect { weights: vec![1.0] },
+            all_zero_fallback_reason: None,
+            validation_metric: "weighted_squared_error",
+        },
+    ))
+}
+/// None means the observed class had zero mass. Its log loss disqualifies this penalty.
+fn penalty_loss(kind: &ResponseKind, y: f64, p: &[f64]) -> Result<Option<f64>> {
+    let value = match kind {
+        ResponseKind::Real => (p[0] - y).powi(2),
+        ResponseKind::Binary if (y == 1.0 && p[0] == 0.0) || (y == 0.0 && p[0] == 1.0) => {
+            return Ok(None);
+        }
+        ResponseKind::Binary if y == 1.0 => -p[0].ln(),
+        ResponseKind::Binary if y == 0.0 => -(-p[0]).ln_1p(),
+        ResponseKind::Binary => return Err(Failure::InvalidResponse.into()),
+        ResponseKind::Categorical(levels) => {
+            let k = levels
+                .iter()
+                .position(|&v| f64::from(v) == y)
+                .ok_or(Failure::InvalidResponse)?;
+            if p[k] == 0.0 {
+                return Ok(None);
+            }
+            -p[k].ln()
+        }
+    };
+    if value.is_finite() {
+        Ok(Some(value))
+    } else {
+        Err(EngineError::Invalid("nonfinite validation loss".into()))
+    }
+}
+fn stacking_loss(kind: &ResponseKind, y: f64, p: &[f64]) -> f64 {
+    match kind {
+        ResponseKind::Categorical(domain) => p
+            .iter()
+            .zip(domain)
+            .map(|(prob, &level)| (prob - f64::from(u8::from(f64::from(level) == y))).powi(2))
+            .sum(),
+        _ => (y - p[0]).powi(2),
+    }
+}
+fn training_digest(r: FitRequest<'_>) -> String {
+    let x = r.features();
+    ordered_digest(&(
+        r.response_kind(),
+        x.names(),
+        x.row_ids(),
+        ordered_sequence((0..x.rows()).map(|i| x.row(i))),
+        r.response(),
+        r.case_weights(),
+    ))
+}
+fn record(model: &FittedModel, training_digest: &str, out: &mut CandidateRecord) {
+    let mut diagnostics =
+        serde_json::to_value(&model.diagnostics).expect("serialisable fit diagnostics");
+    diagnostics
+        .as_object_mut()
+        .unwrap()
+        .remove("elapsed_seconds");
+    out.fits.push(FitRecord {
+        diagnostics,
+        training_digest: training_digest.into(),
+        coefficient_digest: match model.tree_parameters() {
+            Some(trees) => ordered_digest(&trees),
+            None => digest(&model.coefficients()),
+        },
+        feature_schema: model.feature_schema().to_vec(),
+    });
+}
+struct CandidateFit<'s> {
+    spec: EnsembleSpec<'s>,
+    detail: ReportDetail,
+    candidate: &'s Candidate,
+    index: usize,
+}
+impl CandidateFit<'_> {
+    fn controls<'a, C: CohortIdentity>(
+        &self,
+        split: &TrainingSplit<'_, 'a, C>,
+        identity: &str,
+        prepare: &mut Prepare<'_, 'a, C>,
+        out: &mut CandidateRecord,
+    ) -> Result<Controls> {
+        let cand = self.candidate;
+        let kind = self.spec.kind;
+        let mut controls = cand.controls;
+        if let Some(grid) = &cand.penalty_grid {
+            if matches!(
+                cand.algorithm,
+                Algorithm::Forest(_) | Algorithm::HistGbm(_) | Algorithm::Xbart(_)
+            ) {
+                return Err(EngineError::Invalid("tree candidates use their configured split and leaf controls; a regression penalty grid is unsupported".into()));
+            }
+            grid.validate()?;
+            let context = format!("{}/penalty/{}", split.context, grid.folds);
+            let splits =
+                assign_nested_folds(split.part, grid.folds, self.spec.root_seed, &context)?;
+            let mut scores = vec![0.0; grid.penalties.len()];
+            let mut failed_penalties = Vec::new();
+            let mut total = 0.0;
+            // Normalisation uses a common scale across folds, including unequally sized risk sets.
+            let scale = split.train.weights().iter().copied().fold(0.0, f64::max);
+            for fold in 0..grid.folds {
+                let penalty_split = splits.partition(fold)?;
+                let label = format!("{context}/{fold}");
+                let views = prepare(&penalty_split, &label, true)?;
+                let scoring = views.score.unwrap();
+                let x = DesignMatrix::from_view(views.train.predictors())?;
+                let fit_id = format!("{identity}/penalty/{fold}");
+                let r = FitRequest::from_training(&fit_id, kind, &x, &views.train)?
+                    .with_controls(controls)
+                    .with_random_stream(seed(&(self.spec.root_seed, &fit_id)));
+                let training_digest = training_digest(r);
+                let path: Vec<FitOutcome> = if let Some(elastic) = cand.algorithm.elastic() {
+                    elastic
+                        .penalty_fits(r, &grid.penalties)
+                        .map_err(|e| EngineError::Invalid(e.failure.to_string()))?
+                        .collect()
+                } else {
+                    grid.penalties
+                        .iter()
+                        .map(|&penalty| {
+                            cand.algorithm.fit(
+                                r.with_controls(Controls {
+                                    penalty,
+                                    ..controls
+                                }),
+                                None,
+                            )
+                        })
+                        .collect()
+                };
+                if path.len() != grid.penalties.len() {
+                    return Err(EngineError::Invalid(format!(
+                        "penalty path returned {} fits for {} penalties",
+                        path.len(),
+                        grid.penalties.len()
+                    )));
+                }
+                drop(x);
+                let width = response_width(kind);
+                let mut fitted = Vec::with_capacity(path.len());
+                let mut fold_failures = vec![None; path.len()];
+                for (index, (sum, model)) in scores.iter_mut().zip(path).enumerate() {
+                    let model = match model {
+                        Ok(model) => model,
+                        Err(e) if e.failure == Failure::DidNotConverge => {
+                            *sum = f64::INFINITY;
+                            fold_failures[index] = Some(e.failure.to_string());
+                            continue;
+                        }
+                        Err(e) => {
+                            return Err(EngineError::Invalid(format!(
+                                "{}: {}",
+                                e.task_identity, e.failure
+                            )))
+                        }
+                    };
+                    record(&model, &training_digest, out);
+                    fitted.push((index, model));
+                }
+                let mut values = Vec::new();
+                let mut start = 0;
+                for batch in prediction_batches(scoring.predictors(), None) {
+                    let valid = batch?;
+                    let end = start + valid.rows();
+                    for (index, model) in &fitted {
+                        if fold_failures[*index].is_some() {
+                            continue;
+                        }
+                        values.clear();
+                        append_predictions(model, &valid, width, &mut values)?;
+                        for ((&y, &w), p) in scoring.response()[start..end]
+                            .iter()
+                            .zip(&scoring.weights()[start..end])
+                            .zip(values.chunks_exact(width))
+                        {
+                            let Some(loss) = penalty_loss(kind, y, p)? else {
+                                scores[*index] = f64::INFINITY;
+                                fold_failures[*index] =
+                                    Some("zero predicted probability for observed class".into());
+                                break;
+                            };
+                            scores[*index] += w / scale * loss;
+                        }
+                    }
+                    start = end;
+                }
+                check_prediction_count(start, 0, scoring.predictors().len(), 1)?;
+                for (&penalty, failure) in grid.penalties.iter().zip(fold_failures) {
+                    if let Some(cause) = failure {
+                        failed_penalties.push(FailedPenalty {
+                            penalty,
+                            fold,
+                            cause,
+                        });
+                    }
+                }
+                total += scoring.weights().iter().map(|w| w / scale).sum::<f64>();
+            }
+            for s in &mut scores {
+                *s /= total;
+            }
+            let selected = scores
+                .iter()
+                .enumerate()
+                .filter(|(_, loss)| loss.is_finite())
+                .min_by(|a, b| a.1.total_cmp(b.1))
+                .map(|(i, _)| grid.penalties[i]);
+            out.tuning.push(PenaltySelection {
+                context,
+                fold_membership: membership(&splits, self.detail),
+                losses: scores,
+                selected,
+                failed_penalties,
+            });
+            controls.penalty = selected.ok_or_else(|| {
+                EngineError::Invalid(
+                    "no penalty has finite validation loss across all folds".into(),
+                )
+            })?;
+        }
+        Ok(controls)
+    }
+}
+
+// Each worker takes another independent fit as soon as it finishes. The calling
+// thread is one worker, including when the caller is itself an outer-fold worker.
+pub(crate) fn map_ordered<J: Send, T: Send>(
+    jobs: Vec<J>,
+    threads: usize,
+    run: impl Fn(J) -> T + Sync,
+) -> Result<Vec<T>> {
+    let workers = threads.min(jobs.len());
+    if workers <= 1 {
+        return Ok(jobs.into_iter().map(run).collect());
+    }
+    let queue = Mutex::new(jobs.into_iter().enumerate().rev());
+    let work = || {
+        let mut results = Vec::new();
+        loop {
+            let job = queue.lock().unwrap().next();
+            let Some((i, job)) = job else { break };
+            results.push((i, run(job)));
+        }
+        results
+    };
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            handles.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, work)
+                    .map_err(|e| {
+                        EngineError::Invalid(format!("could not start fit worker: {e}"))
+                    })?,
+            );
+        }
+        let mut results = work();
+        for handle in handles {
+            match handle.join() {
+                Ok(batch) => results.extend(batch),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        results.sort_unstable_by_key(|(i, _)| *i);
+        Ok(results.into_iter().map(|(_, result)| result).collect())
+    })
+}
+
+struct FitInputs<'s> {
+    request: FitRequest<'s>,
+    digest: String,
+    counts: Vec<usize>,
+    bins: OnceLock<Option<BinnedFeatures<'s>>>,
+}
+
+impl FitInputs<'_> {
+    fn bins(&self, algorithm: Algorithm) -> Option<&BinnedFeatures<'_>> {
+        if self.counts.len() < 2 || algorithm.bin_count().is_none() {
+            return None;
+        }
+        // A refit may select only non-tree candidates. Allocate the layouts on the
+        // first tree fit, falling back to individual fits if their combined size is too large.
+        self.bins
+            .get_or_init(|| BinnedFeatures::with_bin_counts(&self.request, &self.counts).ok())
+            .as_ref()
+    }
+}
+
+struct TrainingSplit<'s, 'a, C: CohortIdentity> {
+    part: &'s Partition<'a, C>,
+    train: &'s TrainingView<'a, C::Occasion>,
+    task: &'s str,
+    context: &'s str,
+    matrix: &'s OnceLock<std::result::Result<DesignMatrix, Failure>>,
+    spec: EnsembleSpec<'s>,
+    inputs: OnceLock<std::result::Result<FitInputs<'s>, Failure>>,
+}
+
+impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
+    fn new(
+        part: &'s Partition<'a, C>,
+        train: &'s TrainingView<'a, C::Occasion>,
+        matrix: &'s OnceLock<std::result::Result<DesignMatrix, Failure>>,
+        spec: EnsembleSpec<'s>,
+        task: &'s str,
+        context: &'s str,
+    ) -> Self {
+        Self {
+            part,
+            train,
+            task,
+            context,
+            matrix,
+            spec,
+            inputs: OnceLock::new(),
+        }
+    }
+
+    fn inputs(&self) -> std::result::Result<&FitInputs<'s>, Failure> {
+        // Recursive penalty fits finish before the parent design and bin layouts are needed.
+        self.inputs
+            .get_or_init(|| {
+                let x = self
+                    .matrix
+                    .get_or_init(|| DesignMatrix::from_view(self.train.predictors()))
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+
+                let request = FitRequest::from_training(self.task, self.spec.kind, x, self.train)?;
+                let counts: Vec<_> = self
+                    .spec
+                    .library
+                    .iter()
+                    .filter_map(|c| c.algorithm.bin_count())
+                    .filter(|k| (2..=256).contains(k))
+                    .collect();
+                Ok(FitInputs {
+                    request,
+                    digest: training_digest(request),
+                    counts,
+                    bins: OnceLock::new(),
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    fn fits<'b, T: Send>(
+        &'b self,
+        jobs: &mut [(&CandidateFit<'_>, &mut CandidateRecord)],
+        prepare: &mut Prepare<'_, 'a, C>,
+        threads: usize,
+        finish: impl Fn(FittedModel, &'b str, &mut CandidateRecord) -> Result<T> + Sync,
+    ) -> Result<Vec<Result<T>>> {
+        // Tuning may recursively prepare and record shared stage-one targets. Keep
+        // those requests in candidate order before dispatching the independent fits.
+        let jobs: Vec<_> = jobs
+            .iter_mut()
+            .map(|(candidate, out)| {
+                let identity = format!("{}/candidate/{}", self.task, candidate.index);
+                let controls = candidate.controls(self, &identity, prepare, out);
+                (*candidate, &mut **out, identity, controls)
+            })
+            .collect();
+        map_ordered(jobs, threads, |(candidate, out, identity, controls)| {
+            controls.and_then(|controls| {
+                let inputs = self.inputs()?;
+                let r = inputs
+                    .request
+                    .with_task_identity(&identity)
+                    .with_controls(controls)
+                    .with_random_stream(seed(&(candidate.spec.root_seed, &identity)));
+                let algorithm = candidate.candidate.algorithm;
+                let model = algorithm.fit(r, inputs.bins(algorithm)).map_err(|e| {
+                    EngineError::Invalid(format!("{}: {}", e.task_identity, e.failure))
+                })?;
+                finish(model, &inputs.digest, out)
+            })
+        })
+    }
+}
+
+fn membership<C: CohortIdentity>(
+    splits: &margot_data::FoldAssignment<'_, C>,
+    detail: ReportDetail,
+) -> BTreeMap<String, u16> {
+    if detail.is_full() {
+        splits.membership().map(|(id, f)| (id.into(), f)).collect()
+    } else {
+        BTreeMap::new()
+    }
+}
+
+struct ValidationRow<'a> {
+    id: &'a str,
+    response: f64,
+    weight: f64,
+    offset: usize,
+}
+
+struct Validation<'a> {
+    width: usize,
+    rows: Vec<ValidationRow<'a>>,
+    // Each candidate appends complete scoring folds. A failed candidate retains its prefix.
+    predictions: Vec<Vec<f64>>,
+}
+
+impl Validation<'_> {
+    fn finish(
+        &self,
+        mut records: Vec<CandidateRecord>,
+        detail: ReportDetail,
+    ) -> Vec<CandidateRecord> {
+        if detail.is_full() {
+            for (record, values) in records.iter_mut().zip(&self.predictions) {
+                if values.is_empty() {
+                    continue;
+                }
+                record.validation_predictions = self
+                    .rows
+                    .iter()
+                    .filter_map(|row| {
+                        let p = values.get(row.offset..row.offset + self.width)?;
+                        Some((row.id.to_owned(), p.to_vec()))
+                    })
+                    .collect();
+            }
+        }
+        records
+    }
+}
+
+fn select_combination(
+    spec: EnsembleSpec<'_>,
+    eligible: &[usize],
+    records: &[CandidateRecord],
+    validation: &Validation<'_>,
+) -> std::result::Result<EnsembleCombination, Failure> {
+    if eligible.len() == 1 {
+        return Ok(EnsembleCombination::SingleCandidateDirect { weights: vec![1.0] });
+    }
+    let n = validation.rows.len() * validation.width;
+    let mut values = Vec::with_capacity(n * eligible.len());
+    let mut response = Vec::with_capacity(n);
+    let mut weights = Vec::with_capacity(n);
+    for row in &validation.rows {
+        for k in 0..validation.width {
+            values.extend(
+                eligible
+                    .iter()
+                    .map(|&j| validation.predictions[j][row.offset + k]),
+            );
+            response.push(match spec.kind {
+                ResponseKind::Categorical(domain) => {
+                    f64::from(u8::from(f64::from(domain[k]) == row.response))
+                }
+                _ => row.response,
+            });
+            weights.push(row.weight);
+        }
+    }
+    let result = match spec.combiner {
+        Combiner::NormalisedNnls => {
+            NormalisedNnlsCombiner.fit_dense(&values, eligible.len(), &response, &weights)
+        }
+        Combiner::Simplex => {
+            SimplexCombiner.fit_dense(&values, eligible.len(), &response, &weights)
+        }
+    };
+    match result {
+        Ok(c) => Ok(EnsembleCombination::Optimised(c)),
+        Err(Failure::AllZeroSolution)
+            if spec.all_zero_policy == AllZeroPolicy::BestValidationLoss =>
+        {
+            let (best, _) = eligible
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    records[**a]
+                        .validation_loss
+                        .unwrap()
+                        .total_cmp(&records[**b].validation_loss.unwrap())
+                })
+                .expect("nonempty eligible library");
+            let mut weights = vec![0.0; eligible.len()];
+            weights[best] = 1.0;
+            Ok(EnsembleCombination::BestValidationLoss { weights })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub(crate) fn fit_with<'a, C: CohortIdentity>(
+    part: &Partition<'a, C>,
+    spec: EnsembleSpec<'_>,
+    split_context: &str,
+    task: &str,
+    options: FitOptions,
+    prepare: &mut Prepare<'_, 'a, C>,
+) -> Result<(Ensemble, LearningRecord)> {
+    let FitOptions { detail, threads } = options;
+    let splits = assign_nested_folds(part, spec.inner_folds, spec.root_seed, split_context)?;
+    let candidates: Vec<_> = spec
+        .library
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| CandidateFit {
+            spec,
+            detail,
+            candidate,
+            index,
+        })
+        .collect();
+    let mut records: Vec<_> = candidates
+        .iter()
+        .map(|_| CandidateRecord::default())
+        .collect();
+    let width = response_width(spec.kind);
+    let mut validation = Validation {
+        width,
+        rows: Vec::new(),
+        predictions: vec![Vec::new(); candidates.len()],
+    };
+    for fold in 0..spec.inner_folds {
+        let split = splits.partition(fold)?;
+        let label = format!("{task}/inner/{fold}");
+        let child_context = format!("{split_context}/inner/{fold}");
+        let views = match prepare(&split, &child_context, true) {
+            Ok(views) => views,
+            Err(e @ EngineError::AllCandidatesFailed { .. }) => return Err(e),
+            Err(e) => {
+                for r in &mut records {
+                    if r.failure.is_none() {
+                        r.failure = Some(format!("{label}: {e}"));
+                    }
+                }
+                break;
+            }
+        };
+        let scoring = views.score.unwrap();
+        let start = validation.rows.len() * width;
+        for (i, (&response, &weight)) in
+            scoring.response().iter().zip(scoring.weights()).enumerate()
+        {
+            validation.rows.push(ValidationRow {
+                id: scoring.predictors().row_id(i).unwrap(),
+                response,
+                weight,
+                offset: validation.rows.len() * width,
+            });
+        }
+        let mut fitted = Vec::with_capacity(candidates.len());
+        {
+            let matrix = OnceLock::new();
+            let training =
+                TrainingSplit::new(&split, &views.train, &matrix, spec, &label, &child_context);
+            let mut jobs: Vec<_> = candidates
+                .iter()
+                .zip(&mut records)
+                .filter(|(_, r)| r.failure.is_none())
+                .collect();
+            let fits = training.fits(&mut jobs, prepare, threads, |model, digest, out| {
+                record(&model, digest, out);
+                Ok(model)
+            })?;
+            for ((candidate, out), result) in jobs.into_iter().zip(fits) {
+                match result {
+                    Ok(model) => fitted.push((candidate.index, model)),
+                    Err(e) => out.failure = Some(format!("{label}: {e}")),
+                }
+            }
+        }
+        drop(views.train);
+        for batch in prediction_batches(scoring.predictors(), None) {
+            let valid = batch?;
+            fitted.retain(|(index, model)| {
+                let values = &mut validation.predictions[*index];
+                if let Err(e) = append_predictions(model, &valid, width, values) {
+                    values.truncate(start);
+                    records[*index].failure = Some(format!("{label}: {e}"));
+                    return false;
+                }
+                true
+            });
+        }
+        for (index, _) in fitted {
+            check_prediction_count(
+                validation.predictions[index].len(),
+                start,
+                scoring.predictors().len(),
+                width,
+            )?;
+        }
+    }
+    // The schema-v1 reductions visit participant IDs in lexicographic order.
+    validation.rows.sort_unstable_by_key(|row| row.id);
+    if validation
+        .rows
+        .windows(2)
+        .any(|pair| pair[0].id >= pair[1].id)
+    {
+        return Err(EngineError::Invalid(
+            "duplicate validation participant ID".into(),
+        ));
+    }
+    let scale = validation.rows.iter().map(|r| r.weight).fold(0.0, f64::max);
+    let total = validation
+        .rows
+        .iter()
+        .map(|r| r.weight / scale)
+        .sum::<f64>();
+    for (out, values) in records
+        .iter_mut()
+        .zip(&validation.predictions)
+        .filter(|(r, _)| r.failure.is_none())
+    {
+        let risk: f64 = validation
+            .rows
+            .iter()
+            .map(|r| {
+                (r.weight / scale / total)
+                    * stacking_loss(spec.kind, r.response, &values[r.offset..r.offset + width])
+            })
+            .sum();
+        if risk.is_finite() && total > 0.0 {
+            out.validation_loss = Some(risk);
+        } else {
+            out.failure = Some("empty or nonfinite validation risk".into());
+        }
+    }
+    let mut refits: BTreeMap<usize, FittedModel> = BTreeMap::new();
+    let select = |records: &mut Vec<CandidateRecord>| -> Result<_> {
+        let eligible: Vec<_> = records
+            .iter()
+            .enumerate()
+            .filter_map(|(j, r)| r.failure.is_none().then_some(j))
+            .collect();
+        if eligible.is_empty() {
+            return Err(EngineError::AllCandidatesFailed {
+                task: task.into(),
+                candidates: validation.finish(std::mem::take(records), detail),
+            });
+        }
+        let combination = match select_combination(spec, &eligible, records, &validation) {
+            Ok(c) => c,
+            Err(e) => {
+                return Err(EngineError::CombinationFailed {
+                    task: task.into(),
+                    cause: e.to_string(),
+                    candidates: validation.finish(std::mem::take(records), detail),
+                })
+            }
+        };
+        Ok((eligible, combination))
+    };
+    let (mut eligible, mut combination) = select(&mut records)?;
+    let train = prepare(part, split_context, false)?.train;
+    let matrix = OnceLock::new();
+    let training = TrainingSplit::new(part, &train, &matrix, spec, task, split_context);
+    loop {
+        let mut all_zero_fallback_reason = None;
+        if matches!(&combination, EnsembleCombination::BestValidationLoss { .. }) {
+            all_zero_fallback_reason = Some("normalised_nnls_all_zero_solution");
+        }
+        let mut failed = false;
+        let needed: std::collections::BTreeSet<_> = eligible
+            .iter()
+            .zip(combination.weights())
+            .filter(|(j, w)| **w != 0.0 && !refits.contains_key(*j))
+            .map(|(&j, _)| j)
+            .collect();
+        let mut jobs: Vec<_> = candidates
+            .iter()
+            .zip(&mut records)
+            .filter(|(c, _)| needed.contains(&c.index))
+            .collect();
+        // Tuning can prepare recursive targets and append fits to the report.
+        // Only speculate on untuned fits, and record results up to the first failure.
+        let batch_size = if jobs.iter().any(|(c, _)| c.candidate.penalty_grid.is_some()) {
+            1
+        } else {
+            threads
+        };
+        'refit: for batch in jobs.chunks_mut(batch_size) {
+            let fits = training.fits(batch, prepare, threads, |model, digest, _| {
+                Ok((model, digest))
+            })?;
+            for ((candidate, out), fitted) in batch.iter_mut().zip(fits) {
+                match fitted {
+                    Ok((model, digest)) => {
+                        record(&model, digest, out);
+                        refits.insert(candidate.index, model);
+                    }
+                    Err(e) => {
+                        out.failure = Some(format!("refit: {e}"));
+                        failed = true;
+                        break 'refit;
+                    }
+                }
+            }
+        }
+        if failed {
+            (eligible, combination) = select(&mut records)?;
+            continue;
+        }
+        let mut models = Vec::new();
+        for (&j, &weight) in eligible.iter().zip(combination.weights()) {
+            records[j].weight = weight;
+            if weight > 0.0 {
+                models.push((refits.remove(&j).unwrap(), weight));
+            }
+        }
+        return Ok((
+            Ensemble {
+                models,
+                kind: spec.kind.clone(),
+            },
+            LearningRecord {
+                task: task.into(),
+                skipped_identity_exposure_law: None,
+                response_kind: spec.kind.clone(),
+                library: spec.library.to_vec(),
+                combiner: spec.combiner,
+                inner_membership: membership(&splits, detail),
+                candidates: validation.finish(records, detail),
+                validation_metric: match spec.kind {
+                    ResponseKind::Real => "weighted_squared_error",
+                    _ => "weighted_brier_score",
+                },
+                all_zero_fallback_reason,
+                combination,
+            },
+        ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_algorithm_predicts_the_same_bits_in_one_row_uneven_and_full_batches() {
+        use margot_data::{assign_folds, PreparedCohort, Side, Stage};
+        let input: crate::RunInput = serde_json::from_str(include_str!(
+            "../../../fixtures/lmtp-two-wave-synthetic.json"
+        ))
+        .unwrap();
+        let cohort = PreparedCohort::new(input.cohort).unwrap();
+        let part = assign_folds(&cohort, 2, 42).unwrap().partition(0).unwrap();
+        for algorithm in [
+            Algorithm::Mean,
+            Algorithm::Ridge,
+            Algorithm::Logistic,
+            Algorithm::Multinomial,
+            Algorithm::ProportionalOdds,
+            Algorithm::Forest(ForestConfig {
+                n_trees: 3,
+                ..Default::default()
+            }),
+            Algorithm::HistGbm(HistGbmConfig {
+                n_rounds: 3,
+                ..Default::default()
+            }),
+            Algorithm::Xbart(XbartConfig {
+                n_trees: 3,
+                n_sweeps: 2,
+                burn_in: 1,
+                ..Default::default()
+            }),
+            Algorithm::Lasso { standardize: true },
+            Algorithm::ElasticNet {
+                alpha: 0.5,
+                standardize: true,
+            },
+        ] {
+            let (role, kind) = match algorithm {
+                Algorithm::Mean | Algorithm::Multinomial | Algorithm::ProportionalOdds => (
+                    Role::Exposure(Stage::First),
+                    ResponseKind::Categorical(vec![0, 1]),
+                ),
+                Algorithm::Logistic => (Role::Observation(Stage::First), ResponseKind::Binary),
+                _ => (Role::Outcome(Stage::Second), ResponseKind::Real),
+            };
+            let train = part.training(role, None).unwrap();
+            let x = DesignMatrix::from_view(train.predictors()).unwrap();
+            let request = FitRequest::from_training("batch test", &kind, &x, &train)
+                .unwrap()
+                .with_random_stream(42);
+            let model = algorithm.fit(request, None).unwrap();
+            let view = part.predict_on(Side::Validation, role).unwrap();
+            let reference = DesignMatrix::from_view(&view).unwrap();
+            let expected: Vec<_> = model
+                .predict(PredictRequest {
+                    features: &reference,
+                })
+                .unwrap()
+                .values
+                .into_iter()
+                .flatten()
+                .map(f64::to_bits)
+                .collect();
+            assert!(view.len() > 7 && !view.len().is_multiple_of(7));
+            for size in [1, 7, view.len()] {
+                let mut actual = Vec::new();
+                for batch in prediction_batches_of(&view, None, size) {
+                    append_predictions(&model, &batch.unwrap(), response_width(&kind), &mut actual)
+                        .unwrap();
+                }
+                assert_eq!(
+                    actual.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+                    expected,
+                    "{algorithm:?}, batch size {size}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn penalty_log_loss_distinguishes_zero_mass_from_a_small_positive_tail() {
+        let kind = ResponseKind::Categorical(vec![7, -3, 2]);
+        let p = [1.0, f64::from_bits(1), 0.0];
+        assert_eq!(penalty_loss(&kind, 2.0, &p).unwrap(), None);
+        assert_eq!(penalty_loss(&kind, -3.0, &p).unwrap(), Some(-p[1].ln()));
+        assert_eq!(penalty_loss(&kind, 7.0, &p).unwrap(), Some(0.0));
+        for (y, p) in [(1.0, 0.0), (0.0, 1.0)] {
+            assert_eq!(penalty_loss(&ResponseKind::Binary, y, &[p]).unwrap(), None);
+        }
+    }
+
+    #[test]
+    fn refit_failure_reselects_before_recording_later_candidates() {
+        use crate::RunInput;
+        use margot_data::{assign_folds, PreparedCohort, Stage};
+
+        let input: RunInput = serde_json::from_str(include_str!(
+            "../../../fixtures/lmtp-two-wave-synthetic.json"
+        ))
+        .unwrap();
+        let cohort = PreparedCohort::new(input.cohort).unwrap();
+        let folds = assign_folds(&cohort, 2, 42).unwrap();
+        let part = folds.partition(0).unwrap();
+        let library = [
+            (Algorithm::Lasso { standardize: false }, 1.0),
+            (Algorithm::Ridge, 0.3),
+            (Algorithm::Ridge, 0.01),
+        ]
+        .map(|(algorithm, penalty)| Candidate {
+            algorithm,
+            controls: Controls {
+                penalty,
+                max_iterations: 1,
+                ..Default::default()
+            },
+            penalty_grid: None,
+        });
+        let spec = EnsembleSpec {
+            kind: &ResponseKind::Real,
+            library: &library,
+            combiner: Combiner::Simplex,
+            all_zero_policy: AllZeroPolicy::Fail,
+            inner_folds: 2,
+            root_seed: 42,
+        };
+        let targets = |intercept: f64, slope: f64| {
+            cohort
+                .baseline_rows()
+                .map(|row| {
+                    (
+                        row.id.to_owned(),
+                        intercept + slope * f64::from(row.exposure[0].unwrap()),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+        // Compress the validation contrast so stacking mixes two predictions.
+        // Amplifying only the refit contrast makes one lasso sweep insufficient.
+        let train = targets(0.0, 1.0);
+        let score = targets(0.375, 0.25);
+        let full = targets(0.0, 100.0);
+        let run = |threads, refit_targets| {
+            let role = Role::Outcome(Stage::First);
+            let (_, report) = fit_with(
+                &part,
+                spec,
+                "refit",
+                "refit",
+                FitOptions {
+                    detail: ReportDetail::Full,
+                    threads,
+                },
+                &mut |p, _, inner| {
+                    Ok(Views {
+                        train: p
+                            .training(role, Some(if inner { &train } else { refit_targets }))?,
+                        score: inner.then(|| p.scoring(role, Some(&score))).transpose()?,
+                    })
+                },
+            )
+            .unwrap();
+            report
+        };
+        // The unperturbed library selects the intercept-only lasso and the lighter ridge.
+        let initial = run(1, &train);
+        assert!(initial.candidates[0].weight > 0.0 && initial.candidates[2].weight > 0.0);
+        assert_eq!(initial.candidates[1].weight, 0.0);
+
+        let serial = run(1, &full);
+        let candidates = &serial.candidates;
+        assert_eq!(
+            candidates[0].failure.as_deref(),
+            Some("refit: Invalid: refit/candidate/0: DidNotConverge")
+        );
+        assert_eq!(candidates[1].weight, 1.0);
+        assert_eq!(candidates[2].weight, 0.0);
+        assert!(candidates[2].failure.is_none());
+        // Two validation fits each, plus exactly one refit for the reselected ridge.
+        assert_eq!(
+            candidates.iter().map(|c| c.fits.len()).collect::<Vec<_>>(),
+            [2, 3, 2]
+        );
+        assert_eq!(
+            serde_json::to_vec(&serial).unwrap(),
+            serde_json::to_vec(&run(8, &full)).unwrap()
+        );
+    }
+
+    #[test]
+    fn all_zero_fallback_selects_lowest_validation_loss_for_signed_targets() {
+        let validation = Validation {
+            width: 1,
+            rows: vec![
+                ValidationRow {
+                    id: "a",
+                    response: -1.0,
+                    weight: 1.0,
+                    offset: 0,
+                },
+                ValidationRow {
+                    id: "b",
+                    response: 1.0,
+                    weight: 1.0,
+                    offset: 1,
+                },
+            ],
+            predictions: vec![vec![1.0, -1.0], vec![0.25, -0.25]],
+        };
+        let records = [1.0_f64, 0.25].map(|p| CandidateRecord {
+            validation_loss: Some((1.0 + p).powi(2)),
+            ..Default::default()
+        });
+        let library = [Algorithm::Mean, Algorithm::Ridge].map(|algorithm| Candidate {
+            algorithm,
+            controls: Controls::default(),
+            penalty_grid: None,
+        });
+        let spec = EnsembleSpec {
+            kind: &ResponseKind::Real,
+            library: &library,
+            combiner: Combiner::NormalisedNnls,
+            all_zero_policy: AllZeroPolicy::default(),
+            inner_folds: 2,
+            root_seed: 1,
+        };
+        assert_eq!(
+            select_combination(spec, &[0], &records, &validation)
+                .unwrap()
+                .weights(),
+            [1.0]
+        );
+        assert!(matches!(
+            select_combination(spec, &[0, 1], &records, &validation),
+            Err(Failure::AllZeroSolution)
+        ));
+        let selected = select_combination(
+            EnsembleSpec {
+                all_zero_policy: AllZeroPolicy::BestValidationLoss,
+                ..spec
+            },
+            &[0, 1],
+            &records,
+            &validation,
+        )
+        .unwrap();
+        assert_eq!(selected.weights(), [0.0, 1.0]);
+    }
+}

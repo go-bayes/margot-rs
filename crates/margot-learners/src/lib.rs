@@ -1,0 +1,417 @@
+#![forbid(unsafe_code)]
+//! Fixed-penalty, single-threaded learners on explicitly materialised partitions.
+mod combiner;
+mod fit;
+mod numeric;
+pub use combiner::*;
+pub use fit::trees::{
+    BinnedFeatures, ForestConfig, HistGbmConfig, TreeDiagnostics, TreeSettings,
+    WeightedForestLearner, WeightedHistGbmLearner, WeightedXbartLearner, XbartConfig,
+};
+pub use fit::{
+    CvPenaltyGrid, WeightedElasticNetLearner, WeightedLogisticRidgeLearner, WeightedMeanLearner,
+    WeightedMultinomialRidgeLearner, WeightedProportionalOddsLearner, WeightedRidgeLearner,
+};
+use margot_data::{check_probabilities, PredictionView, Role, TrainingView};
+use numeric::{dot, softmax};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicBool, Ordering},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResponseKind {
+    Real,
+    Binary,
+    Categorical(Vec<i32>),
+}
+
+/// Dense row-major materialisation. The caller owns the matrix and its budget.
+#[derive(Clone, Debug)]
+pub struct DesignMatrix {
+    ids: Vec<String>,
+    names: Vec<String>,
+    data: Vec<f64>,
+}
+impl DesignMatrix {
+    pub fn new(ids: Vec<String>, names: Vec<String>, data: Vec<f64>) -> Result<Self, Failure> {
+        if ids.len().checked_mul(names.len()) != Some(data.len())
+            || data.iter().any(|v| !v.is_finite())
+        {
+            return Err(Failure::InvalidDesign);
+        }
+        for values in [&ids, &names] {
+            if values.iter().any(String::is_empty)
+                || values.iter().collect::<BTreeSet<_>>().len() != values.len()
+            {
+                return Err(Failure::InvalidDesign);
+            }
+        }
+        Ok(Self { ids, names, data })
+    }
+    pub fn from_view(view: &PredictionView<'_>) -> Result<Self, Failure> {
+        let mut ids = Vec::with_capacity(view.len());
+        let mut values = Vec::with_capacity(view.len() * view.names().len());
+        for i in 0..view.len() {
+            ids.push(view.row_id(i).ok_or(Failure::InvalidDesign)?.to_owned());
+            values.extend(view.features(i).ok_or(Failure::InvalidDesign)?);
+        }
+        Self::new(ids, view.names().to_vec(), values)
+    }
+    pub fn row_ids(&self) -> &[String] {
+        &self.ids
+    }
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+    pub fn row(&self, i: usize) -> &[f64] {
+        let p = self.names.len();
+        &self.data[i * p..(i + 1) * p]
+    }
+    pub fn rows(&self) -> usize {
+        self.ids.len()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Controls {
+    pub penalty: f64,
+    pub tolerance: f64,
+    pub max_iterations: usize,
+}
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            penalty: 0.1,
+            tolerance: 1e-12,
+            max_iterations: 150,
+        }
+    }
+}
+/// Training responses and weights remain bound to their validated design.
+/// ```compile_fail
+/// use margot_learners::FitRequest;
+/// fn replace(mut request: FitRequest<'_>) { request.response = &[]; }
+/// ```
+#[derive(Clone, Copy)]
+pub struct FitRequest<'a> {
+    request_source: &'static str,
+    task_identity: &'a str,
+    response_kind: &'a ResponseKind,
+    features: &'a DesignMatrix,
+    response: &'a [f64],
+    case_weights: &'a [f64],
+    controls: Controls,
+    random_stream: u64,
+    /// Budget for the solver's numeric workspace, excluding caller-owned input.
+    workspace_bytes: usize,
+    cancel: Option<&'a AtomicBool>,
+}
+impl<'a> FitRequest<'a> {
+    /// Construct a numeric fixture or benchmark request from caller-selected rows.
+    pub fn unchecked_for_benchmark(
+        task_identity: &'a str,
+        kind: &'a ResponseKind,
+        features: &'a DesignMatrix,
+        response: &'a [f64],
+        weights: &'a [f64],
+    ) -> Self {
+        Self {
+            request_source: "unchecked_benchmark",
+            task_identity,
+            response_kind: kind,
+            features,
+            response,
+            case_weights: weights,
+            controls: Controls::default(),
+            random_stream: 0,
+            workspace_bytes: 256 * 1024 * 1024,
+            cancel: None,
+        }
+    }
+    /// Bind responses and weights to an exact materialisation of this training view.
+    /// ```compile_fail
+    /// use margot_data::ScoringView;
+    /// use margot_learners::{DesignMatrix, FitRequest, ResponseKind};
+    /// fn leak(x: &DesignMatrix, scored: &ScoringView<'_>) {
+    ///     let _ = FitRequest::from_training("fit", &ResponseKind::Real, x, scored);
+    /// }
+    /// ```
+    pub fn from_training<S: Copy>(
+        task_identity: &'a str,
+        kind: &'a ResponseKind,
+        features: &'a DesignMatrix,
+        view: &'a TrainingView<'_, S>,
+    ) -> Result<Self, Failure> {
+        match (view.role(), kind) {
+            (Role::Exposure(_), ResponseKind::Categorical(domain))
+                if domain == view.exposure_domain() => {}
+            (Role::Observation(_), ResponseKind::Binary)
+            | (Role::Outcome(_), ResponseKind::Real) => {}
+            (Role::Outcome(_), ResponseKind::Binary) if view.is_terminal() => {}
+            _ => return Err(Failure::UnsupportedResponse),
+        }
+        let predictors = view.predictors();
+        if features.names() != predictors.names()
+            || features.rows() != predictors.len()
+            || (0..features.rows()).any(|i| {
+                predictors.row_id(i) != Some(features.row_ids()[i].as_str())
+                    || predictors.features(i).as_deref() != Some(features.row(i))
+            })
+        {
+            return Err(Failure::InvalidDesign);
+        }
+        Ok(Self {
+            request_source: "training_view",
+            ..Self::unchecked_for_benchmark(
+                task_identity,
+                kind,
+                features,
+                view.response(),
+                view.weights(),
+            )
+        })
+    }
+    /// Name a candidate fit on the same validated training rows.
+    pub fn with_task_identity(mut self, identity: &'a str) -> Self {
+        self.task_identity = identity;
+        self
+    }
+    pub fn with_controls(mut self, controls: Controls) -> Self {
+        self.controls = controls;
+        self
+    }
+    pub fn with_random_stream(mut self, random_stream: u64) -> Self {
+        self.random_stream = random_stream;
+        self
+    }
+    pub fn with_workspace_bytes(mut self, workspace_bytes: usize) -> Self {
+        self.workspace_bytes = workspace_bytes;
+        self
+    }
+    pub fn with_cancellation(mut self, cancellation: &'a AtomicBool) -> Self {
+        self.cancel = Some(cancellation);
+        self
+    }
+    pub fn task_identity(&self) -> &'a str {
+        self.task_identity
+    }
+    pub fn response_kind(&self) -> &'a ResponseKind {
+        self.response_kind
+    }
+    pub fn features(&self) -> &'a DesignMatrix {
+        self.features
+    }
+    pub fn response(&self) -> &'a [f64] {
+        self.response
+    }
+    pub fn case_weights(&self) -> &'a [f64] {
+        self.case_weights
+    }
+    pub fn request_source(&self) -> &'static str {
+        self.request_source
+    }
+    pub fn workspace_bytes(&self) -> usize {
+        self.workspace_bytes
+    }
+    pub fn controls(&self) -> Controls {
+        self.controls
+    }
+    pub fn random_stream(&self) -> u64 {
+        self.random_stream
+    }
+    pub fn active(&self) -> Result<(), Failure> {
+        if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            Err(Failure::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub enum Failure {
+    InvalidDesign,
+    InvalidResponse,
+    InvalidWeights,
+    EmptyRiskSet,
+    InvalidControls,
+    UnsupportedResponse,
+    FeatureSchemaMismatch,
+    NumericalFailure,
+    SingularSystem,
+    DidNotConverge,
+    InvalidProbability,
+    MissingClasses {
+        domain: Vec<i32>,
+        counts: Vec<usize>,
+        missing: Vec<i32>,
+    },
+    OneClassBinary {
+        observed: u8,
+    },
+    AllZeroSolution,
+    WorkspaceExceeded,
+    Cancelled,
+}
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Failure {}
+#[derive(Debug, Serialize)]
+pub struct FitError {
+    pub task_identity: String,
+    pub failure: Failure,
+}
+pub type FitOutcome = Result<FittedModel, FitError>;
+pub trait Learner {
+    fn fit(&self, request: FitRequest<'_>) -> FitOutcome;
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct ElasticNetSettings {
+    pub alpha: f64,
+    pub standardize: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct FitDiagnostics {
+    pub request_source: &'static str,
+    pub task_identity: String,
+    pub algorithm: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elastic_net: Option<ElasticNetSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trees: Option<TreeDiagnostics>,
+    pub objective_definition: &'static str,
+    pub controls: Controls,
+    pub iterations: usize,
+    pub objective: f64,
+    pub gradient_inf_norm: f64,
+    pub relative_gradient_norm: f64,
+    pub class_domain: Vec<i32>,
+    pub class_counts: Vec<usize>,
+    pub missing_classes: Vec<i32>,
+    /// Original training weight total equals weight_scale times scaled_weight_total.
+    pub weight_scale: f64,
+    pub scaled_weight_total: f64,
+    pub workspace_bound_bytes: usize,
+    pub elapsed_seconds: f64,
+    pub random_stream: u64,
+    pub threads: usize,
+}
+#[derive(Debug)]
+enum ModelForm {
+    Constant,
+    Linear,
+    Softmax,
+    Ordinal(usize),
+    Trees(fit::trees::TreeModel),
+}
+#[derive(Debug)]
+pub struct FittedModel {
+    form: ModelForm,
+    kind: ResponseKind,
+    names: Vec<String>,
+    coefficients: Vec<f64>,
+    pub diagnostics: FitDiagnostics,
+}
+impl FittedModel {
+    /// For softmax each non-reference class has an intercept followed by slopes.
+    /// Proportional odds stores K-1 increasing cutpoints followed by the shared slopes.
+    /// Binary uses log odds of 1 vs 0. Categorical uses the last domain level as reference.
+    /// Tree ensembles expose their parameters through `tree_parameters` and have no coefficients.
+    pub fn coefficients(&self) -> &[f64] {
+        &self.coefficients
+    }
+    /// Raw split thresholds, child indices, leaves and aggregation parameters for model identity.
+    pub fn tree_parameters(&self) -> Option<impl Serialize + '_> {
+        match &self.form {
+            ModelForm::Trees(trees) => Some(trees),
+            _ => None,
+        }
+    }
+    pub fn feature_schema(&self) -> &[String] {
+        &self.names
+    }
+    pub fn predict(&self, req: PredictRequest<'_>) -> Result<Prediction, Failure> {
+        let mut values = Vec::with_capacity(req.features.rows());
+        let row_ids = req.features.ids.clone();
+        self.predict_rows(req, |_, prediction| {
+            values.push(prediction);
+            Ok(())
+        })?;
+        Ok(Prediction {
+            task_identity: self.diagnostics.task_identity.clone(),
+            response_kind: self.kind.clone(),
+            row_ids,
+            values,
+        })
+    }
+    /// Emit one validated row at a time in the requested order.
+    pub fn predict_rows(
+        &self,
+        req: PredictRequest<'_>,
+        mut emit: impl FnMut(&str, Vec<f64>) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        if req.features.names() != self.names {
+            return Err(Failure::FeatureSchemaMismatch);
+        }
+        for i in 0..req.features.rows() {
+            let x = req.features.row(i);
+            let result = match self.form {
+                ModelForm::Trees(ref trees) => trees.predict(x)?,
+                ModelForm::Constant => self.coefficients.clone(),
+                ModelForm::Linear => vec![dot(&self.coefficients, x)],
+                ModelForm::Ordinal(cuts) => {
+                    fit::ordinal_probabilities(&self.coefficients, cuts, x)?
+                }
+                ModelForm::Softmax => {
+                    let mut logits: Vec<_> = self
+                        .coefficients
+                        .chunks_exact(x.len() + 1)
+                        .map(|beta| dot(beta, x))
+                        .collect();
+                    logits.push(0.0);
+                    softmax(&mut logits, 0)?;
+                    if self.kind == ResponseKind::Binary {
+                        vec![logits[0]]
+                    } else {
+                        logits
+                    }
+                }
+            };
+            match &self.kind {
+                ResponseKind::Real if !result[0].is_finite() => {
+                    return Err(Failure::NumericalFailure)
+                }
+                ResponseKind::Binary if !(0.0..=1.0).contains(&result[0]) => {
+                    return Err(Failure::InvalidProbability)
+                }
+                ResponseKind::Categorical(domain) => {
+                    if result.len() != domain.len() {
+                        return Err(Failure::InvalidProbability);
+                    }
+                    check_probabilities(&result).map_err(|_| Failure::InvalidProbability)?;
+                }
+                _ => {}
+            }
+            emit(&req.features.ids[i], result)?;
+        }
+        Ok(())
+    }
+}
+pub struct PredictRequest<'a> {
+    pub features: &'a DesignMatrix,
+}
+#[derive(Debug, Serialize)]
+pub struct Prediction {
+    pub task_identity: String,
+    pub response_kind: ResponseKind,
+    pub row_ids: Vec<String>,
+    pub values: Vec<Vec<f64>>,
+}

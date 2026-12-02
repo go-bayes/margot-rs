@@ -1,0 +1,743 @@
+#![forbid(unsafe_code)]
+pub mod common;
+
+use common::batch as fixture;
+use margot_data::{Missingness, ObservationReason};
+use margot_engine::{
+    BatchRunInput, EngineError, PolicyImages, RegularisationProfile, ReportDetail,
+};
+use serde_json::{json, to_vec};
+
+#[test]
+fn mixed_batch_reproduces_every_standalone_report_byte_for_byte() {
+    let (mut batch, singles) = fixture::inputs();
+    let names: Vec<_> = batch.outcomes.iter().map(|s| s.name.clone()).collect();
+    batch.config.max_threads = 2;
+    let result = batch.run().unwrap();
+    assert!(result.batch_timings.is_none());
+    assert_eq!(result.outcomes.len(), singles.len());
+    for (name, single) in names.iter().zip(singles) {
+        let report = &result.outcomes[name];
+        let n = single.cohort.observation_masks[2]
+            .iter()
+            .filter(|&&r| r)
+            .count();
+        assert_eq!(report.shift_factors.support[1].observed, n);
+        assert_eq!(report.natural_factors.support[1].observed, n);
+        assert!(report.shift_factors.threshold.is_some());
+        assert_eq!(
+            to_vec(report).unwrap(),
+            to_vec(&single.run().unwrap()).unwrap(),
+            "{name}"
+        );
+    }
+    assert!(result.outcomes["binary_rr"]
+        .risk_ratio
+        .as_ref()
+        .unwrap()
+        .ratio
+        .is_some());
+    assert!(result.outcomes["zscore_continuous"].risk_ratio.is_none());
+}
+
+#[test]
+fn non_lexicographic_input_ids_match_in_single_and_batch_at_one_and_four_threads() {
+    let run = |threads| {
+        let (mut batch, singles) = fixture::inputs();
+        let ids: Vec<_> = [10, 9, 2, 1]
+            .into_iter()
+            .chain(3..9)
+            .chain(11..=batch.shared.participant_id.len())
+            .map(|id| id.to_string())
+            .collect();
+        batch.shared.participant_id = ids.clone();
+        batch.config.max_threads = threads;
+        let names: Vec<_> = batch.outcomes.iter().map(|s| s.name.clone()).collect();
+        let result = batch.run().unwrap();
+        for (name, mut single) in names.iter().zip(singles) {
+            single.cohort.participant_id = ids.clone();
+            single.config.max_threads = threads;
+            assert!(
+                to_vec(&result.outcomes[name]).unwrap() == to_vec(&single.run().unwrap()).unwrap(),
+                "{name} differs at {threads} threads"
+            );
+        }
+        to_vec(&result).unwrap()
+    };
+    assert!(run(1) == run(4), "batch differs between thread counts");
+}
+
+#[test]
+fn compact_batch_with_two_folds_and_five_threads_matches_serial_and_full_digest() {
+    let (mut batch, singles) = fixture::inputs();
+    batch.config.outer_folds = 2;
+    batch.config.report_detail = ReportDetail::Compact;
+    batch.config.max_threads = 1;
+    let serial = batch.clone().run().unwrap();
+    assert!(serial.batch_timings.is_none());
+    batch.config.max_threads = 5;
+    let parallel = batch.clone().run().unwrap();
+    assert!(to_vec(&serial).unwrap() == to_vec(&parallel).unwrap());
+    for (spec, mut single) in batch.outcomes.iter().zip(singles) {
+        single.config.outer_folds = 2;
+        single.config.max_threads = 5;
+        single.config.report_detail = ReportDetail::Compact;
+        assert!(
+            to_vec(&parallel.outcomes[&spec.name]).unwrap()
+                == to_vec(&single.run().unwrap()).unwrap(),
+            "{}",
+            spec.name
+        );
+    }
+    batch.config.report_detail = ReportDetail::Full;
+    assert_eq!(
+        parallel.shared_laws_digest,
+        batch.run().unwrap().shared_laws_digest
+    );
+}
+
+#[test]
+fn continuous_and_binary_outcomes_inherit_the_batch_ratio_request() {
+    let (mut batch, _) = fixture::inputs();
+    batch.config.request_risk_ratio = true;
+    batch.outcomes[0].request_risk_ratio = None;
+    batch.outcomes[1].request_risk_ratio = None;
+    let result = batch.run().unwrap();
+    for name in ["zscore_continuous", "binary_rr"] {
+        let report = &result.outcomes[name];
+        assert!(report.config.request_risk_ratio, "{name}");
+        assert!(report.risk_ratio.is_some(), "{name}");
+    }
+    // The third outcome explicitly requests no ratio of means.
+    let opted_out = &result.outcomes["zscore_extra_dropout"];
+    assert!(!opted_out.config.request_risk_ratio);
+    assert!(opted_out.risk_ratio.is_none());
+}
+
+#[test]
+fn compact_multiclass_tree_batch_matches_both_standalone_reports() {
+    let (mut batch, singles) = fixture::inputs();
+    batch.outcomes.truncate(2);
+    batch.shared.exposure_domain = vec![0, 1, 2];
+    batch.natural = PolicyImages::Shared(vec![0, 1, 2]);
+    batch.shift = PolicyImages::Shared(vec![1, 2, 2]);
+    for occasion in &mut batch.shared.exposure {
+        // Each four-person cluster has at least three observed exposures at each occasion.
+        for cluster in occasion.chunks_mut(4) {
+            for (level, observed) in cluster.iter_mut().flatten().enumerate() {
+                *observed = (level % 3) as i32;
+            }
+        }
+    }
+    let boost = serde_json::from_value(json!({
+        "algorithm": {"hist_gbm": {"n_rounds": 2, "max_depth": 1}}
+    }))
+    .unwrap();
+    let forest = serde_json::from_value(json!({
+        "algorithm": {"forest": {"n_trees": 8, "min_node_size": 8, "max_depth": 1}}
+    }))
+    .unwrap();
+    batch.config.exposure = vec![boost, forest];
+    batch.config.observation = batch.config.exposure.iter().rev().cloned().collect();
+    batch.config.report_detail = ReportDetail::Compact;
+    for spec in &mut batch.outcomes {
+        spec.observation_r3 = None;
+    }
+    let result = batch.clone().run().unwrap();
+    assert_eq!(result.outcomes.len(), 2);
+    for (spec, mut single) in batch.outcomes.iter().zip(singles) {
+        single.cohort.exposure_domain = batch.shared.exposure_domain.clone();
+        single.cohort.exposure = batch.shared.exposure.clone();
+        single.natural = batch.natural.clone();
+        single.shift = batch.shift.clone();
+        single.config.exposure = batch.config.exposure.clone();
+        single.config.observation = batch.config.observation.clone();
+        single.config.observation_r3 = None;
+        single.config.report_detail = ReportDetail::Compact;
+
+        let report = &result.outcomes[&spec.name];
+        assert!(report.cross_fitted_laws.is_empty());
+        for role in ["/g1", "/g2", "/q1", "/q2"] {
+            let mut records = report
+                .learning
+                .iter()
+                .filter(|r| r.task.ends_with(role))
+                .peekable();
+            assert!(records.peek().is_some(), "{} {role}", spec.name);
+            for record in records {
+                assert_eq!(record.candidates.len(), 2);
+                for candidate in &record.candidates {
+                    assert!(
+                        candidate.failure.is_none(),
+                        "{}: {:?}",
+                        record.task,
+                        candidate.failure
+                    );
+                }
+            }
+        }
+        assert!(
+            to_vec(report).unwrap() == to_vec(&single.run().unwrap()).unwrap(),
+            "{}",
+            spec.name
+        );
+    }
+}
+
+#[test]
+fn compact_mixed_batch_matches_standalone_and_replays_at_eight_threads() {
+    let (mut batch, singles) = fixture::inputs();
+    batch.outcomes.truncate(2);
+    batch.config.report_detail = ReportDetail::Compact;
+    batch.config.max_threads = 1;
+    batch.config.profile = RegularisationProfile::UncappedReference;
+    // Fit a boosted tree alongside the forest on the shared observation rows.
+    batch.config.observation.push(
+        serde_json::from_value(json!({
+            "algorithm": {"hist_gbm": {"n_rounds": 3, "max_depth": 2}}
+        }))
+        .unwrap(),
+    );
+    let serial = batch.clone().run().unwrap();
+    batch.config.max_threads = 8;
+    let parallel = batch.clone().run().unwrap();
+    assert!(to_vec(&serial).unwrap() == to_vec(&parallel).unwrap());
+    for (spec, mut single) in batch.outcomes.iter().zip(singles) {
+        single.config.report_detail = ReportDetail::Compact;
+        single.config.max_threads = 1;
+        single.config.profile = batch.config.profile;
+        single.config.observation = batch.config.observation.clone();
+        let report = &serial.outcomes[&spec.name];
+        assert!(report.cross_fitted_laws.is_empty());
+        assert!(
+            report.contrast.standard_error.is_some()
+                && report.contrast.confidence_interval.is_some()
+        );
+        assert!(report
+            .learning
+            .iter()
+            .flat_map(|r| &r.candidates)
+            .all(|c| c.validation_predictions.is_empty()));
+        assert!(
+            to_vec(report).unwrap() == to_vec(&single.run().unwrap()).unwrap(),
+            "{}",
+            spec.name
+        );
+    }
+    batch.config.report_detail = ReportDetail::Full;
+    let full = batch.run().unwrap();
+    let rows = &full.outcomes["binary_rr"].cross_fitted_laws;
+    let expected = margot_core::encoding::ordered_digest(
+        &rows
+            .iter()
+            .map(|(id, steps)| (id, &steps[0], steps[1].as_ref().map(|law| &law.g)))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(serial.shared_laws_digest, expected);
+}
+
+#[test]
+fn changing_a_terminal_mask_and_reordering_endpoints_preserve_other_reports() {
+    let (batch, _) = fixture::inputs();
+    let mut changed = batch.clone();
+    let report = batch.run().unwrap();
+    let full = changed.outcomes[0].clone();
+    let extra = &mut changed.outcomes[2];
+    extra.r3_mask = full.r3_mask;
+    extra.r3_observation_reason = full.r3_observation_reason;
+    extra.outcome_original_missingness = full.outcome_original_missingness;
+    extra.outcome = full.outcome;
+    changed.outcomes.reverse();
+    let other = changed.run().unwrap();
+    assert_eq!(report.shared_laws_digest, other.shared_laws_digest);
+    for name in ["zscore_continuous", "binary_rr"] {
+        assert_eq!(
+            to_vec(&report.outcomes[name]).unwrap(),
+            to_vec(&other.outcomes[name]).unwrap()
+        );
+    }
+    let before = &report.outcomes["zscore_extra_dropout"];
+    let after = &other.outcomes["zscore_extra_dropout"];
+    assert_ne!(
+        before.shift_factors.observation_digest,
+        after.shift_factors.observation_digest
+    );
+    assert_eq!(
+        before.shift_factors.exposure_digest,
+        after.shift_factors.exposure_digest
+    );
+    assert!(before.shift_factors.support[1].observed < after.shift_factors.support[1].observed);
+}
+
+#[test]
+fn a_new_stage_one_penalty_grid_adds_only_its_nested_shared_fits() {
+    use margot_engine::ensemble::Candidate;
+    let (mut batch, mut singles) = fixture::inputs();
+    let tuned: Vec<Candidate> = serde_json::from_value(json!([
+        {"algorithm":"ridge", "penalty_grid":{"folds":2, "penalties":[1.0, 0.1]}}
+    ]))
+    .unwrap();
+    batch.config.profile = RegularisationProfile::UncappedReference;
+    batch.config.record_timings = true;
+    for spec in &mut batch.outcomes[1..] {
+        spec.stage_one = Some(tuned.clone());
+    }
+    let result = batch.run().unwrap();
+    // Each outer fold has a root, two inner splits, and two penalty splits
+    // within each of those three contexts. They are common even across the two tuned endpoints.
+    assert_eq!(
+        result.batch_timings.unwrap().shared_fit_count,
+        2 * (3 + 3 * 2) * 3
+    );
+    let mut reference = singles.remove(1);
+    reference.config.profile = RegularisationProfile::UncappedReference;
+    reference.config.stage_one = tuned;
+    let single = reference.run().unwrap();
+    let paired = &result.outcomes["binary_rr"];
+    assert_eq!(
+        to_vec(&paired.learning).unwrap(),
+        to_vec(&single.learning).unwrap()
+    );
+    assert_eq!(
+        to_vec(&paired.risk_ratio).unwrap(),
+        to_vec(&single.risk_ratio).unwrap()
+    );
+    assert_eq!(
+        to_vec(&paired.contrast).unwrap(),
+        to_vec(&single.contrast).unwrap()
+    );
+    assert!(paired.contrast.standard_error.is_some());
+}
+
+#[test]
+fn different_penalty_fold_counts_match_each_standalone_report() {
+    let (mut batch, singles) = fixture::inputs();
+    batch.outcomes.truncate(2);
+    let mut expected = Vec::new();
+    for ((spec, mut single), folds) in batch.outcomes.iter_mut().zip(singles).zip([2, 3]) {
+        let library = serde_json::from_value(json!([
+            {"algorithm": "ridge", "penalty_grid": {"folds": folds, "penalties": [1.0, 0.1]}}
+        ]))
+        .unwrap();
+        single.config.stage_one = library;
+        spec.stage_one = Some(single.config.stage_one.clone());
+        expected.push((spec.name.clone(), to_vec(&single.run().unwrap()).unwrap()));
+    }
+    let report = batch.run().unwrap();
+    for (name, bytes) in expected {
+        assert_eq!(to_vec(&report.outcomes[&name]).unwrap(), bytes, "{name}");
+    }
+}
+
+#[test]
+fn serial_batch_matches_threaded_runs_with_identity_skip_and_r3_overrides() {
+    let (mut batch, singles) = fixture::inputs();
+    batch.config.skip_identity_exposure_laws = true;
+    batch.config.max_threads = 1;
+    batch.shift = PolicyImages::ByOccasion([vec![0, 1], vec![1, 1]]);
+    batch.config.observation_r3 = Some(
+        serde_json::from_value(json!([
+            {"algorithm": {"forest": {"n_trees": 8, "min_node_size": 64}}}
+        ]))
+        .unwrap(),
+    );
+    // Continuous endpoints can explicitly request a ratio of means.
+    batch.outcomes[0].request_risk_ratio = Some(true);
+    let result = batch.clone().run().unwrap();
+    for (spec, mut single) in batch.outcomes.iter().zip(singles) {
+        single.shift = batch.shift.clone();
+        single.config.skip_identity_exposure_laws = true;
+        single.config.max_threads = 2;
+        single.config.request_risk_ratio = spec
+            .request_risk_ratio
+            .unwrap_or(batch.config.request_risk_ratio);
+        if single.config.observation_r3.is_none() {
+            single.config.observation_r3 = batch.config.observation_r3.clone();
+        }
+        let report = &result.outcomes[&spec.name];
+        assert!(report.shift_factors.support[0].skipped_identity_exposure_law);
+        assert!(!report.shift_factors.support[1].skipped_identity_exposure_law);
+        assert_eq!(
+            to_vec(report).unwrap(),
+            to_vec(&single.run().unwrap()).unwrap(),
+            "{}",
+            spec.name
+        );
+    }
+    assert!(result.outcomes["zscore_continuous"].risk_ratio.is_some());
+}
+
+#[test]
+fn standalone_input_errors_in_later_outcomes_precede_any_batch_fit() {
+    for case in [
+        "masked Y",
+        "binary value",
+        "empty stage one",
+        "no observed outcomes",
+        "missingness length",
+    ] {
+        let (mut batch, mut singles) = fixture::inputs();
+        let spec = &mut batch.outcomes[1];
+        let mut single = singles.remove(1);
+        match case {
+            "masked Y" => {
+                let i = spec.r3_mask.iter().position(|&r| !r).unwrap();
+                spec.outcome[i] = Some(0.0);
+                single.cohort.outcome[i] = Some(0.0);
+            }
+            "binary value" => {
+                let i = spec.r3_mask.iter().position(|&r| r).unwrap();
+                spec.outcome[i] = Some(2.0);
+                single.cohort.outcome[i] = Some(2.0);
+            }
+            "empty stage one" => {
+                spec.stage_one = Some(Vec::new());
+                single.config.stage_one.clear();
+            }
+            "no observed outcomes" => {
+                for (i, observed) in spec.r3_mask.iter_mut().enumerate().filter(|(_, r)| **r) {
+                    *observed = false;
+                    spec.r3_observation_reason[i] = ObservationReason::ItemMissing;
+                    spec.outcome_original_missingness[i] = Missingness::ItemMissing;
+                    spec.outcome[i] = None;
+                }
+                single.cohort.observation_masks[2] = spec.r3_mask.clone();
+                single.cohort.observation_reason[1] = spec.r3_observation_reason.clone();
+                single
+                    .cohort
+                    .original_missingness
+                    .insert("Y".into(), spec.outcome_original_missingness.clone());
+                single.cohort.outcome = spec.outcome.clone();
+            }
+            "missingness length" => {
+                spec.outcome_original_missingness.pop();
+                single
+                    .cohort
+                    .original_missingness
+                    .get_mut("Y")
+                    .unwrap()
+                    .pop();
+            }
+            _ => panic!("unknown invalid-input case {case}"),
+        }
+        let expected = single.run().unwrap_err().to_string();
+        // A ridge learner cannot fit the categorical exposure. Reaching the first fit would fail there.
+        batch.config.exposure = serde_json::from_value(json!([{"algorithm":"ridge"}])).unwrap();
+        let Err(EngineError::BatchOutcome { name, cause }) = batch.run() else {
+            panic!("expected an outcome error for {case}");
+        };
+        assert_eq!(name, "binary_rr", "{case}");
+        assert_eq!(cause.to_string(), expected, "{case}");
+    }
+}
+
+#[test]
+fn invalid_batches_fail_before_fitting() {
+    let (batch, _) = fixture::inputs();
+    let reject = |input: BatchRunInput, expected: &str| {
+        let error = input.run().unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    };
+    let mut bad = batch.clone();
+    bad.outcomes.clear();
+    reject(bad, "at least one outcome");
+    let mut bad = batch.clone();
+    bad.outcomes[1].name = bad.outcomes[0].name.clone();
+    reject(bad, "unique");
+    let mut bad = batch.clone();
+    bad.outcomes[1].name = " ".into();
+    reject(bad, "nonempty");
+    for name in [" x", "x ", "a\nb", "a\u{0085}b"] {
+        let mut bad = batch.clone();
+        bad.outcomes[1].name = name.into();
+        reject(bad, "trimmed");
+    }
+    let mut bad = batch.clone();
+    bad.outcomes[1].name = "__batch__".into();
+    reject(bad, "reserved");
+    for (name, message) in [
+        ("__batch__", "reserved"),
+        ("a\nb", "control"),
+        ("a\u{0085}b", "control"),
+    ] {
+        let (mut bad, _) = fixture::three_wave();
+        bad.outcomes[1].name = name.into();
+        assert!(bad.run().unwrap_err().to_string().contains(message));
+    }
+    let mut bad = batch.clone();
+    let i = bad.shared.r2_mask.iter().position(|&r| !r).unwrap();
+    bad.outcomes[2].r3_mask[i] = true;
+    reject(bad, "non-monotone");
+    let mut bad = batch.clone();
+    let i = bad.outcomes[1].r3_mask.iter().position(|&r| r).unwrap();
+    bad.outcomes[1].outcome[i] = Some(2.0);
+    reject(bad, "zero or one");
+    let mut bad = batch.clone();
+    bad.outcomes[0].r3_mask.pop();
+    reject(bad, "incomplete");
+    let mut bad = batch.clone();
+    bad.outcomes[2].observation_r3 = Some(vec![]);
+    reject(bad, "empty");
+    let mut bad = batch.clone();
+    bad.config.observation_r3 = Some(vec![]);
+    for spec in &mut bad.outcomes {
+        spec.observation_r3 = Some(bad.config.observation.clone());
+    }
+    reject(bad, "empty batch observation_r3");
+    let mut bad = batch.clone();
+    bad.schema_version = 2;
+    reject(bad, "schema");
+    let mut wire = serde_json::to_value(batch).unwrap();
+    wire["outcomes"][0]["obsevation_r3"] = json!([]);
+    assert!(serde_json::from_value::<BatchRunInput>(wire).is_err());
+}
+
+#[test]
+fn three_wave_batch_matches_each_standalone_at_both_details_and_thread_budgets() {
+    for profile in [
+        RegularisationProfile::UncappedReference,
+        RegularisationProfile::PooledQuantile99,
+    ] {
+        for detail in [ReportDetail::Full, ReportDetail::Compact] {
+            let (mut batch, singles) = fixture::three_wave();
+            batch.config.fitting.report_detail = detail;
+            batch.config.fitting.profile = profile;
+            batch.config.fitting.inference = margot_engine::InferenceRequest::PointAllowed;
+            let mut expected = Vec::new();
+            for (spec, mut single) in batch.outcomes.iter().zip(singles) {
+                single.config.fitting.report_detail = detail;
+                single.config.fitting.profile = profile;
+                single.config.fitting.inference = batch.config.fitting.inference;
+                expected.push((spec.name.clone(), to_vec(&single.run().unwrap()).unwrap()));
+            }
+            let serial = batch.clone().run().unwrap();
+            batch.config.fitting.max_threads = 8;
+            let threaded = batch.clone().run().unwrap();
+            assert!(to_vec(&serial).unwrap() == to_vec(&threaded).unwrap());
+            for (name, bytes) in expected {
+                assert!(
+                    bytes == to_vec(&threaded.outcomes[&name]).unwrap(),
+                    "{name}"
+                );
+            }
+            // Restore the third outcome's missing terminal rows, then fit it first.
+            let original = batch.outcomes[0].clone();
+            let third = &mut batch.outcomes[2];
+            third.final_mask = original.final_mask;
+            third.final_observation_reason = original.final_observation_reason;
+            third.outcome = original.outcome;
+            third.outcome_original_missingness = original.outcome_original_missingness;
+            batch.outcomes.reverse();
+            let changed = batch.run().unwrap();
+            assert_eq!(changed.shared_laws_digest, threaded.shared_laws_digest);
+            for name in ["binary_rr", "zscore_continuous"] {
+                assert!(
+                    to_vec(&changed.outcomes[name]).unwrap()
+                        == to_vec(&threaded.outcomes[name]).unwrap()
+                );
+            }
+            assert!(threaded.outcomes["binary_rr"]
+                .risk_ratio
+                .as_ref()
+                .unwrap()
+                .ratio
+                .is_some());
+            assert!(
+                threaded.outcomes["zscore_extra_dropout"]
+                    .natural_factors
+                    .support[2]
+                    .observed
+                    < threaded.outcomes["zscore_continuous"]
+                        .natural_factors
+                        .support[2]
+                        .observed
+            );
+        }
+    }
+}
+
+#[test]
+fn three_wave_batch_counts_only_shared_exposure_and_early_observation_fits() {
+    let (mut input, _) = fixture::three_wave();
+    input.config.fitting.record_timings = true;
+    let mut individual_fits = Vec::new();
+    for spec in &input.outcomes {
+        let mut single = input.clone();
+        single.outcomes = vec![spec.clone()];
+        individual_fits.push(
+            single
+                .run()
+                .unwrap()
+                .batch_timings
+                .unwrap()
+                .shared_fit_count,
+        );
+    }
+    let report = input.run().unwrap();
+    let count = report.batch_timings.unwrap().shared_fit_count;
+    assert!(count > 0 && count < individual_fits.iter().sum::<usize>());
+    // All endpoints use identical inner fold counts. Each needed partition fits once.
+    assert_eq!(count, *individual_fits.iter().max().unwrap());
+    let r = &report.outcomes["zscore_continuous"];
+    let expected = margot_core::encoding::ordered_digest(
+        &r.cross_fitted_laws
+            .iter()
+            .map(|(id, row)| (id, &row[..2], row[2].as_ref().map(|law| &law.g)))
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(expected, report.shared_laws_digest);
+    let unique_tasks: std::collections::BTreeSet<_> = report
+        .outcomes
+        .values()
+        .flat_map(|r| &r.learning)
+        .map(|r| r.task.as_str())
+        .filter(|p| {
+            ["/g/1", "/g/2", "/g/3", "/q/1", "/q/2"]
+                .iter()
+                .any(|end| p.ends_with(end))
+        })
+        .collect();
+    assert_eq!(count, unique_tasks.len());
+}
+
+#[test]
+fn multi_wave_batch_validates_each_terminal_transition_before_fitting() {
+    for case in [
+        "mask length",
+        "return",
+        "reason",
+        "masked value",
+        "missing value",
+        "source status",
+        "binary",
+    ] {
+        let (mut batch, _) = fixture::three_wave();
+        let spec = &mut batch.outcomes[1];
+        let observed = spec.final_mask.iter().position(|&r| r).unwrap();
+        let unreached = batch.shared.observation_masks[2]
+            .iter()
+            .position(|&r| !r)
+            .unwrap();
+        match case {
+            "mask length" => {
+                spec.final_mask.pop();
+            }
+            "return" => {
+                spec.final_mask[unreached] = true;
+            }
+            "reason" => {
+                spec.final_observation_reason[unreached] = ObservationReason::ItemMissing;
+            }
+            "masked value" => {
+                spec.outcome[unreached] = Some(0.0);
+            }
+            "missing value" => {
+                spec.outcome[observed] = None;
+            }
+            "source status" => {
+                spec.outcome_original_missingness[observed] = Missingness::Unknown;
+            }
+            _ => {
+                spec.outcome[observed] = Some(0.5);
+            }
+        }
+        let directory = common::Directory::create();
+        let err = batch.run_with_options(&directory.options()).unwrap_err();
+        assert!(
+            matches!(err, EngineError::BatchOutcome { ref name, .. } if name == "binary_rr"),
+            "{case}: {err}"
+        );
+        assert_eq!(std::fs::read_dir(&directory.0).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn changed_and_added_outcomes_resume_only_the_matching_report() {
+    for timed in [false, true] {
+        let dir = common::Directory::create();
+        let (mut batch, mut singles) = fixture::three_wave();
+        batch.config.fitting.record_timings = timed;
+        batch.config.fitting.max_threads = 1;
+        for (spec, name) in batch.outcomes.iter_mut().zip(["A", "B", "C"]) {
+            spec.name = name.into();
+        }
+        let mut first = batch.clone();
+        first.outcomes.truncate(2);
+        let first = first.run_with_options(&dir.options()).unwrap();
+        let a_path = dir.0.join("outcome_559aead08264d579.json");
+        let b_path = dir.0.join("outcome_df7e70e5021544f4.json");
+        let a_bytes = std::fs::read(&a_path).unwrap();
+        let b_bytes = std::fs::read(&b_path).unwrap();
+        let manifest = std::fs::read(dir.0.join("batch_manifest.json")).unwrap();
+
+        let terminal =
+            serde_json::from_value(json!([{"algorithm":"logistic"}, {"algorithm":"mean"}]))
+                .unwrap();
+        singles[1].config.fitting.terminal = terminal;
+        batch.outcomes[1].terminal = Some(singles[1].config.fitting.terminal.clone());
+        batch.config.fitting.max_threads = 4;
+        batch.outcomes.reverse();
+        let resumed = batch.clone().run_with_options(&dir.options()).unwrap();
+        assert!(std::fs::read(a_path).unwrap() == a_bytes);
+        assert!(std::fs::read(b_path).unwrap() != b_bytes);
+        assert!(std::fs::read(dir.0.join("batch_manifest.json")).unwrap() == manifest);
+        assert!(to_vec(&first.outcomes["A"]).unwrap() == to_vec(&resumed.outcomes["A"]).unwrap());
+        if timed {
+            assert_eq!(resumed.batch_timings.unwrap().resumed_outcomes, ["A"]);
+            assert_eq!(resumed.outcomes["A"].config.fitting.max_threads, 1);
+            assert_eq!(resumed.outcomes["B"].config.fitting.max_threads, 4);
+            let replay = batch.run_with_options(&dir.options()).unwrap();
+            assert_eq!(
+                replay.batch_timings.unwrap().resumed_outcomes,
+                ["A", "B", "C"]
+            );
+        } else {
+            for (single, name) in singles.into_iter().zip(["A", "B", "C"]) {
+                let expected = to_vec(&single.run().unwrap()).unwrap();
+                assert!(
+                    to_vec(&resumed.outcomes[name]).unwrap() == expected,
+                    "{name}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inherited_outcome_library_changes_refit_only_outcomes_using_the_default() {
+    let dir = common::Directory::create();
+    let (mut batch, _) = fixture::inputs();
+    batch.config.record_timings = true;
+    batch.outcomes.truncate(2);
+    batch.clone().run_with_options(&dir.options()).unwrap();
+    batch.config.terminal = serde_json::from_value(json!([{"algorithm":"mean"}])).unwrap();
+    let resumed = batch.run_with_options(&dir.options()).unwrap();
+    assert_eq!(
+        resumed.batch_timings.unwrap().resumed_outcomes,
+        ["binary_rr"]
+    );
+}
+
+#[test]
+fn malformed_shared_masks_are_reported_before_outcome_validation() {
+    for case in ["count", "early length", "last length"] {
+        let (mut batch, _) = fixture::three_wave();
+        let masks = &mut batch.shared.observation_masks;
+        match case {
+            "count" => {
+                masks.pop();
+            }
+            "early length" => {
+                masks[0].pop();
+            }
+            _ => {
+                masks.last_mut().unwrap().pop();
+            }
+        }
+        let err = batch.run().unwrap_err();
+        assert!(
+            matches!(err, EngineError::Invalid(ref message) if message.contains("shared observation_masks")),
+            "{err}"
+        );
+    }
+}

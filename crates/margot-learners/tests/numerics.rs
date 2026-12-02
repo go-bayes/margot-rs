@@ -1,0 +1,895 @@
+#![forbid(unsafe_code)]
+use margot_learners::*;
+use std::sync::atomic::AtomicBool;
+
+fn matrix(rows: &[&[f64]]) -> DesignMatrix {
+    let p = rows.first().map_or(0, |r| r.len());
+    DesignMatrix::new(
+        (0..rows.len()).map(|i| i.to_string()).collect(),
+        (0..p).map(|j| format!("x{j}")).collect(),
+        rows.iter().flat_map(|row| row.iter().copied()).collect(),
+    )
+    .unwrap()
+}
+fn close(x: f64, y: f64, tolerance: f64) {
+    assert!((x - y).abs() < tolerance, "{x} vs {y} at {tolerance}");
+}
+
+// Seven classes, with p coefficients per non-reference class including the intercept.
+// The reference probabilities use a separate dense Newton solve of the class-centred
+// ridge score in R. The raw-unit score below checks every coefficient on all 257 rows.
+fn check_raw_multinomial(p: usize, algorithm: &str, reference: [f64; 7]) {
+    let n = 257;
+    let x = DesignMatrix::new(
+        (0..n).map(|i| i.to_string()).collect(),
+        (0..p - 1).map(|j| format!("x{j}")).collect(),
+        (0..n)
+            .flat_map(|i| {
+                (0..p - 1).map(move |j| {
+                    let code = (i * (j + 3).pow(2) + (i * i % 257) * (j + 1)) % 257;
+                    match j {
+                        0 => (34 + code % 41) as f64,
+                        1 => (50_000 + 250 * (code % 241)) as f64,
+                        _ => (1 + code % 7) as f64,
+                    }
+                })
+            })
+            .collect(),
+    )
+    .unwrap();
+    let kind = ResponseKind::Categorical((0..7).collect());
+    let y: Vec<_> = (0..n).map(|i| (i % 7) as f64).collect();
+    let w: Vec<_> = (0..n).map(|i| (1 + i % 4) as f64).collect();
+    let controls = Controls {
+        penalty: 0.1,
+        tolerance: 1e-14,
+        max_iterations: 79,
+    };
+    let request =
+        FitRequest::unchecked_for_benchmark("raw-scale", &kind, &x, &y, &w).with_controls(controls);
+    let model = WeightedMultinomialRidgeLearner.fit(request).unwrap();
+    assert_eq!(model.coefficients().len(), 6 * p);
+    assert_eq!(model.diagnostics.algorithm, algorithm);
+    assert!((1..80).contains(&model.diagnostics.iterations));
+    let budget = model.diagnostics.workspace_bound_bytes;
+    assert!(matches!(
+        WeightedMultinomialRidgeLearner.fit(request.with_workspace_bytes(budget - 1)),
+        Err(FitError {
+            failure: Failure::WorkspaceExceeded,
+            ..
+        })
+    ));
+    let probabilities = values(&model, &x);
+    for (&fit, want) in probabilities[0].iter().zip(reference) {
+        close(fit, want, 1e-9);
+    }
+    let beta = model.coefficients();
+    let total: f64 = w.iter().sum();
+    for j in 0..p {
+        let centre = beta.chunks_exact(p).map(|b| b[j]).sum::<f64>() / 7.0;
+        for a in 0..6 {
+            let mut score = if j == 0 {
+                0.0
+            } else {
+                controls.penalty * (beta[a * p + j] - centre)
+            };
+            for i in 0..n {
+                let feature = if j == 0 { 1.0 } else { x.row(i)[j - 1] };
+                let observed = f64::from(u8::from(i % 7 == a));
+                score += w[i] / total * (probabilities[i][a] - observed) * feature;
+            }
+            close(score, 0.0, 1e-9);
+        }
+    }
+}
+
+#[test]
+fn raw_multinomial_newton_converges_at_30_coefficients() {
+    check_raw_multinomial(
+        5,
+        "multinomial_ridge_v1",
+        [
+            0.1573765721173074,
+            0.1445651813057498,
+            0.0430265917678161,
+            0.2364264626067893,
+            0.1128465446669315,
+            0.180363721847281,
+            0.1253949256881249,
+        ],
+    );
+}
+
+#[test]
+fn raw_multinomial_lbfgs_converges_at_72_coefficients() {
+    check_raw_multinomial(
+        12,
+        "multinomial_ridge_lbfgs_v1",
+        [
+            0.1317531543435526,
+            0.161431250656008,
+            0.0394398340585048,
+            0.2189270088813594,
+            0.2078162269372618,
+            0.0709589092483407,
+            0.1696736158749729,
+        ],
+    );
+}
+
+#[test]
+fn mean_is_invariant_for_each_response_kind_and_logits_tolerate_collinearity() {
+    let x = matrix(&[&[-1.0, -1.0], &[0.0, 0.0], &[1.0, 1.0], &[2.0, 2.0]]);
+    let w = [0.25, 3.0, 1.0, 7.0];
+    for (kind, y) in [
+        (ResponseKind::Real, [2.0, -8.0, 3.5, 12.0]),
+        (ResponseKind::Binary, [0.0, 1.0, 0.0, 1.0]),
+        (
+            ResponseKind::Categorical(vec![2, 1, 0]),
+            [0.0, 1.0, 2.0, 0.0],
+        ),
+    ] {
+        let original = fit(&WeightedMeanLearner, &x, &kind, &y, &w);
+        for c in [1e-3, 1e3] {
+            let other = fit(&WeightedMeanLearner, &x, &kind, &y, &w.map(|v| v * c));
+            for (&a, &b) in original.coefficients().iter().zip(other.coefficients()) {
+                close(a, b, 1e-10);
+            }
+        }
+        let learner: &dyn Learner = match kind {
+            ResponseKind::Real => continue,
+            ResponseKind::Binary => &WeightedLogisticRidgeLearner,
+            ResponseKind::Categorical(_) => &WeightedMultinomialRidgeLearner,
+        };
+        let model = fit(learner, &x, &kind, &y, &w);
+        for block in model.coefficients().chunks_exact(3) {
+            close(block[1], block[2], 1e-10);
+        }
+    }
+}
+
+#[test]
+fn nnls_can_remove_an_initially_active_candidate() {
+    let x = matrix(&[&[3.0, 1.0], &[1.0, 0.0]]);
+    let result = NormalisedNnlsCombiner
+        .fit(&x, &[1.0, -0.2], &[1.0, 1.0])
+        .unwrap();
+    // Column 0 enters first. At (0,1), the residual gradient is (0.1,0).
+    close(result.optimised[0], 0.0, 1e-12);
+    close(result.optimised[1], 1.0, 1e-12);
+    assert!(result.kkt_residual < 1e-9);
+}
+fn values(model: &FittedModel, x: &DesignMatrix) -> Vec<Vec<f64>> {
+    model
+        .predict(PredictRequest { features: x })
+        .unwrap()
+        .values
+}
+fn fit(
+    learner: &dyn Learner,
+    x: &DesignMatrix,
+    kind: &ResponseKind,
+    y: &[f64],
+    w: &[f64],
+) -> FittedModel {
+    let r = FitRequest::unchecked_for_benchmark("test/fold/train", kind, x, y, w).with_controls(
+        Controls {
+            penalty: 0.25,
+            ..Controls::default()
+        },
+    );
+    learner.fit(r).unwrap()
+}
+
+#[test]
+fn weighted_mean_rates_domain_order_and_rank_deficient_ridge() {
+    let x = matrix(&[&[-1.0], &[1.0]]);
+    let y = [-2.0, 4.0];
+    let w = [1.0, 3.0];
+    let real = ResponseKind::Real;
+    let mean = fit(&WeightedMeanLearner, &x, &real, &y, &w);
+    assert_eq!(values(&mean, &x), [vec![2.5], vec![2.5]]);
+    let binary = fit(
+        &WeightedMeanLearner,
+        &x,
+        &ResponseKind::Binary,
+        &[1.0, 0.0],
+        &w,
+    );
+    assert_eq!(values(&binary, &x)[0], [0.25]);
+    let cat = fit(
+        &WeightedMeanLearner,
+        &x,
+        &ResponseKind::Categorical(vec![3, 1, 9]),
+        &[3.0, 9.0],
+        &w,
+    );
+    assert_eq!(values(&cat, &x)[0], [0.25, 0.0, 0.75]);
+    assert_eq!(cat.diagnostics.missing_classes, [1]);
+    let ridge = fit(&WeightedRidgeLearner, &x, &real, &y, &w);
+    // Weighted covariance 2.25, variance .75, mean x=.5, mean y=2.5.
+    close(ridge.coefficients()[1], 2.25, 1e-12);
+    close(ridge.coefficients()[0], 1.375, 1e-12);
+    let duplicate = matrix(&[&[-1.0, -1.0], &[1.0, 1.0]]);
+    let fit = fit(&WeightedRidgeLearner, &duplicate, &real, &y, &w);
+    close(fit.coefficients()[1], fit.coefficients()[2], 1e-12);
+    close(fit.coefficients()[1], 2.25 / (1.5 + 0.25), 1e-12);
+}
+
+#[test]
+fn first_order_conditions_from_held_model_predictions_and_weight_invariance() {
+    let x = matrix(&[
+        &[-2.0, 1.0],
+        &[-1.0, 0.0],
+        &[0.0, 1.0],
+        &[0.5, 0.0],
+        &[1.0, -1.0],
+        &[2.0, 1.0],
+        &[3.0, 0.5],
+        &[3.0, -0.5],
+    ]);
+    let w = [1.0, 0.2, 1.5, 0.0, 7.0, 2.0, 0.3, 3.0];
+    let sum: f64 = w.iter().sum();
+    let yr = [-4.0, 0.0, 2.0, 9.0, 3.0, -1.0, 7.0, 0.0];
+    let yb = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 1.0, 1.0];
+    let yc = [1.0, 2.0, 3.0, 3.0, 2.0, 2.0, 3.0, 1.0];
+    let cases: [(&dyn Learner, ResponseKind, &[f64]); 3] = [
+        (&WeightedRidgeLearner, ResponseKind::Real, &yr),
+        (&WeightedLogisticRidgeLearner, ResponseKind::Binary, &yb),
+        (
+            &WeightedMultinomialRidgeLearner,
+            ResponseKind::Categorical(vec![3, 1, 2]),
+            &yc,
+        ),
+    ];
+    for (learner, kind, y) in cases {
+        let model = fit(learner, &x, &kind, y, &w);
+        let beta = model.coefficients();
+        let prediction = values(&model, &x);
+        let width = x.names().len() + 1;
+        let blocks = beta.len() / width;
+        for a in 0..blocks {
+            for j in 0..width {
+                let mut score = 0.0;
+                for (i, &weight) in w.iter().enumerate() {
+                    let y = match &kind {
+                        ResponseKind::Categorical(domain) => {
+                            f64::from(u8::from(y[i] == f64::from(domain[a])))
+                        }
+                        _ => y[i],
+                    };
+                    let feature = if j == 0 { 1.0 } else { x.row(i)[j - 1] };
+                    score += (weight / sum) * (prediction[i][a] - y) * feature;
+                }
+                if j > 0 {
+                    let centre = match &kind {
+                        ResponseKind::Categorical(domain) => {
+                            (0..blocks).map(|b| beta[b * width + j]).sum::<f64>()
+                                / domain.len() as f64
+                        }
+                        _ => 0.0,
+                    };
+                    score += 0.25 * (beta[a * width + j] - centre);
+                }
+                close(score, 0.0, 1e-9);
+            }
+        }
+        for c in [1e3, 1e-3] {
+            let wc = w.map(|v| v * c);
+            let other = fit(learner, &x, &kind, y, &wc);
+            for (&a, &b) in beta.iter().zip(other.coefficients()) {
+                close(a, b, 1e-10);
+            }
+            for (a, b) in prediction
+                .iter()
+                .flatten()
+                .zip(values(&other, &x).into_iter().flatten())
+            {
+                close(*a, b, 1e-10);
+            }
+        }
+        if let ResponseKind::Categorical(_) = kind {
+            for row in prediction {
+                assert!(row.iter().all(|v| (0.0..=1.0).contains(v)));
+                close(row.iter().sum(), 1.0, 1e-12);
+            }
+        }
+    }
+}
+#[test]
+fn intercept_only_rare_class_extreme_weights_and_out_of_range_logits() {
+    let x = matrix(&[&[], &[], &[], &[]]);
+    let w = [1e308, 1e308, 1e307, 1e300];
+    let kind = ResponseKind::Categorical(vec![2, 0, 1]);
+    let model = fit(
+        &WeightedMultinomialRidgeLearner,
+        &x,
+        &kind,
+        &[2.0, 2.0, 0.0, 1.0],
+        &w,
+    );
+    let total = 2.0 + 0.1 + 1e-8;
+    for (actual, expected) in
+        values(&model, &x)[0]
+            .iter()
+            .zip([2.0 / total, 0.1 / total, 1e-8 / total])
+    {
+        close(*actual, expected, 1e-14);
+    }
+    assert_eq!(model.diagnostics.class_counts, [2, 1, 1]);
+    let x = matrix(&[&[-1.0], &[-1.0], &[1.0], &[1.0]]);
+    let binary = fit(
+        &WeightedLogisticRidgeLearner,
+        &x,
+        &ResponseKind::Binary,
+        &[0.0, 0.0, 1.0, 1.0],
+        &[1.0; 4],
+    );
+    assert_eq!(
+        values(&binary, &matrix(&[&[-1e6], &[1e6]])),
+        [vec![0.0], vec![1.0]]
+    );
+}
+#[test]
+fn fail_explicitly_on_bad_requests_single_class_and_exhausted_iterations() {
+    let x = matrix(&[&[0.0], &[1.0]]);
+    let cat = ResponseKind::Categorical(vec![5, 6, 7]);
+    let r = FitRequest::unchecked_for_benchmark("one-class", &cat, &x, &[5.0, 6.0], &[0.0, 1.0]);
+    let error = WeightedMultinomialRidgeLearner.fit(r).unwrap_err();
+    assert_eq!(error.task_identity, "one-class");
+    assert_eq!(
+        error.failure,
+        Failure::MissingClasses {
+            domain: vec![5, 6, 7],
+            counts: vec![0, 1, 0],
+            missing: vec![5, 7]
+        }
+    );
+    let binary =
+        |y, w| FitRequest::unchecked_for_benchmark("binary", &ResponseKind::Binary, &x, y, w);
+    let r = binary(&[1.0, 1.0], &[0.0, 1.0]);
+    assert_eq!(
+        WeightedLogisticRidgeLearner.fit(r).unwrap_err().failure,
+        Failure::OneClassBinary { observed: 1 }
+    );
+    assert_eq!(values(&WeightedMeanLearner.fit(r).unwrap(), &x)[0], [1.0]);
+    let r = binary(&[0.0, 1.0], &[1.0, 1.0]).with_controls(Controls {
+        max_iterations: 1,
+        tolerance: 1e-15,
+        ..Controls::default()
+    });
+    assert_eq!(
+        WeightedLogisticRidgeLearner.fit(r).unwrap_err().failure,
+        Failure::DidNotConverge
+    );
+    let r = binary(&[0.0, 1.0], &[0.0, 0.0]);
+    assert_eq!(
+        WeightedMeanLearner.fit(r).unwrap_err().failure,
+        Failure::InvalidWeights
+    );
+    let r = binary(&[0.0, 1.0], &[1.0, -1.0]);
+    assert!(WeightedMeanLearner.fit(r).is_err());
+    let r = binary(&[1.0, 0.4], &[1.0, 1.0]);
+    assert!(WeightedMeanLearner.fit(r).is_err());
+    let r = binary(&[0.0, 1.0], &[1.0, 1.0]).with_workspace_bytes(1);
+    assert!(matches!(
+        WeightedLogisticRidgeLearner.fit(r).unwrap_err().failure,
+        Failure::WorkspaceExceeded
+    ));
+    let cancelled = AtomicBool::new(true);
+    let r = r.with_cancellation(&cancelled);
+    assert_eq!(
+        WeightedLogisticRidgeLearner.fit(r).unwrap_err().failure,
+        Failure::Cancelled
+    );
+}
+#[test]
+fn column_schema_predictions_and_unsupported_responses() {
+    let x = matrix(&[&[1.0], &[2.0]]);
+    let real = ResponseKind::Real;
+    let r = FitRequest::unchecked_for_benchmark("schema", &real, &x, &[2.0, 3.0], &[1.0, 1.0]);
+    assert_eq!(
+        WeightedLogisticRidgeLearner.fit(r).unwrap_err().failure,
+        Failure::UnsupportedResponse
+    );
+    let model = WeightedRidgeLearner.fit(r).unwrap();
+    let bad = DesignMatrix::new(vec!["a".into()], vec!["other".into()], vec![0.0]).unwrap();
+    assert_eq!(
+        model
+            .predict(PredictRequest { features: &bad })
+            .unwrap_err(),
+        Failure::FeatureSchemaMismatch
+    );
+}
+
+#[test]
+fn nnls_and_simplex_solve_different_weighted_problems() {
+    let x = matrix(&[&[1.0, 0.0], &[0.0, 1.0]]);
+    let y = [0.5, 0.4];
+    for scale in [1.0, 1e3, 1e-3] {
+        let w = [scale, 3.0 * scale];
+        let nnls = NormalisedNnlsCombiner.fit(&x, &y, &w).unwrap();
+        let simplex = SimplexCombiner.fit(&x, &y, &w).unwrap();
+        for j in 0..2 {
+            close(nnls.optimised[j], y[j], 1e-12);
+            close(nnls.weights[j], y[j] / 0.9, 1e-12);
+            close(simplex.weights[j], [0.575, 0.425][j], 1e-10);
+        }
+        // Equal partial derivatives for both positive simplex coefficients.
+        close(
+            0.25 * (simplex.weights[0] - y[0]),
+            0.75 * (simplex.weights[1] - y[1]),
+            1e-9,
+        );
+        close(simplex.weights.iter().sum(), 1.0, 1e-12);
+        let combined = simplex
+            .combine_probabilities(&[&[0.1, 0.9], &[0.7, 0.3]])
+            .unwrap();
+        close(combined[0], 0.575 * 0.1 + 0.425 * 0.7, 1e-10);
+        assert!(simplex
+            .combine_probabilities(&[&[0.4, 0.9], &[0.7, 0.3]])
+            .is_err());
+    }
+    let nnls = NormalisedNnlsCombiner
+        .fit(&x, &[-1.0, 3.0], &[1.0, 1.0])
+        .unwrap();
+    assert_eq!(nnls.weights, [0.0, 1.0]);
+    close(nnls.optimised[1], 3.0, 1e-12);
+    let simplex = SimplexCombiner.fit(&x, &[-1.0, 3.0], &[1.0, 1.0]).unwrap();
+    assert_eq!(simplex.weights, [0.0, 1.0]);
+    assert_eq!(
+        NormalisedNnlsCombiner
+            .fit(&x, &[-1.0, -2.0], &[1.0, 1.0])
+            .unwrap_err(),
+        Failure::AllZeroSolution
+    );
+}
+
+#[test]
+fn raw_scale_covariates_have_componentwise_stationary_fits() {
+    let n = 2304;
+    let rows: Vec<_> = (0..n)
+        .map(|i| {
+            let age = 34.0 + (i % 41) as f64;
+            let income = 50_000.0 + ((137 * i) % 100_001) as f64;
+            [age, income]
+        })
+        .collect();
+    let x = matrix(&rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>());
+    let w: Vec<_> = (0..n).map(|i| 1.0 + (i % 5) as f64).collect();
+    let y: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| 0.25 * r[0] + 0.75 * r[1] + ((71 * i) % 13) as f64 - 6.0)
+        .collect();
+    let binary: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| u8::from(((i * 811 % 101) as f64) < 10.0 + r[1] / 2000.0) as f64)
+        .collect();
+    let classes: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let draw = (i * 61 % 101) as f64;
+            if draw < r[0] / 2.0 {
+                0.0
+            } else if draw < 52.0 + r[1] / 10_000.0 {
+                1.0
+            } else {
+                2.0
+            }
+        })
+        .collect();
+    let earnings: Vec<_> = y
+        .iter()
+        .enumerate()
+        .map(|(i, y)| y + ((i * 47) % 101) as f64 * 50.0)
+        .collect();
+    for model in [
+        fit(
+            &WeightedRidgeLearner,
+            &x,
+            &ResponseKind::Real,
+            &earnings,
+            &w,
+        ),
+        fit(
+            &WeightedLogisticRidgeLearner,
+            &x,
+            &ResponseKind::Binary,
+            &binary,
+            &w,
+        ),
+        fit(
+            &WeightedMultinomialRidgeLearner,
+            &x,
+            &ResponseKind::Categorical(vec![0, 1, 2]),
+            &classes,
+            &w,
+        ),
+    ] {
+        assert_eq!(model.diagnostics.request_source, "unchecked_benchmark");
+        assert!(model.diagnostics.relative_gradient_norm <= 1e-12);
+    }
+    for combo in [
+        NormalisedNnlsCombiner.fit(&x, &y, &w),
+        SimplexCombiner.fit(&x, &y, &w),
+    ] {
+        let combo = combo.unwrap();
+        assert!(combo.relative_kkt_residual < 1e-12);
+        close(combo.weights[1], 0.75, 0.002);
+    }
+}
+
+#[test]
+fn correlated_and_duplicate_candidates_reach_the_optimum_on_a_small_face() {
+    // Centred orthogonal sign contrasts separate four nearly identical 1–7 predictions.
+    let rows: Vec<_> = (0..128)
+        .map(|i| {
+            let base = 1.1 + (i / 8) as f64 * 0.38;
+            let signs = [1, 2, 4].map(|bit| if i & bit == 0 { -0.012 } else { 0.012 });
+            [base, base + signs[0], base + signs[1], base + signs[2]]
+        })
+        .collect();
+    let x = matrix(&rows.iter().map(|r| r.as_slice()).collect::<Vec<_>>());
+    let target = [0.1, 0.2, 0.3, 0.4];
+    let y: Vec<_> = rows
+        .iter()
+        .map(|r| r.iter().zip(target).map(|(x, b)| x * b).sum())
+        .collect();
+    let weights = vec![1.0; rows.len()];
+    let combo = SimplexCombiner.fit(&x, &y, &weights).unwrap();
+    for (b, want) in combo.weights.iter().zip(target) {
+        close(*b, want, 1e-10);
+    }
+    assert!(combo.relative_kkt_residual < 1e-12 && combo.iterations <= 4);
+
+    for eps in [0.0, 1e-13] {
+        let duplicate: Vec<_> = rows
+            .iter()
+            .map(|r| [r[0], r[0] + eps * (r[2] - r[0]), r[1]])
+            .collect();
+        let x = matrix(&duplicate.iter().map(|r| r.as_slice()).collect::<Vec<_>>());
+        let y: Vec<_> = rows.iter().map(|r| 0.3 * r[0] + 0.7 * r[1]).collect();
+        for combo in [
+            SimplexCombiner.fit(&x, &y, &weights),
+            NormalisedNnlsCombiner.fit(&x, &y, &weights),
+        ] {
+            let combo = combo.unwrap();
+            assert!(combo.relative_kkt_residual < 1e-12 && combo.iterations <= 5);
+            close(combo.weights[2], 0.7, 1e-10);
+        }
+    }
+}
+
+#[test]
+fn binary_combinations_validate_each_scalar_probability() {
+    let x = matrix(&[&[1.0, 0.0], &[0.0, 1.0]]);
+    let combo = SimplexCombiner.fit(&x, &[0.25, 0.75], &[1.0, 1.0]).unwrap();
+    close(
+        combo.combine_probabilities(&[&[0.0], &[0.8]]).unwrap()[0],
+        0.6,
+        1e-12,
+    );
+    for invalid in [f64::NAN, 1.01, -0.01] {
+        assert!(combo.combine_probabilities(&[&[invalid], &[0.5]]).is_err());
+    }
+    assert!(combo.combine_probabilities(&[&[0.3], &[0.4, 0.6]]).is_err());
+}
+
+#[test]
+fn ordinal_score_in_cutpoint_coordinates_and_binary_equivalence() {
+    let levels = [4, 1, 8];
+    for p in [2, 25] {
+        let n = 135;
+        let x = DesignMatrix::new(
+            (0..n).map(|i| i.to_string()).collect(),
+            (0..p).map(|j| format!("x{j}")).collect(),
+            (0..n)
+                .flat_map(|i| (0..p).map(move |j| ((i * (j + 1) + j * j) as f64).cos()))
+                .collect(),
+        )
+        .unwrap();
+        let w: Vec<_> = (0..n).map(|i| 1.0 + (i % 4) as f64).collect();
+        let y: Vec<_> = (0..n)
+            .map(|i| f64::from(levels[(i / 3 + i % 5) % 3]))
+            .collect();
+        let total = w.iter().sum::<f64>();
+        let kind = ResponseKind::Categorical(levels.to_vec());
+        let model = fit(&WeightedProportionalOddsLearner, &x, &kind, &y, &w);
+        let b = model.coefficients();
+        assert!(b[0] < b[1]);
+        let probs = values(&model, &x);
+        // Differentiate the observed category probability directly in physical cutpoints.
+        let mut score = vec![0.0; p + 2];
+        for (i, pr) in probs.iter().enumerate() {
+            let c = levels.iter().position(|v| f64::from(*v) == y[i]).unwrap();
+            assert!(pr.iter().all(|x| *x > 0.0));
+            close(pr.iter().sum(), 1.0, 1e-12);
+            let cdf = [pr[0], pr[0] + pr[1]];
+            assert!(cdf[0] < cdf[1]);
+            let mut location = 0.0;
+            for j in 0..2 {
+                let sign = if c == j {
+                    -1.0
+                } else if c == j + 1 {
+                    1.0
+                } else {
+                    0.0
+                };
+                let term = w[i] / total * sign * cdf[j] * (1.0 - cdf[j]) / pr[c];
+                score[j] += term;
+                location -= term;
+            }
+            for (s, v) in score[2..].iter_mut().zip(x.row(i)) {
+                *s += location * v;
+            }
+        }
+        for (s, beta) in score[2..].iter_mut().zip(&b[2..]) {
+            *s += 0.25 * beta;
+        }
+        assert!(score.iter().all(|g| g.abs() < 1e-10), "{score:?}");
+        let scaled = fit(
+            &WeightedProportionalOddsLearner,
+            &x,
+            &kind,
+            &y,
+            &w.iter().map(|v| 7.0 * v).collect::<Vec<_>>(),
+        );
+        for (&a, &b) in scaled.coefficients().iter().zip(b) {
+            close(a, b, 1e-10);
+        }
+        let yb: Vec<_> = y.iter().map(|v| f64::from(u8::from(*v == 4.0))).collect();
+        let binary = fit(
+            &WeightedLogisticRidgeLearner,
+            &x,
+            &ResponseKind::Binary,
+            &yb,
+            &w,
+        );
+        let ordinal = fit(
+            &WeightedProportionalOddsLearner,
+            &x,
+            &ResponseKind::Categorical(vec![0, 1]),
+            &yb,
+            &w,
+        );
+        for (a, b) in values(&binary, &x).iter().zip(values(&ordinal, &x)) {
+            close(a[0], b[1], 1e-10);
+        }
+    }
+}
+#[test]
+fn ordinal_reports_exact_absent_positive_weight_levels() {
+    let x = matrix(&[&[], &[], &[]]);
+    let kind = ResponseKind::Categorical(vec![8, 3, 6, 9]);
+    let r = FitRequest::unchecked_for_benchmark(
+        "ordinal",
+        &kind,
+        &x,
+        &[8.0, 3.0, 6.0],
+        &[1.0, 0.0, 2.0],
+    );
+    assert_eq!(
+        WeightedProportionalOddsLearner.fit(r).unwrap_err().failure,
+        Failure::MissingClasses {
+            domain: vec![8, 3, 6, 9],
+            counts: vec![1, 0, 1, 0],
+            missing: vec![3, 9]
+        }
+    );
+}
+
+#[test]
+fn raw_ordinal_lbfgs_recovers_the_same_known_optimum_after_centring() {
+    let p = 20;
+    let cuts = [-1.6, -1.1, -0.4, 0.25, 0.8, 1.5];
+    let kind = ResponseKind::Categorical((0..7).collect());
+    let mut scales = vec![2.0; p];
+    scales[..2].copy_from_slice(&[8000.0, 10.0]);
+    let mut offsets = vec![4.0; p];
+    offsets[..2].copy_from_slice(&[80000.0, 45.0]);
+    let effects: Vec<_> = (0..p)
+        .map(|j| if j % 2 == 0 { 0.3 } else { -0.25 })
+        .collect();
+    let mut centred = Vec::new();
+    let mut raw = Vec::new();
+    let mut labels = Vec::new();
+    let mut weights = Vec::new();
+    // At each design point the seven case weights equal the exact model probabilities.
+    for j in 0..p {
+        for sign in [-1.0, 1.0] {
+            let mut row = vec![0.0; p];
+            row[j] = sign * scales[j];
+            let mut lower = 0.0;
+            for (c, upper) in cuts
+                .iter()
+                .map(|cut| 1.0 / (1.0 + f64::exp(sign * effects[j] - cut)))
+                .chain([1.0])
+                .enumerate()
+            {
+                centred.extend_from_slice(&row);
+                raw.extend(row.iter().zip(&offsets).map(|(x, offset)| x + offset));
+                labels.push(c as f64);
+                weights.push(upper - lower);
+                lower = upper;
+            }
+        }
+    }
+    let location_shift: f64 = offsets
+        .iter()
+        .zip(&effects)
+        .zip(&scales)
+        .map(|((offset, effect), scale)| offset * effect / scale)
+        .sum();
+    assert!(location_shift.abs() > 1.0);
+    for (data, shift) in [(centred, 0.0), (raw, location_shift)] {
+        let x = DesignMatrix::new(
+            (0..labels.len()).map(|i| i.to_string()).collect(),
+            (0..p).map(|j| format!("x{j}")).collect(),
+            data,
+        )
+        .unwrap();
+        let request =
+            FitRequest::unchecked_for_benchmark("raw ordinal", &kind, &x, &labels, &weights)
+                .with_controls(Controls {
+                    penalty: 0.0,
+                    tolerance: 1e-13,
+                    max_iterations: 79,
+                });
+        let fitted = WeightedProportionalOddsLearner.fit(request).unwrap();
+        assert_eq!(fitted.diagnostics.algorithm, "proportional_odds_lbfgs_v1");
+        for (cut, expected) in fitted.coefficients()[..6].iter().zip(cuts) {
+            close(*cut, expected + shift, 1e-8);
+        }
+        for ((beta, scale), expected) in
+            fitted.coefficients()[6..].iter().zip(&scales).zip(&effects)
+        {
+            close(beta * scale, *expected, 1e-8);
+        }
+    }
+}
+
+#[test]
+fn unpenalised_lbfgs_ignores_constant_nonzero_columns() {
+    // With three classes, 33 slopes put both solvers above their Newton limits.
+    let p = 33;
+    let mut data = Vec::new();
+    let mut labels = Vec::new();
+    let mut weights = Vec::new();
+    for x in [-1.0, 1.0] {
+        let mut lower = 0.0;
+        for (c, upper) in [-0.7, 0.5]
+            .iter()
+            .map(|cut| 1.0 / (1.0 + f64::exp(0.4 * x - cut)))
+            .chain([1.0])
+            .enumerate()
+        {
+            data.push(x);
+            data.extend(std::iter::repeat_n(7.0, p - 1));
+            labels.push(c as f64);
+            weights.push(upper - lower);
+            lower = upper;
+        }
+    }
+    let x = DesignMatrix::new(
+        (0..labels.len()).map(|i| i.to_string()).collect(),
+        (0..p).map(|j| format!("x{j}")).collect(),
+        data,
+    )
+    .unwrap();
+    let kind = ResponseKind::Categorical(vec![0, 1, 2]);
+    let r = FitRequest::unchecked_for_benchmark("constant columns", &kind, &x, &labels, &weights)
+        .with_controls(Controls {
+            penalty: 0.0,
+            ..Controls::default()
+        });
+    for learner in [
+        &WeightedMultinomialRidgeLearner as &dyn Learner,
+        &WeightedProportionalOddsLearner,
+    ] {
+        let model = learner.fit(r).unwrap();
+        assert!(model.diagnostics.algorithm.contains("lbfgs"));
+        for (i, row) in values(&model, &x).iter().enumerate() {
+            for (&actual, &expected) in row.iter().zip(&weights[(i / 3) * 3..]) {
+                close(actual, expected, 1e-9);
+            }
+        }
+    }
+}
+
+#[test]
+fn elastic_net_path_matches_independent_subgradient_and_ridge_limit() {
+    let n = 64;
+    // Orthogonal signed contrasts, unequal weights on an independent bit.
+    let x = DesignMatrix::new(
+        (0..n).map(|i| i.to_string()).collect(),
+        (0..4).map(|j| format!("x{j}")).collect(),
+        (0..n)
+            .flat_map(|i| (0..4).map(move |j| if i & (1 << j) == 0 { -1.0 } else { 1.0 }))
+            .collect(),
+    )
+    .unwrap();
+    let w: Vec<_> = (0..n).map(|i| 1.0 + (i / 16) as f64).collect();
+    let y: Vec<_> = (0..n)
+        .map(|i| 7.0 + 3.0 * x.row(i)[1] - 2.0 * x.row(i)[3])
+        .collect();
+    let real = ResponseKind::Real;
+    let req = FitRequest::unchecked_for_benchmark("sparse", &real, &x, &y, &w);
+    for alpha in [0.4, 1.0] {
+        let solver = WeightedElasticNetLearner {
+            alpha,
+            standardize: false,
+        };
+        let path = solver.fit_path(req, &[3.1, 0.75, 0.1]).unwrap();
+        for (model, lambda) in path.iter().zip([3.1, 0.75, 0.1]) {
+            let b = model.coefficients();
+            let pred = values(model, &x);
+            let total = w.iter().sum::<f64>();
+            for (j, &coefficient) in b.iter().enumerate() {
+                let grad: f64 = (0..n)
+                    .map(|i| {
+                        w[i] / total
+                            * (pred[i][0] - y[i])
+                            * if j == 0 { 1.0 } else { x.row(i)[j - 1] }
+                    })
+                    .sum();
+                if j == 0 {
+                    close(grad, 0.0, 1e-11);
+                } else if coefficient == 0.0 {
+                    assert!(grad.abs() <= lambda * alpha + 1e-11);
+                } else {
+                    close(
+                        grad + lambda * (1.0 - alpha) * coefficient
+                            + lambda * alpha * coefficient.signum(),
+                        0.0,
+                        1e-11,
+                    );
+                }
+            }
+        }
+        let b = path.last().unwrap().coefficients();
+        assert_eq!([b[1], b[3]], [0.0, 0.0]);
+        assert!(b[2] > 0.0 && b[4] < 0.0);
+        let scaled: Vec<_> = w.iter().map(|v| v * 19.5).collect();
+        let rescaled = solver
+            .fit(FitRequest::unchecked_for_benchmark(
+                "scaled", &real, &x, &y, &scaled,
+            ))
+            .unwrap();
+        for (&a, &b) in rescaled.coefficients().iter().zip(b) {
+            close(a, b, 1e-12);
+        }
+    }
+    let ridge = WeightedRidgeLearner.fit(req).unwrap();
+    let limit = WeightedElasticNetLearner {
+        alpha: 1e-13,
+        standardize: false,
+    }
+    .fit(req)
+    .unwrap();
+    for (&a, &b) in limit.coefficients().iter().zip(ridge.coefficients()) {
+        close(a, b, 1e-11);
+    }
+}
+
+#[test]
+fn standardised_solution_maps_to_raw_features_and_uses_training_scale() {
+    let x = matrix(&[&[8.0, 42.0], &[8.0, 42.0], &[14.0, 42.0], &[14.0, 42.0]]);
+    // Weighted training mean 12.5, SD sqrt(6.75), signal slope 2.
+    let y = [18.0, 18.0, 30.0, 30.0];
+    let solver = WeightedElasticNetLearner {
+        alpha: 1.0,
+        standardize: true,
+    };
+    let model = fit(&solver, &x, &ResponseKind::Real, &y, &[1.0, 1.0, 3.0, 3.0]);
+    let slope = 2.0 - 0.25 / 6.75_f64.sqrt();
+    close(model.coefficients()[1], slope, 1e-11);
+    close(model.coefficients()[0], 27.0 - 12.5 * slope, 1e-11);
+    assert_eq!(model.coefficients()[2], 0.0);
+    let one = values(&model, &matrix(&[&[16.0, 42.0]]));
+    let extreme = values(&model, &matrix(&[&[16.0, 42.0], &[1e90, -1e99]]));
+    assert_eq!(one[0], extreme[0]);
+    close(one[0][0], 27.0 + 3.5 * slope, 1e-11);
+}

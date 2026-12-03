@@ -1,7 +1,7 @@
 //! Content-addressed predictions for the indexed pipeline and the exposure audit.
 use super::{
-    exclude_manifest, failure, lock_directory, BatchEnvelope, RestoreDetail, BATCH_MANIFEST,
-    BATCH_MANIFEST_BINDING, BUILD_STAMP, READ_DETAIL,
+    exclude_manifest, failure, lock_directory, BatchEnvelope, BATCH_MANIFEST,
+    BATCH_MANIFEST_BINDING, BUILD_STAMP,
 };
 use crate::ensemble::{EnsembleSpec, LearningRecord};
 use crate::pipeline::{LawFit, LawPredictions};
@@ -138,11 +138,11 @@ impl LawRequest<'_, '_> {
         Ok((digest, width))
     }
 
-    fn verify(&self, name: &str, width: usize, fit: &LawPayload) -> Result<()> {
+    fn verify(&self, name: &str, width: usize, fit: &LawFit) -> Result<()> {
         if fit.record.task != self.task || fit.record.skipped_identity_exposure_law.is_some() {
             return Err(failure(name, "learning record differs from the law task"));
         }
-        for (view, predictions) in self.views.iter().zip(&fit.predictions) {
+        for (view, predictions) in self.views.iter().zip(fit.predictions.iter()) {
             let Some(view) = view else {
                 if !predictions.values.is_empty() || !predictions.row_digest.is_empty() {
                     return Err(failure(name, "unexpected prediction side"));
@@ -231,7 +231,11 @@ fn read_file(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
 impl LawStore {
     pub(crate) fn open(root: &Path) -> Result<Self> {
         let lock = Arc::new(lock_directory(root)?);
-        exclude_manifest(root, "manifest.json")?;
+        exclude_manifest(
+            root,
+            "manifest.json",
+            "legacy checkpoints require a separate directory",
+        )?;
         let name = BATCH_MANIFEST;
         if let Some(bytes) = read_file(&root.join(name), name)? {
             let envelope: BatchEnvelope<&RawValue> =
@@ -294,21 +298,22 @@ impl LawStore {
             {
                 return Err(failure(&name, "law key or checksum mismatch"));
             }
-            let _restore = RestoreDetail(READ_DETAIL.replace(detail));
             let saved: LawPayload =
                 serde_json::from_str(stored.payload.get()).map_err(|e| failure(&name, e))?;
+            let mut saved = LawFit {
+                record: saved.record,
+                predictions: Arc::new(saved.predictions),
+            };
             request.verify(&name, width, &saved)?;
             if stored.report_detail.is_full() || !detail.is_full() {
-                return Ok((
-                    LawFit {
-                        record: saved.record,
-                        predictions: Arc::new(saved.predictions),
-                    },
-                    true,
-                ));
+                if stored.report_detail.is_full() && !detail.is_full() {
+                    saved.project_compact();
+                }
+                return Ok((saved, true));
             }
         }
         let fit = fit()?;
+        request.verify(&name, width, &fit)?;
         #[derive(Serialize)]
         struct Payload<'a> {
             record: &'a LearningRecord,

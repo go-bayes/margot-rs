@@ -174,14 +174,14 @@ fn lock_directory(dir: &Path) -> Result<File> {
     Ok(lock)
 }
 
-fn exclude_manifest(dir: &Path, other: &str) -> Result<()> {
+const SEPARATE_SINGLE_AND_BATCH: &str =
+    "single-run and batch checkpoints require separate directories";
+
+fn exclude_manifest(dir: &Path, other: &str, cause: &str) -> Result<()> {
     match fs::symlink_metadata(dir.join(other)) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(failure(other, e)),
-        Ok(_) => Err(failure(
-            other,
-            "single-run and batch checkpoints require separate directories",
-        )),
+        Ok(_) => Err(failure(other, cause)),
     }
 }
 
@@ -235,7 +235,7 @@ impl Checkpoints {
             settings,
         ));
         let lock = lock_directory(dir)?;
-        exclude_manifest(dir, BATCH_MANIFEST)?;
+        exclude_manifest(dir, BATCH_MANIFEST, SEPARATE_SINGLE_AND_BATCH)?;
         exclude_law_store(dir)?;
         let store = Self {
             dir: dir.into(),
@@ -443,7 +443,7 @@ impl BatchCheckpoints {
             }
         }
         let lock = Arc::new(lock_directory(dir)?);
-        exclude_manifest(dir, "manifest.json")?;
+        exclude_manifest(dir, "manifest.json", SEPARATE_SINGLE_AND_BATCH)?;
         if schema_version == 1 {
             exclude_law_store(dir)?;
         }

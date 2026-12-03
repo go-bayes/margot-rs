@@ -497,6 +497,7 @@ struct Runner<'a> {
     law_recovery: LawRecovery,
     max_depth_built: usize,
     config: &'a PipelineConfig,
+    domain: &'a [i32],
     policies: &'a [Vec<TransitionKernel>; 2],
     skip: &'a [bool],
     options: FitOptions,
@@ -565,7 +566,7 @@ impl Runner<'_> {
         start: usize,
     ) -> Result<[Laws; 2]> {
         let waves = self.skip.len();
-        let domain = self.policies[0][0].domain();
+        let domain = self.domain;
         let mut laws: [Laws; 2] = Default::default();
         let sides = SIDES
             .into_iter()
@@ -1019,7 +1020,16 @@ impl Runner<'_> {
                 Some(part.predict_on(Side::Validation, role)?),
             ],
         };
-        let domain = self.policies[0][0].domain();
+        let domain = self.domain;
+        if self
+            .policies
+            .iter()
+            .any(|arm| arm[waves - 1].domain() != domain)
+        {
+            return Err(
+                DataError("terminal grid domain differs from the cohort exposure domain").into(),
+            );
+        }
         let (fit, recovered) = store.get_or_fit(cohort, &request, self.options.detail, || {
             let (model, record) = ordinary_fit(part, role, spec, task, self.options)?;
             request.predict(record, |view| {
@@ -1030,6 +1040,12 @@ impl Runner<'_> {
                     let assign =
                         TransitionKernel::deterministic(domain, vec![level; domain.len()])?;
                     let predicted = predict(&model, view, Some(&assign))?;
+                    if predicted.len() != view.len() {
+                        return Err(DataError(
+                            "terminal prediction count differs from the risk set",
+                        )
+                        .into());
+                    }
                     for (row, value) in values.chunks_exact_mut(domain.len()).zip(predicted) {
                         row[d] = value;
                     }
@@ -1159,8 +1175,15 @@ impl Runner<'_> {
                 for a in 0..2 {
                     let kernel = &self.policies[a][t];
                     let assigned = if let Some(saved) = &saved_terminal {
-                        let width = kernel.domain().len();
+                        let width = self.domain.len();
                         let grids = saved[s].values.chunks_exact(width);
+                        // The risk-set check above binds the source rows to the view.
+                        if grids.len() != view.len() || !grids.remainder().is_empty() {
+                            return Err(DataError(
+                                "terminal prediction grids differ from the risk set",
+                            )
+                            .into());
+                        }
                         let source_indices = reached.clone().map(|(_, row)| {
                             kernel.index(row.exposure[t].expect("reached exposure"))
                         });
@@ -1380,6 +1403,7 @@ impl MultiWaveRunConfig {
                         law_recovery: LawRecovery::default(),
                         max_depth_built: 0,
                         config,
+                        domain,
                         policies: &plan.policies,
                         skip: &plan.skip,
                         options: FitOptions {
@@ -1530,7 +1554,7 @@ impl MultiWaveRunConfig {
             fitting_seconds: fitted.duration_since(started).as_secs_f64(),
             paired_sdr_seconds: fitted.elapsed().as_secs_f64(),
             total_seconds: started.elapsed().as_secs_f64(),
-            law_recovery: Some(law_recovery),
+            law_recovery: store.map(|_| law_recovery),
         });
 
         let measured_seconds =

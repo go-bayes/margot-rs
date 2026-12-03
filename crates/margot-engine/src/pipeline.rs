@@ -420,6 +420,18 @@ pub(crate) struct LawFit {
     pub(crate) record: LearningRecord,
 }
 
+impl LawFit {
+    pub(crate) fn project_compact(&mut self) {
+        self.record.inner_membership.clear();
+        for candidate in &mut self.record.candidates {
+            candidate.validation_predictions.clear();
+            for penalty in &mut candidate.tuning {
+                penalty.fold_membership.clear();
+            }
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SharedLawKey {
     task: String,
@@ -478,13 +490,7 @@ impl SharedLawCache {
             if saved.report_detail.is_full() || !report_detail.is_full() {
                 let mut fit = saved.fit.clone()?;
                 if saved.report_detail.is_full() && !report_detail.is_full() {
-                    fit.record.inner_membership.clear();
-                    for candidate in &mut fit.record.candidates {
-                        candidate.validation_predictions.clear();
-                        for penalty in &mut candidate.tuning {
-                            penalty.fold_membership.clear();
-                        }
-                    }
+                    fit.project_compact();
                 }
                 return Ok(fit);
             }

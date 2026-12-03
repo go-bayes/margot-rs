@@ -667,8 +667,20 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                     .expect("resumed outcomes")
                     .len()
             )?;
-            if let Some(recovered) = timings["recovered_shared_laws"].as_u64() {
-                writeln!(out, "Recovered shared laws: {recovered}.")?;
+            for (field, label) in [
+                ("recovered_shared_laws", "Recovered shared laws"),
+                (
+                    "recovered_terminal_observation_laws",
+                    "Recovered terminal observation laws",
+                ),
+                (
+                    "recovered_terminal_outcome_laws",
+                    "Recovered terminal outcome laws",
+                ),
+            ] {
+                if let Some(recovered) = timings[field].as_u64() {
+                    writeln!(out, "{label}: {recovered}.")?;
+                }
             }
         }
     } else if s["report_type"] == "plan" {
@@ -1169,6 +1181,9 @@ fn write_positivity_text(out: &mut impl Write, s: &Value) -> io::Result<()> {
                 show(&policy["preview_cap"], "capped_ess")
             )?;
         }
+    }
+    if let Some(recovered) = s["timings"]["recovered_shared_laws"].as_u64() {
+        writeln!(out, "Recovered shared laws: {recovered}.")?;
     }
     Ok(())
 }

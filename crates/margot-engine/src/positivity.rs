@@ -139,7 +139,8 @@ fn write_learning<S: serde::Serializer>(
 pub struct PositivityTimings {
     pub fitting_seconds: f64,
     pub scoring_seconds: f64,
-    pub recovered_shared_laws: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_shared_laws: Option<usize>,
     pub total_seconds: f64,
 }
 
@@ -391,6 +392,7 @@ fn fit_fold(
         ];
         for (role, code, kind, library) in tasks.into_iter().flatten() {
             let task = indexed_task(waves, &path, code, t);
+            let width = if code == "g" { domain.len() } else { 1 };
             // Preserve the fold split when a risk set has no available training response.
             if part.predict_on(Side::Training, role)?.is_empty() {
                 continue;
@@ -444,6 +446,11 @@ fn fit_fold(
                         })
                     },
                 )?;
+                if model.prediction_width() != width {
+                    return Err(
+                        DataError("positivity prediction width differs from the law role").into(),
+                    );
+                }
                 request.predict(record, |view| predict(&model, view, None))
             };
             let result = if let Some((store, cohort)) = store {
@@ -475,7 +482,6 @@ fn fit_fold(
             };
             recovered_shared_laws += usize::from(recovered);
             let view = request.views[1].as_ref().expect("validation view");
-            let width = if code == "g" { domain.len() } else { 1 };
             for (id, prediction) in view
                 .row_ids()
                 .zip(fit.predictions[1].values.chunks_exact(width))
@@ -1177,7 +1183,7 @@ impl PositivityInput {
             timings: c.record_timings.then(|| PositivityTimings {
                 fitting_seconds: fitted.duration_since(started).as_secs_f64(),
                 scoring_seconds: fitted.elapsed().as_secs_f64(),
-                recovered_shared_laws,
+                recovered_shared_laws: store.as_ref().map(|_| recovered_shared_laws),
                 total_seconds: started.elapsed().as_secs_f64(),
             }),
             audit: Audit {

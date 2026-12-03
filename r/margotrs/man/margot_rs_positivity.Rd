@@ -11,7 +11,7 @@ margot_rs_positivity(
 \arguments{
 \item{input}{A list from \code{\link{margot_rs_prepare_positivity_input}}.}
 \item{out_dir}{Directory for the input, report and optional CSV tables.}
-\item{checkpoint_dir}{Optional directory for verified exposure and pre-terminal observation predictions. A schema-v2 run can reuse compatible fits from the same directory. Keep schema-v1 checkpoints in a separate directory.}
+\item{checkpoint_dir}{Optional directory for verified exposure and pre-terminal observation predictions. A schema-v2 run can reuse compatible fits from the same directory. Keep schema-v1 checkpoints in a separate directory. Keep the checkpoint directory under your exclusive write control because anyone who can modify the files can also replace the checksums that detect corruption, and compact runs still store predictions for individual rows in \file{laws/}.}
 \item{threads}{Maximum number of threads, given as a positive integer.}
 \item{overwrite}{Whether to replace existing outputs.}
 \item{export_csv}{Whether to export aggregate CSV tables.}

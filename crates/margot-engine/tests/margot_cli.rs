@@ -1405,6 +1405,35 @@ fn checkpoint_changes_miss_for_changed_inputs_and_upgrade_report_detail_in_place
 }
 
 #[test]
+fn corrupt_penalty_split_law_aborts_with_an_untuned_candidate_available() {
+    let w = Work::new();
+    let mut input = law_input();
+    input["config"]["stage_one"] = json!([
+        {"algorithm": "mean"},
+        {"algorithm": "ridge", "penalty_grid": {"folds": 2, "penalties": [0.1, 0.001]}}
+    ]);
+    checkpoint_run(&w, "run", "tuned", &input);
+    let law = checkpoint_laws(&w, "tuned")
+        .into_iter()
+        .find(|path| {
+            let envelope = json(&fs::read(path).unwrap());
+            let task = envelope["payload"]["record"]["task"].as_str().unwrap();
+            task.starts_with("outer/0/inner/0/penalty/2/0/") && task.ends_with("/m/3")
+        })
+        .expect("terminal law used only by the ridge penalty split");
+    fs::write(&law, b"corrupt law").unwrap();
+    let output = w.run(
+        &["run", "-", "--checkpoint-dir", "tuned"],
+        &serde_json::to_vec(&input).unwrap(),
+        2,
+    );
+    assert_eq!(
+        json(&output.stdout)["error"]["Checkpoint"]["component"],
+        law.file_name().unwrap().to_str().unwrap()
+    );
+}
+
+#[test]
 fn indexed_checkpoint_corruption_and_legacy_collision_are_structured_errors() {
     let w = Work::new();
     let input = law_input();
@@ -1484,10 +1513,14 @@ fn indexed_checkpoint_corruption_and_legacy_collision_are_structured_errors() {
             &serde_json::to_vec(&input).unwrap(),
             2,
         );
-        assert_eq!(
-            json(&failure.stdout)["error"]["Checkpoint"]["component"],
-            "manifest.json"
-        );
+        let error = &json(&failure.stdout)["error"]["Checkpoint"];
+        assert_eq!(error["component"], "manifest.json");
+        if command != "run-batch" {
+            assert_eq!(
+                error["cause"],
+                "legacy checkpoints require a separate directory"
+            );
+        }
     }
     assert_eq!(w.read("legacy/manifest.json"), manifest);
     assert!(!w.0.join("legacy/laws").exists());
@@ -1516,6 +1549,93 @@ fn indexed_checkpoint_corruption_and_legacy_collision_are_structured_errors() {
         json(&failure.stdout)["error"]["Checkpoint"]["component"],
         "batch_manifest.json"
     );
+}
+
+#[test]
+fn positivity_recovers_shared_laws_from_a_schema_v2_batch_directory() {
+    let w = Work::new();
+    let batch = batch_payload(2, false);
+    let fitted = json(&checkpoint_run(&w, "run-batch", "batch-first", &batch));
+    let manifest = w.read("batch-first/batch_manifest.json");
+    assert_eq!(json(&manifest)["payload"]["schema_version"], 2);
+
+    let mut input = positivity_input(&law_input());
+    input["config"]["record_timings"] = json!(true);
+    let fresh = w.run(
+        &["positivity", "-"],
+        &serde_json::to_vec(&input).unwrap(),
+        0,
+    );
+    assert!(json(&fresh.stdout)["timings"]
+        .get("recovered_shared_laws")
+        .is_none());
+    let text = w.run(&["inspect", "-"], &fresh.stdout, 0);
+    assert!(!String::from_utf8(text.stdout)
+        .unwrap()
+        .contains("Recovered shared laws"));
+
+    let audit = checkpoint_run(&w, "positivity", "batch-first", &input);
+    let text = w.run(&["inspect", "-"], &audit, 0);
+    assert!(String::from_utf8(text.stdout)
+        .unwrap()
+        .contains("Recovered shared laws: 10."));
+    let audit = json(&audit);
+    assert_eq!(audit["timings"]["recovered_shared_laws"], 10);
+    assert_eq!(
+        audit["exposure_law_digests"],
+        fitted["exposure_law_digests"]
+    );
+    assert_eq!(w.read("batch-first/batch_manifest.json"), manifest);
+}
+
+#[test]
+fn indexed_batch_separates_terminal_outcome_laws_for_the_same_mask() {
+    let w = Work::new();
+    let mut batch = batch_payload(2, true);
+    let mut second = batch["outcomes"][0].clone();
+    second["name"] = json!("shifted_response");
+    for y in second["outcome"].as_array_mut().unwrap() {
+        if let Some(value) = y.as_f64() {
+            *y = json!(value + 3.0);
+        }
+    }
+    batch["outcomes"][1] = second;
+    let report = checkpoint_run(&w, "run-batch", "same-mask", &batch);
+    let fitted = json(&report);
+    let first = &fitted["outcomes"]["zscore_continuous"];
+    let second = &fitted["outcomes"]["shifted_response"];
+    let [shared, terminal_q, terminal_m] = law_task_counts(first);
+    assert!(shared > 10 && terminal_q > 2 && terminal_m > 2);
+    assert_eq!(recovered(&first["timings"]), [0; 3]);
+    assert_eq!(recovered(&second["timings"]), [shared, terminal_q, 0]);
+    assert_eq!(recovered(&fitted["batch_timings"]), [shared, terminal_q, 0]);
+    assert!(
+        (second["natural"]["point"].as_f64().unwrap()
+            - first["natural"]["point"].as_f64().unwrap()
+            - 3.0)
+            .abs()
+            < 1e-10
+    );
+
+    let text = String::from_utf8(w.run(&["inspect", "-"], &report, 0).stdout).unwrap();
+    assert!(text.contains(&format!("Recovered shared laws: {shared}.")));
+    assert!(text.contains(&format!(
+        "Recovered terminal observation laws: {terminal_q}."
+    )));
+    assert!(text.contains("Recovered terminal outcome laws: 0."));
+
+    let fresh = w.run(&["run-batch", "-"], &serde_json::to_vec(&batch).unwrap(), 0);
+    let fresh = json(&fresh.stdout);
+    for timings in [
+        &fresh["outcomes"]["shifted_response"]["timings"],
+        &fresh["batch_timings"],
+    ] {
+        assert!(timings
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| !key.starts_with("recovered_")));
+    }
 }
 
 #[test]

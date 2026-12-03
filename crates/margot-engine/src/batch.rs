@@ -768,7 +768,7 @@ impl MultiWaveBatchRunInput {
             progress.complete(spec.name, report, digest, seconds, &mut caches)?;
         }
         if let Some(timing) = &mut progress.timings {
-            timing.law_recovery = Some(law_recovery);
+            timing.law_recovery = law_store.as_ref().map(|_| law_recovery);
         }
         Ok(MultiWaveBatchRunReport {
             schema_version: 2,

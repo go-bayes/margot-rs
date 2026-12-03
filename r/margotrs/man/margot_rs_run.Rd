@@ -15,7 +15,7 @@ margot_rs_run_batch(input, out_dir, threads = NULL, overwrite = FALSE,
 \arguments{
 \item{input}{A prepared single-outcome or batch list. The input configuration selects the trim probability. See \code{\link{margot_rs_prepare_input}}.}
 \item{out_dir}{Directory for \file{input.json}, \file{report.json} and the optional \file{tables} subdirectory. The input and full report contain participant records.}
-\item{checkpoint_dir}{Optional directory for saving and resuming fits in either schema. In schema v2, a single run reuses compatible exposure laws, observation laws and terminal outcome predictions. A batch also saves completed outcome reports and refits changed outcomes when the shared specification matches. Keep schema-v1 checkpoints in a separate directory.}
+\item{checkpoint_dir}{Optional directory for saving and resuming fits in either schema. In schema v2, a single run reuses compatible exposure laws, observation laws and terminal outcome predictions. A batch also saves completed outcome reports and refits changed outcomes when the shared specification matches. Keep schema-v1 checkpoints in a separate directory. Keep the checkpoint directory under your exclusive write control because anyone who can modify the files can also replace the checksums that detect corruption, and compact runs still store predictions for individual rows in \file{laws/}.}
 \item{threads}{Optional positive integer overriding the configured thread budget.}
 \item{overwrite}{Logical. Permit replacement of existing outputs.}
 \item{export_csv}{Logical. Export the estimates, support, learning and timings tables.}

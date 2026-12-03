@@ -512,6 +512,24 @@ test_client_inputs <- function(root) {
             nrow(tables$learning) > 0L, "event" %in% tables$timings$resumed_component)
 }
 
+test_print_run_recovery <- function() {
+  run <- structure(list(status = "completed", schema_version = 2L, timings = list(total_seconds = 1)),
+                   class = "margot_rs_result")
+  counts <- list(recovered_shared_laws = 6L, recovered_terminal_observation_laws = 2L,
+                 recovered_terminal_outcome_laws = 0L)
+  text <- capture.output(print(run))
+  stopifnot("Elapsed 1 seconds" %in% text, !any(grepl("resumed|Recovered", text)))
+  for (timings in list(c(run$timings, counts), c(run$timings, list(law_recovery = counts)))) {
+    run$timings <- timings
+    text <- capture.output(print(run))
+    stopifnot("Recovered laws: 6 shared, 2 terminal observation, 0 terminal outcome" %in% text,
+              !any(grepl("components resumed", text, fixed = TRUE)))
+  }
+  run$schema_version <- 1L
+  run$timings <- list(total_seconds = 1, resumed_components = list("shared_fold_0.json"))
+  stopifnot("Elapsed 1 seconds; 1 components resumed" %in% capture.output(print(run)))
+}
+
 test_positivity <- function(root) {
   data <- expand.grid(a1 = 0:1, a2 = 0:1, d = 0:1, cluster = 1:8)
   data$id <- sprintf("audit-%03d", seq_len(nrow(data)))
@@ -596,6 +614,7 @@ test_positivity <- function(root) {
   stopifnot(!any(file.exists(positivity_only)), identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(run)),
             identical(run$exposure_law_digests, two$exposure_law_digests),
             run$timings$recovered_shared_laws == 6L,
+            "Recovered laws: 6 shared, 0 terminal observation, 0 terminal outcome" %in% capture.output(print(run)),
             length(list.files(file.path(checkpoint, "laws"), pattern = "^law_")) > 6L)
   writeLines("policy_name", positivity_only[["policies"]])
   stopifnot(identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(run)))
@@ -625,6 +644,7 @@ test_package <- function() {
   test_shim(root)
   test_atomic_publish(root)
   test_client_inputs(root)
+  test_print_run_recovery()
   test_positivity(root)
 }
 

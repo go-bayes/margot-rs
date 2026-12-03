@@ -21,6 +21,7 @@ use std::{
 #[derive(Deserialize)]
 struct Header {
     schema_version: u32,
+    report_type: Option<String>,
     planner_version: Option<String>,
     outcomes: Option<serde::de::IgnoredAny>,
     engine_version: Option<String>,
@@ -58,6 +59,12 @@ struct RunView<T> {
     regularisation_status: Option<RegularisationStatus>,
     regularisation_note: Option<String>,
     policy_images: [MultiWavePolicyImages; 2],
+    #[serde(default)]
+    policy_kind: Value,
+    #[serde(default)]
+    resolved_policies: Value,
+    #[serde(default)]
+    exposure_law_digests: Vec<String>,
     domain: Vec<i32>,
     natural: Point,
     shift: Point,
@@ -384,6 +391,9 @@ impl<T: Serialize> RunView<T> {
             "regularisation_note": note,
             "domain": self.domain,
             "policy_images": self.policy_images,
+            "policy_kind": self.policy_kind,
+            "resolved_policies": self.resolved_policies,
+            "exposure_law_digests": self.exposure_law_digests,
             "estimates": estimates,
             "risk_ratio": self.risk_ratio,
             "risk_ratio_absence_reason": ratio_absence,
@@ -406,6 +416,10 @@ impl<T: Serialize> RunView<T> {
 #[derive(Deserialize)]
 struct BatchView<T> {
     shared_laws_digest: String,
+    #[serde(default)]
+    exposure_law_digests: Vec<String>,
+    #[serde(default)]
+    policy_kind: Value,
     waves: Option<usize>,
     outcomes: BTreeMap<String, RunView<T>>,
     batch_timings: Option<BatchTimings>,
@@ -448,6 +462,7 @@ impl<T: Serialize> BatchView<T> {
             "report_type": "batch", "status": "completed", "schema_version": version, "waves": waves,
             "trim": trim, "regularisation_status": status, "regularisation_note": note,
             "shared_laws_digest": self.shared_laws_digest, "outcomes": outcomes, "batch_timings": self.batch_timings,
+            "exposure_law_digests": self.exposure_law_digests, "policy_kind": self.policy_kind,
         }))
     }
 }
@@ -457,8 +472,57 @@ impl<T: Serialize> BatchView<T> {
 pub struct Summary(Value);
 
 /// Read only the reporting fields. Reject unknown versions before interpreting them.
+#[derive(Deserialize)]
+struct PositivityView {
+    status: String,
+    report_detail: crate::ReportDetail,
+    cohort_digest: String,
+    fold_digest: String,
+    domain: Vec<i32>,
+    baseline: Value,
+    exposure_law_digests: Vec<String>,
+    exposure_laws: Vec<Value>,
+    observation_laws: Option<Vec<Value>>,
+    policies: BTreeMap<String, PositivityPolicyView>,
+    learning: Vec<Learning>,
+    timings: Option<Value>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct PositivityPolicyView {
+    policy: margot_data::PolicyInput,
+    policy_kind: String,
+    blocking_reasons: Vec<String>,
+    occasions: Vec<Value>,
+    preview_cap: Option<Value>,
+}
+
+impl PositivityView {
+    fn summary(self) -> io::Result<Value> {
+        Ok(json!({
+            "report_type": "positivity", "schema_version": 1, "status": self.status,
+            "report_detail": self.report_detail, "cohort_digest": self.cohort_digest,
+            "fold_digest": self.fold_digest, "domain": self.domain, "baseline": self.baseline,
+            "exposure_law_digests": self.exposure_law_digests,
+            "exposure_laws": self.exposure_laws, "observation_laws": self.observation_laws,
+            "policies": self.policies, "learning": learning_rows(&self.learning)?, "timings": self.timings,
+        }))
+    }
+}
+
 pub fn summary(bytes: &[u8]) -> io::Result<Summary> {
     let header: Header = serde_json::from_slice(bytes)?;
+    if header.report_type.as_deref() == Some("positivity") {
+        if header.schema_version != 1 {
+            return Err(io::Error::other(format!(
+                "unsupported positivity report schema version {}",
+                header.schema_version
+            )));
+        }
+        return serde_json::from_slice::<PositivityView>(bytes)?
+            .summary()
+            .map(Summary);
+    }
     match (header.planner_version, header.engine_version) {
         (Some(_), None) if matches!(header.schema_version, margot_core::SCHEMA_VERSION | 2) => {
             let p: PlanView = serde_json::from_slice(bytes)?;
@@ -543,6 +607,9 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
         field(&s["report_type"]),
         field(&s["status"])
     )?;
+    if s["report_type"] == "positivity" {
+        return write_positivity_text(out, s);
+    }
     if !s["trim"].is_null() {
         writeln!(
             out,
@@ -1017,9 +1084,220 @@ fn lock_export_destination(dir: &Path) -> io::Result<File> {
     Ok(lock)
 }
 
+fn write_positivity_text(out: &mut impl Write, s: &Value) -> io::Result<()> {
+    let baseline = &s["baseline"];
+    writeln!(
+        out,
+        "Participants {}, independent units {} ({}), baseline weight {}, ESS {}, masks {}",
+        field(&baseline["n_participants"]),
+        field(&baseline["independent_units"]),
+        field(&baseline["sampling_unit"]),
+        field(&baseline["baseline_weight_sum"]),
+        field(&baseline["baseline_ess"]),
+        field(&baseline["censoring_mode"])
+    )?;
+    table_text(
+        out,
+        &s["exposure_laws"],
+        &[
+            "occasion",
+            "reached",
+            "unreached",
+            "exposure_law_digest",
+            "zero_observed_mass",
+            "weighted_brier_score",
+        ],
+    )?;
+    if !s["observation_laws"].is_null() {
+        table_text(
+            out,
+            &s["observation_laws"],
+            &[
+                "occasion",
+                "observed_next",
+                "censored_next",
+                "weighted_retention_rate",
+                "zero_q_on_observed",
+            ],
+        )?;
+    }
+    for (name, policy) in s["policies"].as_object().into_iter().flatten() {
+        writeln!(out, "Policy {name} ({})", field(&policy["policy_kind"]))?;
+        let reasons = field(&policy["blocking_reasons"]);
+        writeln!(
+            out,
+            "  Blocking reasons {}",
+            if reasons.is_empty() { "none" } else { &reasons }
+        )?;
+        for wave in policy["occasions"].as_array().into_iter().flatten() {
+            writeln!(out, "  Occasion {}  structural zeros {}  mechanical branches {}  estimated positive {}  upper tail {}  lower tail {}  exposure ESS {}  retention-adjusted ESS {}",
+                field(&wave["occasion"]), field(&wave["policy_zero_count"]), field(&wave["mechanical_branch_count"]),
+                field(&wave["estimated_positive_count"]), show(wave, "upper_tail_gt_10_fraction"),
+                show(wave, "lower_tail_lt_0_1_fraction"), show(&wave["exposure_only"], "ess"),
+                show(&wave["pre_outcome_retention_adjusted"], "ess"))?;
+            for level in wave["prevalence"].as_array().into_iter().flatten() {
+                writeln!(
+                    out,
+                    "    Level {}  observed prevalence {}  implied prevalence {}",
+                    field(&level["level"]),
+                    show(level, "observed_weighted_prevalence"),
+                    show(level, "implied_shifted_prevalence")
+                )?;
+            }
+        }
+        if let Some(basis) = policy["preview_cap"]["preview_basis"].as_str() {
+            writeln!(
+                out,
+                "  Preview cap {} ({basis}), capped ESS {}",
+                field(&policy["preview_cap"]["threshold"]),
+                show(&policy["preview_cap"], "capped_ess")
+            )?;
+        }
+    }
+    Ok(())
+}
+
+const POSITIVITY_POLICIES: &[&str] = &[
+    "policy_name",
+    "policy_kind",
+    "policy",
+    "blocking_reasons",
+    "preview_basis",
+    "trim",
+    "threshold",
+    "fraction_positive_above_cap",
+    "retained_factor_mass_fraction",
+    "capped_ess",
+];
+const POSITIVITY_SUPPORT: &[&str] = &[
+    "diagnostic",
+    "policy_name",
+    "occasion",
+    "reached",
+    "unreached",
+    "reached_weight_sum",
+    "exposure_law_digest",
+    "zero_observed_mass",
+    "missing_predictions",
+    "min_positive_observed_mass",
+    "observed_mass_quantiles",
+    "weighted_brier_score",
+    "weighted_log_loss",
+    "observed_next",
+    "censored_next",
+    "weighted_retention_rate",
+    "zero_q_on_observed",
+    "min_positive_q_on_observed",
+    "observed_q_quantiles",
+    "policy_zero_count",
+    "policy_zero_fraction",
+    "mechanical_branch_count",
+    "mechanical_branch_fraction",
+    "mechanical_constants",
+    "estimated_positive_count",
+    "estimated_zero_count",
+    "invalid_ratio_count",
+    "upper_tail_gt_10_fraction",
+    "lower_tail_lt_0_1_fraction",
+    "ratio_quantiles",
+    "weighted_mean_ratio",
+    "zero_fitted_destination_mass_count",
+    "weighted_unsupported_policy_mass",
+    "unseen_demanded_level_in_training_fold_count",
+    "exposure_ess",
+    "exposure_cluster_ess",
+    "exposure_ess_ratio",
+    "exposure_cluster_ess_ratio",
+    "retention_ess",
+    "retention_cluster_ess",
+    "retention_ess_ratio",
+    "retention_cluster_ess_ratio",
+];
+const POSITIVITY_LEVELS: &[&str] = &[
+    "diagnostic",
+    "policy_name",
+    "occasion",
+    "level",
+    "observed_count",
+    "min_outer_train_count",
+    "zero_count_train_folds",
+    "observed_weighted_prevalence",
+    "implied_shifted_prevalence",
+    "mean_predicted_prob",
+    "predicted_prob_quantiles",
+    "zero_predicted_mass_count",
+    "calibration",
+    "zero_fitted_destination_mass_count",
+    "weighted_unsupported_policy_mass",
+    "unseen_demanded_level_in_training_fold_count",
+];
+
+fn positivity_tables(s: &Value) -> io::Result<BTreeMap<&'static str, Vec<Value>>> {
+    let mut policies = Vec::new();
+    let mut support = Vec::new();
+    let mut levels = Vec::new();
+    let mut add_wave = |diagnostic: &str, name: Option<&str>, wave: &Value, key: &str| {
+        let mut row = wave.as_object().cloned().ok_or_else(|| {
+            io::Error::other(format!("expected a JSON object for {diagnostic} occasion"))
+        })?;
+        row.insert("diagnostic".into(), json!(diagnostic));
+        row.insert("policy_name".into(), json!(name));
+        for (prefix, ess) in [
+            ("exposure", "exposure_only"),
+            ("retention", "pre_outcome_retention_adjusted"),
+        ] {
+            if !wave[ess].is_null() {
+                for metric in ["ess", "ess_ratio", "cluster_ess", "cluster_ess_ratio"] {
+                    row.insert(format!("{prefix}_{metric}"), wave[ess][metric].clone());
+                }
+            }
+        }
+        support.push(Value::Object(row));
+        for level in wave[key].as_array().into_iter().flatten() {
+            let mut row = level.as_object().cloned().ok_or_else(|| {
+                io::Error::other(format!(
+                    "expected a JSON object for {diagnostic} {key} entry"
+                ))
+            })?;
+            row.insert("diagnostic".into(), json!(diagnostic));
+            row.insert("policy_name".into(), json!(name));
+            row.insert("occasion".into(), wave["occasion"].clone());
+            levels.push(Value::Object(row));
+        }
+        Ok::<_, io::Error>(())
+    };
+    for wave in s["exposure_laws"].as_array().into_iter().flatten() {
+        add_wave("exposure_law", None, wave, "levels")?;
+    }
+    for wave in s["observation_laws"].as_array().into_iter().flatten() {
+        add_wave("observation_law", None, wave, "levels")?;
+    }
+    for (name, policy) in s["policies"].as_object().into_iter().flatten() {
+        let mut row = json!({"policy_name": name, "policy_kind": policy["policy_kind"],
+            "policy": policy["policy"], "blocking_reasons": policy["blocking_reasons"]});
+        if let Some(cap) = policy["preview_cap"].as_object() {
+            row.as_object_mut().expect("table row").extend(cap.clone());
+        }
+        policies.push(row);
+        for wave in policy["occasions"].as_array().into_iter().flatten() {
+            add_wave("policy", Some(name), wave, "prevalence")?;
+        }
+    }
+    Ok(BTreeMap::from([
+        ("policies", policies),
+        ("support", support),
+        ("exposure_levels", levels),
+    ]))
+}
+
 pub fn export(dir: &Path, overwrite: bool, Summary(s): &Summary) -> io::Result<()> {
-    if s["report_type"] != "run" && s["report_type"] != "batch" {
-        return Err(io::Error::other("export requires a run report"));
+    if !matches!(
+        s["report_type"].as_str(),
+        Some("run" | "batch" | "positivity")
+    ) {
+        return Err(io::Error::other(
+            "export requires a run, batch or positivity report",
+        ));
     }
     // Both paths use the same persistent sibling lock, including during rollback.
     #[cfg(not(unix))]
@@ -1113,14 +1391,27 @@ fn export_into(dir: &Path, overwrite: bool, s: &Value) -> io::Result<Option<File
     #[cfg(not(unix))]
     let lock = None;
     let batch = s["outcomes"].as_object();
-    let tables = [
-        ("estimates", ESTIMATES),
-        ("support", SUPPORT),
-        ("learning", LEARNING),
-        ("timings", TIMINGS),
-    ];
+    let positivity = (s["report_type"] == "positivity")
+        .then(|| positivity_tables(s))
+        .transpose()?;
+    let tables: &[(&str, &[&str])] = if positivity.is_some() {
+        &[
+            ("policies", POSITIVITY_POLICIES),
+            ("support", POSITIVITY_SUPPORT),
+            ("exposure_levels", POSITIVITY_LEVELS),
+            ("learning", LEARNING),
+            ("timings", TIMINGS),
+        ]
+    } else {
+        &[
+            ("estimates", ESTIMATES),
+            ("support", SUPPORT),
+            ("learning", LEARNING),
+            ("timings", TIMINGS),
+        ]
+    };
     let mut files = Vec::new();
-    for (name, columns) in tables {
+    for &(name, columns) in tables {
         let path = dir.join(format!("{name}.csv"));
         check_file(&path, overwrite)?;
         let staged = Staged::new(&path, FileAccess::Report, |out| {
@@ -1132,7 +1423,11 @@ fn export_into(dir: &Path, overwrite: bool, s: &Value) -> io::Result<Option<File
                 }
             }
             csv_row(out, header.iter().map(|c| c.to_string()))?;
-            if let Some(outcomes) = batch {
+            if let Some(rows) = positivity.as_ref().and_then(|tables| tables.get(name)) {
+                for row in rows {
+                    write_table_row(out, &header, None, row)?;
+                }
+            } else if let Some(outcomes) = batch {
                 let timings = &s["batch_timings"];
                 for (outcome, run) in outcomes {
                     write_run_rows(out, name, &header, run, Some(outcome))?;
@@ -1172,7 +1467,7 @@ fn export_into(dir: &Path, overwrite: bool, s: &Value) -> io::Result<Option<File
         })?;
         files.push((path, staged));
     }
-    // Keep each original until all four publications are durable.
+    // Keep each original until all publications are durable.
     let mut backups = Vec::new();
     for (path, _) in &files {
         let backup = if overwrite && path.try_exists()? {

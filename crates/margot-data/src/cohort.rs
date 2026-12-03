@@ -1,4 +1,4 @@
-use crate::{DataError, PolicySpec, Result};
+use crate::{DataError, Result, TransitionKernel};
 use margot_core::{
     encoding::{ordered_digest, ordered_sequence},
     partitions::assign_units,
@@ -539,7 +539,7 @@ pub struct PredictionView<'a> {
 }
 impl<'a> PredictionView<'a> {
     /// Evaluate Q at the shifted exposure while retaining the observed history.
-    pub fn shifted_features(&self, position: usize, policy: &PolicySpec) -> Result<Vec<f64>> {
+    pub fn shifted_features(&self, position: usize, policy: &TransitionKernel) -> Result<Vec<f64>> {
         if !self.is_outcome || self.domain != policy.domain() {
             return Err(DataError(
                 "shift requires an outcome regression and a matching policy domain",
@@ -553,6 +553,15 @@ impl<'a> PredictionView<'a> {
             .expect("outcome history includes current exposure");
         *current = f64::from(policy.assign(*current as i32)?);
         Ok(features)
+    }
+    pub fn kernel_features(&self, position: usize, policy: &TransitionKernel) -> Result<Vec<f64>> {
+        if !self.is_outcome || self.domain != policy.domain() {
+            return Err(DataError(
+                "shift requires an outcome regression and a matching policy domain",
+            ));
+        }
+        self.features(position)
+            .ok_or(DataError("unknown prediction row"))
     }
     pub fn len(&self) -> usize {
         self.rows.len()

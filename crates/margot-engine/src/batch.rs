@@ -93,6 +93,7 @@ pub struct BatchRunReport {
     pub regularisation_note: Option<&'static str>,
     /// Digest of the held-out g1, q1 and g2 predictions in participant order.
     pub shared_laws_digest: String,
+    pub policy_kind: BTreeMap<String, String>,
     pub outcomes: BTreeMap<String, RunReport>,
     pub batch_timings: Option<BatchTimings>,
 }
@@ -353,6 +354,12 @@ impl BatchRunInput {
             regularisation_status: self.config.trim.status(),
             regularisation_note: self.config.trim.status().note(),
             shared_laws_digest: progress.digest,
+            policy_kind: progress
+                .outcomes
+                .values()
+                .next()
+                .map(|r| r.policy_kind.clone())
+                .unwrap_or_default(),
             outcomes: progress.outcomes,
             batch_timings: progress.timings,
         })
@@ -530,6 +537,8 @@ pub struct MultiWaveBatchRunReport {
     pub regularisation_note: Option<&'static str>,
     pub waves: usize,
     pub shared_laws_digest: String,
+    pub exposure_law_digests: Vec<String>,
+    pub policy_kind: BTreeMap<String, String>,
     pub outcomes: BTreeMap<String, MultiWaveRunReport>,
     pub batch_timings: Option<BatchTimings>,
 }
@@ -742,6 +751,18 @@ impl MultiWaveBatchRunInput {
             regularisation_note: base.trim.status().note(),
             waves: first.occasions(),
             shared_laws_digest: progress.digest,
+            exposure_law_digests: progress
+                .outcomes
+                .values()
+                .next()
+                .map(|r| r.exposure_law_digests.clone())
+                .unwrap_or_default(),
+            policy_kind: progress
+                .outcomes
+                .values()
+                .next()
+                .map(|r| r.policy_kind.clone())
+                .unwrap_or_default(),
             outcomes: progress.outcomes,
             batch_timings: progress.timings,
         })

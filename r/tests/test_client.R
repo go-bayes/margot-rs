@@ -7,7 +7,11 @@ expect_error <- function(expr, pattern) {
 }
 
 test_client <- function() {
-  bin <- margot_rs_locate_bin()
+  bin <- tryCatch(margot_rs_locate_bin(), error = function(e) NULL)
+  if (is.null(bin)) {
+    message("Skipping live client checks because the margot-rs executable is unavailable.")
+    return(invisible(NULL))
+  }
   root <- tempfile("margot client ")
   dir.create(root)
   on.exit(unlink(root, recursive = TRUE))
@@ -329,4 +333,49 @@ test_client <- function() {
   cat("All R client cases passed.\n")
 }
 
+test_positivity_client <- function() {
+  f <- jsonlite::read_json("fixtures/lmtp-two-wave-synthetic.json", simplifyVector = TRUE)$cohort
+  pre <- data.frame(id = f$participant_id, unit = f$cluster_id, w = f$baseline_population_weight,
+                    a1 = f$exposure[1L, ], a2 = f$exposure[2L, ], W = f$covariates$W$values,
+                    r1 = TRUE, r2 = f$observation_masks[2L, ], r3 = f$observation_masks[3L, ], y = f$outcome)
+  average <- list(list(algorithm = "mean"))
+  config <- list(outer_folds = 2L, inner_folds = 2L, root_seed = 42L, combiner = "simplex", exposure = average)
+  up <- margot_rs_policy_risk_ratio_ipsi(1L, 2)
+  args <- list(data = pre, id = "id", weight = "w", exposures = c("a1", "a2"),
+               covariates_by_occasion = list("W", character()), exposure_domain = 0:1,
+               observation_masks = "complete", cluster = "unit", config = config,
+               policies = list(up = up, static = c(1L, 1L)))
+  expect_error(do.call(margot_rs_prepare_positivity_input, args), "missing reached value")
+  one <- margot_rs_prepare_positivity_input(pre, "id", "w", "a1", list("W"), 0:1, "complete", config)
+  stopifnot(identical(one$cohort$observation_masks, list(kind = "complete")))
+  args$observation_masks <- c("r1", "r2")
+  args$config$observation <- average
+  two <- do.call(margot_rs_prepare_positivity_input, args)
+  stopifnot(length(two$cohort$observation_reason) == 1L, identical(two$policies$up, up))
+  bin <- tryCatch(margot_rs_locate_bin(), error = function(e) NULL)
+  if (is.null(bin)) {
+    message("Skipping live positivity checks because the margot-rs executable is unavailable.")
+    return(invisible(NULL))
+  }
+  root <- tempfile("margot-positivity-")
+  on.exit(unlink(root, recursive = TRUE))
+  diagnostic <- margot_rs_positivity(two, file.path(root, "positivity"), threads = 2L, bin = bin)
+  stopifnot(inherits(diagnostic, "margot_rs_positivity_result"),
+            identical(diagnostic$report_detail, "compact"), length(diagnostic$observation_laws) == 1L,
+            length(diagnostic$exposure_law_digests) == 2L)
+  tables <- margot_rs_read_tables(diagnostic)
+  stopifnot(identical(tables$policies$policy_kind, c("deterministic_map", "risk_ratio_ipsi")),
+            identical(tables$support$diagnostic[1:2], rep("exposure_law", 2)),
+            is.numeric(tables$exposure_levels$implied_shifted_prevalence))
+  fit_config <- c(config, list(observation = average, terminal = average, stage_one = average,
+                               inference = "point_only", trim = 1, record_timings = FALSE))
+  fit <- margot_rs_prepare_multi_wave_input(pre, "id", "w", c("a1", "a2"), list("W", character()),
+                                           "y", cluster = "unit", masks = c("r2", "r3"),
+                                           exposure_domain = 0:1, natural = 0:1, shift = up, config = fit_config)
+  fit <- margot_rs_run(fit, file.path(root, "estimation"), bin = bin, export_csv = FALSE)
+  stopifnot(identical(fit$exposure_law_digests, diagnostic$exposure_law_digests),
+            identical(fit$policy_kind$shift, "risk_ratio_ipsi"))
+}
+
+test_positivity_client()
 test_client()

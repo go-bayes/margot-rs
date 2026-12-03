@@ -1,0 +1,696 @@
+#![forbid(unsafe_code)]
+pub mod common;
+
+use common::multi_wave::input;
+use margot_engine::{MultiWaveRunInput, PositivityInput, RunInput};
+use serde_json::{json, Value};
+use std::{
+    fs,
+    io::Write,
+    process::{Command, Output, Stdio},
+};
+
+fn cli(command: &str, args: &[&str], stdin: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_margot-rs"))
+        .args([command, "-"])
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn command_json(command: &str, args: &[&str], input: &Value) -> Value {
+    let result = cli(command, args, &serde_json::to_vec(input).unwrap());
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    serde_json::from_slice(&result.stdout).unwrap()
+}
+
+fn risk(delta: Value) -> Value {
+    json!({"kind": "risk_ratio_ipsi", "treated_level": 1, "delta": delta})
+}
+
+fn audit(run: &Value, complete: bool, fit_q: bool) -> Value {
+    let mut c = run["cohort"].clone();
+    let waves = c["exposure"].as_array().unwrap().len();
+    c.as_object_mut().unwrap().remove("outcome");
+    c["original_missingness"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Y");
+    let masks = c["observation_masks"].as_array().unwrap()[..waves].to_vec();
+    c["observation_masks"] = if complete {
+        json!({"kind": "complete"})
+    } else {
+        json!({"kind": "explicit", "masks": masks})
+    };
+    c["observation_reason"]
+        .as_array_mut()
+        .unwrap()
+        .truncate(if complete { 0 } else { waves - 1 });
+    let mut config = run["config"].as_object().unwrap().clone();
+    config.retain(|name, _| {
+        [
+            "outer_folds",
+            "inner_folds",
+            "root_seed",
+            "combiner",
+            "all_zero_policy",
+            "exposure",
+            "observation",
+        ]
+        .contains(&name.as_str())
+    });
+    if !fit_q {
+        config.remove("observation");
+    }
+    json!({"schema_version": 1, "cohort": c, "config": config,
+        "policies": {"natural": risk(json!(1.0)), "up": risk(json!(2.0)), "down": risk(json!(0.5)),
+            "static": {"kind":"deterministic_map","images":[1,1]}}})
+}
+
+fn one_outcome_batch(run: &Value) -> Value {
+    let mut shared = run["cohort"].clone();
+    let y = shared.as_object_mut().unwrap().remove("outcome").unwrap();
+    let final_mask = shared["observation_masks"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let reason = shared["observation_reason"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let missing = shared["original_missingness"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Y")
+        .unwrap();
+    json!({"schema_version":2,"shared":shared,"natural":run["natural"],"shift":run["shift"],
+        "config":run["config"],"outcomes":[{"name":"y","outcome_kind":"continuous","outcome":y,
+            "final_mask":final_mask,"final_observation_reason":reason,"outcome_original_missingness":missing}]})
+}
+
+fn close(value: &Value, expected: f64) {
+    let v = value.as_f64().unwrap();
+    assert!((v - expected).abs() < 1e-10, "{v} != {expected}");
+}
+
+#[test]
+fn one_occasion_complete_audit_splits_ratios_and_previews_caps() {
+    let run = serde_json::to_value(input(1, false, 8)).unwrap();
+    let mut request = audit(&run, true, false);
+    request["config"]["trim"] = json!(0.05);
+    request["policies"]["up"] = risk(json!(20.0));
+    let result = command_json("positivity", &[], &request);
+    assert_eq!(result["baseline"]["censoring_mode"], "complete");
+    assert_eq!(result["baseline"]["independent_units"], 8);
+    assert_eq!(result["baseline"]["sampling_unit"], "cluster");
+    assert_eq!(result["exposure_laws"][0]["weighted_brier_score"], 0.5);
+    assert_eq!(
+        result["exposure_laws"][0]["levels"][0]["min_outer_train_count"],
+        8
+    );
+    assert_eq!(result["learning"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        result["policies"]["up"]["occasions"][0]["mechanical_branch_count"],
+        16
+    );
+    assert_eq!(
+        result["policies"]["up"]["occasions"][0]["mechanical_constants"],
+        json!([0.05])
+    );
+    assert_eq!(
+        result["policies"]["up"]["occasions"][0]["estimated_positive_count"],
+        16
+    );
+    assert_eq!(
+        result["policies"]["up"]["occasions"][0]["lower_tail_lt_0_1_fraction"],
+        0.0
+    );
+    close(
+        &result["policies"]["up"]["occasions"][0]["prevalence"][1]["implied_shifted_prevalence"],
+        0.975,
+    );
+    close(
+        &result["policies"]["down"]["occasions"][0]["prevalence"][1]["implied_shifted_prevalence"],
+        0.25,
+    );
+    close(
+        &result["policies"]["up"]["occasions"][0]["weighted_mean_ratio"],
+        1.0,
+    );
+    assert_eq!(
+        result["policies"]["static"]["occasions"][0]["policy_zero_count"],
+        16
+    );
+    assert_eq!(
+        result["policies"]["static"]["preview_cap"]["preview_basis"],
+        "exposure_only"
+    );
+    assert_eq!(
+        result["policies"]["static"]["preview_cap"]["threshold"],
+        0.0
+    );
+    assert_eq!(
+        result["policies"]["static"]["blocking_reasons"],
+        json!(["empty_positive_support"])
+    );
+    assert_eq!(result["report_detail"], "compact");
+    assert!(result.get("cross_fitted_laws").is_none());
+    assert!(result["learning"][0].get("inner_membership").is_none());
+    assert!(result["policies"]["up"]
+        .get("raw_exposure_ratios")
+        .is_none());
+    request["policies"] = json!({});
+    assert_eq!(
+        command_json("positivity", &[], &request)["learning"],
+        result["learning"]
+    );
+}
+
+#[test]
+fn clustered_dropout_matches_schema_two_exposure_laws_and_threads() {
+    for waves in [2, 3] {
+        let mut run = serde_json::to_value(input(waves, false, 16)).unwrap();
+        run["config"]["exposure"] = json!([
+            {"algorithm":"mean"},
+            {"algorithm":{"forest":{"n_trees":3,"max_depth":2,"min_node_size":2}}}
+        ]);
+        let mut request = audit(&run, false, true);
+        request["config"]["trim"] = json!(0.99);
+        let serial = cli(
+            "positivity",
+            &["--threads", "1", "--report-detail", "full"],
+            &serde_json::to_vec(&request).unwrap(),
+        );
+        let parallel = cli(
+            "positivity",
+            &["--threads", "3", "--report-detail", "full"],
+            &serde_json::to_vec(&request).unwrap(),
+        );
+        assert!(
+            serial.status.success(),
+            "{}",
+            String::from_utf8_lossy(&serial.stdout)
+        );
+        assert_eq!(serial.stdout, parallel.stdout);
+        let report: Value = serde_json::from_slice(&serial.stdout).unwrap();
+        let fitted = command_json("run", &[], &run);
+        assert_eq!(
+            report["exposure_law_digests"],
+            fitted["exposure_law_digests"]
+        );
+        assert_eq!(report["cohort_digest"], fitted["exposure_content_digest"]);
+        assert_eq!(report["fold_digest"], fitted["fold_digest"]);
+        assert_eq!(report["outer_membership"], fitted["outer_membership"]);
+        assert_eq!(
+            report["observation_laws"].as_array().unwrap().len(),
+            waves - 1
+        );
+        assert_eq!(
+            report["policies"]["up"]["preview_cap"]["preview_basis"],
+            "pre_outcome_joint_through_q_T_minus_1"
+        );
+        assert!(
+            report["policies"]["up"]["occasions"][waves - 1]["pre_outcome_retention_adjusted"]
+                ["cluster_ess"]
+                .is_number()
+        );
+        let mut batch = one_outcome_batch(&run);
+        batch["shift"] = risk(json!(2.0));
+        let batch_report = command_json("run-batch", &["--report-detail", "compact"], &batch);
+        assert_eq!(
+            batch_report["exposure_law_digests"],
+            report["exposure_law_digests"]
+        );
+        assert_eq!(
+            batch_report["outcomes"]["y"]["exposure_law_digests"],
+            report["exposure_law_digests"]
+        );
+        assert_eq!(batch_report["policy_kind"]["shift"], "risk_ratio_ipsi");
+    }
+}
+
+#[test]
+fn missing_exposure_class_blocks_the_audit_without_aborting_it() {
+    let mut run = serde_json::to_value(input(2, false, 8)).unwrap();
+    run["cohort"]["exposure_domain"] = json!([0, 1, 2]);
+    run["config"]["exposure"] = json!([{"algorithm":"multinomial"}]);
+    run["natural"] = json!([0, 1, 2]);
+    run["shift"] = json!([1, 1, 2]);
+    let mut request = audit(&run, false, true);
+    request["policies"] = json!({
+        "natural": {"kind":"deterministic_map", "images":run["natural"]},
+        "shift": {"kind":"deterministic_map", "images":run["shift"]}
+    });
+    let report = command_json("positivity", &["--report-detail", "full"], &request);
+    assert_eq!(report["status"], "completed");
+    let learning = report["learning"].as_array().unwrap();
+    assert_eq!(learning.len(), 6);
+    for fold in 0..2 {
+        for occasion in 1..=2 {
+            let task = format!("outer/{fold}/m1/g{occasion}");
+            let record = learning.iter().find(|r| r["task"] == task).unwrap();
+            assert_eq!(record["combination"]["method"], "all_candidates_failed");
+            assert!(record["candidates"][0]["failure"]
+                .as_str()
+                .unwrap()
+                .contains("missing: [2]"));
+        }
+    }
+    for occasion in report["exposure_laws"].as_array().unwrap() {
+        assert_eq!(occasion["missing_predictions"], occasion["reached"]);
+    }
+    assert_eq!(report["observation_laws"][0]["missing_predictions"], 0);
+    for laws in report["cross_fitted_laws"].as_object().unwrap().values() {
+        assert!(laws[0]["g"].is_null());
+        assert!(laws[0]["q"].is_number());
+        assert!(laws[1].is_null());
+    }
+    for policy in report["policies"].as_object().unwrap().values() {
+        assert!(policy["blocking_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("exposure_law_fit_failed")));
+        assert_eq!(policy["occasions"].as_array().unwrap().len(), 2);
+    }
+    let batch = one_outcome_batch(&run);
+    for (command, request) in [("run", run), ("run-batch", batch)] {
+        let output = cli(command, &[], &serde_json::to_vec(&request).unwrap());
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("AllCandidatesFailed"));
+    }
+}
+
+#[test]
+fn zero_mass_is_diagnostic_even_when_the_observed_ratio_is_mechanical() {
+    let run = serde_json::to_value(common::multi_wave::input_atoms(1, false, 8, &[0])).unwrap();
+    let request = audit(&run, true, false);
+    let report = command_json("positivity", &["--report-detail", "full"], &request);
+    let up = &report["policies"]["up"];
+    assert_eq!(
+        up["blocking_reasons"],
+        json!([
+            "unseen_demanded_level_in_training_fold",
+            "zero_fitted_destination_mass"
+        ])
+    );
+    assert_eq!(
+        up["occasions"][0]["zero_fitted_destination_mass_count"],
+        report["baseline"]["n_participants"]
+    );
+    assert_eq!(
+        up["occasions"][0]["mechanical_branch_count"],
+        report["baseline"]["n_participants"]
+    );
+    assert_eq!(up["occasions"][0]["estimated_positive_count"], 0);
+    assert_eq!(report["policies"]["down"]["blocking_reasons"], json!([]));
+    assert_eq!(
+        report["exposure_laws"][0]["levels"][1]["zero_count_train_folds"],
+        2
+    );
+
+    let mut sparse = audit(
+        &serde_json::to_value(input(1, false, 8)).unwrap(),
+        true,
+        false,
+    );
+    sparse["cohort"]["exposure_domain"] = json!([0, 1, 2]);
+    sparse["policies"] = json!({
+        "natural": {"kind":"deterministic_map", "images":[0,1,2]},
+        "undefined": {"kind":"deterministic_map", "images":[0,1,0]},
+        "unsupported": {"kind":"deterministic_map", "images":[1,0,2]}
+    });
+    let membership = command_json("positivity", &["--report-detail", "full"], &sparse)
+        ["outer_membership"]
+        .clone();
+    let ids = sparse["cohort"]["participant_id"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for (i, id) in ids.iter().enumerate() {
+        sparse["cohort"]["exposure"][0][i] = membership[id.as_str().unwrap()].clone();
+    }
+    let sparse = command_json("positivity", &[], &sparse);
+    assert_eq!(
+        sparse["exposure_laws"][0]["zero_observed_mass"],
+        sparse["baseline"]["n_participants"]
+    );
+    assert!(sparse["exposure_laws"][0]["weighted_log_loss"].is_null());
+    assert_eq!(sparse["policies"]["natural"]["blocking_reasons"], json!([]));
+    let undefined = &sparse["policies"]["undefined"];
+    assert_eq!(
+        undefined["blocking_reasons"],
+        json!(["undefined_observed_ratio"])
+    );
+    assert_eq!(
+        undefined["occasions"][0]["zero_fitted_destination_mass_count"],
+        0
+    );
+    assert!(
+        undefined["occasions"][0]["invalid_ratio_count"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let unsupported = &sparse["policies"]["unsupported"];
+    assert!(unsupported["blocking_reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("zero_fitted_destination_mass")));
+    assert!(!unsupported["blocking_reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("undefined_observed_ratio")));
+}
+
+#[test]
+fn masks_and_outcome_fields_are_rejected() {
+    let run = serde_json::to_value(input(2, false, 8)).unwrap();
+    let valid = audit(&run, false, false);
+    for (section, name, value) in [
+        ("cohort", "outcome", json!([])),
+        ("cohort", "outcome_kind", json!("continuous")),
+        ("cohort", "R3", json!([])),
+        ("config", "terminal", json!([])),
+        ("config", "stage_one", json!([])),
+        ("config", "observation_final", json!([])),
+        ("policies", "legacy", json!([0, 1])),
+    ] {
+        let mut bad = valid.clone();
+        bad[section][name] = value;
+        assert!(
+            serde_json::from_value::<PositivityInput>(bad).is_err(),
+            "{section}/{name}"
+        );
+    }
+    for (section, path, value) in [
+        ("observation_masks", "kind", json!("complete")),
+        ("original_missingness", "Y", json!([])),
+        (
+            "covariates",
+            "R3",
+            json!({"available_occasion":2,"values":[]}),
+        ),
+        (
+            "covariates",
+            "late",
+            json!({"available_occasion":3,"values":[]}),
+        ),
+    ] {
+        let mut bad = valid.clone();
+        bad["cohort"][section][path] = value;
+        assert!(
+            cli("positivity", &[], &serde_json::to_vec(&bad).unwrap())
+                .status
+                .code()
+                == Some(2)
+        );
+    }
+    let complete = audit(&run, true, false);
+    assert!(serde_json::from_value::<PositivityInput>(complete)
+        .unwrap()
+        .run()
+        .is_err());
+    let one = serde_json::to_value(input(1, false, 8)).unwrap();
+    for complete in [false, true] {
+        assert!(
+            serde_json::from_value::<PositivityInput>(audit(&one, complete, true))
+                .unwrap()
+                .run()
+                .is_err()
+        );
+    }
+    let mut duplicate = valid.to_string();
+    duplicate = duplicate.replacen(
+        r#""policies":{"down":"#,
+        r#""policies":{"down":{"kind":"deterministic_map","images":[0,1]},"down":"#,
+        1,
+    );
+    assert!(serde_json::from_str::<PositivityInput>(&duplicate).is_err());
+}
+
+#[test]
+fn inspect_and_export_project_aggregate_positivity_tables() {
+    let req = audit(
+        &serde_json::to_value(input(2, false, 8)).unwrap(),
+        false,
+        true,
+    );
+    let report = command_json("positivity", &["--report-detail", "full"], &req);
+    let inspected = command_json("inspect", &["--format", "json"], &report);
+    assert_eq!(
+        inspected["exposure_law_digests"],
+        report["exposure_law_digests"]
+    );
+    assert!(inspected.get("cross_fitted_laws").is_none());
+    assert!(inspected["policies"]["up"]
+        .get("raw_exposure_ratios")
+        .is_none());
+    let text = cli("inspect", &[], &serde_json::to_vec(&report).unwrap());
+    assert!(text.status.success());
+    let text = String::from_utf8(text.stdout).unwrap();
+    for label in [
+        "Participants",
+        "Blocking reasons",
+        "implied prevalence",
+        "exposure ESS",
+    ] {
+        assert!(text.contains(label));
+    }
+    let root = common::Directory::create();
+    let dir = root.0.join("tables");
+    let path = dir.to_str().unwrap();
+    let bytes = serde_json::to_vec(&report).unwrap();
+    assert!(cli("export", &["--out-dir", path], &bytes).status.success());
+    assert!(!cli("export", &["--out-dir", path], &bytes).status.success());
+    assert!(cli("export", &["--out-dir", path, "--overwrite"], &bytes)
+        .status
+        .success());
+    for table in [
+        "policies",
+        "support",
+        "exposure_levels",
+        "learning",
+        "timings",
+    ] {
+        let text = fs::read_to_string(dir.join(format!("{table}.csv"))).unwrap();
+        assert!(!text.is_empty() && !text.contains("p0-0-0"));
+    }
+}
+
+#[test]
+fn inspect_rejects_non_v1_positivity_before_run_routing() {
+    let input = serde_json::to_value(input(2, false, 8)).unwrap();
+    let mut report = command_json("run", &[], &input);
+    report["report_type"] = json!("positivity");
+    let output = cli("inspect", &[], &serde_json::to_vec(&report).unwrap());
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("unsupported positivity report schema version 2"));
+}
+
+#[test]
+fn export_rejects_malformed_positivity_occasions_without_panicking() {
+    let input = serde_json::to_value(input(1, false, 8)).unwrap();
+    let mut report = command_json("positivity", &[], &audit(&input, true, false));
+    let root = common::Directory::create();
+    let dir = root.0.join("tables");
+    for bad in [json!(false), Value::Null, json!([])] {
+        report["policies"]["up"]["occasions"][0] = bad;
+        let output = cli(
+            "export",
+            &["--out-dir", dir.to_str().unwrap()],
+            &serde_json::to_vec(&report).unwrap(),
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stdout)
+            .contains("expected a JSON object for policy occasion"));
+        assert!(!dir.exists());
+    }
+}
+
+#[test]
+fn tagged_maps_and_identity_ipsi_preserve_deterministic_estimates() {
+    let mut source = serde_json::to_value(input(2, false, 8)).unwrap();
+    for version in [2, 1] {
+        let mut request = source.clone();
+        let fit = |v: Value| {
+            if version == 2 {
+                serde_json::to_value(
+                    serde_json::from_value::<MultiWaveRunInput>(v)
+                        .unwrap()
+                        .run()
+                        .unwrap(),
+                )
+                .unwrap()
+            } else {
+                serde_json::to_value(
+                    serde_json::from_value::<RunInput>(v)
+                        .unwrap()
+                        .run()
+                        .unwrap(),
+                )
+                .unwrap()
+            }
+        };
+        let legacy = fit(request.clone());
+        request["shift"] = json!({"kind":"deterministic_map","images":[1,1]});
+        let tag = fit(request.clone());
+        for key in [
+            "natural",
+            "shift",
+            "contrast",
+            "natural_factors",
+            "shift_factors",
+            "cross_fitted_laws",
+            "learning",
+        ] {
+            assert_eq!(tag[key], legacy[key], "{key}");
+        }
+        request["shift"] = risk(json!([1.0, 1.0]));
+        request["config"]["skip_identity_exposure_laws"] = json!(true);
+        let identity = fit(request);
+        assert_eq!(identity["natural"], identity["shift"]);
+        assert!(identity["shift_factors"]["raw_exposure_ratios"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|v| v.as_array().unwrap())
+            .all(|r| r.is_null() || r.as_f64() == Some(1.0)));
+        source["schema_version"] = json!(1);
+        let col = source["cohort"]["covariates"]["W"].as_object_mut().unwrap();
+        col.remove("available_occasion");
+        col.insert("available".into(), json!("first"));
+    }
+}
+
+#[test]
+fn nested_sdr_averages_nonlinear_predictions_at_each_discrete_destination() {
+    for (version, waves) in [(1, 2), (2, 2), (2, 3)] {
+        let mut run = input(waves, false, 32);
+        // All learners see every treatment combination. The outcome surface is a step
+        // function at each split and has an interaction across every exposure.
+        run.cohort.covariates.clear();
+        run.cohort.weight_dependencies.clear();
+        run.cohort
+            .original_missingness
+            .retain(|name, _| name != "W" && name != "L3");
+        for history in &mut run.cohort.history_map {
+            history.retain(|name| name != "W" && name != "L3");
+        }
+        run.cohort.baseline_population_weight.fill(1.0);
+        for (i, y) in run.cohort.outcome.iter_mut().enumerate() {
+            if y.is_some() {
+                *y = Some(if run.cohort.exposure.iter().all(|col| col[i] == Some(1)) {
+                    8.0
+                } else {
+                    0.0
+                });
+            }
+        }
+        let mut request = serde_json::to_value(run).unwrap();
+        request["schema_version"] = json!(version);
+        // A single unpenalised histogram tree returns exact cell means here.
+        let tree = json!([{"algorithm":{"hist_gbm":{
+            "n_rounds":1,"max_depth":4,"learning_rate":1.0,"l2_leaf":0.0,"min_child_weight":0.0
+        }}}]);
+        request["config"]["terminal"] = tree.clone();
+        request["config"]["stage_one"] = tree;
+        request["config"]["trim"] = json!(1);
+        for (delta, prevalence, switch_from_zero) in
+            [(2.0_f64, 0.75_f64, 0.5), (0.5, 0.25_f64, 0.0)]
+        {
+            request["shift"] = risk(json!(delta));
+            let report = command_json("run", &["--report-detail", "full"], &request);
+            close(
+                &report["shift"]["point"],
+                8.0 * prevalence.powi(waves as i32),
+            );
+            // A participant lost before the second exposure contributes exactly
+            // the first pushforward on that participant's natural exposure.
+            close(
+                &report["shift"]["augmented_outcome"]["p0-0-0"],
+                8.0 * switch_from_zero * prevalence.powi((waves - 1) as i32),
+            );
+            close(
+                &report["shift"]["augmented_outcome"]["p0-1-0"],
+                8.0 * delta.min(1.0) * prevalence.powi((waves - 1) as i32),
+            );
+        }
+    }
+}
+
+#[test]
+fn zero_held_out_observation_probability_and_empty_risk_sets_are_reported() {
+    let run = serde_json::to_value(input(2, false, 8)).unwrap();
+    let mut request = audit(&run, false, true);
+    let pilot = command_json("positivity", &["--report-detail", "full"], &request);
+    let ids = request["cohort"]["participant_id"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for (i, id) in ids.iter().enumerate() {
+        let observed = pilot["outer_membership"][id.as_str().unwrap()] == 0;
+        request["cohort"]["observation_masks"]["masks"][1][i] = json!(observed);
+        request["cohort"]["original_missingness"]["A2"][i] = json!(if observed {
+            "recorded"
+        } else {
+            "after_dropout"
+        });
+        request["cohort"]["observation_reason"][0][i] =
+            json!(if observed { "observed" } else { "lost" });
+        request["cohort"]["exposure"][1][i] = if observed {
+            run["cohort"]["exposure"][0][i].clone()
+        } else {
+            Value::Null
+        };
+    }
+    let report = command_json("positivity", &[], &request);
+    let q = &report["observation_laws"][0];
+    assert_eq!(q["zero_q_on_observed"], q["observed_next"]);
+    assert!(q["weighted_log_loss"].is_null());
+    assert_eq!(
+        report["exposure_laws"][1]["missing_predictions"],
+        q["observed_next"]
+    );
+    assert!(report["policies"]["up"]["blocking_reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("zero_observation_denominator")));
+    assert!(report["policies"]["up"]["blocking_reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("empty_positive_support")));
+}
+
+#[test]
+fn generic_occasion_kernels_match_ipsi_and_only_skip_globally_identity_tags() {
+    let mut run = serde_json::to_value(input(2, false, 8)).unwrap();
+    run["config"]["skip_identity_exposure_laws"] = json!(true);
+    run["shift"] = risk(json!([1.0, 2.0]));
+    let ipsi = command_json("run", &[], &run);
+    assert!(ipsi["shift_factors"]["support"][0]
+        .get("skipped_identity_exposure_law")
+        .is_none());
+    run["shift"] = json!({"kind":"kernel","by_occasion":[[[1,0],[0,1]],[[0.5,0.5],[0,1]]]});
+    let matrix = command_json("run", &[], &run);
+    assert_eq!(matrix["policy_kind"]["shift"], "kernel");
+    for key in [
+        "natural",
+        "shift",
+        "contrast",
+        "shift_factors",
+        "exposure_law_digests",
+    ] {
+        assert_eq!(ipsi[key], matrix[key], "{key}");
+    }
+}

@@ -11,7 +11,7 @@ use margot_core::{
 };
 pub use margot_core::{InferenceRequest, Trim, WeightMechanism};
 use margot_data::*;
-use margot_learners::ResponseKind;
+use margot_learners::{DesignMatrix, ResponseKind};
 pub use margot_sdr::RiskRatioEstimate;
 use margot_sdr::{
     estimate_paired_with_contributions, ArmPredictions, Participant, Specification, StepFactor,
@@ -108,38 +108,51 @@ fn timings_default() -> bool {
 }
 
 /// Images in exposure-domain order, shared across occasions or given in time order.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(
     untagged,
-    expecting = "expected policy images as one array of integers shared across occasions, or exactly two arrays of integers in occasion order"
+    expecting = "expected policy images as one array of integers shared across occasions, or exactly two arrays of integers in occasion order, or a tagged policy object"
 )]
 pub enum PolicyImages {
     Shared(Vec<i32>),
     ByOccasion([Vec<i32>; 2]),
+    Tagged(#[serde(deserialize_with = "crate::policy_report::tagged_policy")] PolicyInput),
 }
 
-type OccasionPolicies<'a> = [&'a PolicySpec; 2];
+type OccasionPolicies<'a> = [&'a TransitionKernel; 2];
 
 impl PolicyImages {
-    pub(crate) fn resolve(self, domain: &[i32]) -> Result<[PolicySpec; 2]> {
+    pub(crate) fn resolve(self, domain: &[i32]) -> Result<[TransitionKernel; 2]> {
         let [first, second] = match self {
             Self::Shared(map) => {
-                let policy = PolicySpec::new(domain.to_vec(), map)?;
+                let policy = TransitionKernel::deterministic(domain, map)?;
                 return Ok([policy.clone(), policy]);
             }
             Self::ByOccasion(maps) => maps,
+            Self::Tagged(policy) => {
+                return policy
+                    .resolve(domain, 2)?
+                    .try_into()
+                    .map_err(|_| DataError("expected two kernels").into())
+            }
         };
         Ok([
-            PolicySpec::new(domain.to_vec(), first)?,
-            PolicySpec::new(domain.to_vec(), second)?,
+            TransitionKernel::deterministic(domain, first)?,
+            TransitionKernel::deterministic(domain, second)?,
         ])
     }
 
-    fn from_policies([first, second]: OccasionPolicies<'_>) -> Self {
-        if first.images() == second.images() {
-            Self::Shared(first.images().to_vec())
+    fn from_policies(kernels: OccasionPolicies<'_>) -> Self {
+        let [first, second] = kernels;
+        if first.is_tagged() || second.is_tagged() {
+            return Self::Tagged(PolicyInput::resolved(&kernels));
+        }
+        let first = first.images().expect("deterministic map");
+        let second = second.images().expect("deterministic map");
+        if first == second {
+            Self::Shared(first.to_vec())
         } else {
-            Self::ByOccasion([first.images().to_vec(), second.images().to_vec()])
+            Self::ByOccasion([first.to_vec(), second.to_vec()])
         }
     }
 }
@@ -271,6 +284,10 @@ pub struct LmtpRunReport {
     pub cohort_digest: String,
     pub domain: Vec<i32>,
     pub policy_images: [PolicyImages; 2],
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub policy_kind: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolved_policies: BTreeMap<String, crate::policy_report::RunPolicySummary>,
     pub sampling_unit: SamplingUnit,
     pub independent_units: usize,
     #[serde(deserialize_with = "crate::checkpoint::report_label")]
@@ -297,14 +314,68 @@ pub struct LmtpRunReport {
 pub(crate) fn predict(
     model: &Ensemble,
     view: &PredictionView<'_>,
-    policy: Option<&PolicySpec>,
+    policy: Option<&TransitionKernel>,
 ) -> Result<Vec<f64>> {
+    if let Some(kernel) = policy.filter(|k| k.images().is_none()) {
+        return predict_kernel(model, view, kernel);
+    }
     let mut values = Vec::with_capacity(view.len() * model.prediction_width());
     for batch in prediction_batches(view, policy) {
         values.extend(model.predict_dense(&batch?)?);
     }
     Ok(values)
 }
+// Predict at discrete destinations in domain order and average the fitted predictions.
+fn predict_kernel(
+    model: &Ensemble,
+    view: &PredictionView<'_>,
+    kernel: &TransitionKernel,
+) -> Result<Vec<f64>> {
+    if model.prediction_width() != 1 {
+        return Err(DataError("policy pushforward requires scalar outcome predictions").into());
+    }
+    let mut result = vec![0.0; view.len()];
+    for start in (0..view.len()).step_by(1024) {
+        let end = (start + 1024).min(view.len());
+        let rows = (start..end)
+            .map(|i| view.kernel_features(i, kernel))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let sources = rows
+            .iter()
+            .map(|row| kernel.index(*row.last().expect("current exposure") as i32))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (d, &level) in kernel.domain().iter().enumerate() {
+            let mut rows_and_weights = Vec::new();
+            let mut ids = Vec::new();
+            let mut data = Vec::new();
+            for (j, (&source, row)) in sources.iter().zip(&rows).enumerate() {
+                let weight = kernel.probability(source, d);
+                if weight > 0.0 {
+                    let i = start + j;
+                    rows_and_weights.push((i, weight));
+                    ids.push(view.row_id(i).expect("prediction row").to_owned());
+                    data.extend_from_slice(&row[..row.len() - 1]);
+                    data.push(f64::from(level));
+                }
+            }
+            if !ids.is_empty() {
+                let batch = DesignMatrix::new(ids, view.names().to_vec(), data)?;
+                for ((i, weight), value) in rows_and_weights
+                    .into_iter()
+                    .zip(model.predict_dense(&batch)?)
+                {
+                    if weight == 1.0 {
+                        result[i] = value;
+                    } else {
+                        result[i] += weight * value;
+                    }
+                }
+            }
+        }
+    }
+    Ok(result)
+}
+
 pub(crate) fn ensemble_spec<'a>(
     config: &PipelineConfig,
     kind: &'a ResponseKind,
@@ -892,7 +963,7 @@ fn stage_model<'a>(
     spec: EnsembleSpec<'_>,
     context: &str,
     arm: usize,
-    policy: &PolicySpec,
+    policy: &TransitionKernel,
     options: FitOptions,
     prepare: &mut Prepare<'_, 'a>,
 ) -> Result<StageFit> {
@@ -1450,8 +1521,11 @@ pub(crate) fn run_on_folds(
     let domain = cohort.exposure_domain();
     let weight_mechanism = config.weight_mechanism.unwrap_or(WeightMechanism::Unknown);
     let workers = config.max_threads.min(usize::from(config.outer_folds));
+    let global_identity = policies.iter().flatten().all(|p| p.is_identity());
+    let tagged = policies.iter().flatten().any(|p| p.is_tagged());
     let skip_exposure = std::array::from_fn(|t| {
-        config.skip_identity_exposure_laws && policies.iter().all(|arm| arm[t].is_identity())
+        config.skip_identity_exposure_laws
+            && (global_identity || !tagged && policies.iter().all(|arm| arm[t].is_identity()))
     });
     let policy_images = policies.map(PolicyImages::from_policies);
     let checkpoints = options
@@ -1525,6 +1599,15 @@ pub(crate) fn run_on_folds(
             (id, &steps[0], steps[1].as_ref().map(|law| &law.g))
         })));
     let digests = LawDigests::new(&laws);
+    let resolved_policies = crate::policy_report::run_policy_summaries(
+        policies,
+        baseline
+            .iter()
+            .map(|r| (r.id, r.weight, r.exposure.as_slice())),
+        |id, t| laws[id][t].as_ref(),
+        folds.membership(),
+    )?;
+    let policy_kind = crate::policy_report::policy_kinds(&resolved_policies);
     let raw = [
         factors(
             &baseline,
@@ -1632,6 +1715,8 @@ pub(crate) fn run_on_folds(
         cohort_digest: cohort.content_digest(),
         domain: domain.into(),
         policy_images,
+        policy_kind,
+        resolved_policies,
         sampling_unit,
         independent_units: result.independent_units,
         inference_convention: INFERENCE_CONVENTION,

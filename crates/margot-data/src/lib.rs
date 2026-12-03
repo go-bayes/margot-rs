@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 //! Immutable two-occasion cohort and fold-local access to the declared histories.
 mod cohort;
+mod exposure;
 mod factors;
 pub mod multi_wave;
+mod policy;
 pub use cohort::*;
+pub use exposure::*;
 pub use factors::*;
 pub use multi_wave::*;
+pub use policy::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataError(pub &'static str);

@@ -1,152 +1,8 @@
-use crate::{DataError, Result};
+use crate::{DataError, RawExposureRatio, Result, TransitionKernel};
 use margot_core::Trim;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub fn check_probabilities(p: &[f64]) -> Result<()> {
-    if p.is_empty()
-        || p.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
-        || (p.iter().sum::<f64>() - 1.0).abs() > 1e-12
-    {
-        return Err(DataError("invalid ordered probability vector"));
-    }
-    Ok(())
-}
-
-#[derive(Clone, Debug)]
-pub struct PolicySpec {
-    domain: Vec<i32>,
-    images: Vec<i32>,
-}
-impl PolicySpec {
-    pub fn domain(&self) -> &[i32] {
-        &self.domain
-    }
-    pub fn images(&self) -> &[i32] {
-        &self.images
-    }
-    pub fn is_identity(&self) -> bool {
-        self.images == self.domain
-    }
-    /// For an identity map the singleton preimage gives one without a fitted denominator.
-    pub fn identity_ratio(&self, observed: i32) -> Result<RawExposureRatio> {
-        if !self.is_identity() || !self.domain.contains(&observed) {
-            return Err(DataError(
-                "identity ratio requires an identity map and a known level",
-            ));
-        }
-        Ok(RawExposureRatio {
-            value: 1.0,
-            state: PolicyRatioState::Identity,
-            observed_mass_zero: false,
-        })
-    }
-    pub fn new(domain: Vec<i32>, images: Vec<i32>) -> Result<Self> {
-        let levels: BTreeSet<_> = domain.iter().copied().collect();
-        if levels.is_empty()
-            || domain.len() != levels.len()
-            || images.len() != domain.len()
-            || images.iter().any(|v| !levels.contains(v))
-        {
-            return Err(DataError("invalid finite-domain policy"));
-        }
-        Ok(Self { domain, images })
-    }
-    pub fn assign(&self, natural: i32) -> Result<i32> {
-        self.domain
-            .iter()
-            .position(|&x| x == natural)
-            .map(|i| self.images[i])
-            .ok_or(DataError("unknown exposure level"))
-    }
-    pub fn preimage(&self, value: i32) -> Result<Vec<i32>> {
-        if !self.domain.contains(&value) {
-            return Err(DataError("unknown exposure level"));
-        }
-        Ok(self
-            .domain
-            .iter()
-            .zip(&self.images)
-            .filter_map(|(&x, &y)| (y == value).then_some(x))
-            .collect())
-    }
-    pub fn ratio(&self, observed: i32, probabilities: &[f64]) -> Result<RawExposureRatio> {
-        if probabilities.len() != self.domain.len() {
-            return Err(DataError("probability width differs from policy domain"));
-        }
-        check_probabilities(probabilities)?;
-        let i = self
-            .domain
-            .iter()
-            .position(|&x| x == observed)
-            .ok_or(DataError("unknown exposure level"))?;
-        let denominator = probabilities[i];
-        let mut indices = self
-            .images
-            .iter()
-            .enumerate()
-            .filter(|(_, image)| **image == observed)
-            .map(|(i, _)| i);
-        let (value, state) = match (indices.next(), indices.next()) {
-            (None, _) => (0.0, PolicyRatioState::PolicyZero),
-            (Some(j), None) if j == i => (1.0, PolicyRatioState::Identity),
-            _ if denominator == 0.0 => {
-                return Err(DataError(
-                    "nonidentity preimage requires positive denominator",
-                ))
-            }
-            _ => {
-                let mass: f64 = self
-                    .images
-                    .iter()
-                    .zip(probabilities)
-                    .filter_map(|(&image, &p)| (image == observed).then_some(p))
-                    .sum();
-                let ratio = mass / denominator;
-                if !ratio.is_finite() {
-                    return Err(DataError("nonfinite raw exposure ratio"));
-                }
-                (
-                    ratio,
-                    if ratio == 0.0 {
-                        PolicyRatioState::PolicyZero
-                    } else {
-                        PolicyRatioState::Positive
-                    },
-                )
-            }
-        };
-        Ok(RawExposureRatio {
-            value,
-            state,
-            observed_mass_zero: denominator == 0.0,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PolicyRatioState {
-    PolicyZero,
-    Identity,
-    Positive,
-}
-#[derive(Clone, Copy, Debug)]
-pub struct RawExposureRatio {
-    value: f64,
-    state: PolicyRatioState,
-    observed_mass_zero: bool,
-}
-impl RawExposureRatio {
-    pub fn value(self) -> f64 {
-        self.value
-    }
-    pub fn state(self) -> PolicyRatioState {
-        self.state
-    }
-    pub fn observed_mass_zero(self) -> bool {
-        self.observed_mass_zero
-    }
-}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ObservationState {
     Unreached,
@@ -209,7 +65,7 @@ impl<'a> RawJointStepFactor<'a> {
         if !q.is_finite() || q <= 0.0 || q > 1.0 {
             return Err(DataError("invalid observation denominator"));
         }
-        let value = ratio.value / q;
+        let value = ratio.value() / q;
         if !value.is_finite() {
             return Err(DataError("nonfinite raw joint factor"));
         }
@@ -569,7 +425,7 @@ impl<'a> MultiWaveArmFactors<'a> {
 pub fn compute_multi_wave_factors<'a>(
     rows: &[crate::MultiWaveRow<'_>],
     laws: &BTreeMap<String, Vec<Option<Law>>>,
-    policies: &[PolicySpec],
+    policies: &[impl AsRef<TransitionKernel>],
     skip: &[bool],
     arm: &'a str,
     scope: &'a CapScope,
@@ -597,7 +453,7 @@ pub enum FactorWindow {
 pub fn multi_wave_factor_window<'a>(
     rows: &[crate::MultiWaveRow<'_>],
     laws: &BTreeMap<String, Vec<Option<Law>>>,
-    policies: &[PolicySpec],
+    policies: &[impl AsRef<TransitionKernel>],
     skip: &[bool],
     arm: &'a str,
     scope: &'a CapScope,
@@ -644,9 +500,9 @@ pub fn multi_wave_factor_window<'a>(
             let law = law[t].as_ref().ok_or(DataError("missing reached law"))?;
             let observed = row.exposure[t].ok_or(DataError("missing reached exposure"))?;
             let ratio = if skip[t] {
-                policies[t].identity_ratio(observed)?
+                policies[t].as_ref().identity_ratio(observed)?
             } else {
-                policies[t].ratio(observed, &law.g)?
+                policies[t].as_ref().ratio(observed, &law.g)?
             };
             exposure.push(Some(ratio));
             joint.push(if row.observed[t + 1] {

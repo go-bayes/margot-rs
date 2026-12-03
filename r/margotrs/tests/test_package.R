@@ -106,6 +106,13 @@ test_files <- function(root) {
             identical(tables$support$arm, "shift"), identical(tables$learning$failed, FALSE),
             identical(tables$learning$weight, 1), identical(tables$timings$count, numeric()),
             identical(tables$timings$seconds, numeric()), nrow(tables$timings) == 0L)
+  stale_policy <- file.path(directory, "policies.csv")
+  writeLines("policy_name", stale_policy)
+  expect_error(margot_rs_read_tables(directory), "Ambiguous CSV layout")
+  expect_error(margot_rs_read_tables(out_dir), "Ambiguous CSV layout")
+  writeLines('{"report_type":"run"}', file.path(out_dir, "report.json"))
+  stopifnot(identical(margot_rs_read_tables(out_dir), tables))
+  unlink(stale_policy)
   for (class in c("margot_rs_result", "margot_rs_batch_result")) {
     fit <- structure(list(paths = list(tables = rev(paths))), class = class)
     stopifnot(identical(margot_rs_read_tables(fit), tables))
@@ -141,6 +148,9 @@ test_overwrite_rollback <- function(out_dir, paths) {
   staged_report <- file.path(lock, "report.json")
   writeLines('{"input":"old"}', input)
   writeLines('{"report":"old"}', report)
+  stale_policy <- file.path(out_dir, "tables", "policies.csv")
+  writeLines("policy_name", stale_policy)
+  paths <- c(paths, stale_policy)
   before <- tools::md5sum(c(input, report, paths))
   files <- mock_run_client()
   replace <- function(export_csv = FALSE) {
@@ -502,6 +512,103 @@ test_client_inputs <- function(root) {
             nrow(tables$learning) > 0L, "event" %in% tables$timings$resumed_component)
 }
 
+test_positivity <- function(root) {
+  data <- expand.grid(a1 = 0:1, a2 = 0:1, d = 0:1, cluster = 1:8)
+  data$id <- sprintf("audit-%03d", seq_len(nrow(data)))
+  data$w <- 1
+  data$r1 <- TRUE
+  data$r2 <- data$d == 1L
+  data$a2[!data$r2] <- NA_integer_
+  config <- list(outer_folds = 2L, inner_folds = 2L, root_seed = 17L, combiner = "simplex",
+                 exposure = list(list(algorithm = "mean")), trim = 0.99)
+  args <- list(data = data, id = "id", weight = "w", exposures = "a1",
+               covariates_by_occasion = list(character()), exposure_domain = 0:1,
+               observation_masks = "complete", cluster = "cluster", config = config,
+               policies = list("001" = margot_rs_policy_risk_ratio_ipsi(1L, 2),
+                               "NA" = c(1L, 1L), natural = margot_rs_policy_kernel(diag(2))))
+  complete <- do.call(margot_rs_prepare_positivity_input, args)
+  stopifnot(identical(complete$cohort$observation_masks$kind, "complete"),
+            identical(complete$policies[["001"]], margot_rs_policy_risk_ratio_ipsi(1L, 2)),
+            identical(complete$policies[["NA"]]$kind, "deterministic_map"),
+            identical(complete$policies$natural$kind, "kernel"),
+            length(complete$cohort$observation_reason) == 0L)
+  expect_error(margot_rs_policy_risk_ratio_ipsi(1L, c(1, NA_real_)), "finite positive")
+  expect_error(margot_rs_policy_kernel(matrix(0, 2, 2)), "row-stochastic")
+  expect_error(margot_rs_policy_map(0:1, list(0:1)), "images or by_occasion")
+  for (field in c("outcome", "outcome_kind", "terminal", "stage_one")) {
+    bad <- args
+    bad$config[[field]] <- list()
+    expect_error(do.call(margot_rs_prepare_positivity_input, bad), field)
+  }
+  bad <- args
+  bad$data$a1[[1L]] <- NA_integer_
+  expect_error(do.call(margot_rs_prepare_positivity_input, bad), "missing reached value")
+  bad <- args
+  bad$data$history <- NA_real_
+  bad$covariates_by_occasion <- list("history")
+  expect_error(do.call(margot_rs_prepare_positivity_input, bad), "missing reached value")
+  bad <- args
+  bad$config$observation <- config$exposure
+  expect_error(do.call(margot_rs_prepare_positivity_input, bad), "requires explicit masks")
+  args$exposures <- c("a1", "a2")
+  args$covariates_by_occasion <- list(character(), character())
+  expect_error(do.call(margot_rs_prepare_positivity_input, args), "missing reached value")
+  args$observation_masks <- c("r1", "r2")
+  args$config$observation <- config$exposure
+  args$config["trim"] <- list(NULL)
+  args$config$report_detail <- "full"
+  args$policies[["001"]] <- margot_rs_policy_risk_ratio_ipsi(1L, c(2, 0.5))
+  explicit <- do.call(margot_rs_prepare_positivity_input, args)
+  stopifnot(identical(explicit$cohort$observation_masks$kind, "explicit"),
+            length(explicit$cohort$observation_masks$masks) == 2L,
+            length(explicit$cohort$observation_reason) == 1L, is.null(explicit$config$trim))
+  bin <- tryCatch(margot_rs_locate_bin(), error = function(e) NULL)
+  if (is.null(bin)) {
+    message("Skipping live positivity checks because the margot-rs executable is unavailable.")
+    return(invisible(NULL))
+  }
+  one <- margot_rs_positivity(complete, file.path(root, "complete"), bin = bin)
+  two <- margot_rs_positivity(explicit, file.path(root, "explicit"), bin = bin)
+  stopifnot(inherits(one, "margot_rs_positivity_result"), identical(one$report_detail, "compact"),
+            is.null(one$cross_fitted_laws), identical(two$report_detail, "full"),
+            length(two$cross_fitted_laws) == nrow(data), is.null(two$policies[["001"]]$preview_cap),
+            identical(one$baseline$censoring_mode, "complete"), identical(two$baseline$censoring_mode, "explicit"),
+            length(two$observation_laws) == 1L, one$policies[["001"]]$occasions[[1L]]$prevalence[[2L]]$implied_shifted_prevalence == 0.75,
+            two$policies[["001"]]$occasions[[2L]]$prevalence[[2L]]$implied_shifted_prevalence == 0.25)
+  tables <- margot_rs_read_tables(one)
+  stopifnot(identical(names(tables), c("policies", "support", "exposure_levels", "learning", "timings")),
+            identical(margot_rs_read_tables(dirname(one$paths$report)), tables),
+            identical(tables$policies$policy_name, c("001", "NA", "natural")),
+            is.double(tables$exposure_levels$level), is.double(tables$support$weighted_brier_score),
+            any(grepl("Blocking reasons", capture.output(print(one)), fixed = TRUE)))
+  out_dir <- dirname(two$paths$report)
+  positivity_only <- two$paths$tables[c("policies", "exposure_levels")]
+  data$r3 <- data$r2
+  data$score <- ifelse(data$r3, 1 + data$a2, NA_real_)
+  run_config <- c(config, list(observation = config$exposure, terminal = config$exposure,
+                               stage_one = config$exposure, inference = "point_only"))
+  input <- margot_rs_prepare_multi_wave_input(data, "id", "w", c("a1", "a2"), list(character(), character()),
+      outcome = "score", masks = c("r2", "r3"), exposure_domain = 0:1, natural = 0:1, shift = c(1L, 1L),
+      config = run_config, cluster = "cluster", weight_dependencies = character())
+  run <- margot_rs_run(input, out_dir, overwrite = TRUE, bin = bin)
+  stopifnot(!any(file.exists(positivity_only)), identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(run)))
+  writeLines("policy_name", positivity_only[["policies"]])
+  stopifnot(identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(run)))
+
+  replacement <- margot_rs_positivity(explicit, out_dir, overwrite = TRUE, bin = bin, report_detail = "compact")
+  estimates <- run$paths$tables[["estimates"]]
+  stopifnot(!file.exists(estimates), identical(replacement$report_detail, "compact"), is.null(replacement$cross_fitted_laws))
+  writeLines("estimand", estimates)
+  stopifnot(identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(replacement)))
+  expect_error(margot_rs_read_tables(dirname(estimates)), "Ambiguous CSV layout")
+  expect_error(margot_rs_positivity(explicit, out_dir, bin = bin, report_detail = "f"), "report_detail must be full or compact")
+
+  checkout <- file.path(root, "positivity-checkout")
+  dir.create(checkout)
+  dir.create(file.path(checkout, ".git"))
+  expect_error(margot_rs_positivity(complete, checkout, bin = bin), "Git checkout")
+}
+
 test_package <- function() {
   root <- tempfile("margotrs-")
   dir.create(root)
@@ -511,6 +618,7 @@ test_package <- function() {
   test_shim(root)
   test_atomic_publish(root)
   test_client_inputs(root)
+  test_positivity(root)
 }
 
 test_package()

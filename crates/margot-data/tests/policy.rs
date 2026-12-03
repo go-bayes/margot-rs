@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-use margot_data::{kernel, PolicyRatioState, PolicySpec, TransitionKernel};
+use margot_data::{kernel, PolicyInput, PolicyRatioState, PolicySpec, TransitionKernel};
 
 #[test]
 fn deterministic_kernel_preserves_legacy_ratio_bits_and_one_hot_rows() {
@@ -18,6 +18,28 @@ fn deterministic_kernel_preserves_legacy_ratio_bits_and_one_hot_rows() {
             [(old.assign(level).unwrap(), 1.0)]
         );
     }
+}
+
+#[test]
+fn estimated_zero_is_a_policy_zero_only_for_legacy_maps() {
+    let domain = vec![0, 1, 2];
+    let images = vec![1, 1, 0];
+    let legacy = PolicySpec::new(domain.clone(), images.clone()).unwrap();
+    let tagged = PolicyInput::DeterministicMap {
+        images: Some(images),
+        by_occasion: None,
+    }
+    .resolve(&domain, 1)
+    .unwrap();
+    let p = [0.4, 0.6, 0.0];
+    assert_eq!(
+        legacy.as_ref().ratio(0, &p).unwrap().state(),
+        PolicyRatioState::PolicyZero
+    );
+    assert_eq!(
+        tagged[0].ratio(0, &p).unwrap().state(),
+        PolicyRatioState::EstimatedZero
+    );
 }
 
 #[test]

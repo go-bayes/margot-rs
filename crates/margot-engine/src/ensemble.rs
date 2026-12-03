@@ -116,6 +116,7 @@ pub enum EnsembleCombination {
     SingleCandidateDirect { weights: Vec<f64> },
     BestValidationLoss { weights: Vec<f64> },
     Optimised(Combination),
+    AllCandidatesFailed,
 }
 impl EnsembleCombination {
     pub fn weights(&self) -> &[f64] {
@@ -124,6 +125,7 @@ impl EnsembleCombination {
                 weights
             }
             Self::Optimised(c) => &c.weights,
+            Self::AllCandidatesFailed => &[],
         }
     }
 }

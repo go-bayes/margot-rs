@@ -1,7 +1,7 @@
 //! Outcome-free cross-fitted support diagnostics for fixed exposure kernels.
 use crate::ensemble::{
-    fit_with, map_ordered, AllZeroPolicy, Candidate, Combiner, EnsembleSpec, FitOptions,
-    LearningRecord, Views,
+    fit_with, map_ordered, AllZeroPolicy, Candidate, Combiner, EnsembleCombination, EnsembleSpec,
+    FitOptions, LearningRecord, Views,
 };
 use crate::multi_wave::{exposure_law_digests, indexed_task, outer_path, CompactLearning};
 use crate::pipeline::{predict, thread_budget};
@@ -395,7 +395,7 @@ fn fit_fold(
             if empty {
                 continue;
             }
-            let (model, record) = fit_with(
+            let fit = fit_with(
                 part,
                 EnsembleSpec {
                     kind,
@@ -417,7 +417,29 @@ fn fit_fold(
                         score: score.then(|| p.score_rows(role)).transpose()?,
                     })
                 },
-            )?;
+            );
+            let (model, record) = match fit {
+                Err(EngineError::AllCandidatesFailed { task, candidates }) if code == "g" => {
+                    learning.push(LearningRecord {
+                        task,
+                        skipped_identity_exposure_law: None,
+                        response_kind: kind.clone(),
+                        library: library.clone(),
+                        combiner: config.combiner,
+                        inner_membership: if config.report_detail.is_full() {
+                            inner.membership().map(|(id, f)| (id.into(), f)).collect()
+                        } else {
+                            BTreeMap::new()
+                        },
+                        candidates,
+                        combination: EnsembleCombination::AllCandidatesFailed,
+                        all_zero_fallback_reason: None,
+                        validation_metric: "weighted_brier_score",
+                    });
+                    continue;
+                }
+                result => result?,
+            };
             let view = part.predict_on(Side::Validation, role)?;
             let values = predict(&model, &view, None)?;
             let width = model.prediction_width();
@@ -439,6 +461,7 @@ fn fit_fold(
 struct OccasionData<'a> {
     rows: &'a [ExposureRow<'a>],
     laws: &'a AuditLaws,
+    exposure_fit_failed: bool,
     membership: &'a BTreeMap<String, u16>,
     domain: &'a [i32],
     /// Occasion, outer fold, then exposure level.
@@ -725,12 +748,11 @@ impl PolicyScore<'_> {
                     }
                     PolicyRatioState::ZeroDenominator | PolicyRatioState::NonFinite => {
                         report.invalid_ratio_count += 1;
-                        self.blocking
-                            .insert(if state == PolicyRatioState::NonFinite {
-                                "non_finite_ratio"
-                            } else {
-                                "zero_fitted_destination_mass"
-                            });
+                        if state == PolicyRatioState::NonFinite {
+                            self.blocking.insert("non_finite_ratio");
+                        } else if kernel.shifted_mass(observed, g) == 0.0 {
+                            self.blocking.insert("undefined_observed_ratio");
+                        }
                         None
                     }
                 };
@@ -743,7 +765,7 @@ impl PolicyScore<'_> {
                 let mut unsupported = false;
                 let mut unseen = false;
                 for (d, totals) in levels.iter_mut().enumerate() {
-                    if let Some(mass) = kernel.unsupported_mass(d, g) {
+                    if let Some(mass) = kernel.unsupported_mass(d, g).filter(|&mass| mass > 0.0) {
                         unsupported = true;
                         totals.2 += 1;
                         totals.3 += row.weight * mass;
@@ -932,7 +954,11 @@ fn score_policy(
         baseline,
         full,
         fit_q: config.observation.is_some(),
-        blocking: BTreeSet::new(),
+        blocking: data
+            .exposure_fit_failed
+            .then_some("exposure_law_fit_failed")
+            .into_iter()
+            .collect(),
         exposure_logs: logs.clone(),
         joint_logs: logs,
         ratios: if full {
@@ -1029,6 +1055,9 @@ impl PositivityInput {
         let data = OccasionData {
             rows: &rows,
             laws: &laws,
+            exposure_fit_failed: learning.iter().any(|record| {
+                matches!(record.combination, EnsembleCombination::AllCandidatesFailed)
+            }),
             domain,
             membership: &membership,
             training_counts: training_counts(&rows, domain, waves, c.outer_folds, &membership),

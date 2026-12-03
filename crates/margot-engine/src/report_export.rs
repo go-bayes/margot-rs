@@ -512,7 +512,13 @@ impl PositivityView {
 
 pub fn summary(bytes: &[u8]) -> io::Result<Summary> {
     let header: Header = serde_json::from_slice(bytes)?;
-    if header.report_type.as_deref() == Some("positivity") && header.schema_version == 1 {
+    if header.report_type.as_deref() == Some("positivity") {
+        if header.schema_version != 1 {
+            return Err(io::Error::other(format!(
+                "unsupported positivity report schema version {}",
+                header.schema_version
+            )));
+        }
         return serde_json::from_slice::<PositivityView>(bytes)?
             .summary()
             .map(Summary);
@@ -1226,38 +1232,45 @@ const POSITIVITY_LEVELS: &[&str] = &[
     "unseen_demanded_level_in_training_fold_count",
 ];
 
-fn positivity_tables(s: &Value) -> BTreeMap<&'static str, Vec<Value>> {
+fn positivity_tables(s: &Value) -> io::Result<BTreeMap<&'static str, Vec<Value>>> {
     let mut policies = Vec::new();
     let mut support = Vec::new();
     let mut levels = Vec::new();
     let mut add_wave = |diagnostic: &str, name: Option<&str>, wave: &Value, key: &str| {
-        let mut row = wave.clone();
-        row["diagnostic"] = json!(diagnostic);
-        row["policy_name"] = json!(name);
+        let mut row = wave.as_object().cloned().ok_or_else(|| {
+            io::Error::other(format!("expected a JSON object for {diagnostic} occasion"))
+        })?;
+        row.insert("diagnostic".into(), json!(diagnostic));
+        row.insert("policy_name".into(), json!(name));
         for (prefix, ess) in [
             ("exposure", "exposure_only"),
             ("retention", "pre_outcome_retention_adjusted"),
         ] {
             if !wave[ess].is_null() {
                 for metric in ["ess", "ess_ratio", "cluster_ess", "cluster_ess_ratio"] {
-                    row[format!("{prefix}_{metric}")] = wave[ess][metric].clone();
+                    row.insert(format!("{prefix}_{metric}"), wave[ess][metric].clone());
                 }
             }
         }
-        support.push(row);
+        support.push(Value::Object(row));
         for level in wave[key].as_array().into_iter().flatten() {
-            let mut row = level.clone();
-            row["diagnostic"] = json!(diagnostic);
-            row["policy_name"] = json!(name);
-            row["occasion"] = wave["occasion"].clone();
-            levels.push(row);
+            let mut row = level.as_object().cloned().ok_or_else(|| {
+                io::Error::other(format!(
+                    "expected a JSON object for {diagnostic} {key} entry"
+                ))
+            })?;
+            row.insert("diagnostic".into(), json!(diagnostic));
+            row.insert("policy_name".into(), json!(name));
+            row.insert("occasion".into(), wave["occasion"].clone());
+            levels.push(Value::Object(row));
         }
+        Ok::<_, io::Error>(())
     };
     for wave in s["exposure_laws"].as_array().into_iter().flatten() {
-        add_wave("exposure_law", None, wave, "levels");
+        add_wave("exposure_law", None, wave, "levels")?;
     }
     for wave in s["observation_laws"].as_array().into_iter().flatten() {
-        add_wave("observation_law", None, wave, "levels");
+        add_wave("observation_law", None, wave, "levels")?;
     }
     for (name, policy) in s["policies"].as_object().into_iter().flatten() {
         let mut row = json!({"policy_name": name, "policy_kind": policy["policy_kind"],
@@ -1267,14 +1280,14 @@ fn positivity_tables(s: &Value) -> BTreeMap<&'static str, Vec<Value>> {
         }
         policies.push(row);
         for wave in policy["occasions"].as_array().into_iter().flatten() {
-            add_wave("policy", Some(name), wave, "prevalence");
+            add_wave("policy", Some(name), wave, "prevalence")?;
         }
     }
-    BTreeMap::from([
+    Ok(BTreeMap::from([
         ("policies", policies),
         ("support", support),
         ("exposure_levels", levels),
-    ])
+    ]))
 }
 
 pub fn export(dir: &Path, overwrite: bool, Summary(s): &Summary) -> io::Result<()> {
@@ -1378,7 +1391,9 @@ fn export_into(dir: &Path, overwrite: bool, s: &Value) -> io::Result<Option<File
     #[cfg(not(unix))]
     let lock = None;
     let batch = s["outcomes"].as_object();
-    let positivity = (s["report_type"] == "positivity").then(|| positivity_tables(s));
+    let positivity = (s["report_type"] == "positivity")
+        .then(|| positivity_tables(s))
+        .transpose()?;
     let tables: &[(&str, &[&str])] = if positivity.is_some() {
         &[
             ("policies", POSITIVITY_POLICIES),

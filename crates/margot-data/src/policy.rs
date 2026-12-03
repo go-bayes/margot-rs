@@ -385,6 +385,12 @@ impl TransitionKernel {
                 ))
             }
             PolicyRatioState::NonFinite => return Err(DataError("nonfinite raw exposure ratio")),
+            PolicyRatioState::EstimatedZero if matches!(self.source, KernelSource::Legacy) => {
+                RawExposureRatio {
+                    state: PolicyRatioState::PolicyZero,
+                    ..diagnostic
+                }
+            }
             _ => diagnostic,
         };
         // Legacy deterministic estimands retain their observed-level support contract.
@@ -456,11 +462,7 @@ impl PolicySpec {
             .collect())
     }
     pub fn ratio(&self, observed: i32, probabilities: &[f64]) -> Result<RawExposureRatio> {
-        let mut ratio = self.0.ratio(observed, probabilities)?;
-        if ratio.state == PolicyRatioState::EstimatedZero {
-            ratio.state = PolicyRatioState::PolicyZero;
-        }
-        Ok(ratio)
+        self.0.ratio(observed, probabilities)
     }
 }
 impl std::ops::Deref for PolicySpec {

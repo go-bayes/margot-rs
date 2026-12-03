@@ -486,7 +486,7 @@ margot_rs_prepare_positivity_input <- function(data, id, weight, exposures, cova
         !all(x %in% c("recorded", "unknown", "after_dropout", "item_missing", "administrative")) ||
         (name %in% c(exposure_names, "Y") && any(x[reached[[name]]] != "recorded"))) stop("invalid original_missingness for ", name)
   }
-  has_trim <- "trim" %in% names(config)
+  has_trim <- "trim" %in% names(config) && (!outcome_free || !is.null(config[["trim"]]))
   has_profile <- "profile" %in% names(config)
   if (has_trim) {
     trim <- config[["trim"]]
@@ -629,9 +629,9 @@ margot_rs_run_batch <- function(input, out_dir, threads = NULL, overwrite = FALS
 
 margot_rs_positivity <- function(input, out_dir, threads = NULL, overwrite = FALSE, export_csv = TRUE,
                                  bin = margot_rs_locate_bin(), allow_in_repo = FALSE,
-                                 report_detail = c("compact", "full")) {
+                                 report_detail = NULL) {
   .margot_rs_execute_run("positivity", input, out_dir, NULL, threads, overwrite, export_csv, bin,
-                         allow_in_repo, match.arg(report_detail))
+                         allow_in_repo, report_detail)
 }
 
 .margot_rs_table_names <- c("estimates", "support", "learning", "timings")
@@ -650,8 +650,20 @@ margot_rs_read_tables <- function(result) {
     paths <- paths[table_names]
   } else if (is.character(result) && length(result) == 1L && !is.na(result) && dir.exists(result)) {
     tables_dir <- file.path(result, "tables")
-    if (any(file_test("-f", c(file.path(result, "policies.csv"), file.path(tables_dir, "policies.csv"))))) {
-      table_names <- .margot_rs_positivity_table_names
+    report_path <- file.path(result, "report.json")
+    if (file_test("-f", report_path)) {
+      report_type <- .margot_rs_read(report_path)[["report_type"]]
+      if (identical(report_type, "positivity")) {
+        table_names <- .margot_rs_positivity_table_names
+      } else if (!is.null(report_type) && !identical(report_type, "run") && !identical(report_type, "batch")) {
+        stop("Unsupported report_type in ", report_path)
+      }
+    } else {
+      directories <- c(result, tables_dir)
+      has_estimates <- any(file_test("-f", file.path(directories, "estimates.csv")))
+      has_policies <- any(file_test("-f", file.path(directories, "policies.csv")))
+      if (has_estimates && has_policies) stop("Ambiguous CSV layout: found both estimates.csv and policies.csv")
+      if (has_policies) table_names <- .margot_rs_positivity_table_names
     }
     paths <- .margot_rs_table_paths(result, table_names)
     present <- file_test("-f", paths)
@@ -743,10 +755,11 @@ margot_rs_read_tables <- function(result) {
   }
   table_names <- if (command == "positivity") .margot_rs_positivity_table_names else .margot_rs_table_names
   tables <- .margot_rs_table_paths(tables_dir, table_names)
+  all_tables <- .margot_rs_table_paths(tables_dir, union(.margot_rs_table_names, .margot_rs_positivity_table_names))
   input_path <- file.path(out_dir, "input.json")
   report_path <- file.path(out_dir, "report.json")
   primary <- c(input_path, report_path)
-  paths <- c(primary, tables)
+  paths <- c(primary, all_tables)
   if (any(.margot_rs_link(paths) | dir.exists(paths))) stop("output path is a symbolic link or directory")
   if (!overwrite && any(file.exists(paths))) stop("output exists: ", paths[which(file.exists(paths))[[1L]]])
 
@@ -754,7 +767,11 @@ margot_rs_read_tables <- function(result) {
   staged_input <- file.path(lock, "input.json")
   staged_report <- file.path(lock, "report.json")
   .margot_rs_json(input, staged_input)
-  stale <- if (overwrite && !export_csv) tables[file.exists(tables)] else character()
+  stale <- character()
+  if (overwrite) {
+    previous <- if (export_csv) all_tables[!names(all_tables) %in% table_names] else all_tables
+    stale <- previous[file.exists(previous)]
+  }
   outputs <- c(primary, stale)
   backups <- file.path(lock, c("previous-input", "previous-report"))
   existing <- file.exists(primary)

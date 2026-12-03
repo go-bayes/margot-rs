@@ -75,6 +75,29 @@ fn audit(run: &Value, complete: bool, fit_q: bool) -> Value {
             "static": {"kind":"deterministic_map","images":[1,1]}}})
 }
 
+fn one_outcome_batch(run: &Value) -> Value {
+    let mut shared = run["cohort"].clone();
+    let y = shared.as_object_mut().unwrap().remove("outcome").unwrap();
+    let final_mask = shared["observation_masks"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let reason = shared["observation_reason"]
+        .as_array_mut()
+        .unwrap()
+        .pop()
+        .unwrap();
+    let missing = shared["original_missingness"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Y")
+        .unwrap();
+    json!({"schema_version":2,"shared":shared,"natural":run["natural"],"shift":run["shift"],
+        "config":run["config"],"outcomes":[{"name":"y","outcome_kind":"continuous","outcome":y,
+            "final_mask":final_mask,"final_observation_reason":reason,"outcome_original_missingness":missing}]})
+}
+
 fn close(value: &Value, expected: f64) {
     let v = value.as_f64().unwrap();
     assert!((v - expected).abs() < 1e-10, "{v} != {expected}");
@@ -201,26 +224,8 @@ fn clustered_dropout_matches_schema_two_exposure_laws_and_threads() {
                 ["cluster_ess"]
                 .is_number()
         );
-        let mut shared = run["cohort"].clone();
-        let y = shared.as_object_mut().unwrap().remove("outcome").unwrap();
-        let final_mask = shared["observation_masks"]
-            .as_array_mut()
-            .unwrap()
-            .pop()
-            .unwrap();
-        let reason = shared["observation_reason"]
-            .as_array_mut()
-            .unwrap()
-            .pop()
-            .unwrap();
-        let missing = shared["original_missingness"]
-            .as_object_mut()
-            .unwrap()
-            .remove("Y")
-            .unwrap();
-        let batch = json!({"schema_version":2,"shared":shared,"natural":run["natural"],"shift":risk(json!(2.0)),
-            "config":run["config"],"outcomes":[{"name":"y","outcome_kind":"continuous","outcome":y,
-                "final_mask":final_mask,"final_observation_reason":reason,"outcome_original_missingness":missing}]});
+        let mut batch = one_outcome_batch(&run);
+        batch["shift"] = risk(json!(2.0));
         let batch_report = command_json("run-batch", &["--report-detail", "compact"], &batch);
         assert_eq!(
             batch_report["exposure_law_digests"],
@@ -231,6 +236,57 @@ fn clustered_dropout_matches_schema_two_exposure_laws_and_threads() {
             report["exposure_law_digests"]
         );
         assert_eq!(batch_report["policy_kind"]["shift"], "risk_ratio_ipsi");
+    }
+}
+
+#[test]
+fn missing_exposure_class_blocks_the_audit_without_aborting_it() {
+    let mut run = serde_json::to_value(input(2, false, 8)).unwrap();
+    run["cohort"]["exposure_domain"] = json!([0, 1, 2]);
+    run["config"]["exposure"] = json!([{"algorithm":"multinomial"}]);
+    run["natural"] = json!([0, 1, 2]);
+    run["shift"] = json!([1, 1, 2]);
+    let mut request = audit(&run, false, true);
+    request["policies"] = json!({
+        "natural": {"kind":"deterministic_map", "images":run["natural"]},
+        "shift": {"kind":"deterministic_map", "images":run["shift"]}
+    });
+    let report = command_json("positivity", &["--report-detail", "full"], &request);
+    assert_eq!(report["status"], "completed");
+    let learning = report["learning"].as_array().unwrap();
+    assert_eq!(learning.len(), 6);
+    for fold in 0..2 {
+        for occasion in 1..=2 {
+            let task = format!("outer/{fold}/m1/g{occasion}");
+            let record = learning.iter().find(|r| r["task"] == task).unwrap();
+            assert_eq!(record["combination"]["method"], "all_candidates_failed");
+            assert!(record["candidates"][0]["failure"]
+                .as_str()
+                .unwrap()
+                .contains("missing: [2]"));
+        }
+    }
+    for occasion in report["exposure_laws"].as_array().unwrap() {
+        assert_eq!(occasion["missing_predictions"], occasion["reached"]);
+    }
+    assert_eq!(report["observation_laws"][0]["missing_predictions"], 0);
+    for laws in report["cross_fitted_laws"].as_object().unwrap().values() {
+        assert!(laws[0]["g"].is_null());
+        assert!(laws[0]["q"].is_number());
+        assert!(laws[1].is_null());
+    }
+    for policy in report["policies"].as_object().unwrap().values() {
+        assert!(policy["blocking_reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("exposure_law_fit_failed")));
+        assert_eq!(policy["occasions"].as_array().unwrap().len(), 2);
+    }
+    let batch = one_outcome_batch(&run);
+    for (command, request) in [("run", run), ("run-batch", batch)] {
+        let output = cli(command, &[], &serde_json::to_vec(&request).unwrap());
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("AllCandidatesFailed"));
     }
 }
 
@@ -267,6 +323,12 @@ fn zero_mass_is_diagnostic_even_when_the_observed_ratio_is_mechanical() {
         true,
         false,
     );
+    sparse["cohort"]["exposure_domain"] = json!([0, 1, 2]);
+    sparse["policies"] = json!({
+        "natural": {"kind":"deterministic_map", "images":[0,1,2]},
+        "undefined": {"kind":"deterministic_map", "images":[0,1,0]},
+        "unsupported": {"kind":"deterministic_map", "images":[1,0,2]}
+    });
     let membership = command_json("positivity", &["--report-detail", "full"], &sparse)
         ["outer_membership"]
         .clone();
@@ -284,6 +346,30 @@ fn zero_mass_is_diagnostic_even_when_the_observed_ratio_is_mechanical() {
     );
     assert!(sparse["exposure_laws"][0]["weighted_log_loss"].is_null());
     assert_eq!(sparse["policies"]["natural"]["blocking_reasons"], json!([]));
+    let undefined = &sparse["policies"]["undefined"];
+    assert_eq!(
+        undefined["blocking_reasons"],
+        json!(["undefined_observed_ratio"])
+    );
+    assert_eq!(
+        undefined["occasions"][0]["zero_fitted_destination_mass_count"],
+        0
+    );
+    assert!(
+        undefined["occasions"][0]["invalid_ratio_count"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let unsupported = &sparse["policies"]["unsupported"];
+    assert!(unsupported["blocking_reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("zero_fitted_destination_mass")));
+    assert!(!unsupported["blocking_reasons"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("undefined_observed_ratio")));
 }
 
 #[test]
@@ -398,6 +484,37 @@ fn inspect_and_export_project_aggregate_positivity_tables() {
     ] {
         let text = fs::read_to_string(dir.join(format!("{table}.csv"))).unwrap();
         assert!(!text.is_empty() && !text.contains("p0-0-0"));
+    }
+}
+
+#[test]
+fn inspect_rejects_non_v1_positivity_before_run_routing() {
+    let input = serde_json::to_value(input(2, false, 8)).unwrap();
+    let mut report = command_json("run", &[], &input);
+    report["report_type"] = json!("positivity");
+    let output = cli("inspect", &[], &serde_json::to_vec(&report).unwrap());
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stdout)
+        .contains("unsupported positivity report schema version 2"));
+}
+
+#[test]
+fn export_rejects_malformed_positivity_occasions_without_panicking() {
+    let input = serde_json::to_value(input(1, false, 8)).unwrap();
+    let mut report = command_json("positivity", &[], &audit(&input, true, false));
+    let root = common::Directory::create();
+    let dir = root.0.join("tables");
+    for bad in [json!(false), Value::Null, json!([])] {
+        report["policies"]["up"]["occasions"][0] = bad;
+        let output = cli(
+            "export",
+            &["--out-dir", dir.to_str().unwrap()],
+            &serde_json::to_vec(&report).unwrap(),
+        );
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stdout)
+            .contains("expected a JSON object for policy occasion"));
+        assert!(!dir.exists());
     }
 }
 

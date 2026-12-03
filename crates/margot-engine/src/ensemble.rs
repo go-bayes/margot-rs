@@ -785,15 +785,16 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
     ) -> Result<Vec<Result<T>>> {
         // Tuning may recursively prepare and record shared stage-one targets. Keep
         // those requests in candidate order before dispatching the independent fits.
-        let jobs: Vec<_> = jobs
-            .iter_mut()
-            .map(|(candidate, out)| {
-                let identity = format!("{}/candidate/{}", self.task, candidate.index);
-                let controls = candidate.controls(self, &identity, prepare, out);
-                (*candidate, &mut **out, identity, controls)
-            })
-            .collect();
-        map_ordered(jobs, threads, |(candidate, out, identity, controls)| {
+        let mut prepared = Vec::with_capacity(jobs.len());
+        for (candidate, out) in jobs {
+            let identity = format!("{}/candidate/{}", self.task, candidate.index);
+            let controls = match candidate.controls(self, &identity, prepare, out) {
+                Err(e @ EngineError::Checkpoint { .. }) => return Err(e),
+                result => result,
+            };
+            prepared.push((*candidate, &mut **out, identity, controls));
+        }
+        map_ordered(prepared, threads, |(candidate, out, identity, controls)| {
             controls.and_then(|controls| {
                 let inputs = self.inputs()?;
                 let r = inputs
@@ -958,7 +959,9 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         let child_context = format!("{split_context}/inner/{fold}");
         let views = match prepare(&split, &child_context, true) {
             Ok(views) => views,
-            Err(e @ EngineError::AllCandidatesFailed { .. }) => return Err(e),
+            Err(e @ (EngineError::AllCandidatesFailed { .. } | EngineError::Checkpoint { .. })) => {
+                return Err(e)
+            }
             Err(e) => {
                 for r in &mut records {
                     if r.failure.is_none() {
@@ -997,6 +1000,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             for ((candidate, out), result) in jobs.into_iter().zip(fits) {
                 match result {
                     Ok(model) => fitted.push((candidate.index, model)),
+                    Err(e @ EngineError::Checkpoint { .. }) => return Err(e),
                     Err(e) => out.failure = Some(format!("{label}: {e}")),
                 }
             }
@@ -1004,19 +1008,28 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         drop(views.train);
         for batch in prediction_batches(scoring.predictors(), None) {
             let valid = batch?;
-            fitted.retain(|(index, model)| {
-                let values = &mut validation.predictions[*index];
-                if let Err(e) = append_predictions(model, &valid, width, values) {
-                    values.truncate(start);
-                    records[*index].failure = Some(format!("{label}: {e}"));
-                    return false;
+            for (index, model) in &fitted {
+                let record = &mut records[*index];
+                if record.failure.is_some() {
+                    continue;
                 }
-                true
-            });
+                let values = &mut validation.predictions[*index];
+                match append_predictions(model, &valid, width, values) {
+                    Ok(()) => (),
+                    Err(e @ EngineError::Checkpoint { .. }) => return Err(e),
+                    Err(e) => {
+                        values.truncate(start);
+                        record.failure = Some(format!("{label}: {e}"));
+                    }
+                }
+            }
         }
-        for (index, _) in fitted {
+        for (index, _) in fitted
+            .iter()
+            .filter(|(index, _)| records[*index].failure.is_none())
+        {
             check_prediction_count(
-                validation.predictions[index].len(),
+                validation.predictions[*index].len(),
                 start,
                 scoring.predictors().len(),
                 width,
@@ -1122,6 +1135,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                         record(&model, digest, out);
                         refits.insert(candidate.index, model);
                     }
+                    Err(e @ EngineError::Checkpoint { .. }) => return Err(e),
                     Err(e) => {
                         out.failure = Some(format!("refit: {e}"));
                         failed = true;

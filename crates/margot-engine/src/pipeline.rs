@@ -407,7 +407,8 @@ struct TerminalPredictions<'a> {
     view: PredictionView<'a>,
     by_arm: [Vec<f64>; 2],
 }
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct LawPredictions {
     pub(crate) row_digest: String,
     pub(crate) values: Vec<f64>,
@@ -417,6 +418,18 @@ pub(crate) struct LawPredictions {
 pub(crate) struct LawFit {
     pub(crate) predictions: Arc<[LawPredictions; 2]>,
     pub(crate) record: LearningRecord,
+}
+
+impl LawFit {
+    pub(crate) fn project_compact(&mut self) {
+        self.record.inner_membership.clear();
+        for candidate in &mut self.record.candidates {
+            candidate.validation_predictions.clear();
+            for penalty in &mut candidate.tuning {
+                penalty.fold_membership.clear();
+            }
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -431,18 +444,20 @@ struct SharedLawKey {
 #[derive(Default)]
 pub(crate) struct SharedLawCache {
     fits: BTreeMap<SharedLawKey, CachedLawFit>,
+    pub(crate) fit_attempts: usize,
     pub(crate) fit_seconds: f64,
 }
 
 struct CachedLawFit {
     include_training: bool,
     partition_digest: String,
+    report_detail: ReportDetail,
     fit: Result<LawFit>,
 }
 
 impl SharedLawCache {
     pub(crate) fn fit_count(&self) -> usize {
-        self.fits.len()
+        self.fit_attempts
     }
 
     pub(crate) fn get_or_fit(
@@ -451,6 +466,7 @@ impl SharedLawCache {
         include_training: bool,
         partition_digest: &str,
         spec_digest: String,
+        report_detail: ReportDetail,
         fit: impl FnOnce() -> Result<LawFit>,
     ) -> Result<LawFit> {
         use std::collections::btree_map::Entry;
@@ -460,31 +476,36 @@ impl SharedLawCache {
             partition_digest: partition_digest.to_owned(),
             spec_digest,
         };
-        match self.fits.entry(key) {
-            Entry::Occupied(entry) => {
-                let saved = entry.get();
-                if saved.include_training != include_training
-                    || saved.partition_digest != partition_digest
-                {
-                    return Err(EngineError::Invalid(format!(
-                        "shared law cache mismatch for {task}: expected ({include_training}, {partition_digest}), found ({}, {})",
-                        saved.include_training, saved.partition_digest
-                    )));
-                }
-                saved.fit.clone()
+        let entry = self.fits.entry(key);
+        if let Entry::Occupied(entry) = &entry {
+            let saved = entry.get();
+            if saved.include_training != include_training
+                || saved.partition_digest != partition_digest
+            {
+                return Err(EngineError::Invalid(format!(
+                    "shared law cache mismatch for {task}: expected ({include_training}, {partition_digest}), found ({}, {})",
+                    saved.include_training, saved.partition_digest
+                )));
             }
-            Entry::Vacant(entry) => {
-                let started = Instant::now();
-                let fit = fit();
-                self.fit_seconds += started.elapsed().as_secs_f64();
-                entry.insert(CachedLawFit {
-                    include_training,
-                    partition_digest: partition_digest.to_owned(),
-                    fit: fit.clone(),
-                });
-                fit
+            if saved.report_detail.is_full() || !report_detail.is_full() {
+                let mut fit = saved.fit.clone()?;
+                if saved.report_detail.is_full() && !report_detail.is_full() {
+                    fit.project_compact();
+                }
+                return Ok(fit);
             }
         }
+        let started = Instant::now();
+        let fit = fit();
+        self.fit_attempts += 1;
+        self.fit_seconds += started.elapsed().as_secs_f64();
+        entry.insert_entry(CachedLawFit {
+            include_training,
+            partition_digest: partition_digest.to_owned(),
+            report_detail,
+            fit: fit.clone(),
+        });
+        fit
     }
 }
 
@@ -561,12 +582,15 @@ impl Runner<'_> {
         if let Some(cache) = cache {
             let digest =
                 partition_digest.ok_or(DataError("missing shared law partition digest"))?;
-            let spec_digest = ordered_digest(&(
-                spec,
+            let spec_digest = ordered_digest(&spec);
+            cache.get_or_fit(
+                task,
+                include_training,
+                digest,
+                spec_digest,
                 options.detail,
-                self.config.skip_identity_exposure_laws,
-            ));
-            cache.get_or_fit(task, include_training, digest, spec_digest, fit)
+                fit,
+            )
         } else {
             fit()
         }
@@ -1874,7 +1898,7 @@ mod tests {
         full.report_detail = ReportDetail::Full;
         let mut skip_identity = input.config.clone();
         skip_identity.skip_identity_exposure_laws = true;
-        for (config, additional_fits) in [(changed_library, 2), (full, 3), (skip_identity, 3)] {
+        for (config, additional_fits) in [(changed_library, 2), (full, 3), (skip_identity, 0)] {
             let count = cache.fit_count();
             let fresh = laws(&config, None, &part, true).unwrap();
             let reused = laws(&config, Some(&mut cache), &part, true).unwrap();

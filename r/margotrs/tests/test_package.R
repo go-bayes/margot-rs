@@ -512,6 +512,24 @@ test_client_inputs <- function(root) {
             nrow(tables$learning) > 0L, "event" %in% tables$timings$resumed_component)
 }
 
+test_print_run_recovery <- function() {
+  run <- structure(list(status = "completed", schema_version = 2L, timings = list(total_seconds = 1)),
+                   class = "margot_rs_result")
+  counts <- list(recovered_shared_laws = 6L, recovered_terminal_observation_laws = 2L,
+                 recovered_terminal_outcome_laws = 0L)
+  text <- capture.output(print(run))
+  stopifnot("Elapsed 1 seconds" %in% text, !any(grepl("resumed|Recovered", text)))
+  for (timings in list(c(run$timings, counts), c(run$timings, list(law_recovery = counts)))) {
+    run$timings <- timings
+    text <- capture.output(print(run))
+    stopifnot("Recovered laws: 6 shared, 2 terminal observation, 0 terminal outcome" %in% text,
+              !any(grepl("components resumed", text, fixed = TRUE)))
+  }
+  run$schema_version <- 1L
+  run$timings <- list(total_seconds = 1, resumed_components = list("shared_fold_0.json"))
+  stopifnot("Elapsed 1 seconds; 1 components resumed" %in% capture.output(print(run)))
+}
+
 test_positivity <- function(root) {
   data <- expand.grid(a1 = 0:1, a2 = 0:1, d = 0:1, cluster = 1:8)
   data$id <- sprintf("audit-%03d", seq_len(nrow(data)))
@@ -568,7 +586,9 @@ test_positivity <- function(root) {
     return(invisible(NULL))
   }
   one <- margot_rs_positivity(complete, file.path(root, "complete"), bin = bin)
-  two <- margot_rs_positivity(explicit, file.path(root, "explicit"), bin = bin)
+  checkpoint <- file.path(root, "positivity-laws")
+  two <- margot_rs_positivity(explicit, file.path(root, "explicit"), bin = bin,
+                              checkpoint_dir = checkpoint)
   stopifnot(inherits(one, "margot_rs_positivity_result"), identical(one$report_detail, "compact"),
             is.null(one$cross_fitted_laws), identical(two$report_detail, "full"),
             length(two$cross_fitted_laws) == nrow(data), is.null(two$policies[["001"]]$preview_cap),
@@ -586,12 +606,16 @@ test_positivity <- function(root) {
   data$r3 <- data$r2
   data$score <- ifelse(data$r3, 1 + data$a2, NA_real_)
   run_config <- c(config, list(observation = config$exposure, terminal = config$exposure,
-                               stage_one = config$exposure, inference = "point_only"))
+                               stage_one = config$exposure, inference = "point_only", record_timings = TRUE))
   input <- margot_rs_prepare_multi_wave_input(data, "id", "w", c("a1", "a2"), list(character(), character()),
       outcome = "score", masks = c("r2", "r3"), exposure_domain = 0:1, natural = 0:1, shift = c(1L, 1L),
       config = run_config, cluster = "cluster", weight_dependencies = character())
-  run <- margot_rs_run(input, out_dir, overwrite = TRUE, bin = bin)
-  stopifnot(!any(file.exists(positivity_only)), identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(run)))
+  run <- margot_rs_run(input, out_dir, overwrite = TRUE, bin = bin, checkpoint_dir = checkpoint)
+  stopifnot(!any(file.exists(positivity_only)), identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(run)),
+            identical(run$exposure_law_digests, two$exposure_law_digests),
+            run$timings$recovered_shared_laws == 6L,
+            "Recovered laws: 6 shared, 0 terminal observation, 0 terminal outcome" %in% capture.output(print(run)),
+            length(list.files(file.path(checkpoint, "laws"), pattern = "^law_")) > 6L)
   writeLines("policy_name", positivity_only[["policies"]])
   stopifnot(identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(run)))
 
@@ -607,6 +631,8 @@ test_positivity <- function(root) {
   dir.create(checkout)
   dir.create(file.path(checkout, ".git"))
   expect_error(margot_rs_positivity(complete, checkout, bin = bin), "Git checkout")
+  expect_error(margot_rs_positivity(complete, file.path(root, "external-audit"), bin = bin,
+                                   checkpoint_dir = file.path(checkout, "laws")), "Git checkout")
 }
 
 test_package <- function() {
@@ -618,6 +644,7 @@ test_package <- function() {
   test_shim(root)
   test_atomic_publish(root)
   test_client_inputs(root)
+  test_print_run_recovery()
   test_positivity(root)
 }
 

@@ -1,4 +1,5 @@
 //! Outcome-free cross-fitted support diagnostics for fixed exposure kernels.
+use crate::checkpoint::{LawCohort, LawRequest, LawStore};
 use crate::ensemble::{
     fit_with, map_ordered, AllZeroPolicy, Candidate, Combiner, EnsembleCombination, EnsembleSpec,
     FitOptions, LearningRecord, Views,
@@ -6,8 +7,11 @@ use crate::ensemble::{
 use crate::multi_wave::{exposure_law_digests, indexed_task, outer_path, CompactLearning};
 use crate::pipeline::{predict, thread_budget};
 use crate::policy_report::{divide, fraction, read_tagged_policy, PolicyPrevalence};
-use crate::{EngineError, ReportDetail, Result};
-use margot_core::{SamplingUnit, Trim};
+use crate::{EngineError, PipelineOptions, ReportDetail, Result};
+use margot_core::{
+    encoding::{ordered_digest, ordered_sequence},
+    SamplingUnit, Trim,
+};
 use margot_data::*;
 use margot_learners::ResponseKind;
 use serde::{Deserialize, Serialize};
@@ -135,6 +139,8 @@ fn write_learning<S: serde::Serializer>(
 pub struct PositivityTimings {
     pub fitting_seconds: f64,
     pub scoring_seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovered_shared_laws: Option<usize>,
     pub total_seconds: f64,
 }
 
@@ -352,6 +358,7 @@ type AuditLaws = BTreeMap<String, Vec<Option<AuditLaw>>>;
 struct FoldFit {
     laws: AuditLaws,
     learning: Vec<LearningRecord>,
+    recovered_shared_laws: usize,
 }
 
 fn fit_fold(
@@ -361,12 +368,17 @@ fn fit_fold(
     domain: &[i32],
     fold: u16,
     threads: usize,
+    store: Option<(&LawStore, &LawCohort)>,
 ) -> Result<FoldFit> {
     let mut laws: AuditLaws = part
         .row_ids(Side::Validation)
         .map(|id| (id.into(), vec![None; waves]))
         .collect();
     let mut learning = Vec::new();
+    let mut recovered_shared_laws = 0;
+    let partition_digest = ordered_digest(
+        &[Side::Training, Side::Validation].map(|side| ordered_sequence(part.row_ids(side))),
+    );
     let path = outer_path(waves, fold);
     let exposure_kind = ResponseKind::Categorical(domain.to_vec());
     for t in 0..waves {
@@ -380,6 +392,7 @@ fn fit_fold(
         ];
         for (role, code, kind, library) in tasks.into_iter().flatten() {
             let task = indexed_task(waves, &path, code, t);
+            let width = if code == "g" { domain.len() } else { 1 };
             // Preserve the fold split when a risk set has no available training response.
             if part.predict_on(Side::Training, role)?.is_empty() {
                 continue;
@@ -395,30 +408,57 @@ fn fit_fold(
             if empty {
                 continue;
             }
-            let fit = fit_with(
-                part,
-                EnsembleSpec {
-                    kind,
-                    library,
-                    combiner: config.combiner,
-                    all_zero_policy: config.all_zero_policy,
-                    inner_folds: config.inner_folds,
-                    root_seed: config.root_seed,
-                },
-                &task,
-                &task,
-                FitOptions {
-                    detail: config.report_detail,
-                    threads,
-                },
-                &mut |p, _, score| {
-                    Ok(Views {
-                        train: p.training(role)?,
-                        score: score.then(|| p.score_rows(role)).transpose()?,
-                    })
-                },
-            );
-            let (model, record) = match fit {
+            let spec = EnsembleSpec {
+                kind,
+                library,
+                combiner: config.combiner,
+                all_zero_policy: config.all_zero_policy,
+                inner_folds: config.inner_folds,
+                root_seed: config.root_seed,
+            };
+            let request = LawRequest {
+                role,
+                task: &task,
+                spec,
+                partition_digest: &partition_digest,
+                views: [
+                    store
+                        .is_some()
+                        .then(|| part.predict_on(Side::Training, role))
+                        .transpose()?,
+                    Some(part.predict_on(Side::Validation, role)?),
+                ],
+            };
+            let fit = || {
+                let (model, record) = fit_with(
+                    part,
+                    spec,
+                    &task,
+                    &task,
+                    FitOptions {
+                        detail: config.report_detail,
+                        threads,
+                    },
+                    &mut |p, _, score| {
+                        Ok(Views {
+                            train: p.training(role)?,
+                            score: score.then(|| p.score_rows(role)).transpose()?,
+                        })
+                    },
+                )?;
+                if model.prediction_width() != width {
+                    return Err(
+                        DataError("positivity prediction width differs from the law role").into(),
+                    );
+                }
+                request.predict(record, |view| predict(&model, view, None))
+            };
+            let result = if let Some((store, cohort)) = store {
+                store.get_or_fit(cohort, &request, config.report_detail, fit)
+            } else {
+                fit().map(|fit| (fit, false))
+            };
+            let (fit, recovered) = match result {
                 Err(EngineError::AllCandidatesFailed { task, candidates }) if code == "g" => {
                     learning.push(LearningRecord {
                         task,
@@ -440,10 +480,12 @@ fn fit_fold(
                 }
                 result => result?,
             };
-            let view = part.predict_on(Side::Validation, role)?;
-            let values = predict(&model, &view, None)?;
-            let width = model.prediction_width();
-            for (id, prediction) in view.row_ids().zip(values.chunks_exact(width)) {
+            recovered_shared_laws += usize::from(recovered);
+            let view = request.views[1].as_ref().expect("validation view");
+            for (id, prediction) in view
+                .row_ids()
+                .zip(fit.predictions[1].values.chunks_exact(width))
+            {
                 let entry = laws.get_mut(id).expect("held-out participant");
                 let law = entry[t].get_or_insert_with(AuditLaw::default);
                 if code == "g" {
@@ -452,10 +494,14 @@ fn fit_fold(
                     law.q = Some(prediction[0]);
                 }
             }
-            learning.push(record);
+            learning.push(fit.record);
         }
     }
-    Ok(FoldFit { laws, learning })
+    Ok(FoldFit {
+        laws,
+        learning,
+        recovered_shared_laws,
+    })
 }
 
 struct OccasionData<'a> {
@@ -990,6 +1036,10 @@ fn score_policy(
 
 impl PositivityInput {
     pub fn run(self) -> Result<PositivityReport> {
+        self.run_with_options(&PipelineOptions::default())
+    }
+
+    pub fn run_with_options(self, options: &PipelineOptions) -> Result<PositivityReport> {
         let started = Instant::now();
         let c = self.config;
         if self.schema_version != 1 {
@@ -1028,6 +1078,13 @@ impl PositivityInput {
         let rows: Vec<_> = cohort.baseline_rows().collect();
         let folds = cohort.assign_folds(c.outer_folds, c.root_seed)?;
         let workers = c.max_threads.min(usize::from(c.outer_folds));
+        let store = options
+            .checkpoint_dir
+            .as_deref()
+            .map(LawStore::open)
+            .transpose()?;
+        let law_cohort = store.as_ref().map(|_| LawCohort::positivity(&cohort));
+        let mut recovered_shared_laws = 0;
         let mut laws = AuditLaws::new();
         let mut learning = Vec::new();
         let fold_indices: Vec<_> = (0..c.outer_folds).collect();
@@ -1040,9 +1097,11 @@ impl PositivityInput {
                     domain,
                     f,
                     thread_budget(c.max_threads, group.len(), usize::from(f) % workers),
+                    store.as_ref().zip(law_cohort.as_ref()),
                 )
             })? {
                 let mut fit = result?;
+                recovered_shared_laws += fit.recovered_shared_laws;
                 laws.append(&mut fit.laws);
                 learning.append(&mut fit.learning);
             }
@@ -1112,7 +1171,8 @@ impl PositivityInput {
             status: "completed",
             engine_version: env!("CARGO_PKG_VERSION"),
             report_detail: c.report_detail,
-            cohort_digest: cohort.content_digest(),
+            cohort_digest: law_cohort
+                .map_or_else(|| cohort.content_digest(), LawCohort::into_exposure_digest),
             fold_digest: folds.row_digest().into(),
             domain: domain.to_vec(),
             baseline,
@@ -1123,6 +1183,7 @@ impl PositivityInput {
             timings: c.record_timings.then(|| PositivityTimings {
                 fitting_seconds: fitted.duration_since(started).as_secs_f64(),
                 scoring_seconds: fitted.elapsed().as_secs_f64(),
+                recovered_shared_laws: store.as_ref().map(|_| recovered_shared_laws),
                 total_seconds: started.elapsed().as_secs_f64(),
             }),
             audit: Audit {

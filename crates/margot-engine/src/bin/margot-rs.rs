@@ -19,7 +19,7 @@ use std::{
 const HELP: &str = "margot-rs plan REQUEST.json|- [--out FILE] [--overwrite]
 margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
 margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
-margot-rs positivity INPUT.json|- [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
+margot-rs positivity INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
 margot-rs inspect REPORT.json|- [--format text|json]
 margot-rs export REPORT.json|- --out-dir DIR [--overwrite]
 margot-rs --version | -V";
@@ -57,7 +57,9 @@ impl Options {
                 {
                     opts.overwrite = true
                 }
-                ("run" | "run-batch", "--checkpoint-dir") if opts.checkpoint_dir.is_none() => {
+                ("run" | "run-batch" | "positivity", "--checkpoint-dir")
+                    if opts.checkpoint_dir.is_none() =>
+                {
                     opts.checkpoint_dir = Some(value()?.into())
                 }
                 ("run" | "run-batch" | "positivity", "--threads") if opts.threads.is_none() => {
@@ -220,7 +222,9 @@ fn execute() -> Result<ExitCode, EngineError> {
             if let Some(detail) = opts.report_detail {
                 input.config.report_detail = detail;
             }
-            opts.emit(&input.run()?)?;
+            opts.emit(&input.run_with_options(&PipelineOptions {
+                checkpoint_dir: opts.checkpoint_dir.clone(),
+            })?)?;
         }
         "run" | "run-batch" => {
             #[derive(Deserialize)]
@@ -243,16 +247,11 @@ fn execute() -> Result<ExitCode, EngineError> {
                     opts.emit(&input.run_with_options(&options)?)?;
                 }
                 ("run", 2) => {
-                    if opts.checkpoint_dir.is_some() {
-                        return Err(invalid(
-                            "--checkpoint-dir is unsupported for schema_version 2",
-                        ));
-                    }
                     let mut input: MultiWaveRunInput =
                         serde_json::from_reader(input).map_err(invalid)?;
                     drop(spool);
                     opts.configure_run(&mut input.config.fitting);
-                    opts.emit(&input.run()?)?;
+                    opts.emit(&input.run_with_options(&options)?)?;
                 }
                 ("run-batch", 1) => {
                     let mut input: BatchRunInput =

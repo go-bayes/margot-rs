@@ -629,8 +629,8 @@ margot_rs_run_batch <- function(input, out_dir, threads = NULL, overwrite = FALS
 
 margot_rs_positivity <- function(input, out_dir, threads = NULL, overwrite = FALSE, export_csv = TRUE,
                                  bin = margot_rs_locate_bin(), allow_in_repo = FALSE,
-                                 report_detail = NULL) {
-  .margot_rs_execute_run("positivity", input, out_dir, NULL, threads, overwrite, export_csv, bin,
+                                 report_detail = NULL, checkpoint_dir = NULL) {
+  .margot_rs_execute_run("positivity", input, out_dir, checkpoint_dir, threads, overwrite, export_csv, bin,
                          allow_in_repo, report_detail)
 }
 
@@ -867,8 +867,24 @@ print.margot_rs_result <- function(x, ...) {
     label <- if (x$config$outcome_kind == "binary") "Risk ratio" else "Mean ratio"
     cat(label, fmt(rr$ratio), " log ratio", fmt(rr$log_ratio), " ", interval(rr$confidence_interval, rr$interval_unavailable_reasons), "\n")
   }
-  if (is.null(x$timings)) cat("Timings were not recorded.\n") else {
-    cat("Elapsed", fmt(x$timings$total_seconds), "seconds;", length(x$timings$resumed_components), "components resumed\n")
+  timings <- x$timings
+  if (is.null(timings)) {
+    cat("Timings were not recorded.\n")
+  } else {
+    recovery <- timings$law_recovery
+    if (is.null(recovery) && isTRUE(x$schema_version == 2L) && is.null(timings$resumed_components)) {
+      recovery <- timings
+    }
+    if (is.null(recovery)) {
+      cat("Elapsed", fmt(timings$total_seconds), "seconds;", length(timings$resumed_components), "components resumed\n")
+    } else {
+      cat("Elapsed", fmt(timings$total_seconds), "seconds\n")
+      if (!is.null(recovery$recovered_shared_laws)) {
+        cat("Recovered laws:", recovery$recovered_shared_laws, "shared,",
+            recovery$recovered_terminal_observation_laws, "terminal observation,",
+            recovery$recovered_terminal_outcome_laws, "terminal outcome\n")
+      }
+    }
   }
   invisible(x)
 }

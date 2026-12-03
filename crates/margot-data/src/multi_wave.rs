@@ -433,6 +433,29 @@ impl MultiWaveCohort {
     pub fn exposure_content_digest(&self) -> String {
         self.columns.prefix().digest(&self.canonical_rows)
     }
+
+    /// Identity of the final observation response in canonical participant order.
+    pub fn final_observation_digest(&self) -> String {
+        let t = self.occasions();
+        ordered_digest(&(
+            CanonicalColumn(&self.columns.observation_masks[t], &self.canonical_rows),
+            CanonicalColumn(
+                &self.columns.observation_reason[t - 1],
+                &self.canonical_rows,
+            ),
+        ))
+    }
+
+    /// Identity of the terminal regression response and its training mask.
+    pub fn terminal_response_digest(&self) -> String {
+        ordered_digest(&(
+            CanonicalColumn(&self.columns.outcome, &self.canonical_rows),
+            CanonicalColumn(
+                &self.columns.observation_masks[self.occasions()],
+                &self.canonical_rows,
+            ),
+        ))
+    }
     pub fn assign_folds(&self, folds: u16, seed: u64) -> Result<FoldAssignment<'_, Self>> {
         split(self, &self.canonical_rows, folds, seed, "outer")
     }

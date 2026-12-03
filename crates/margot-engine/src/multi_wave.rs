@@ -1,13 +1,13 @@
 //! Schema-v2 split-local backward regression and held-out SDR.
-use crate::checkpoint::ReportLabel;
+use crate::checkpoint::{LawCohort, LawRecovery, LawRequest, LawStore, ReportLabel};
 use crate::ensemble::{
     fit_fixed_target, fit_with, map_ordered, Ensemble, EnsembleSpec, FitOptions, LearningRecord,
     Views,
 };
 use crate::pipeline::{
-    ensemble_spec, predict, thread_budget, validate_outcome, LawFit, LawPredictions, SharedLawCache,
+    ensemble_spec, predict, thread_budget, validate_outcome, LawFit, SharedLawCache,
 };
-use crate::{EngineError, Estimate, PipelineConfig, ReportDetail, Result};
+use crate::{EngineError, Estimate, PipelineConfig, PipelineOptions, ReportDetail, Result};
 use margot_core::{
     encoding::{ordered_digest, ordered_sequence},
     OutcomeKind, RegularisationStatus, SamplingUnit, WeightMechanism,
@@ -20,7 +20,7 @@ use margot_sdr::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{collections::BTreeMap, time::Instant};
 
 const ARMS: [&str; 2] = ["natural", "shift"];
 const SIDES: [Side; 2] = [Side::Training, Side::Validation];
@@ -493,9 +493,11 @@ fn read_learning_row(raw: &RawValue, detail: ReportDetail) -> serde_json::Result
 
 struct Runner<'a> {
     shared_cache: &'a mut SharedLawCache,
-    final_observation_cache: SharedLawCache,
+    law_store: Option<(&'a LawStore, &'a LawCohort)>,
+    law_recovery: LawRecovery,
     max_depth_built: usize,
     config: &'a PipelineConfig,
+    domain: &'a [i32],
     policies: &'a [Vec<TransitionKernel>; 2],
     skip: &'a [bool],
     options: FitOptions,
@@ -564,7 +566,7 @@ impl Runner<'_> {
         start: usize,
     ) -> Result<[Laws; 2]> {
         let waves = self.skip.len();
-        let domain = self.policies[0][0].domain();
+        let domain = self.domain;
         let mut laws: [Laws; 2] = Default::default();
         let sides = SIDES
             .into_iter()
@@ -603,33 +605,53 @@ impl Runner<'_> {
                     ),
                 };
                 let spec = ensemble_spec(self.config, &kind, library);
-                let spec_digest = ordered_digest(&(spec, self.options.detail, self.skip[t]));
-                let cache = if role == Role::Observation(waves - 1) {
-                    &mut self.final_observation_cache
-                } else {
-                    &mut *self.shared_cache
-                };
-                let fit = cache.get_or_fit(
+                let shared = role != Role::Observation(waves - 1);
+                // Persist both sides of shared laws so the same fit serves outer
+                // positivity, depth-zero estimation and nested training targets.
+                let predict_training = include_training || (self.law_store.is_some() && shared);
+                let request = LawRequest {
+                    role,
                     task,
-                    include_training,
-                    &partition_digest,
-                    spec_digest,
-                    || {
-                        let (model, record) = ordinary_fit(part, role, spec, task, self.options)?;
-                        let mut predictions: [LawPredictions; 2] = Default::default();
-                        for (s, side) in sides.clone() {
-                            let view = part.predict_on(side, role)?;
-                            predictions[s] = LawPredictions {
-                                row_digest: ordered_digest(&ordered_sequence(view.row_ids())),
-                                values: predict(&model, &view, None)?,
-                            };
-                        }
-                        Ok(LawFit {
-                            record,
-                            predictions: Arc::new(predictions),
-                        })
-                    },
-                )?;
+                    spec,
+                    partition_digest: &partition_digest,
+                    views: [
+                        predict_training
+                            .then(|| part.predict_on(Side::Training, role))
+                            .transpose()?,
+                        Some(part.predict_on(Side::Validation, role)?),
+                    ],
+                };
+                let fit = || {
+                    let (model, record) = ordinary_fit(part, role, spec, task, self.options)?;
+                    request.predict(record, |view| predict(&model, view, None))
+                };
+                let fit = if let Some((store, cohort)) = self.law_store {
+                    let (fit, recovered) =
+                        store.get_or_fit(cohort, &request, self.options.detail, || {
+                            let started = Instant::now();
+                            let fit = fit()?;
+                            if shared {
+                                self.shared_cache.fit_attempts += 1;
+                                self.shared_cache.fit_seconds += started.elapsed().as_secs_f64();
+                            }
+                            Ok(fit)
+                        })?;
+                    if recovered {
+                        self.law_recovery.record(role, waves);
+                    }
+                    fit
+                } else if shared {
+                    self.shared_cache.get_or_fit(
+                        task,
+                        include_training,
+                        &partition_digest,
+                        ordered_digest(&spec),
+                        self.options.detail,
+                        fit,
+                    )?
+                } else {
+                    fit()?
+                };
                 let mut record = fit.record;
                 if role == Role::Exposure(t) {
                     masses = Some(fit.predictions);
@@ -975,6 +997,68 @@ impl Runner<'_> {
 
     /// Fit the suffix on one training partition. All scoring responses, including
     /// responses used to choose penalties, are constructed within this split tree.
+    fn terminal_predictions(
+        &mut self,
+        part: &MultiWavePartition<'_>,
+        task: &str,
+        spec: EnsembleSpec<'_>,
+        include_training: bool,
+    ) -> Result<LawFit> {
+        let (store, cohort) = self.law_store.expect("terminal prediction store");
+        let waves = self.skip.len();
+        let role = Role::Outcome(waves - 1);
+        let partition_digest = ordered_digest(&SIDES.map(|s| ordered_sequence(part.row_ids(s))));
+        let request = LawRequest {
+            role,
+            task,
+            spec,
+            partition_digest: &partition_digest,
+            views: [
+                include_training
+                    .then(|| part.predict_on(Side::Training, role))
+                    .transpose()?,
+                Some(part.predict_on(Side::Validation, role)?),
+            ],
+        };
+        let domain = self.domain;
+        if self
+            .policies
+            .iter()
+            .any(|arm| arm[waves - 1].domain() != domain)
+        {
+            return Err(
+                DataError("terminal grid domain differs from the cohort exposure domain").into(),
+            );
+        }
+        let (fit, recovered) = store.get_or_fit(cohort, &request, self.options.detail, || {
+            let (model, record) = ordinary_fit(part, role, spec, task, self.options)?;
+            request.predict(record, |view| {
+                // Store one scalar per participant and possible destination level.
+                // Earlier targets and policy averaging happen outside the store.
+                let mut values = vec![0.0; view.len() * domain.len()];
+                for (d, &level) in domain.iter().enumerate() {
+                    let assign =
+                        TransitionKernel::deterministic(domain, vec![level; domain.len()])?;
+                    let predicted = predict(&model, view, Some(&assign))?;
+                    if predicted.len() != view.len() {
+                        return Err(DataError(
+                            "terminal prediction count differs from the risk set",
+                        )
+                        .into());
+                    }
+                    for (row, value) in values.chunks_exact_mut(domain.len()).zip(predicted) {
+                        row[d] = value;
+                    }
+                }
+                Ok(values)
+            })
+        })?;
+        if recovered {
+            self.law_recovery.record(role, waves);
+        }
+        Ok(fit)
+    }
+
     fn chain(
         &mut self,
         part: &MultiWavePartition<'_>,
@@ -1049,20 +1133,24 @@ impl Runner<'_> {
                 .then(|| join_targets(&children, path, config.inner_folds, t + 1))
                 .transpose()?;
             let mut models = Vec::new();
+            let mut saved_terminal = None;
+            let include_training = train_predictions && (!outer || t != start);
             if terminal {
                 let kind = match config.outcome_kind {
                     OutcomeKind::Continuous => ResponseKind::Real,
                     OutcomeKind::Binary => ResponseKind::Binary,
                 };
-                let (model, record) = ordinary_fit(
-                    part,
-                    role,
-                    ensemble_spec(config, &kind, &config.terminal),
-                    &self.task(path, "m", t),
-                    self.options,
-                )?;
-                self.learning.push(record);
-                models.push(model);
+                let spec = ensemble_spec(config, &kind, &config.terminal);
+                let task = self.task(path, "m", t);
+                if self.law_store.is_some() {
+                    let fit = self.terminal_predictions(part, &task, spec, include_training)?;
+                    self.learning.push(fit.record);
+                    saved_terminal = Some(fit.predictions);
+                } else {
+                    let (model, record) = ordinary_fit(part, role, spec, &task, self.options)?;
+                    self.learning.push(record);
+                    models.push(model);
+                }
             } else {
                 let train = joined.as_ref().unwrap_or(&targets[t + 1][0]);
                 let fits = self.fit_earlier(part, path, plan, t, train, &mut children)?;
@@ -1074,7 +1162,7 @@ impl Runner<'_> {
             for (s, side) in SIDES
                 .into_iter()
                 .enumerate()
-                .skip(usize::from(!train_predictions || (outer && t == start)))
+                .skip(usize::from(!include_training))
             {
                 let view = part.predict_on(side, role)?;
                 let reached = rows[s].iter().enumerate().filter(|(_, r)| r.observed[t]);
@@ -1085,14 +1173,49 @@ impl Runner<'_> {
                 }
                 let mut observed = Vec::new();
                 for a in 0..2 {
-                    let model = &models[if terminal { 0 } else { a }];
-                    if !terminal || a == 0 {
-                        observed = predict(model, &view, None)?;
-                    }
-                    let assigned = if self.policies[a][t].is_identity() {
-                        None
+                    let kernel = &self.policies[a][t];
+                    let assigned = if let Some(saved) = &saved_terminal {
+                        let width = self.domain.len();
+                        let grids = saved[s].values.chunks_exact(width);
+                        // The risk-set check above binds the source rows to the view.
+                        if grids.len() != view.len() || !grids.remainder().is_empty() {
+                            return Err(DataError(
+                                "terminal prediction grids differ from the risk set",
+                            )
+                            .into());
+                        }
+                        let source_indices = reached.clone().map(|(_, row)| {
+                            kernel.index(row.exposure[t].expect("reached exposure"))
+                        });
+                        if a == 0 {
+                            observed = grids
+                                .clone()
+                                .zip(source_indices.clone())
+                                .map(|(grid, source)| Ok(grid[source?]))
+                                .collect::<Result<_>>()?;
+                        }
+                        if kernel.is_identity() {
+                            None
+                        } else {
+                            Some(
+                                grids
+                                    .zip(source_indices)
+                                    .map(|(grid, source)| {
+                                        Ok(pushforward_terminal(grid, source?, kernel))
+                                    })
+                                    .collect::<Result<_>>()?,
+                            )
+                        }
                     } else {
-                        Some(predict(model, &view, Some(&self.policies[a][t]))?)
+                        let model = &models[if terminal { 0 } else { a }];
+                        if !terminal || a == 0 {
+                            observed = predict(model, &view, None)?;
+                        }
+                        if kernel.is_identity() {
+                            None
+                        } else {
+                            Some(predict(model, &view, Some(kernel))?)
+                        }
                     };
                     for (j, (i, row)) in reached.clone().enumerate() {
                         let id = row.id;
@@ -1137,8 +1260,26 @@ impl Runner<'_> {
     }
 }
 
+// Keep the same destination order and one-hot arithmetic as direct prediction.
+fn pushforward_terminal(grid: &[f64], source: usize, kernel: &TransitionKernel) -> f64 {
+    let mut shifted = 0.0;
+    for (d, &value) in grid.iter().enumerate() {
+        let weight = kernel.probability(source, d);
+        if weight == 1.0 {
+            shifted = value;
+        } else if weight > 0.0 {
+            shifted += weight * value;
+        }
+    }
+    shifted
+}
+
 impl MultiWaveRunInput {
     pub fn run(self) -> Result<MultiWaveRunReport> {
+        self.run_with_options(&PipelineOptions::default())
+    }
+
+    pub fn run_with_options(self, options: &PipelineOptions) -> Result<MultiWaveRunReport> {
         if self.schema_version != 2 {
             return Err(DataError("unsupported multi-wave schema").into());
         }
@@ -1150,8 +1291,13 @@ impl MultiWaveRunInput {
         validate_outcome(config, cohort.observed_outcomes())?;
         let folds = cohort.assign_folds(config.outer_folds, config.root_seed)?;
         let mut caches: Vec<_> = (0..config.outer_folds).map(|_| None).collect();
+        let store = options
+            .checkpoint_dir
+            .as_deref()
+            .map(LawStore::open)
+            .transpose()?;
         self.config
-            .run_on_folds(&cohort, &plan, &folds, &mut caches, started)
+            .run_on_folds(&cohort, &plan, &folds, &mut caches, store.as_ref(), started)
             .map(|(report, _, _)| report)
     }
 }
@@ -1226,12 +1372,15 @@ impl MultiWaveRunConfig {
         plan: &MultiWavePlan<'_>,
         folds: &FoldAssignment<'_, MultiWaveCohort>,
         caches: &mut [Option<SharedLawCache>],
+        store: Option<&LawStore>,
         started: Instant,
     ) -> Result<(MultiWaveRunReport, String, f64)> {
         let waves = cohort.occasions();
         let domain = cohort.exposure_domain();
         let config = &self.fitting;
         let baseline: Vec<_> = cohort.baseline_rows().collect();
+        let law_cohort = store.map(|_| LawCohort::estimation(cohort, config.outcome_kind));
+        let mut law_recovery = LawRecovery::default();
         let mut fold_seconds = 0.0;
         let workers = config.max_threads.min(usize::from(config.outer_folds));
         let mut laws = Laws::new();
@@ -1250,9 +1399,11 @@ impl MultiWaveRunConfig {
                     let mut local = SharedLawCache::default();
                     let mut runner = Runner {
                         shared_cache: cache.as_mut().unwrap_or(&mut local),
-                        final_observation_cache: SharedLawCache::default(),
+                        law_store: store.zip(law_cohort.as_ref()),
+                        law_recovery: LawRecovery::default(),
                         max_depth_built: 0,
                         config,
+                        domain,
                         policies: &plan.policies,
                         skip: &plan.skip,
                         options: FitOptions {
@@ -1277,12 +1428,14 @@ impl MultiWaveRunConfig {
                         runner.learning,
                         runner.thresholds,
                         runner.max_depth_built,
+                        runner.law_recovery,
                         fold_started.elapsed().as_secs_f64(),
                     ))
                 },
             )?;
             for result in results {
-                let (mut fit, records, thresholds, built, elapsed) = result?;
+                let (mut fit, records, thresholds, built, recovered, elapsed) = result?;
+                law_recovery.accumulate(&recovered);
                 fold_seconds += elapsed;
                 effective_nesting_depth = effective_nesting_depth.max(built);
                 laws.append(&mut fit.laws);
@@ -1401,6 +1554,7 @@ impl MultiWaveRunConfig {
             fitting_seconds: fitted.duration_since(started).as_secs_f64(),
             paired_sdr_seconds: fitted.elapsed().as_secs_f64(),
             total_seconds: started.elapsed().as_secs_f64(),
+            law_recovery: store.map(|_| law_recovery),
         });
 
         let measured_seconds =
@@ -1444,7 +1598,10 @@ impl MultiWaveRunConfig {
                     BTreeMap::new()
                 },
                 exposure_law_digests,
-                exposure_content_digest: Some(cohort.exposure_content_digest()),
+                exposure_content_digest: Some(law_cohort.map_or_else(
+                    || cohort.exposure_content_digest(),
+                    LawCohort::into_exposure_digest,
+                )),
                 shared_law_digest,
                 natural_factors,
                 shift_factors,
@@ -1468,6 +1625,8 @@ pub struct MultiWaveTimings {
     pub fitting_seconds: f64,
     pub paired_sdr_seconds: f64,
     pub total_seconds: f64,
+    #[serde(flatten)]
+    pub law_recovery: Option<LawRecovery>,
 }
 
 #[cfg(test)]

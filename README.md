@@ -19,11 +19,11 @@ I started learning Rust in 2025 hoping that someday I could work with frontier m
 | **Execution and recovery** | Bounded multithreading (`--threads N`), deterministic byte-identical untimed reports across thread counts, compact JSON summaries and verified checkpoints. |
 | **Interfaces and safety** | Pure-R package `r/margotrs` (`NeedsCompilation: no`) plus the `margot-rs` CLI; every workspace crate enforces `#![forbid(unsafe_code)]` with 21 locked `crates.io` packages ([dependency audit](docs/implementation/dependency-audit.md)). |
 
-## Jargon 
+## Core terms
 
 - **Arms and policy images:** An *arm* is a treatment regime evaluated on the cohort; in my lab's work we often compare a *shifted arm* with a *natural-course arm*. A *policy image* maps each level in `exposure_domain` to its assigned level (for example, on domain `[0, 1, 2]`, reducing every nonzero exposure by a step gives `[0, 0, 1]`).
 - **Risk sets and nuisance laws:** The *risk set* at each occasion holds the baseline participants still under observation. An *exposure law* models the probability of each exposure level given measured history. An *observation law* models the probability of remaining under observation at the next occasion. Together, those two laws form the *joint contribution* at each occasion.
-- **Schema versions 1 and 2:** *Schema version 1* covers two exposure occasions (`A1`, `A2`) and supports `plan`, `run` (with checkpoints) and `run-batch`. *Schema version 2* covers 2 to 64 exposure occasions for `run` and `run-batch`; version-2 checkpointing applies to `run-batch` only.
+- **Schema versions 1 and 2:** *Schema version 1* covers two exposure occasions (`A1`, `A2`) and supports `plan`, `run` (with checkpoints) and `run-batch`. *Schema version 2* covers 2 to 64 exposure occasions for `run` and `run-batch`. Both commands can reuse predictions from `positivity` when the commands point at the same checkpoint directory.
 - **Full versus compact reports:** By default, `report.json` retains predictions, fold assignments and contributions for each participant. With `--report-detail compact` (or `report_detail = "compact"` in R), the runner omits individual records while keeping every aggregate estimate, confidence interval, support count and learner weight.
 
 ## Quickstart
@@ -80,7 +80,7 @@ margot_rs_read_tables(result)$estimates
 
 Three defaults protect applied R workflows:
 
-- **External output guard:** `margot_rs_run()` and `margot_rs_run_batch()` refuse to write outputs or checkpoints inside a Git repository unless you pass `allow_in_repo = TRUE` (intended only for synthetic examples).
+- **External output guard:** `margot_rs_run()`, `margot_rs_run_batch()` and `margot_rs_positivity()` refuse to write outputs or checkpoints inside a Git repository unless you pass `allow_in_repo = TRUE` (intended only for synthetic examples).
 - **Explicit weight dependencies:** For known or estimated baseline weights, name the baseline covariates used to construct those weights in `weight_dependencies` (pass `character(0)` when weights are independent of baseline covariates).
 - **Compact reports and learner presets:** Pass `report_detail = "compact"` to omit individual records from `report.json`. Build validated learner lists with `margot_rs_library()` (see [Built-in learners and ensembles](#built-in-learners-and-ensembles)).
 
@@ -104,12 +104,13 @@ work=$(mktemp -d)
 | Subcommand | Role | Main options |
 |---|---|---|
 | `plan` | Validates a two-occasion metadata request (schema v1 or v2), reporting nested fit counts, memory bounds and missing evidence. | `--out FILE`, `--overwrite` |
-| `run` | Fits an individual outcome (schema v1 or v2) and writes the JSON report. | `--threads N`, `--report-detail full\|compact`, `--checkpoint-dir DIR` (v1 only), `--out FILE`, `--overwrite` |
+| `run` | Fits an individual outcome (schema v1 or v2) and writes the JSON report. | `--threads N`, `--report-detail full\|compact`, `--checkpoint-dir DIR`, `--out FILE`, `--overwrite` |
 | `run-batch` | Fits multiple outcomes on a shared cohort (schema v1 or v2). | `--threads N`, `--report-detail full\|compact`, `--checkpoint-dir DIR`, `--out FILE`, `--overwrite` |
-| `inspect` | Prints a readable summary or structured JSON from a plan, run or batch report. | `--format text\|json` |
-| `export` | Writes four aggregate CSV tables from a run or batch report. | `--out-dir DIR` (required), `--overwrite` |
+| `positivity` | Assesses support for exposure policies across 1 to 64 occasions in an outcome-free cohort. | `--checkpoint-dir DIR`, `--threads N`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
+| `inspect` | Prints a readable summary or structured JSON from a plan, run, batch or positivity report. | `--format text\|json` |
+| `export` | Writes aggregate CSV tables from a run, batch or positivity report. | `--out-dir DIR` (required), `--overwrite` |
 
-All five subcommands accept `-` for standard input. By default, `plan`, `run` and `run-batch` write JSON to standard output; pass `--out FILE` to save to disk. Invalid requests and runtime failures exit with code `2` and emit structured JSON describing the error.
+All six subcommands accept `-` for standard input. By default, `plan`, `run`, `run-batch` and `positivity` write JSON to standard output. Pass `--out FILE` to save to disk. Invalid requests and runtime failures exit with code `2` and emit structured JSON describing the error.
 
 ## Multi-wave estimation (2 to 64 occasions)
 
@@ -136,7 +137,9 @@ margot-rs inspect results.json
 margot-rs export results.json --out-dir tables
 ```
 
-- **Selective checkpoint recovery:** Re-running a batch in the same `--checkpoint-dir` verifies saved outcome reports, reuses every unchanged outcome and fits only new or modified outcomes. You can change `--threads`, reorder outcomes, add outcomes or edit an individual outcome’s data or libraries while keeping prior fits intact. Use a fresh checkpoint directory if you change shared cohort data, policies, folds, report detail or timing settings.
+- **Selective checkpoint recovery:** Re-running a batch in the same `--checkpoint-dir` verifies saved outcome reports, reuses every unchanged outcome and fits only new or modified outcomes. You can change `--threads`, reorder outcomes, add outcomes or edit an individual outcome’s data or libraries while keeping prior fits intact. Use a fresh checkpoint directory for a batch if you change shared cohort data, policies, folds, trimming, report detail or timing settings.
+- **Reusing laws in schema v2:** Point `positivity`, `run` and `run-batch` at the same `--checkpoint-dir` to reuse compatible exposure and pre-terminal observation predictions. During estimation, the store saves predictions for final observation and the terminal outcome. When you change the policy or trim in `run`, the engine reuses compatible fits and recomputes earlier outcome regressions and any trimming thresholds. Keep schema-v1 checkpoints in a separate directory.
+- **Detail and recovery counts:** A full checkpoint entry serves full and compact reports. A full report refits a compact entry and upgrades the stored copy. With `record_timings` enabled, `recovered_shared_laws` counts shared fits recovered from disk, including for unfinished batch outcomes. Timings for estimation give separate counts for final observation and terminal outcome regressions. Batch timings list the completed outcomes restored from saved reports.
 - **Deterministic multithreading:** With `--threads N`, `margot-rs` distributes threads across outer folds, arms and candidate learners. Setting `record_timings` to `false` produces byte-identical reports across thread counts.
 
 ## Built-in learners and ensembles
@@ -187,7 +190,7 @@ The Cargo workspace splits planning, cohort validation, learner fitting, SDR inf
 | `margot-sdr` | Computes arm averages, contrasts, ratios and confidence intervals for both arms from cross-fitted predictions. |
 | `margot-engine` | Orchestrates nested ensembles, checkpoints, multi-outcome batches, CLI commands and CSV export. |
 
-- **Automated verification:** The workspace contains 218 Rust `#[test]` functions and four compile-fail doctests enforcing leakage isolation. Run `cargo test --workspace --locked` for the Rust suite. For the R client, run `MARGOT_RS_BIN="$PWD/target/release/margot-rs" R CMD check --no-manual r/margotrs` (or `Rscript --vanilla r/tests/test_client.R`).
+- **Automated verification:** Run `cargo test --workspace --locked` for the Rust suite. For the R client, set `MARGOT_RS_BIN` to the compiled executable and use `R CMD build r/margotrs`. Run `R CMD check --no-manual` on the resulting archive. The script `Rscript --vanilla r/tests/test_client.R` exercises the live client and compares IPSI estimates when `lmtp` is installed.
 - **Additional binaries:** Alongside the unified `margot-rs` CLI, standalone binaries remain available for condensed planning graphs (`margot-plan --summary`), schema-v1 individual runs (`margot-run`) and learner comparisons (`margot-bench-learner`).
 
 ## Documentation

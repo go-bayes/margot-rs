@@ -15,7 +15,7 @@ margot_rs_run_batch(input, out_dir, threads = NULL, overwrite = FALSE,
 \arguments{
 \item{input}{A prepared single-outcome or batch list. The input configuration selects the trim probability. See \code{\link{margot_rs_prepare_input}}.}
 \item{out_dir}{Directory for \file{input.json}, \file{report.json} and the optional \file{tables} subdirectory. The input and full report contain participant records.}
-\item{checkpoint_dir}{Optional directory for saving and resuming a version-1 single run or a batch of either version. Use the same directory to reuse verified components. Within a batch, the engine refits changed outcomes when the shared specification still matches. Version-2 single runs do not support checkpoints.}
+\item{checkpoint_dir}{Optional directory for saving and resuming fits in either schema. In schema v2, a single run reuses compatible exposure laws, observation laws and terminal outcome predictions. A batch also saves completed outcome reports and refits changed outcomes when the shared specification matches. Keep schema-v1 checkpoints in a separate directory.}
 \item{threads}{Optional positive integer overriding the configured thread budget.}
 \item{overwrite}{Logical. Permit replacement of existing outputs.}
 \item{export_csv}{Logical. Export the estimates, support, learning and timings tables.}
@@ -23,6 +23,7 @@ margot_rs_run_batch(input, out_dir, threads = NULL, overwrite = FALSE,
 \item{allow_in_repo}{Logical. Permit output and checkpoints inside a Git checkout.}
 \item{report_detail}{Optional override, either \code{"full"} or \code{"compact"}. Compact reports omit participant records.}
 }
+\details{Schema-v2 runs can reuse exposure and pre-terminal observation fits from \code{\link{margot_rs_positivity}}. Changing the policy or trim in a single run preserves compatible laws and terminal outcome predictions. Full checkpoints can serve compact reports. A full report refits entries saved with compact detail. Enable timings to see the counts recovered from disk.}
 \value{A \code{margot_rs_result} or \code{margot_rs_batch_result} list with the parsed report and a \code{paths} list. The latter gives input, report and exported table paths. A batch contains individual reports in \code{outcomes}, indexed by name.}
 \examples{
 \dontrun{

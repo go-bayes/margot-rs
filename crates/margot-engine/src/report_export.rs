@@ -667,6 +667,9 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                     .expect("resumed outcomes")
                     .len()
             )?;
+            if let Some(recovered) = timings["recovered_shared_laws"].as_u64() {
+                writeln!(out, "Recovered shared laws: {recovered}.")?;
+            }
         }
     } else if s["report_type"] == "plan" {
         writeln!(out, "Request digest: {}", show(s, "request_digest"))?;
@@ -790,8 +793,17 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
         table_text(out, &s["learning"], LEARNING)?;
         if let Some(t) = s["timings"].as_object() {
             writeln!(out, "Timings (seconds)")?;
-            for (name, value) in t {
+            let (recovery, phases): (Vec<_>, Vec<_>) = t
+                .iter()
+                .partition(|(name, _)| name.starts_with("recovered_"));
+            for (name, value) in phases {
                 writeln!(out, "  {name}: {value}")?;
+            }
+            if !recovery.is_empty() {
+                writeln!(out, "Checkpoint recovery (fits)")?;
+                for (name, value) in recovery {
+                    writeln!(out, "  {name}: {value}")?;
+                }
             }
         } else {
             writeln!(out, "Timings were not recorded.")?;
@@ -929,7 +941,7 @@ fn output_parent(path: &Path) -> io::Result<&Path> {
     }
 }
 
-fn sync_directory(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_directory(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     File::open(dir)?.sync_all()?;
     #[cfg(not(unix))]
@@ -1039,6 +1051,10 @@ fn timing_rows(timings: &Value) -> Vec<Value> {
     let mut rows = Vec::new();
     if let Some(t) = timings.as_object() {
         for (phase, seconds) in t {
+            // The existing run and positivity CSVs have no count column.
+            if phase.starts_with("recovered_") {
+                continue;
+            }
             if let Some(components) = seconds.as_array() {
                 for component in components {
                     rows.push(json!({"phase":phase,"resumed_component":component}));

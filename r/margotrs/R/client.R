@@ -629,8 +629,8 @@ margot_rs_run_batch <- function(input, out_dir, threads = NULL, overwrite = FALS
 
 margot_rs_positivity <- function(input, out_dir, threads = NULL, overwrite = FALSE, export_csv = TRUE,
                                  bin = margot_rs_locate_bin(), allow_in_repo = FALSE,
-                                 report_detail = NULL) {
-  .margot_rs_execute_run("positivity", input, out_dir, NULL, threads, overwrite, export_csv, bin,
+                                 report_detail = NULL, checkpoint_dir = NULL) {
+  .margot_rs_execute_run("positivity", input, out_dir, checkpoint_dir, threads, overwrite, export_csv, bin,
                          allow_in_repo, report_detail)
 }
 

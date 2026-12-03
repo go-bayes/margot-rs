@@ -1,5 +1,5 @@
 //! Outcome-wide runs on one baseline population and one realised outer partition.
-use crate::checkpoint::{BatchCheckpoints, OutcomeBinding};
+use crate::checkpoint::{BatchCheckpoints, LawRecovery, OutcomeBinding};
 use crate::ensemble::Candidate;
 use crate::multi_wave::MultiWavePlan;
 use crate::pipeline::{
@@ -82,6 +82,8 @@ pub struct BatchTimings {
     pub per_outcome_seconds: BTreeMap<String, f64>,
     #[serde(default)]
     pub resumed_outcomes: Vec<String>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub law_recovery: Option<LawRecovery>,
 }
 
 #[derive(Debug, Serialize)]
@@ -701,6 +703,11 @@ impl MultiWaveBatchRunInput {
                 )
             })
             .transpose()?;
+        let law_store = checkpoints
+            .as_ref()
+            .map(BatchCheckpoints::law_store)
+            .transpose()?;
+        let mut law_recovery = LawRecovery::default();
         let mut progress = BatchProgress::<MultiWaveRunReport>::restore(
             checkpoints,
             base.record_timings,
@@ -736,12 +743,32 @@ impl MultiWaveBatchRunInput {
                 (cohort, &rebound)
             };
             let (report, digest, seconds) = config
-                .run_on_folds(cohort, &plan, assignment, &mut caches, started)
-                .map_err(|cause| EngineError::BatchOutcome {
-                    name: spec.name.clone(),
-                    cause: Box::new(cause),
+                .run_on_folds(
+                    cohort,
+                    &plan,
+                    assignment,
+                    &mut caches,
+                    law_store.as_ref(),
+                    started,
+                )
+                .map_err(|cause| match cause {
+                    EngineError::Checkpoint { .. } => cause,
+                    cause => EngineError::BatchOutcome {
+                        name: spec.name.clone(),
+                        cause: Box::new(cause),
+                    },
                 })?;
+            if let Some(recovered) = report
+                .timings
+                .as_ref()
+                .and_then(|t| t.law_recovery.as_ref())
+            {
+                law_recovery.accumulate(recovered);
+            }
             progress.complete(spec.name, report, digest, seconds, &mut caches)?;
+        }
+        if let Some(timing) = &mut progress.timings {
+            timing.law_recovery = Some(law_recovery);
         }
         Ok(MultiWaveBatchRunReport {
             schema_version: 2,

@@ -568,7 +568,9 @@ test_positivity <- function(root) {
     return(invisible(NULL))
   }
   one <- margot_rs_positivity(complete, file.path(root, "complete"), bin = bin)
-  two <- margot_rs_positivity(explicit, file.path(root, "explicit"), bin = bin)
+  checkpoint <- file.path(root, "positivity-laws")
+  two <- margot_rs_positivity(explicit, file.path(root, "explicit"), bin = bin,
+                              checkpoint_dir = checkpoint)
   stopifnot(inherits(one, "margot_rs_positivity_result"), identical(one$report_detail, "compact"),
             is.null(one$cross_fitted_laws), identical(two$report_detail, "full"),
             length(two$cross_fitted_laws) == nrow(data), is.null(two$policies[["001"]]$preview_cap),
@@ -586,12 +588,15 @@ test_positivity <- function(root) {
   data$r3 <- data$r2
   data$score <- ifelse(data$r3, 1 + data$a2, NA_real_)
   run_config <- c(config, list(observation = config$exposure, terminal = config$exposure,
-                               stage_one = config$exposure, inference = "point_only"))
+                               stage_one = config$exposure, inference = "point_only", record_timings = TRUE))
   input <- margot_rs_prepare_multi_wave_input(data, "id", "w", c("a1", "a2"), list(character(), character()),
       outcome = "score", masks = c("r2", "r3"), exposure_domain = 0:1, natural = 0:1, shift = c(1L, 1L),
       config = run_config, cluster = "cluster", weight_dependencies = character())
-  run <- margot_rs_run(input, out_dir, overwrite = TRUE, bin = bin)
-  stopifnot(!any(file.exists(positivity_only)), identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(run)))
+  run <- margot_rs_run(input, out_dir, overwrite = TRUE, bin = bin, checkpoint_dir = checkpoint)
+  stopifnot(!any(file.exists(positivity_only)), identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(run)),
+            identical(run$exposure_law_digests, two$exposure_law_digests),
+            run$timings$recovered_shared_laws == 6L,
+            length(list.files(file.path(checkpoint, "laws"), pattern = "^law_")) > 6L)
   writeLines("policy_name", positivity_only[["policies"]])
   stopifnot(identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(run)))
 
@@ -607,6 +612,8 @@ test_positivity <- function(root) {
   dir.create(checkout)
   dir.create(file.path(checkout, ".git"))
   expect_error(margot_rs_positivity(complete, checkout, bin = bin), "Git checkout")
+  expect_error(margot_rs_positivity(complete, file.path(root, "external-audit"), bin = bin,
+                                   checkpoint_dir = file.path(checkout, "laws")), "Git checkout")
 }
 
 test_package <- function() {

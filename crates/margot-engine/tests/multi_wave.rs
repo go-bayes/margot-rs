@@ -352,16 +352,12 @@ fn three_wave_cli_inspects_and_exports_each_occasion() {
             .output()
             .unwrap()
     };
-    let rejected = cli(&["run", "input.json", "--checkpoint-dir", "checkpoint"]);
-    assert!(!rejected.status.success());
-    assert!(String::from_utf8(rejected.stdout)
-        .unwrap()
-        .contains("--checkpoint-dir"));
-    assert!(!dir.0.join("checkpoint").exists());
     for args in [
         &[
             "run",
             "input.json",
+            "--checkpoint-dir",
+            "checkpoint",
             "--threads",
             "2",
             "--report-detail",
@@ -384,6 +380,7 @@ fn three_wave_cli_inspects_and_exports_each_occasion() {
             assert!(text.contains("fitting_seconds"));
         }
     }
+    assert!(dir.0.join("checkpoint/laws").is_dir());
     let support = fs::read_to_string(dir.0.join("tables/support.csv")).unwrap();
     assert_eq!(support.lines().count(), 7);
     assert!(dir.0.join("tables/estimates.csv").is_file());

@@ -17,7 +17,12 @@ use std::{
     fs::{self, File, OpenOptions},
     io::ErrorKind,
     path::{Path, PathBuf},
+    sync::Arc,
 };
+
+mod laws;
+pub use laws::LawRecovery;
+pub(crate) use laws::{LawCohort, LawRequest, LawStore};
 
 // Public report labels are static strings. Recover only labels emitted by the engine.
 pub(crate) type ReportLabel = &'static str;
@@ -113,6 +118,8 @@ fn failure(name: &str, cause: impl ToString) -> EngineError {
 }
 
 const LOCK_NAME: &str = ".margot-checkpoint.lock";
+const BATCH_MANIFEST: &str = "batch_manifest.json";
+const BATCH_MANIFEST_BINDING: &str = "batch-checkpoint-v1";
 
 #[cfg(unix)]
 fn nofollow_flag() -> Result<i32> {
@@ -178,6 +185,17 @@ fn exclude_manifest(dir: &Path, other: &str) -> Result<()> {
     }
 }
 
+fn exclude_law_store(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir.join("laws")) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(failure("laws", e)),
+        Ok(_) => Err(failure(
+            "laws",
+            "legacy checkpoints require a separate directory",
+        )),
+    }
+}
+
 impl Checkpoints {
     pub(crate) fn open(
         dir: &Path,
@@ -217,7 +235,8 @@ impl Checkpoints {
             settings,
         ));
         let lock = lock_directory(dir)?;
-        exclude_manifest(dir, "batch_manifest.json")?;
+        exclude_manifest(dir, BATCH_MANIFEST)?;
+        exclude_law_store(dir)?;
         let store = Self {
             dir: dir.into(),
             digest,
@@ -381,7 +400,7 @@ pub(crate) struct BatchCheckpoints {
     binding: String,
     pub(crate) requested: BTreeMap<String, OutcomeBinding>,
     pub(crate) existing_files: BTreeSet<String>,
-    _lock: File,
+    lock: Arc<File>,
 }
 
 impl BatchCheckpoints {
@@ -394,7 +413,7 @@ impl BatchCheckpoints {
         mut config: Value,
         outcomes: impl Iterator<Item = OutcomeBinding>,
     ) -> Result<Self> {
-        const NAME: &str = "batch_manifest.json";
+        const NAME: &str = BATCH_MANIFEST;
         // These defaults can be overridden per outcome. Bind their effective values in each report.
         let shared = config.as_object_mut().expect("batch config object");
         for field in [
@@ -423,14 +442,17 @@ impl BatchCheckpoints {
                 return Err(failure(NAME, "outcome checkpoint filename collision"));
             }
         }
-        let lock = lock_directory(dir)?;
+        let lock = Arc::new(lock_directory(dir)?);
         exclude_manifest(dir, "manifest.json")?;
+        if schema_version == 1 {
+            exclude_law_store(dir)?;
+        }
         let mut store = Self {
             dir: dir.into(),
-            binding: "batch-checkpoint-v1".into(),
+            binding: BATCH_MANIFEST_BINDING.into(),
             requested,
             existing_files: BTreeSet::new(),
-            _lock: lock,
+            lock,
         };
         let manifest_digest = ordered_digest(&manifest);
         let existing = store.load::<Value>(NAME)?;
@@ -469,6 +491,10 @@ impl BatchCheckpoints {
         }
         store.binding = manifest_digest;
         Ok(store)
+    }
+
+    pub(crate) fn law_store(&self) -> Result<LawStore> {
+        LawStore::under_lock(&self.dir, Arc::clone(&self.lock))
     }
 
     pub(crate) fn load<T: DeserializeOwned>(&self, file: &str) -> Result<Option<T>> {

@@ -377,5 +377,62 @@ test_positivity_client <- function() {
             identical(fit$policy_kind$shift, "risk_ratio_ipsi"))
 }
 
+test_ipsi_parity <- function() {
+  if (!requireNamespace("lmtp", quietly = TRUE)) {
+    message("Skipping the multi-seed IPSI comparison because lmtp is unavailable.")
+    return(invisible(NULL))
+  }
+  bin <- tryCatch(margot_rs_locate_bin(), error = function(e) NULL)
+  if (is.null(bin)) {
+    message("Skipping the multi-seed IPSI comparison because margot-rs is unavailable.")
+    return(invisible(NULL))
+  }
+
+  # Cross each baseline value with both independent, balanced binary exposures.
+  # Under a keep-or-set shift, the analytic mean is 1 + 5 times the shifted prevalence.
+  data <- expand.grid(a1 = 0:1, a2 = 0:1, block = seq_len(160L))
+  data$id <- sprintf("ipsi-%04d", seq_len(nrow(data)))
+  data$w <- 1
+  data$r2 <- data$r3 <- TRUE
+  data$x <- (data$block - mean(data$block)) / 160
+  data$y <- 1 + 2 * data$a1 + 3 * data$a2 + 0.5 * data$x + (data$block %% 2 - 0.5) / 5
+  average <- list(list(algorithm = "mean"))
+  linear <- list(list(algorithm = "ridge", controls = list(penalty = 1e-9, tolerance = 1e-12, max_iterations = 150L)))
+  config <- list(outer_folds = 2L, inner_folds = 2L, root_seed = 7301L, max_threads = 1L,
+                 combiner = "simplex", exposure = average, observation = average,
+                 terminal = linear, stage_one = linear, inference = "point_only",
+                 trim = 1, record_timings = FALSE)
+  control <- lmtp::lmtp_control(.trim = 1, .learners_outcome_folds = 2L, .learners_trt_folds = 2L)
+  root <- tempfile("margot-ipsi-")
+  on.exit(unlink(root, recursive = TRUE))
+  seeds <- seq.int(7301L, 7312L)
+  for (delta in c(0.5, 2)) {
+    input <- margot_rs_prepare_multi_wave_input(
+      data, "id", "w", c("a1", "a2"), list("x", character()), "y",
+      masks = c("r2", "r3"), exposure_domain = 0:1, natural = 0:1,
+      shift = margot_rs_policy_risk_ratio_ipsi(1L, delta), config = config
+    )
+    fit <- margot_rs_run(input, file.path(root, paste0("delta-", delta)), bin = bin, export_csv = FALSE)
+    simulated <- vapply(seeds, function(seed) {
+      set.seed(seed)
+      fit_r <- lmtp::lmtp_sdr(data, trt = c("a1", "a2"), outcome = "y", baseline = "x",
+                              shift = lmtp::ipsi(delta), outcome_type = "continuous",
+                              folds = 2L, control = control)
+      lmtp::tidy(fit_r)$estimate[[1L]]
+    }, numeric(1L))
+    prevalence <- if (delta > 1) 1 - 0.5 / delta else 0.5 * delta
+    truth <- 1 + 5 * prevalence
+    mean_r <- mean(simulated)
+    monte_carlo_se <- stats::sd(simulated) / sqrt(length(seeds))
+    tolerance <- 4 * monte_carlo_se + 0.01
+    if (abs(fit$shift$point - truth) > 0.015 || abs(fit$shift$point - mean_r) > tolerance) {
+      stop(sprintf("IPSI delta %g: margot-rs %.5f, lmtp mean %.5f, analytic %.5f, MC SE %.5f",
+                   delta, fit$shift$point, mean_r, truth, monte_carlo_se))
+    }
+  }
+  cat("Multi-seed lmtp IPSI comparisons passed for both shift directions.\n")
+}
+
 test_positivity_client()
 test_client()
+test_ipsi_parity()

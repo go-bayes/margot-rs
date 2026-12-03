@@ -677,10 +677,18 @@ fn batch_checkpoints_require_matching_report_detail_in_both_directions() {
             let snapshot = || -> std::collections::BTreeMap<_, _> {
                 fs::read_dir(w.0.join(detail))
                     .unwrap()
-                    .map(|e| {
-                        let e = e.unwrap();
-                        (e.file_name(), fs::read(e.path()).unwrap())
+                    .map(|e| e.unwrap().path())
+                    .flat_map(|path| {
+                        if path.is_dir() {
+                            fs::read_dir(path)
+                                .unwrap()
+                                .map(|e| e.unwrap().path())
+                                .collect()
+                        } else {
+                            vec![path]
+                        }
                     })
+                    .map(|path| (path.clone(), fs::read(path).unwrap()))
                     .collect()
             };
             let original = snapshot();
@@ -759,7 +767,18 @@ fn inspect_and_export_resumed_batches_project_every_outcome_in_order() {
             batch["batch_timings"]["resumed_outcomes"],
             json!(["binary_rr"])
         );
-        assert!(batch["batch_timings"]["shared_fit_count"].as_u64().unwrap() > 0);
+        let shared_fits = batch["batch_timings"]["shared_fit_count"].as_u64().unwrap();
+        if version == 1 {
+            assert!(shared_fits > 0);
+        } else {
+            assert_eq!(shared_fits, 0);
+            assert!(
+                batch["batch_timings"]["recovered_shared_laws"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+        }
         let summary = json(
             &w.run(&["inspect", "-", "--format", "json"], &saved, 0)
                 .stdout,
@@ -1052,4 +1071,490 @@ fn inspect_legacy_trimmed_report_omits_synthesised_interval_note() {
     assert_eq!(summary["trim"], 0.99);
     assert_eq!(summary["regularisation_status"], "trimmed");
     assert!(summary["regularisation_note"].is_null());
+}
+
+fn checkpoint_run(w: &Work, command: &str, dir: &str, input: &Value) -> Vec<u8> {
+    w.run(
+        &[command, "-", "--checkpoint-dir", dir],
+        &serde_json::to_vec(input).unwrap(),
+        0,
+    )
+    .stdout
+}
+
+fn checkpoint_laws(w: &Work, dir: &str) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = fs::read_dir(w.0.join(dir).join("laws"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn law_input() -> Value {
+    let (_, inputs) = common::batch::three_wave();
+    // Include a regression whose predictions vary across discrete destinations.
+    let mut input = serde_json::to_value(&inputs[2]).unwrap();
+    input["config"]["trim"] = json!(0.99);
+    input["config"]["skip_identity_exposure_laws"] = json!(false);
+    input["shift"] = json!({"kind": "risk_ratio_ipsi", "treated_level": 1, "delta": 2.0});
+    input
+}
+
+fn positivity_input(run: &Value) -> Value {
+    let mut cohort = run["cohort"].clone();
+    let masks = cohort["observation_masks"].as_array_mut().unwrap();
+    masks.pop();
+    cohort["observation_masks"] = json!({"kind": "explicit", "masks": masks});
+    cohort["observation_reason"].as_array_mut().unwrap().pop();
+    cohort.as_object_mut().unwrap().remove("outcome");
+    cohort["original_missingness"]
+        .as_object_mut()
+        .unwrap()
+        .remove("Y");
+    let mut config = json!({});
+    for key in [
+        "outer_folds",
+        "inner_folds",
+        "root_seed",
+        "combiner",
+        "all_zero_policy",
+        "exposure",
+        "observation",
+        "record_timings",
+    ] {
+        if let Some(value) = run["config"].get(key) {
+            config[key] = value.clone();
+        }
+    }
+    config["report_detail"] = json!("full");
+    json!({"schema_version": 1, "cohort": cohort, "config": config,
+           "policies": {"shift": run["shift"]}})
+}
+
+// Three-occasion indexed task names in these fixtures identify each recovered role.
+fn law_task_counts(report: &Value) -> [u64; 3] {
+    let mut counts = [0; 3];
+    for record in report["learning"].as_array().unwrap() {
+        let task = record["task"].as_str().unwrap();
+        if task.ends_with("/m/3") {
+            counts[2] += 1;
+        } else if task.ends_with("/q/3") {
+            counts[1] += 1;
+        } else if task.contains("/g/") || task.contains("/q/") {
+            counts[0] += 1;
+        }
+    }
+    counts
+}
+
+fn recovered(timings: &Value) -> [u64; 3] {
+    [
+        "recovered_shared_laws",
+        "recovered_terminal_observation_laws",
+        "recovered_terminal_outcome_laws",
+    ]
+    .map(|key| timings[key].as_u64().unwrap())
+}
+
+#[test]
+fn indexed_checkpoints_replay_cold_warm_and_interrupted_reports_byte_for_byte() {
+    let w = Work::new();
+    let mut batch = batch_payload(2, false);
+    batch["config"]["trim"] = json!(0.99);
+    for detail in ["compact", "full"] {
+        for (command, mut input) in [("run", law_input()), ("run-batch", batch.clone())] {
+            input["config"]["report_detail"] = json!(detail);
+            let fresh = w
+                .run(&[command, "-"], &serde_json::to_vec(&input).unwrap(), 0)
+                .stdout;
+            let dir = format!("{command}-{detail}");
+            assert_eq!(checkpoint_run(&w, command, &dir, &input), fresh);
+            assert_eq!(checkpoint_run(&w, command, &dir, &input), fresh);
+            let laws = checkpoint_laws(&w, &dir);
+            assert!(laws.len() > 10);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert!(laws.iter().all(|law| {
+                    fs::metadata(law).unwrap().permissions().mode() & 0o777 == 0o600
+                }));
+            }
+            for law in laws.iter().step_by(3) {
+                fs::remove_file(law).unwrap();
+            }
+            // A killed writer may leave a private temporary file beside published laws.
+            let staged = w.0.join(&dir).join("laws/.margot-interrupted.tmp");
+            fs::write(&staged, b"incomplete").unwrap();
+            if command == "run-batch" {
+                fs::remove_file(w.0.join(&dir).join(outcome_file("binary_rr"))).unwrap();
+            }
+            assert_eq!(checkpoint_run(&w, command, &dir, &input), fresh);
+            assert_eq!(fs::read(staged).unwrap(), b"incomplete");
+        }
+    }
+}
+
+#[test]
+fn positivity_and_estimation_share_outer_laws_in_either_row_order_and_depth() {
+    let w = Work::new();
+    let mut input = law_input();
+    let mut audit_input = positivity_input(&input);
+    let mut rows = canonical_rows(&input["cohort"]);
+    rows.rotate_left(7);
+    rows.reverse();
+    permute_participant_columns(&mut audit_input["cohort"], &rows);
+    let audit = json(&checkpoint_run(&w, "positivity", "cross", &audit_input));
+    assert_eq!(checkpoint_laws(&w, "cross").len(), 10);
+
+    for depth in [0, 2] {
+        let dir = format!("depth-{depth}");
+        checkpoint_run(&w, "positivity", &dir, &audit_input);
+        input["config"]["nesting_depth_limit"] = json!(depth);
+        input["config"]["record_timings"] = json!(true);
+        let fitted = json(&checkpoint_run(&w, "run", &dir, &input));
+        assert_eq!(recovered(&fitted["timings"]), [10, 0, 0]);
+        assert_eq!(fitted["exposure_content_digest"], audit["cohort_digest"]);
+        assert_eq!(
+            fitted["exposure_law_digests"],
+            audit["exposure_law_digests"]
+        );
+        input["config"]["record_timings"] = json!(false);
+        let cold = w.run(&["run", "-"], &serde_json::to_vec(&input).unwrap(), 0);
+        assert_eq!(checkpoint_run(&w, "run", &dir, &input), cold.stdout);
+    }
+
+    audit_input["config"]["record_timings"] = json!(true);
+    checkpoint_run(&w, "run", "run-first", &input);
+    let reverse = json(&checkpoint_run(&w, "positivity", "run-first", &audit_input));
+    assert_eq!(reverse["timings"]["recovered_shared_laws"], 10);
+}
+
+#[test]
+fn indexed_law_keys_isolate_outcomes_and_reuse_shared_nested_fits() {
+    let w = Work::new();
+    let first = law_input();
+    let mut second = first.clone();
+    let mut order: Vec<_> = (0..canonical_rows(&first["cohort"]).len()).collect();
+    order.reverse();
+    for y in second["cohort"]["outcome"].as_array_mut().unwrap() {
+        if let Some(value) = y.as_f64() {
+            *y = json!(value + 3.0);
+        }
+    }
+    let cold = w.run(&["run", "-"], &serde_json::to_vec(&second).unwrap(), 0);
+    permute_participant_columns(&mut second["cohort"], &order);
+    let fitted = json(&checkpoint_run(&w, "run", "sequential", &first));
+    let [shared, terminal_q, terminal_m] = law_task_counts(&fitted);
+    assert!(shared > 10 && terminal_q > 2 && terminal_m > 2);
+
+    second["config"]["record_timings"] = json!(true);
+    let warm = json(&checkpoint_run(&w, "run", "sequential", &second));
+    assert_eq!(recovered(&warm["timings"]), [shared, terminal_q, 0]);
+    assert_eq!(warm["exposure_law_digests"], fitted["exposure_law_digests"]);
+    second["config"]["record_timings"] = json!(false);
+    assert_eq!(
+        checkpoint_run(&w, "run", "sequential", &second),
+        cold.stdout
+    );
+
+    // A different final reason binds the final q even if the response mask
+    // is unchanged. The terminal regression depends only on the mask and Y.
+    let reasons = second["cohort"]["observation_reason"][2]
+        .as_array_mut()
+        .unwrap();
+    let changed = reasons.iter_mut().find(|r| **r == "lost").unwrap();
+    *changed = json!("item_missing");
+    second["config"]["record_timings"] = json!(true);
+    let reason = json(&checkpoint_run(&w, "run", "sequential", &second));
+    assert_eq!(recovered(&reason["timings"]), [shared, 0, terminal_m]);
+
+    let row = second["cohort"]["outcome"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|y| !y.is_null())
+        .unwrap();
+    second["cohort"]["outcome"][row] = Value::Null;
+    second["cohort"]["observation_masks"][3][row] = json!(false);
+    second["cohort"]["observation_reason"][2][row] = json!("item_missing");
+    second["cohort"]["original_missingness"]["Y"][row] = json!("item_missing");
+    let mask = json(&checkpoint_run(&w, "run", "sequential", &second));
+    assert_eq!(recovered(&mask["timings"]), [shared, 0, 0]);
+}
+
+#[test]
+fn trim_and_policy_changes_reuse_compatible_laws_and_terminal_predictions() {
+    let w = Work::new();
+    let mut input = law_input();
+    let cap99 = json(&checkpoint_run(&w, "run", "trimmed", &input));
+    let cap99_counts = law_task_counts(&cap99);
+    assert!(cap99_counts[0] > 10 && cap99_counts[2] > 2);
+
+    for trim in [0.999, 1.0] {
+        input["config"]["trim"] = json!(trim);
+        input["config"]["record_timings"] = json!(true);
+        // Change the kernel and the skip option while still fitting every outer g.
+        input["shift"]["delta"] = json!(0.5);
+        input["config"]["skip_identity_exposure_laws"] = json!(true);
+        let warm = json(&checkpoint_run(&w, "run", "trimmed", &input));
+        let counts = law_task_counts(&warm);
+        assert_eq!(recovered(&warm["timings"]), counts);
+        assert_eq!(counts[2], cap99_counts[2]);
+        input["config"]["record_timings"] = json!(false);
+        let cold = w.run(&["run", "-"], &serde_json::to_vec(&input).unwrap(), 0);
+        assert_eq!(checkpoint_run(&w, "run", "trimmed", &input), cold.stdout);
+    }
+
+    let untrimmed = json(&checkpoint_run(&w, "run", "untrimmed", &input));
+    let untrimmed_counts = law_task_counts(&untrimmed);
+    assert!(untrimmed_counts[0] < cap99_counts[0]);
+    input["config"]["trim"] = json!(0.99);
+    input["config"]["record_timings"] = json!(true);
+    let filled = json(&checkpoint_run(&w, "run", "untrimmed", &input));
+    assert_eq!(law_task_counts(&filled), cap99_counts);
+    assert_eq!(recovered(&filled["timings"]), untrimmed_counts);
+}
+
+#[test]
+fn checkpoint_changes_miss_for_changed_inputs_and_upgrade_report_detail_in_place() {
+    let w = Work::new();
+    let full_input = law_input();
+    let mut compact = full_input.clone();
+    compact["config"]["report_detail"] = json!("compact");
+    let fresh_compact = checkpoint_run(&w, "run", "detail", &compact);
+    let paths = checkpoint_laws(&w, "detail");
+    let envelopes = || {
+        paths
+            .iter()
+            .map(|p| json(&fs::read(p).unwrap()))
+            .collect::<Vec<_>>()
+    };
+    assert!(envelopes().iter().all(|e| e["report_detail"] == "compact"));
+
+    let mut timed = full_input.clone();
+    timed["config"]["record_timings"] = json!(true);
+    let upgraded = json(&checkpoint_run(&w, "run", "detail", &timed));
+    let counts = law_task_counts(&upgraded);
+    assert_eq!(recovered(&upgraded["timings"]), [0; 3]);
+    assert_eq!(checkpoint_laws(&w, "detail"), paths);
+    assert!(envelopes().iter().all(|e| e["report_detail"] == "full"));
+
+    let stored: Vec<_> = paths.iter().map(|p| fs::read(p).unwrap()).collect();
+    compact["config"]["record_timings"] = json!(true);
+    let projected = json(&checkpoint_run(&w, "run", "detail", &compact));
+    assert_eq!(recovered(&projected["timings"]), counts);
+    assert!(projected["learning"].as_array().unwrap().iter().all(|fit| {
+        fit.get("inner_membership").is_none()
+            && fit["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c.get("validation_predictions").is_none())
+    }));
+    compact["config"]["record_timings"] = json!(false);
+    assert_eq!(checkpoint_run(&w, "run", "detail", &compact), fresh_compact);
+    assert!(paths
+        .iter()
+        .zip(stored)
+        .all(|(p, bytes)| fs::read(p).unwrap() == bytes));
+
+    for change in [
+        "covariate",
+        "weight",
+        "fold",
+        "inner fold",
+        "seed",
+        "learner",
+    ] {
+        let mut input = timed.clone();
+        match change {
+            "covariate" => input["cohort"]["covariates"]["W"]["values"][0] = json!(4.0),
+            "weight" => input["cohort"]["baseline_population_weight"][0] = json!(1.5),
+            "fold" => input["config"]["outer_folds"] = json!(3),
+            "inner fold" => input["config"]["inner_folds"] = json!(3),
+            "seed" => input["config"]["root_seed"] = json!(2026),
+            "learner" => {
+                input["config"]["exposure"] = json!([
+                    {"algorithm": "mean"}, {"algorithm": "multinomial"}
+                ])
+            }
+            _ => unreachable!(),
+        }
+        let actual = json(&checkpoint_run(&w, "run", "detail", &input));
+        let expected = if change == "learner" {
+            let q_early = actual["learning"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|r| {
+                    let task = r["task"].as_str().unwrap();
+                    task.ends_with("/q/1") || task.ends_with("/q/2")
+                })
+                .count() as u64;
+            [q_early, counts[1], counts[2]]
+        } else {
+            [0; 3]
+        };
+        assert_eq!(recovered(&actual["timings"]), expected, "{change}");
+        input["config"]["record_timings"] = json!(false);
+        let cold = w.run(&["run", "-"], &serde_json::to_vec(&input).unwrap(), 0);
+        assert_eq!(checkpoint_run(&w, "run", "detail", &input), cold.stdout);
+    }
+}
+
+#[test]
+fn indexed_checkpoint_corruption_and_legacy_collision_are_structured_errors() {
+    let w = Work::new();
+    let input = law_input();
+    let bytes = serde_json::to_vec(&input).unwrap();
+    checkpoint_run(&w, "run", "checked", &input);
+    let files = checkpoint_laws(&w, "checked");
+    for case in [
+        "checksum",
+        "wrong key",
+        "coverage",
+        "length",
+        "g probability",
+        "q probability",
+    ] {
+        let path = files
+            .iter()
+            .find(|p| {
+                let envelope = json(&fs::read(p).unwrap());
+                let task = envelope["payload"]["record"]["task"].as_str().unwrap();
+                if case == "q probability" {
+                    task.ends_with("/q/3")
+                } else {
+                    task.ends_with("/g/1")
+                }
+            })
+            .unwrap();
+        let original = fs::read(path).unwrap();
+        let mut envelope = json(&original);
+        match case {
+            "checksum" => envelope["checksum"] = json!("damaged"),
+            "wrong key" => envelope["key_digest"] = json!("wrong key"),
+            "coverage" => envelope["payload"]["predictions"][1]["row_digest"] = json!("wrong rows"),
+            "length" => {
+                envelope["payload"]["predictions"][1]["values"]
+                    .as_array_mut()
+                    .unwrap()
+                    .pop();
+            }
+            "g probability" | "q probability" => {
+                envelope["payload"]["predictions"][1]["values"][0] = json!(2.0)
+            }
+            _ => unreachable!(),
+        }
+        if case != "checksum" {
+            envelope["checksum"] = json!(margot_core::encoding::ordered_digest(&(
+                &envelope["key_digest"],
+                &envelope["report_detail"],
+                &envelope["payload"],
+            )));
+        }
+        let damaged = serde_json::to_vec(&envelope).unwrap();
+        fs::write(path, &damaged).unwrap();
+        let failed = w.run(&["run", "-", "--checkpoint-dir", "checked"], &bytes, 2);
+        let error = json(&failed.stdout);
+        let cause = error["error"]["Checkpoint"]["cause"].as_str().unwrap();
+        let expected = match case {
+            "checksum" | "wrong key" => "checksum",
+            "coverage" | "length" => "row coverage",
+            "g probability" => "probabilit",
+            "q probability" => "outside [0, 1]",
+            _ => unreachable!(),
+        };
+        assert!(cause.contains(expected), "{case}: {cause}");
+        assert_eq!(fs::read(path).unwrap(), damaged);
+        fs::write(path, original).unwrap();
+    }
+
+    w.run(&["run", "-", "--checkpoint-dir", "legacy"], COHORT, 0);
+    let manifest = w.read("legacy/manifest.json");
+    for (command, input) in [
+        ("run", input.clone()),
+        ("positivity", positivity_input(&input)),
+        ("run-batch", batch_payload(2, false)),
+    ] {
+        let failure = w.run(
+            &[command, "-", "--checkpoint-dir", "legacy"],
+            &serde_json::to_vec(&input).unwrap(),
+            2,
+        );
+        assert_eq!(
+            json(&failure.stdout)["error"]["Checkpoint"]["component"],
+            "manifest.json"
+        );
+    }
+    assert_eq!(w.read("legacy/manifest.json"), manifest);
+    assert!(!w.0.join("legacy/laws").exists());
+    for (command, input) in [
+        ("run", COHORT.to_vec()),
+        (
+            "run-batch",
+            serde_json::to_vec(&batch_payload(1, false)).unwrap(),
+        ),
+    ] {
+        let failure = w.run(&[command, "-", "--checkpoint-dir", "checked"], &input, 2);
+        assert_eq!(
+            json(&failure.stdout)["error"]["Checkpoint"]["component"],
+            "laws"
+        );
+    }
+
+    let v1_batch = serde_json::to_vec(&batch_payload(1, false)).unwrap();
+    w.run(
+        &["run-batch", "-", "--checkpoint-dir", "legacy-batch"],
+        &v1_batch,
+        0,
+    );
+    let failure = w.run(&["run", "-", "--checkpoint-dir", "legacy-batch"], &bytes, 2);
+    assert_eq!(
+        json(&failure.stdout)["error"]["Checkpoint"]["component"],
+        "batch_manifest.json"
+    );
+}
+
+#[test]
+fn indexed_batch_recovers_shared_laws_for_unfinished_outcomes() {
+    let w = Work::new();
+    let mut batch = batch_payload(2, true);
+    let mut audit = positivity_input(&law_input());
+    audit["config"]["record_timings"] = json!(true);
+    checkpoint_run(&w, "positivity", "batch-laws", &audit);
+    let cold = json(&checkpoint_run(&w, "run-batch", "batch-laws", &batch));
+    let first = &cold["outcomes"]["zscore_continuous"];
+    let second = &cold["outcomes"]["binary_rr"];
+    let shared = law_task_counts(second)[0];
+    assert_eq!(recovered(&first["timings"]), [10, 0, 0]);
+    assert_eq!(recovered(&second["timings"]), [shared, 0, 0]);
+    assert_eq!(recovered(&cold["batch_timings"]), [10 + shared, 0, 0]);
+    assert_eq!(cold["batch_timings"]["shared_fit_count"], shared - 10);
+    assert!(w
+        .0
+        .join("batch-laws")
+        .join(outcome_file("binary_rr"))
+        .exists());
+    assert_eq!(
+        json(&checkpoint_run(&w, "positivity", "batch-laws", &audit))["timings"]
+            ["recovered_shared_laws"],
+        10
+    );
+
+    fs::remove_file(w.0.join("batch-laws").join(outcome_file("binary_rr"))).unwrap();
+    batch["outcomes"].as_array_mut().unwrap().reverse();
+    let resumed = json(&checkpoint_run(&w, "run-batch", "batch-laws", &batch));
+    assert_eq!(
+        resumed["batch_timings"]["resumed_outcomes"],
+        json!(["zscore_continuous"])
+    );
+    assert_eq!(
+        recovered(&resumed["batch_timings"]),
+        law_task_counts(second)
+    );
+    assert_eq!(resumed["batch_timings"]["shared_fit_count"], 0);
+    assert_eq!(resumed["outcomes"]["zscore_continuous"], *first);
 }

@@ -14,7 +14,7 @@ The runner estimates average outcomes under a modified treatment policy and the 
 | G6 · Cross-fitting and ensembles | `margot-data::assign_nested_folds`, `margot-engine::ensemble`, `margot-learners` | Inner validation determines ensemble weights. Further folds select penalties. Each training partition keeps whole clusters together. |
 | G7 · Bounded execution | `margot-engine::run_pipeline`, `margot-core::resources` | The runner shares a thread budget across outer folds, first-stage arms and candidate fits. The `run` command can resume completed phases from verified checkpoints. The planner estimates memory requirements. The runner still needs to enforce the total memory budget across workers. |
 | G8 · End-to-end run | `margot-engine`, binary `margot-run` | The runner accepts prepared cohorts and policy images in JSON and produces estimates, support summaries, learning records and inference status for generated examples. Large-sample validation belongs to G9. |
-| G10 · Interface and reporting | The `margot` binary and the `margotrs` R package | Analysts can prepare inputs, validate a plan, run individual analyses or batches, inspect reports and import tables. The executable validates plans and fits the models. |
+| G10 · Interface and reporting | The `margot-rs` binary and the `margotrs` R package | Analysts can prepare inputs, validate a plan, run individual analyses or batches, inspect reports and import tables. The executable validates plans and fits the models. |
 | G12 · Extended learners | `margot-learners`, `margot-bench-learner`, `margot-engine::ensemble` | The engine fits proportional odds, lasso and elastic net, with fold-specific penalty selection. Forests and histogram boosting also fit categorical exposure laws. All three tree families, including XBART, fit continuous and binary responses. |
 
 The [goal graph](../goal-graph.md) defines the broader milestones. The [dependency audit](dependency-audit.md) identifies the 21 locked registry packages and their roles.
@@ -79,7 +79,7 @@ Accelerated Bayesian additive regression trees (XBART) sample a split or a leaf 
 
 ### Report detail and outcome-wide runs
 
-Both `margot run` and `margot run-batch` accept `--report-detail full|compact`. A compact fit scores validation rows in batches. Candidates share the predictor matrix for each batch. Dense predictions determine weights in the same participant order as a full fit. The compact report retains estimates, available intervals, support summaries and learner weights. A resumed `run` can use full checkpoints for a compact report. A full report requires a refit for each component saved in compact format. [Ensemble fitting](../../crates/margot-engine/src/ensemble.rs) · [Recovery](../../crates/margot-engine/tests/checkpoint.rs)
+Both `margot-rs run` and `margot-rs run-batch` accept `--report-detail full|compact`. A compact fit scores validation rows in batches. Candidates share the predictor matrix for each batch. Dense predictions determine weights in the same participant order as a full fit. The compact report retains estimates, available intervals, support summaries and learner weights. A resumed `run` can use full checkpoints for a compact report. A full report requires a refit for each component saved in compact format. [Ensemble fitting](../../crates/margot-engine/src/ensemble.rs) · [Recovery](../../crates/margot-engine/tests/checkpoint.rs)
 
 Forest, histogram boosting and XBART can use the same training features to construct bins at each requested resolution. Reuse requires the same design and positive-weight rows. The tree learners reuse buffers for histograms and split searches. Boosting updates scores at the leaves when each positive-weight training row appears once in the tree’s sample. The engine assigns spare threads within an outer fold to candidate fits and to the two arms after preparing their first-stage targets. Refit failures take effect in candidate order. [Tree fitting](../../crates/margot-learners/src/fit/trees.rs) · [Fold scheduling](../../crates/margot-engine/src/pipeline.rs)
 
@@ -363,7 +363,7 @@ The R package suite runs offline with synthetic records. The `test_package` entr
 Run the package suite from the workspace root. Use an absolute path to the executable because R runs the suite from a temporary directory.
 
 ```sh
-export MARGOT_RS_BIN="$PWD/target/release/margot"
+export MARGOT_RS_BIN="$PWD/target/release/margot-rs"
 pkg="$PWD/r/margotrs"
 (cd "$(mktemp -d)" && R CMD build "$pkg" && R CMD check --no-manual margotrs_0.1.0.tar.gz)
 ```
@@ -371,7 +371,7 @@ pkg="$PWD/r/margotrs"
 The source-client script loads the client with `source()` from the workspace root. Its single `test_client` function covers the eight cases listed below using invented records. [R client cases](../../r/tests/test_client.R)
 
 ```sh
-MARGOT_RS_BIN=target/release/margot Rscript --vanilla r/tests/test_client.R
+MARGOT_RS_BIN=target/release/margot-rs Rscript --vanilla r/tests/test_client.R
 ```
 
 | Case | Invariant and failure detected |

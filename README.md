@@ -4,7 +4,7 @@
 
 `margot-rs` began with a practical goal: to speed up estimation in the `margot` R package, which wraps the R `lmtp` package (among other things). Both `lmtp` and `margot` estimate a cohort’s average outcome under a *longitudinal modified treatment policy (LMTP)*. As with the tango, it takes two regimes to define any causal estimand. The `lmtp` package offers remarkable flexibility in defining the policies to be compared. `lmtp` is an outstanding package. I encourage most users to start with `lmtp`—it is well validated and fast enough for most studies. However, our lab runs outcome-wide causal inference, which involves fitting dozens of models. A study can exhaust RAM even on the high-spec personal computers that we use. Even when RAM exhaustion is contained, estimation can take weeks in R.
 
-I started learning Rust in 2025 hoping that someday I could work with frontier models on performance improvements. My own Rust learning has been slow, yet frontier agents have become astonishingly good this year (2026) at both mathematics and systems coding. Following a series of RAM snafus in R, I set a coordinated team of Gemini, Claude and OpenAI (Astra and Sol) models the challenge of building a pure-Rust engine for `lmtp`. The progress has been pretty remarkable. Today, `margot-rs` runs *sequentially doubly robust (SDR)* estimation in pure Rust with cross-fitted ensembles, baseline weights, clustered folds and monotone censoring. It does a good job of emulating the design of Williams and Díaz’s `lmtp` package with considerable speed enhancements and memory efficiency. For R users, a companion pure-R package (`margotrs`) prepares the data frames and calls a compiled `margot` binary.
+I started learning Rust in 2025 hoping that someday I could work with frontier models on performance improvements. My own Rust learning has been slow, yet frontier agents have become astonishingly good this year (2026) at both mathematics and systems coding. Following a series of RAM snafus in R, I set a coordinated team of Gemini, Claude and OpenAI (Astra and Sol) models the challenge of building a pure-Rust engine for `lmtp`. The progress has been pretty remarkable. Today, `margot-rs` runs *sequentially doubly robust (SDR)* estimation in pure Rust with cross-fitted ensembles, baseline weights, clustered folds and monotone censoring. It does a good job of emulating the design of Williams and Díaz’s `lmtp` package with considerable speed enhancements and memory efficiency. For R users, a companion pure-R package (`margotrs`) prepares the data frames and calls the compiled `margot-rs` binary.
 
 ## Summary
 
@@ -17,7 +17,7 @@ I started learning Rust in 2025 hoping that someday I could work with frontier m
 | **Outcome-wide batching** | `run-batch` analyses multiple outcomes on a shared baseline cohort, fitting shared exposure models and pre-outcome observation models once per training fold. |
 | **Built-in learners** | Weighted average, ridge, lasso, elastic net, logistic, multinomial, proportional odds, random forest, histogram boosting and *accelerated Bayesian additive regression trees (XBART)*. |
 | **Execution and recovery** | Bounded multithreading (`--threads N`), deterministic byte-identical untimed reports across thread counts, compact JSON summaries and verified checkpoints. |
-| **Interfaces and safety** | Pure-R package `r/margotrs` (`NeedsCompilation: no`) plus the `margot` CLI; every workspace crate enforces `#![forbid(unsafe_code)]` with 21 locked `crates.io` packages ([dependency audit](docs/implementation/dependency-audit.md)). |
+| **Interfaces and safety** | Pure-R package `r/margotrs` (`NeedsCompilation: no`) plus the `margot-rs` CLI; every workspace crate enforces `#![forbid(unsafe_code)]` with 21 locked `crates.io` packages ([dependency audit](docs/implementation/dependency-audit.md)). |
 
 ## Jargon 
 
@@ -28,16 +28,16 @@ I started learning Rust in 2025 hoping that someday I could work with frontier m
 
 ## Quickstart
 
-All estimation runs inside the compiled `margot` executable. Build that binary once from the repository root with Rust and Cargo installed:
+All estimation runs inside the compiled `margot-rs` executable. Build that binary once from the repository root with Rust and Cargo installed:
 
 ```sh
-cargo build --release --locked --bin margot
-export MARGOT_RS_BIN="$PWD/target/release/margot"
+cargo build --release --locked --bin margot-rs
+export MARGOT_RS_BIN="$PWD/target/release/margot-rs"
 ```
 
 ### Run from R
 
-R analysts install the pure-R `margotrs` package (requiring R 4.1 or later and `jsonlite` 1.8.0 or later), prepare a data frame, call the compiled `margot` binary and import the exported CSV tables.
+R analysts install the pure-R `margotrs` package (requiring R 4.1 or later and `jsonlite` 1.8.0 or later), prepare a data frame, call the compiled `margot-rs` binary and import the exported CSV tables.
 
 ```sh
 R CMD INSTALL r/margotrs
@@ -86,10 +86,10 @@ Three defaults protect applied R workflows:
 
 ### Run from the CLI
 
-The `margot` executable separates pre-run planning (`plan`), estimation (`run` and `run-batch`), summary inspection (`inspect`) and CSV export (`export`). The snippet below runs all four stages on the synthetic fixtures in `fixtures/`:
+The `margot-rs` executable separates pre-run planning (`plan`), estimation (`run` and `run-batch`), summary inspection (`inspect`) and CSV export (`export`). The snippet below runs all four stages on the synthetic fixtures in `fixtures/`:
 
 ```sh
-bin=target/release/margot
+bin=target/release/margot-rs
 work=$(mktemp -d)
 
 "$bin" plan fixtures/invented-tuned.json --out "$work/plan.json"
@@ -130,10 +130,10 @@ Outcome-wide batches evaluate multiple outcomes on the same baseline cohort whil
 - **CLI batch workflow:** Once you have a prepared batch file (illustrated as `batch.json` below), run, inspect and export with three commands:
 
 ```sh
-margot run-batch batch.json --threads 10 --report-detail compact \
+margot-rs run-batch batch.json --threads 10 --report-detail compact \
   --checkpoint-dir checkpoints --out results.json
-margot inspect results.json
-margot export results.json --out-dir tables
+margot-rs inspect results.json
+margot-rs export results.json --out-dir tables
 ```
 
 - **Selective checkpoint recovery:** Re-running a batch in the same `--checkpoint-dir` verifies saved outcome reports, reuses every unchanged outcome and fits only new or modified outcomes. You can change `--threads`, reorder outcomes, add outcomes or edit an individual outcome’s data or libraries while keeping prior fits intact. Use a fresh checkpoint directory if you change shared cohort data, policies, folds, report detail or timing settings.
@@ -164,7 +164,7 @@ cargo run --release --locked --bin margot-bench-learner -- \
 
 ## Outputs and exported tables
 
-Running `margot export` (or `margot_rs_run(..., export_csv = TRUE)`) writes four aggregate CSV tables that omit individual identifiers. Import all four into R with `margot_rs_read_tables(result)`.
+Running `margot-rs export` (or `margot_rs_run(..., export_csv = TRUE)`) writes four aggregate CSV tables that omit individual identifiers. Import all four into R with `margot_rs_read_tables(result)`.
 
 | File | Contents |
 |---|---|
@@ -187,8 +187,8 @@ The Cargo workspace splits planning, cohort validation, learner fitting, SDR inf
 | `margot-sdr` | Computes arm averages, contrasts, ratios and confidence intervals for both arms from cross-fitted predictions. |
 | `margot-engine` | Orchestrates nested ensembles, checkpoints, multi-outcome batches, CLI commands and CSV export. |
 
-- **Automated verification:** The workspace contains 218 Rust `#[test]` functions and four compile-fail doctests enforcing leakage isolation. Run `cargo test --workspace --locked` for the Rust suite. For the R client, run `MARGOT_RS_BIN="$PWD/target/release/margot" R CMD check --no-manual r/margotrs` (or `Rscript --vanilla r/tests/test_client.R`).
-- **Additional binaries:** Alongside the unified `margot` CLI, standalone binaries remain available for condensed planning graphs (`margot-plan --summary`), schema-v1 individual runs (`margot-run`) and learner comparisons (`margot-bench-learner`).
+- **Automated verification:** The workspace contains 218 Rust `#[test]` functions and four compile-fail doctests enforcing leakage isolation. Run `cargo test --workspace --locked` for the Rust suite. For the R client, run `MARGOT_RS_BIN="$PWD/target/release/margot-rs" R CMD check --no-manual r/margotrs` (or `Rscript --vanilla r/tests/test_client.R`).
+- **Additional binaries:** Alongside the unified `margot-rs` CLI, standalone binaries remain available for condensed planning graphs (`margot-plan --summary`), schema-v1 individual runs (`margot-run`) and learner comparisons (`margot-bench-learner`).
 
 ## Documentation
 

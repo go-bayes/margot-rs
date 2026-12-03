@@ -6,6 +6,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- Renamed the unified Rust CLI executable from `margot` to `margot-rs` (`cargo build --release --locked --bin margot-rs`) so it does not share a name with the `margot` R package.
+
 ### Added
 - Design roadmap for `v0.2` covering configurable trimming with labelled confidence intervals, outcome-free positivity validation, unified exogenous transition kernels (including risk-ratio keep-or-set incremental policies) and schema-v2 checkpoint persistence for shared laws (`docs/design/v0-2-trimming-positivity-kernels.md`).
 - Acknowledgements section in `README.md` crediting the `lmtp` and `SuperLearner` authors and locked Rust/R dependencies.

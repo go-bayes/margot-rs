@@ -1,14 +1,14 @@
 # command-line adapter; all fitting and inference run in Rust
 
 margot_rs_locate_bin <- function(bin = Sys.getenv("MARGOT_RS_BIN")) {
-  executable <- if (.Platform$OS.type == "windows") "margot.exe" else "margot"
+  executable <- if (.Platform$OS.type == "windows") "margot-rs.exe" else "margot-rs"
   candidates <- if (nzchar(bin)) {
     c(path.expand(bin), unname(Sys.which(bin)))
   } else {
-    c(unname(Sys.which("margot")), file.path("target", c("release", "debug"), executable))
+    c(unname(Sys.which("margot-rs")), file.path("target", c("release", "debug"), executable))
   }
   found <- candidates[nzchar(candidates) & file_test("-f", candidates) & file.access(candidates, 1L) == 0L]
-  if (!length(found)) stop("Set MARGOT_RS_BIN to the executable built with cargo build --release --bin margot.")
+  if (!length(found)) stop("Set MARGOT_RS_BIN to the executable built with cargo build --release --bin margot-rs.")
   normalizePath(found[[1L]], mustWork = TRUE)
 }
 
@@ -412,7 +412,7 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight, exposures
     if (!is.null(plan$planner_version) && identical(plan$status, "invalid")) return(invisible(status))
   }
   if (!is.null(reply$error)) message <- as.character(jsonlite::toJSON(reply$error, auto_unbox = TRUE))
-  stop("margot ", args[[1L]], " exited ", status, if (nzchar(message)) paste0(": ", message), call. = FALSE)
+  stop("margot-rs ", args[[1L]], " exited ", status, if (nzchar(message)) paste0(": ", message), call. = FALSE)
 }
 
 margot_rs_plan <- function(request, out_file = NULL, overwrite = FALSE, bin = margot_rs_locate_bin(), allow_in_repo = FALSE) {

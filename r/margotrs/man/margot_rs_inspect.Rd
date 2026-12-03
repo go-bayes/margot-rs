@@ -9,7 +9,7 @@ margot_rs_inspect(report_path, format = c("text", "json"),
 \arguments{
 \item{report_path}{Path to a JSON plan or report produced by the engine.}
 \item{format}{Return a text summary or parse the JSON summary into an R list.}
-\item{bin}{Path to the \code{margot} executable.}
+\item{bin}{Path to the \code{margot-rs} executable.}
 }
 \value{A single character string for \code{"text"} or a list for \code{"json"}.}
 \examples{

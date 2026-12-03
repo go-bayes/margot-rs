@@ -16,12 +16,12 @@ use std::{
     process::ExitCode,
 };
 
-const HELP: &str = "margot plan REQUEST.json|- [--out FILE] [--overwrite]
-margot run INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
-margot run-batch INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
-margot inspect REPORT.json|- [--format text|json]
-margot export RUN_REPORT.json|- --out-dir DIR [--overwrite]
-margot --version | -V";
+const HELP: &str = "margot-rs plan REQUEST.json|- [--out FILE] [--overwrite]
+margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
+margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
+margot-rs inspect REPORT.json|- [--format text|json]
+margot-rs export RUN_REPORT.json|- --out-dir DIR [--overwrite]
+margot-rs --version | -V";
 
 #[derive(Default)]
 struct Options {
@@ -170,7 +170,7 @@ fn execute() -> Result<ExitCode, EngineError> {
     let command = args.next().ok_or_else(|| invalid(HELP))?;
     if matches!(command.as_str(), "--version" | "-V") {
         println!(
-            "margot {} (schema {})",
+            "margot-rs {} (schema {})",
             env!("CARGO_PKG_VERSION"),
             margot_core::SCHEMA_VERSION
         );

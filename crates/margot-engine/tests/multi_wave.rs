@@ -344,7 +344,7 @@ fn three_wave_cli_inspects_and_exports_each_occasion() {
     x.config.fitting.record_timings = true;
     fs::write(&path, serde_json::to_vec(&x).unwrap()).unwrap();
     let cli = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_margot"))
+        Command::new(env!("CARGO_BIN_EXE_margot-rs"))
             .args(args)
             .current_dir(&dir.0)
             .output()
@@ -437,7 +437,7 @@ fn run_replays_a_piped_cohort_that_precedes_the_schema_version() {
     x.config.fitting.report_detail = margot_engine::ReportDetail::Compact;
     // Serialising this ordered map puts the cohort before schema_version.
     let input = payload(&x);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_margot"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_margot-rs"))
         .args(["run", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

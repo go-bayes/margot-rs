@@ -1,7 +1,7 @@
 \name{margot_rs_run}
 \alias{margot_rs_run}
 \alias{margot_rs_run_batch}
-\title{Fit one outcome or a batch with the margot executable}
+\title{Fit one outcome or a batch with the margot-rs executable}
 \description{Write a prepared input to disk, run the Rust engine and read its report. A batch shares exposure and early observation fits across its outcomes.}
 \usage{
 margot_rs_run(input, out_dir, checkpoint_dir = NULL, threads = NULL,
@@ -19,7 +19,7 @@ margot_rs_run_batch(input, out_dir, threads = NULL, overwrite = FALSE,
 \item{threads}{Optional positive integer overriding the configured thread budget.}
 \item{overwrite}{Logical. Permit replacement of existing outputs.}
 \item{export_csv}{Logical. Export the estimates, support, learning and timings tables.}
-\item{bin}{Path to the \code{margot} executable.}
+\item{bin}{Path to the \code{margot-rs} executable.}
 \item{allow_in_repo}{Logical. Permit output and checkpoints inside a Git checkout.}
 \item{report_detail}{Optional override, either \code{"full"} or \code{"compact"}. Compact reports omit participant records.}
 }

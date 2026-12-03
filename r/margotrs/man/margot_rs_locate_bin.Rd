@@ -1,6 +1,6 @@
 \name{margot_rs_locate_bin}
 \alias{margot_rs_locate_bin}
-\title{Find the margot executable}
+\title{Find the margot-rs executable}
 \description{Resolve an explicit path or command name. With an empty setting, search the system path, then the release and debug build directories relative to the working directory.}
 \usage{
 margot_rs_locate_bin(bin = Sys.getenv("MARGOT_RS_BIN"))

@@ -154,7 +154,7 @@ test_overwrite_rollback <- function(out_dir, paths) {
   files$.margot_rs_call <- function(bin, args, stdout) {
     writeLines('{"run":"new"}', args[[4L]])
     stopifnot(identical(args, c("run", input, "--out", staged_report)))
-    stop("margot run exited 1: directory sync failed")
+    stop("margot-rs run exited 1: directory sync failed")
   }
   expect_error(replace(TRUE), "directory sync failed")
   check_rollback()
@@ -164,9 +164,9 @@ test_overwrite_rollback <- function(out_dir, paths) {
     if (args[[1L]] == "run") return(writeLines('{"run":"new"}', args[[4L]]))
     stopifnot(identical(args, c("export", report, "--out-dir", normalizePath(file.path(out_dir, "tables")), "--overwrite")),
               identical(jsonlite::read_json(report)$run, "new"))
-    stop("margot export exited 1")
+    stop("margot-rs export exited 1")
   }
-  expect_error(replace(TRUE), "margot export exited 1")
+  expect_error(replace(TRUE), "margot-rs export exited 1")
   check_rollback()
 
   files$.margot_rs_call <- function(bin, args, stdout) writeLines('{"run":"new"}', args[[4L]])

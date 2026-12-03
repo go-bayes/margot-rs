@@ -30,7 +30,7 @@ impl Work {
         }
     }
     fn run(&self, args: &[&str], input: &[u8], code: i32) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_margot"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_margot-rs"))
             .args(args)
             .current_dir(&self.0)
             .stdin(Stdio::piped())
@@ -369,7 +369,7 @@ fn malformed_inputs_versions_and_options_return_structured_errors() {
         let version = w.run(&[flag], &[], 0);
         assert_eq!(
             String::from_utf8(version.stdout).unwrap(),
-            format!("margot {} (schema 1)\n", env!("CARGO_PKG_VERSION"))
+            format!("margot-rs {} (schema 1)\n", env!("CARGO_PKG_VERSION"))
         );
     }
     fs::create_dir(w.0.join("folder")).unwrap();

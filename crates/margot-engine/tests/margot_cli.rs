@@ -1018,3 +1018,38 @@ fn run_and_batch_accept_explicit_trim_and_legacy_aliases_in_both_schemas() {
         }
     }
 }
+
+#[test]
+fn inspect_legacy_trimmed_report_omits_synthesised_interval_note() {
+    let w = Work::new();
+    let mut input = json(COHORT);
+    input["config"]
+        .as_object_mut()
+        .unwrap()
+        .insert("profile".into(), json!("pooled_quantile99"));
+    let out = w.run(
+        &["run", "-", "--report-detail", "compact"],
+        &serde_json::to_vec(&input).unwrap(),
+        0,
+    );
+    let mut legacy = json(&out.stdout);
+    let obj = legacy.as_object_mut().unwrap();
+    obj.remove("regularisation_status");
+    obj.remove("regularisation_note");
+    obj["config"].as_object_mut().unwrap().remove("trim");
+    obj["config"]
+        .as_object_mut()
+        .unwrap()
+        .insert("profile".into(), json!("pooled_quantile99"));
+    let summary = json(
+        &w.run(
+            &["inspect", "-", "--format", "json"],
+            &serde_json::to_vec(&legacy).unwrap(),
+            0,
+        )
+        .stdout,
+    );
+    assert_eq!(summary["trim"], 0.99);
+    assert_eq!(summary["regularisation_status"], "trimmed");
+    assert!(summary["regularisation_note"].is_null());
+}

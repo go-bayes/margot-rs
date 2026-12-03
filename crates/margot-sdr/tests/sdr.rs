@@ -476,6 +476,34 @@ fn externally_supplied_step_is_capped_before_backward_recursion() {
         capped.natural.diagnostics.untrimmed_correction_shift_se,
         Some(0.0)
     );
+    let trimmed_spec = Specification {
+        trim: Trim::try_from(0.99).unwrap(),
+        ..SPEC
+    };
+    let point_only = estimate_paired_sdr(trimmed_spec, &rows, InferenceRequest::PointOnly).unwrap();
+    let est_weights = estimate_paired_sdr(
+        Specification {
+            weight_mechanism: WeightMechanism::Estimated,
+            ..trimmed_spec
+        },
+        &rows,
+        InferenceRequest::PointAllowed,
+    )
+    .unwrap();
+    for withheld in [&point_only, &est_weights] {
+        close(
+            withheld
+                .shifted
+                .diagnostics
+                .untrimmed_correction_shift
+                .unwrap(),
+            raw.shifted.point - capped.shifted.point,
+        );
+        for arm in [&withheld.shifted, &withheld.natural, &withheld.contrast] {
+            assert!(arm.diagnostics.untrimmed_correction_shift.is_some());
+            assert!(arm.diagnostics.untrimmed_correction_shift_se.is_none());
+        }
+    }
     for invalid in [-0.1, f64::INFINITY, f64::NAN] {
         assert!(RawJointStepFactor::from_observed_value("lower", &FINAL, invalid).is_err());
     }

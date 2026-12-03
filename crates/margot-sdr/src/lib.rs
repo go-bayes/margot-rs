@@ -485,10 +485,15 @@ impl<'a> Baseline<'a> {
         })
     }
 
-    fn report_correction_shift(&self, est: &mut Estimate<'_>, scores: Option<&[f64]>) {
+    fn report_correction_shift(
+        &self,
+        est: &mut Estimate<'_>,
+        scores: Option<&[f64]>,
+        emit_se: bool,
+    ) {
         if let Some(shift) = scores.and_then(|scores| self.estimate(scores, false).ok()) {
             est.diagnostics.untrimmed_correction_shift = Some(shift.estimate.point);
-            if shift.centred_unit_totals.len() >= 2 {
+            if emit_se && shift.centred_unit_totals.len() >= 2 {
                 est.diagnostics.untrimmed_correction_shift_se =
                     finite(standard_error(&shift.centred_unit_totals)).ok();
             }
@@ -719,13 +724,14 @@ fn finish_paired<'a>(
             &reasons,
         )
     });
+    let emit_shift_se = reasons.is_empty();
     for (estimate, scores) in [
         (&mut shifted.estimate, &shifted_scores),
         (&mut natural.estimate, &natural_scores),
     ] {
         estimate.diagnostics.max_cumulative_weight_unweighted = scores.max_unweighted;
         estimate.diagnostics.max_cumulative_weight_weighted = scores.max_weighted;
-        cohort.report_correction_shift(estimate, scores.correction_shift.as_deref());
+        cohort.report_correction_shift(estimate, scores.correction_shift.as_deref(), emit_shift_se);
     }
     contrast
         .estimate
@@ -736,7 +742,7 @@ fn finish_paired<'a>(
         natural_scores.correction_shift,
     ) {
         let paired: Vec<_> = shifted.iter().zip(&natural).map(|(s, n)| s - n).collect();
-        cohort.report_correction_shift(&mut contrast.estimate, Some(&paired));
+        cohort.report_correction_shift(&mut contrast.estimate, Some(&paired), emit_shift_se);
     }
     Ok(PairedSdrEstimate {
         risk_ratio,

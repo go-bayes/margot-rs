@@ -248,10 +248,10 @@ impl<T: Serialize> RunView<T> {
     fn summary(&self) -> io::Result<Value> {
         let trim = self.config.trim;
         let status = self.regularisation_status.unwrap_or_else(|| trim.status());
-        let note = self
-            .regularisation_note
-            .as_deref()
-            .or_else(|| status.note());
+        let note = self.regularisation_note.as_deref().or_else(|| {
+            self.regularisation_status
+                .and_then(RegularisationStatus::note)
+        });
         let mut estimates = Vec::new();
         for (name, point) in [
             ("natural", &self.natural),
@@ -431,10 +431,10 @@ impl<T: Serialize> BatchView<T> {
         let status = self
             .regularisation_status
             .unwrap_or_else(|| first.config.trim.status());
-        let note = self
-            .regularisation_note
-            .as_deref()
-            .or_else(|| status.note());
+        let note = self.regularisation_note.as_deref().or_else(|| {
+            self.regularisation_status
+                .and_then(RegularisationStatus::note)
+        });
         let mut outcomes = BTreeMap::new();
         for (name, run) in self.outcomes {
             if run.schema_version != version || (version == 2 && run.occasions != Some(waves)) {
@@ -472,7 +472,7 @@ pub fn summary(bytes: &[u8]) -> io::Result<Summary> {
                 "request_digest": p.request_digest,
                 "trim": trim,
                 "regularisation_status": status,
-                "regularisation_note": p.regularisation_note.as_deref().or_else(|| status.and_then(RegularisationStatus::note)),
+                "regularisation_note": p.regularisation_note.as_deref().or_else(|| p.regularisation_status.and_then(RegularisationStatus::note)),
                 "axes": p.axes,
                 "inference": p.inference,
                 "task_counts": p.graph.map(|g| g.ledger),
@@ -678,7 +678,9 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                     field(&row["unavailable_reasons"])
                 )?;
             }
-            if !row["max_cumulative_weight_unweighted"].is_null() {
+            if !row["max_cumulative_weight_unweighted"].is_null()
+                || !row["max_cumulative_weight_weighted"].is_null()
+            {
                 writeln!(
                     out,
                     "    Maximum cumulative factor {}, baseline-weighted maximum {}",

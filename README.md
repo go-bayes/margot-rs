@@ -1,27 +1,27 @@
 # `margot-rs`
 
-> **Alpha release (`v0.1.0-alpha.1`):** `margot-rs` is early research software undergoing empirical validation. Input schemas, CLI options, learner presets and R helpers may change before `1.0.0`.
+> **Alpha release (`v0.1.0-alpha.1`):** `margot-rs` is early research software presently undergoing empirical validation and active optimisation. Input schemas, CLI options, learner presets and R helpers may change before `1.0.0`. Expect breaking changes.
 
-`margot-rs` estimates what a cohort’s average outcome would be under a *longitudinal modified treatment policy (LMTP)* across 2 to 64 exposure occasions, then compares that average with the natural exposure course on the same cohort. The engine runs *sequentially doubly robust (SDR)* estimation in pure Rust with cross-fitted ensembles, baseline weights, clustered folds and monotone dropout. A companion R package (`margotrs`) prepares data frames and calls the same binary.
+`margot-rs` began with a practical goal: to speed up estimation in the `margot` R package, which wraps the R `lmtp` package (among other things). Both `lmtp` and `margot` estimate a cohort’s average outcome under a *longitudinal modified treatment policy (LMTP)*. As with the tango, it takes two regimes to define any causal estimand. The `lmtp` package offers remarkable flexibility in defining the policies to be compared. `lmtp` is an outstanding package. I encourage most users to start with `lmtp`—it is well validated and fast enough for most studies. However, our lab runs outcome-wide causal inference, which involves fitting dozens of models. A study can exhaust RAM even on the high-spec personal computers that we use. Even when RAM exhaustion is contained, estimation can take weeks in R.
 
-## At a glance
+I started learning Rust in 2025 hoping that someday I could work with frontier models on performance improvements. My own Rust learning has been slow, yet frontier agents have become astonishingly good this year (2026) at both mathematics and systems coding. Following a series of RAM snafus in R, I set a coordinated team of Gemini, Claude and OpenAI (Astra and Sol) models the challenge of building a pure-Rust engine for `lmtp`. The progress has been pretty remarkable. Today, `margot-rs` runs *sequentially doubly robust (SDR)* estimation in pure Rust with cross-fitted ensembles, baseline weights, clustered folds and monotone censoring. It does a good job of emulating the design of Williams and Díaz’s `lmtp` package with considerable speed enhancements and memory efficiency. For R users, a companion pure-R package (`margotrs`) prepares the data frames and calls a compiled `margot` binary.
 
-`margot-rs` compiles all numerical solvers, tree learners and causal estimation into an executable and exposes that engine to both R and command-line workflows.
+## Summary
+
+`margot-rs` compiles the numerical solvers, tree learners and causal estimation components needed for longitudinal modified treatment policies into an executable, exposing that engine to both R and command-line workflows. In practice, `margot-rs` serves as a compiled counterpart to the core `margot` and `lmtp` estimation wrappers for discrete longitudinal shift policies.
 
 | Area | What `margot-rs` provides |
 |---|---|
 | **Causal estimands** | Natural-course and shifted-regime averages, additive contrast (`shifted - natural`), binary risk ratio and optional continuous ratio of averages (`request_risk_ratio`). |
-| **Longitudinal scope** | 2 to 64 exposure occasions with time-varying covariates, monotone dropout, baseline weights and cluster-respecting cross-fitting. |
+| **Longitudinal scope** | 2 to 64 exposure occasions with time-varying covariates, monotone censoring, baseline weights and cluster-respecting cross-fitting. |
 | **Outcome-wide batching** | `run-batch` analyses multiple outcomes on a shared baseline cohort, fitting shared exposure models and pre-outcome observation models once per training fold. |
 | **Built-in learners** | Weighted average, ridge, lasso, elastic net, logistic, multinomial, proportional odds, random forest, histogram boosting and *accelerated Bayesian additive regression trees (XBART)*. |
 | **Execution and recovery** | Bounded multithreading (`--threads N`), deterministic byte-identical untimed reports across thread counts, compact JSON summaries and verified checkpoints. |
 | **Interfaces and safety** | Pure-R package `r/margotrs` (`NeedsCompilation: no`) plus the `margot` CLI; every workspace crate enforces `#![forbid(unsafe_code)]` with 21 locked `crates.io` packages ([dependency audit](docs/implementation/dependency-audit.md)). |
 
-## Core terms
+## Jargon 
 
-Four domain terms recur throughout the CLI and R examples below.
-
-- **Arms and policy images:** An *arm* is a treatment regime evaluated on the cohort; most analyses compare a *shifted arm* with a *natural-course arm*. A *policy image* maps each level in `exposure_domain` to its assigned level (for example, on domain `[0, 1, 2]`, reducing every nonzero exposure by a step gives `[0, 0, 1]`).
+- **Arms and policy images:** An *arm* is a treatment regime evaluated on the cohort; in my lab's work we often compare a *shifted arm* with a *natural-course arm*. A *policy image* maps each level in `exposure_domain` to its assigned level (for example, on domain `[0, 1, 2]`, reducing every nonzero exposure by a step gives `[0, 0, 1]`).
 - **Risk sets and nuisance laws:** The *risk set* at each occasion holds the baseline participants still under observation. An *exposure law* models the probability of each exposure level given measured history. An *observation law* models the probability of remaining under observation at the next occasion. Together, those two laws form the *joint contribution* at each occasion.
 - **Schema versions 1 and 2:** *Schema version 1* covers two exposure occasions (`A1`, `A2`) and supports `plan`, `run` (with checkpoints) and `run-batch`. *Schema version 2* covers 2 to 64 exposure occasions for `run` and `run-batch`; version-2 checkpointing applies to `run-batch` only.
 - **Full versus compact reports:** By default, `report.json` retains predictions, fold assignments and contributions for each participant. With `--report-detail compact` (or `report_detail = "compact"` in R), the runner omits individual records while keeping every aggregate estimate, confidence interval, support count and learner weight.
@@ -82,7 +82,7 @@ Three defaults protect applied R workflows:
 
 - **External output guard:** `margot_rs_run()` and `margot_rs_run_batch()` refuse to write outputs or checkpoints inside a Git repository unless you pass `allow_in_repo = TRUE` (intended only for synthetic examples).
 - **Explicit weight dependencies:** For known or estimated baseline weights, name the baseline covariates used to construct those weights in `weight_dependencies` (pass `character(0)` when weights are independent of baseline covariates).
-- **Compact reports and learner presets:** Pass `report_detail = "compact"` to omit individual records from `report.json`, and build validated learner lists with `margot_rs_library()` (see [Built-in learners and ensembles](#built-in-learners-and-ensembles)).
+- **Compact reports and learner presets:** Pass `report_detail = "compact"` to omit individual records from `report.json`. Build validated learner lists with `margot_rs_library()` (see [Built-in learners and ensembles](#built-in-learners-and-ensembles)).
 
 ### Run from the CLI
 
@@ -168,12 +168,12 @@ Running `margot export` (or `margot_rs_run(..., export_csv = TRUE)`) writes four
 
 | File | Contents |
 |---|---|
-| `estimates.csv` | Natural and shifted averages, additive contrast (`shifted - natural`), and any ratio (`risk_ratio` / `log_risk_ratio` for binary outcomes; `mean_ratio` / `log_mean_ratio` for continuous outcomes when `request_risk_ratio` is `true`). |
+| `estimates.csv` | Natural and shifted averages, additive contrast (`shifted - natural`) and any ratio (`risk_ratio` / `log_risk_ratio` for binary outcomes; `mean_ratio` / `log_mean_ratio` for continuous outcomes when `request_risk_ratio` is `true`). |
 | `support.csv` | Arm-by-occasion counts (reached, observed, zero fitted exposure mass), fractions outside `[0.1, 10]`, effective sample size, trimming summaries and whether an identity law for exposure was skipped. |
 | `learning.csv` | Candidate weights, validation losses, failure reasons and skipped-law indicators by fold and role. |
 | `timings.csv` | Recorded durations in seconds and recovered component names (header only for untimed runs). |
 
-Batch tables prepend an `outcome` column sorted by name, and `timings.csv` adds `__batch__` summary rows for shared-law duration, shared fit counts and recovered outcomes. Confidence intervals account for the covariance between both arms on the same cohort and require an untrimmed analysis, a known rule for baseline weights and at least two independent units (plus positive arm estimates for log ratios).
+Batch tables prepend an `outcome` column sorted by name. In batch exports, `timings.csv` adds `__batch__` summary rows for shared-law duration, shared fit counts and recovered outcomes. Confidence intervals account for the covariance between both arms on the same cohort and require an untrimmed analysis, a known rule for baseline weights and at least two independent units (plus positive arm estimates for log ratios).
 
 ## Architecture and verification
 
@@ -187,7 +187,7 @@ The Cargo workspace splits planning, cohort validation, learner fitting, SDR inf
 | `margot-sdr` | Computes arm averages, contrasts, ratios and confidence intervals for both arms from cross-fitted predictions. |
 | `margot-engine` | Orchestrates nested ensembles, checkpoints, multi-outcome batches, CLI commands and CSV export. |
 
-- **Automated verification:** The workspace contains 218 Rust `#[test]` functions and four compile-fail doctests enforcing leakage isolation. Run `cargo test --workspace --locked` for the Rust suite, and `MARGOT_RS_BIN="$PWD/target/release/margot" R CMD check --no-manual r/margotrs` (or `Rscript --vanilla r/tests/test_client.R`) for the R client.
+- **Automated verification:** The workspace contains 218 Rust `#[test]` functions and four compile-fail doctests enforcing leakage isolation. Run `cargo test --workspace --locked` for the Rust suite. For the R client, run `MARGOT_RS_BIN="$PWD/target/release/margot" R CMD check --no-manual r/margotrs` (or `Rscript --vanilla r/tests/test_client.R`).
 - **Additional binaries:** Alongside the unified `margot` CLI, standalone binaries remain available for condensed planning graphs (`margot-plan --summary`), schema-v1 individual runs (`margot-run`) and learner comparisons (`margot-bench-learner`).
 
 ## Documentation
@@ -198,11 +198,16 @@ The `docs/` directory holds the mathematical specifications, multi-wave design, 
 |---|---|
 | [Foundations](docs/foundations/README.md) | Causal identification assumptions, contracts and mathematical formulation. |
 | [Multi-wave design](docs/design/t-wave-generalisation.md) | Schema version 2 recursion, rules for nesting depth and batching design. |
+| [v0.2 design roadmap](docs/design/v0-2-trimming-positivity-kernels.md) | Configurable trimming and labelled intervals, outcome-free positivity, policy kernels (`RiskRatioIpsi`) and v2 checkpoints for shared laws. |
 | [Planning](docs/planning/README.md) | Execution plan, cross-fitting inference and bounds on memory and storage. |
 | [Reference comparisons](docs/planning/lmtp-validation-reference.md) | Comparison plan against the R `lmtp` package. |
 | [Implementation and verification](docs/implementation/progress-and-test-catalogue.md) | Implemented milestones, recovery rules and verification catalogue. |
 | [Dependency audit](docs/implementation/dependency-audit.md) | Locked workspace dependencies (`Cargo.lock`), feature audit and safety attributes. |
 | [Goal graph](docs/goal-graph.md) | Dependency graph of milestones across the workspace. |
+
+## Acknowledgements
+
+`margot-rs` builds on the methodological foundations and open-source software created by Nicholas Williams, Iván Díaz and their collaborators in the [`lmtp`](https://github.com/nt-williams/lmtp) R package, together with the `lmtp` ecosystem and its dependencies such as [`SuperLearner`](https://github.com/ecpolley/SuperLearner). On the Rust and R tooling side, `margot-rs` depends on the Rust standard library and the maintainers of `serde`, `serde_json`, `sha2` from RustCrypto, `jsonlite` and every locked dependency recorded in the [dependency audit](docs/implementation/dependency-audit.md). We are grateful to all of those authors and contributors; every mistake, omission and limitation in `margot-rs` is ours alone.
 
 ## Citation and licence
 

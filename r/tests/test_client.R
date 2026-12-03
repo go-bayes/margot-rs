@@ -53,6 +53,13 @@ test_client <- function() {
   stopifnot(identical(make_input(data, "z", "continuous")$cohort$weight_dependencies, I(character(0))))
   config$weight_mechanism <- "known_baseline_rule"
   input <- make_input(data, "z", "continuous", weight_dependencies = "W")
+  config$profile <- NULL
+  default_input <- make_input(data, "z", "continuous", weight_dependencies = "W")
+  stopifnot(identical(default_input$config$trim, 0.999))
+  config$profile <- "uncapped_reference"
+  config$trim <- 0.999
+  expect_error(make_input(data, "z", "continuous", weight_dependencies = "W"), "profile and trim disagree")
+  config$trim <- NULL
   config$observation_r3 <- list(list(algorithm = "logistic", penalty_grid = list(folds = 2L, penalties = 0.125)))
   tuned <- make_input(data, "z", "continuous", weight_dependencies = "W")
   .margot_rs_json(tuned, encoded)
@@ -153,6 +160,30 @@ test_client <- function() {
   }
   expect_error(make_multi(), "supply weight_dependencies explicitly")
   multi <- make_multi(weight_dependencies = "W")
+  multi_config$profile <- NULL
+  multi_config$record_timings <- FALSE
+  trimmed <- make_multi(weight_dependencies = "W")
+  stopifnot(identical(trimmed$config$trim, 0.999))
+  trimmed_fit <- margot_rs_run(trimmed, file.path(root, "trimmed"), report_detail = "compact", bin = bin)
+  trimmed_summary <- margot_rs_inspect(trimmed_fit$paths$report, "json", bin)
+  diagnostics <- margot_rs_read_tables(trimmed_fit)
+  arm_rows <- diagnostics$estimates$estimand %in% c("natural", "shift")
+  contrast_row <- diagnostics$estimates$estimand == "contrast"
+  ratio_row <- diagnostics$estimates$estimand == "risk_ratio"
+  stopifnot(identical(trimmed_summary$trim, 0.999), identical(trimmed_summary$regularisation_status, "trimmed"),
+            all(diagnostics$estimates$regularisation_status == "trimmed"),
+            all(grepl("bias", diagnostics$estimates$regularisation_note, fixed = TRUE)),
+            all(diagnostics$estimates$interval_available[arm_rows | contrast_row | ratio_row]),
+            all(is.finite(diagnostics$estimates$max_cumulative_weight_unweighted[arm_rows])),
+            all(is.finite(diagnostics$estimates$max_cumulative_weight_weighted[arm_rows])),
+            is.numeric(diagnostics$estimates$top_1pct_contrast_variance_share),
+            all(is.finite(diagnostics$estimates$untrimmed_correction_shift[arm_rows | contrast_row])),
+            all(is.finite(diagnostics$estimates$untrimmed_correction_shift_se[arm_rows | contrast_row])),
+            is.numeric(diagnostics$support$retained_factor_mass_fraction),
+            all(diagnostics$support$retained_factor_mass_fraction[diagnostics$support$positive > 0] <= 1),
+            any(grepl("Trim 0.999 (trimmed)", capture.output(print(trimmed_fit)), fixed = TRUE)))
+  multi_config$profile <- "uncapped_reference"
+  multi_config$record_timings <- NULL
   stopifnot(identical(multi$cohort$history_map[[3L]], I(c("W", "A1", "A2"))))
   multi_fit <- margot_rs_run(multi, file.path(root, "three occasions"), report_detail = "compact", bin = bin)
   multi_summary <- margot_rs_inspect(multi_fit$paths$report, "json", bin)
@@ -180,6 +211,9 @@ test_client <- function() {
   }
   expect_error(prepare_batch(weight_dependencies = "W", event_name = "__batch__"), "reserved")
   multi_batch <- prepare_batch(weight_dependencies = "W")
+  multi_config$profile <- NULL
+  stopifnot(identical(prepare_batch(weight_dependencies = "W")$config$trim, 0.999))
+  multi_config$profile <- "uncapped_reference"
   multi_cp <- file.path(root, "multi batch checkpoints")
   run_multi_batch <- function(dir) margot_rs_run_batch(multi_batch, file.path(root, dir), threads = 2L,
       report_detail = "compact", bin = bin, checkpoint_dir = multi_cp)
@@ -226,7 +260,8 @@ test_client <- function() {
   event_only <- margot_rs_run(event, file.path(root, "event alone"), export_csv = FALSE, bin = bin)
   printed <- capture.output(returned <- print(result))
   stopifnot(inherits(result, "margot_rs_batch_result"), identical(returned, result),
-            length(printed) == 3L, grepl("2 outcomes", printed[[1L]], fixed = TRUE),
+            length(printed) == 4L, grepl("2 outcomes", printed[[1L]], fixed = TRUE),
+            identical(printed[[2L]], "Trim 1 (untrimmed)"),
             identical(names(result$outcomes), c("event", "z")),
             isTRUE(result$outcomes$event$config$request_risk_ratio),
             isTRUE(result$outcomes$z$config$request_risk_ratio), !is.null(result$outcomes$z$risk_ratio),

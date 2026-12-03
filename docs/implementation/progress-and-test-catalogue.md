@@ -252,7 +252,7 @@ The next table lists 80 engine tests. The 13 command-line tests in the interface
 |---|---|
 | `exact_paired_effects_and_reproducible_reports_for_both_outcomes` | A balanced population gives known continuous and binary effects, shared probabilities, expected support counts and byte-identical untimed reports. |
 | `outer_outcome_mutation_leaves_every_owned_training_fit_unchanged` | After changing a held-out outcome, the estimate changes, training records stay intact and the resulting cluster variance agrees with direct summation. |
-| `capped_and_unknown_weight_intervals_are_gated` | Regularisation and unsupported weight mechanisms prevent required intervals, and point-only requests omit variance. |
+| `trimmed_intervals_are_labelled_and_weight_requirements_apply` | Trimmed runs label approximate Wald intervals. Unsupported weight mechanisms and point-only requests omit interval variance. |
 | `grid_selection_is_nested_by_cluster_and_failures_remain_visible` | Penalty validation stays within the owning training clusters and a failed candidate retains its cause while the survivor receives weight 1. |
 | `cli_reads_fixture_and_stdin_and_reports_invalid_input` | File and standard input yield the same contrast, and invalid input returns a failed status suitable for automated callers. |
 | `stage_one_inner_targets_and_fits_exclude_the_inner_validation_outcome` | Mutating an inner validation outcome changes validation loss while leaving the split’s training digests and prediction unchanged. |

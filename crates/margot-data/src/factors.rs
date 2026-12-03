@@ -1,4 +1,5 @@
 use crate::{DataError, Result};
+use margot_core::Trim;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -234,6 +235,7 @@ impl<'a> RawJointStepFactor<'a> {
 pub struct RegularisedJointStepFactor<'a> {
     raw: RawJointStepFactor<'a>,
     threshold: f64,
+    trim: Trim,
 }
 impl<'a> RegularisedJointStepFactor<'a> {
     pub fn raw(self) -> RawJointStepFactor<'a> {
@@ -241,6 +243,9 @@ impl<'a> RegularisedJointStepFactor<'a> {
     }
     pub fn threshold(self) -> f64 {
         self.threshold
+    }
+    pub fn trim(self) -> Trim {
+        self.trim
     }
     pub fn value(self) -> f64 {
         self.raw.value.min(self.threshold)
@@ -265,18 +270,29 @@ pub struct PooledCap<C = [FactorCounts; 2]> {
     arm: String,
     scope: CapScope,
     threshold: f64,
+    trim: Trim,
     counts: C,
 }
 impl PooledCap {
     /// One arm, one training context or frozen final cohort. Include both occasions for every baseline row.
-    pub fn fit(arm: &str, scope: CapScope, rows: &[[RawJointStepFactor; 2]]) -> Result<Self> {
-        let (threshold, counts) = pooled_threshold(arm, &scope, rows, 2)?;
-        Ok(Self {
+    pub fn fit(
+        arm: &str,
+        scope: CapScope,
+        rows: &[[RawJointStepFactor; 2]],
+        trim: f64,
+    ) -> Result<Option<Self>> {
+        let trim = Trim::try_from(trim).map_err(DataError)?;
+        if !trim.is_trimmed() {
+            return Ok(None);
+        }
+        let (threshold, counts) = pooled_threshold(arm, &scope, rows, 2, trim.value())?;
+        Ok(Some(Self {
             arm: arm.into(),
             scope,
             threshold,
+            trim,
             counts: counts.try_into().expect("two occasions"),
-        })
+        }))
     }
 }
 
@@ -286,18 +302,24 @@ impl MultiWaveCap {
         arm: &str,
         scope: CapScope,
         rows: &[Vec<RawJointStepFactor>],
-    ) -> Result<Self> {
+        trim: f64,
+    ) -> Result<Option<Self>> {
+        let trim = Trim::try_from(trim).map_err(DataError)?;
+        if !trim.is_trimmed() {
+            return Ok(None);
+        }
         let waves = rows.first().map_or(0, Vec::len);
         if !(2..=crate::MAX_OCCASIONS).contains(&waves) {
             return Err(DataError("invalid cap pool width"));
         }
-        let (threshold, counts) = pooled_threshold(arm, &scope, rows, waves)?;
-        Ok(Self {
+        let (threshold, counts) = pooled_threshold(arm, &scope, rows, waves, trim.value())?;
+        Ok(Some(Self {
             arm: arm.into(),
             scope,
             threshold,
+            trim,
             counts,
-        })
+        }))
     }
 }
 
@@ -306,6 +328,7 @@ fn pooled_threshold<'a, R: AsRef<[RawJointStepFactor<'a>]>>(
     scope: &CapScope,
     rows: &[R],
     waves: usize,
+    trim: f64,
 ) -> Result<(f64, Vec<FactorCounts>)> {
     if arm.is_empty() || rows.is_empty() {
         return Err(DataError("empty cap identity or pool"));
@@ -334,10 +357,10 @@ fn pooled_threshold<'a, R: AsRef<[RawJointStepFactor<'a>]>>(
         .map(|raw| raw.value)
         .collect();
     values.sort_unstable_by(f64::total_cmp);
-    let index = 1.0 + (values.len() - 1) as f64 * 0.99;
-    let lo = index.floor() as usize - 1;
-    let hi = index.ceil() as usize - 1;
-    let h = index - index.floor();
+    let rank = (values.len() - 1) as f64 * trim;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    let h = rank - rank.floor();
     let threshold = if h > 0.0 && values[hi] != values[lo] {
         (1.0 - h) * values[lo] + h * values[hi]
     } else {
@@ -386,6 +409,7 @@ impl<C> PooledCap<C> {
         Ok(RegularisedJointStepFactor {
             raw,
             threshold: self.threshold,
+            trim: self.trim,
         })
     }
 }
@@ -412,8 +436,11 @@ pub struct Support {
     pub reached_censored: usize,
     pub policy_zero_on_observed: usize,
     pub positive: usize,
+    pub cap_threshold: Option<f64>,
     pub positive_above_cap: usize,
     pub fraction_positive_above_cap: Option<f64>,
+    /// Fraction of the raw positive observed step-factor mass retained by the cap.
+    pub retained_factor_mass_fraction: Option<f64>,
     /// Fraction among reached rows with raw exposure ratio outside [0.1,10].
     pub exposure_ratio_outside_fraction: Option<f64>,
     /// All baseline rows, including structural zeros.
@@ -447,6 +474,7 @@ pub fn occasion_support<
     let mut logs = vec![Vec::new(); waves];
     let mut extreme_ratio = vec![0usize; waves];
     let mut extreme_joint = vec![0usize; waves];
+    let mut max_joint = vec![0.0_f64; waves];
     let n = weights.len();
     for ((weight, joint), ratio) in weights.zip(steps).zip(ratios) {
         if !weight.is_finite() || weight <= 0.0 {
@@ -470,6 +498,7 @@ pub fn occasion_support<
                         stats.policy_zero_on_observed += 1;
                     } else {
                         stats.positive += 1;
+                        max_joint[t] = max_joint[t].max(v);
                     }
                 }
             }
@@ -489,9 +518,26 @@ pub fn occasion_support<
         stats.exposure_ratio_outside_fraction =
             (stats.reached > 0).then(|| extreme_ratio[t] as f64 / stats.reached as f64);
         stats.raw_joint_outside_fraction = extreme_joint[t] as f64 / n as f64;
+        stats.cap_threshold = cap;
         stats.fraction_positive_above_cap = cap.and_then(|_| {
             (stats.positive > 0).then(|| stats.positive_above_cap as f64 / stats.positive as f64)
         });
+        if max_joint[t] > 0.0 {
+            stats.retained_factor_mass_fraction = Some(match cap {
+                Some(cap) if stats.positive_above_cap > 0 => {
+                    // Both sums use the same scale to avoid overflow.
+                    let scale = max_joint[t];
+                    let (raw, capped) = steps
+                        .iter()
+                        .map(|row| row.as_ref()[t].value())
+                        .fold((0.0, 0.0), |(raw, capped), v| {
+                            (raw + v / scale, capped + v.min(cap) / scale)
+                        });
+                    capped / raw
+                }
+                _ => 1.0,
+            });
+        }
         if let Some(max) = logs[t].iter().copied().reduce(f64::max) {
             let (sum, sq) = logs[t]
                 .iter()
@@ -527,7 +573,7 @@ pub fn compute_multi_wave_factors<'a>(
     skip: &[bool],
     arm: &'a str,
     scope: &'a CapScope,
-    fit_cap: bool,
+    trim: f64,
 ) -> Result<MultiWaveArmFactors<'a>> {
     multi_wave_factor_window(
         rows,
@@ -536,7 +582,7 @@ pub fn compute_multi_wave_factors<'a>(
         skip,
         arm,
         scope,
-        FactorWindow::Whole { fit_cap },
+        FactorWindow::Whole { trim },
     )
 }
 
@@ -544,7 +590,7 @@ pub fn compute_multi_wave_factors<'a>(
 /// uncapped target suffix needs only the steps from its first regression.
 #[derive(Clone, Copy)]
 pub enum FactorWindow {
-    Whole { fit_cap: bool },
+    Whole { trim: f64 },
     UncappedFrom(usize),
 }
 
@@ -557,9 +603,9 @@ pub fn multi_wave_factor_window<'a>(
     scope: &'a CapScope,
     window: FactorWindow,
 ) -> Result<MultiWaveArmFactors<'a>> {
-    let (start, fit_cap) = match window {
-        FactorWindow::Whole { fit_cap } => (0, fit_cap),
-        FactorWindow::UncappedFrom(start) => (start, false),
+    let (start, trim) = match window {
+        FactorWindow::Whole { trim } => (0, trim),
+        FactorWindow::UncappedFrom(start) => (start, 1.0),
     };
     let waves = policies.len();
     if !(2..=crate::MAX_OCCASIONS).contains(&waves)
@@ -612,9 +658,7 @@ pub fn multi_wave_factor_window<'a>(
         steps.push(joint);
         ratios.push(exposure);
     }
-    let cap = fit_cap
-        .then(|| MultiWaveCap::fit_multi_wave(arm, scope.clone(), &steps))
-        .transpose()?;
+    let cap = MultiWaveCap::fit_multi_wave(arm, scope.clone(), &steps, trim)?;
     let support = occasion_support(
         rows.iter().map(|r| r.weight),
         &steps,

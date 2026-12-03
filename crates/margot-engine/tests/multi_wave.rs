@@ -219,7 +219,7 @@ fn late_holdout_mutations_leave_all_outer_training_fits_and_caps_unchanged() {
         } else {
             input(3, false, 16)
         };
-        x.config.fitting.profile = margot_core::Profile::PooledQuantile99;
+        x.config.fitting.trim = margot_core::Trim::try_from(0.99).unwrap();
         x.config.fitting.inference = margot_core::InferenceRequest::PointAllowed;
         let a = run(payload(&x));
         let c = &mut x.cohort;
@@ -275,10 +275,12 @@ fn late_holdout_mutations_leave_all_outer_training_fits_and_caps_unchanged() {
         assert_eq!(caps(&a), caps(&b));
         assert_ne!(a.natural.point, b.natural.point);
         for fit in [&a, &b] {
-            assert!(fit.contrast.confidence_interval.is_none());
-            assert!(fit
-                .interval_unavailable_reasons
-                .contains(&"causal_interval_unavailable_regularisation"));
+            assert!(fit.contrast.confidence_interval.is_some());
+            assert_eq!(
+                fit.regularisation_status,
+                margot_core::RegularisationStatus::Trimmed
+            );
+            assert!(fit.interval_unavailable_reasons.is_empty());
             for arm in [&fit.natural_factors, &fit.shift_factors] {
                 let mut pool = arm
                     .raw_joint

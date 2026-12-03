@@ -53,6 +53,11 @@ pub fn seed(value: &impl serde::Serialize) -> u64 {
 }
 
 struct Strict;
+/// Read a JSON value without discarding duplicate object fields.
+pub fn deserialize_unique_json<'de, D: de::Deserializer<'de>>(de: D) -> Result<Value, D::Error> {
+    Strict.deserialize(de)
+}
+
 impl<'de> DeserializeSeed<'de> for Strict {
     type Value = Value;
     fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
@@ -114,7 +119,7 @@ pub fn parse(input: &[u8]) -> Result<crate::schema::PlanRequest, String> {
         return Err("input exceeds 1 MiB metadata limit".into());
     }
     let mut de = serde_json::Deserializer::from_slice(input);
-    let value = Strict.deserialize(&mut de).map_err(|e| e.to_string())?;
+    let value = deserialize_unique_json(&mut de).map_err(|e| e.to_string())?;
     de.end().map_err(|e| e.to_string())?;
     // serde_json can promote an oversized integer literal to a rounded float in
     // open candidate controls. Check integer tokens after JSON syntax validation.

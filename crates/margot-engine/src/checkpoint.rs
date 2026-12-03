@@ -50,7 +50,7 @@ pub(crate) fn report_label<'de, D: serde::Deserializer<'de>>(
     )
 }
 
-const CHECKPOINT_SCHEMA: u32 = 2;
+const CHECKPOINT_SCHEMA: u32 = 3;
 const BUILD_STAMP: [&str; 3] = [
     env!("MARGOT_SOURCE_DIGEST"),
     env!("MARGOT_TARGET"),
@@ -62,6 +62,8 @@ const BUILD_STAMP: [&str; 3] = [
 struct Manifest {
     checkpoint_schema: u32,
     compatibility_digest: String,
+    #[serde(default)]
+    trim: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -236,6 +238,12 @@ impl Checkpoints {
                 if manifest.checkpoint_schema != CHECKPOINT_SCHEMA {
                     return Err(failure(name, "unsupported checkpoint schema"));
                 }
+                if manifest.trim != Some(config.trim.value()) {
+                    return Err(failure(
+                        name,
+                        "checkpoint trim differs from the resolved configuration",
+                    ));
+                }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
                 for entry in fs::read_dir(dir).map_err(|e| failure(name, e))? {
@@ -261,6 +269,7 @@ impl Checkpoints {
                     &Manifest {
                         checkpoint_schema: CHECKPOINT_SCHEMA,
                         compatibility_digest: store.digest.clone(),
+                        trim: Some(config.trim.value()),
                     },
                 )?;
             }

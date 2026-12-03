@@ -335,7 +335,9 @@ fn binary_tables_copy_estimates_and_quote_multiline_failures() {
     overwrite.push("--overwrite");
     w.run(&overwrite, &bytes, 0);
     let estimates = String::from_utf8(w.read("tables/estimates.csv")).unwrap();
-    assert!(estimates.starts_with("estimand,point,standard_error,ci_low,ci_high,scale,interval_available,unavailable_reasons\r\n"));
+    let header = estimates.lines().next().unwrap();
+    assert!(header.starts_with("estimand,point,standard_error,ci_low,ci_high,scale,interval_available,unavailable_reasons,"));
+    assert!(header.ends_with("trim,regularisation_status,regularisation_note,max_cumulative_weight_unweighted,max_cumulative_weight_weighted,top_1pct_contrast_variance_share,untrimmed_correction_shift,untrimmed_correction_shift_se"));
     assert_eq!(estimates.lines().count(), 6);
     assert!(estimates.lines().any(|row| row.starts_with(&format!(
         "risk_ratio,{},,,,ratio,",
@@ -353,7 +355,7 @@ fn binary_tables_copy_estimates_and_quote_multiline_failures() {
         .lines()
         .next()
         .unwrap()
-        .contains("observed,zero_observed_mass,positive_above_cap,skipped_identity_exposure_law"));
+        .ends_with("observed,zero_observed_mass,positive_above_cap,skipped_identity_exposure_law,retained_factor_mass_fraction"));
     let learning = String::from_utf8(w.read("tables/learning.csv")).unwrap();
     assert!(learning.contains(",true,\"fit, \"\"A\"\"\r\nfailed\"\r\n"));
     assert_eq!(
@@ -815,4 +817,239 @@ fn inspect_and_export_resumed_batches_project_every_outcome_in_order() {
         assert_eq!(resumed_all["batch_timings"]["shared_fit_count"], 0);
         assert_eq!(resumed_all["outcomes"], batch["outcomes"]);
     }
+}
+
+fn permute_participant_columns(value: &mut Value, order: &[usize]) {
+    // In these fixtures only participant columns have the full cohort length.
+    match value {
+        Value::Array(rows) if rows.len() == order.len() => {
+            *rows = order.iter().map(|&i| rows[i].clone()).collect();
+        }
+        Value::Array(columns) => {
+            for column in columns {
+                permute_participant_columns(column, order);
+            }
+        }
+        Value::Object(columns) => {
+            for column in columns.values_mut() {
+                permute_participant_columns(column, order);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn canonical_rows(input: &Value) -> Vec<usize> {
+    let ids = input["participant_id"].as_array().unwrap();
+    let mut order: Vec<_> = (0..ids.len()).collect();
+    order.sort_by_key(|&i| ids[i].as_str().unwrap());
+    order
+}
+
+#[test]
+fn untimed_run_and_batch_reports_and_bindings_ignore_row_permutations() {
+    for version in [1, 2] {
+        let w = Work::new();
+        let bytes = |input: &Value| serde_json::to_vec(input).unwrap();
+        let mut run = if version == 1 {
+            json(COHORT)
+        } else {
+            serde_json::to_value(common::multi_wave::input(3, false, 16)).unwrap()
+        };
+        run["config"].as_object_mut().unwrap().remove("profile");
+        run["config"]["trim"] = json!(0.999);
+        run["config"]["record_timings"] = json!(false);
+        let mut order = canonical_rows(&run["cohort"]);
+        permute_participant_columns(&mut run["cohort"], &order);
+        let expected = w.run(&["run", "-"], &bytes(&run), 0).stdout;
+        let cohort = run["cohort"].clone();
+        let digest = if version == 1 {
+            margot_core::encoding::ordered_digest(
+                &serde_json::from_value::<margot_data::CohortColumns>(cohort).unwrap(),
+            )
+        } else {
+            margot_core::encoding::ordered_digest(
+                &serde_json::from_value::<margot_data::MultiWaveCohortColumns>(cohort).unwrap(),
+            )
+        };
+        assert_eq!(json(&expected)["cohort_digest"], digest);
+        order = (0..order.len()).rev().collect();
+        permute_participant_columns(&mut run["cohort"], &order);
+        assert_eq!(w.run(&["run", "-"], &bytes(&run), 0).stdout, expected);
+
+        let mut batch = batch_payload(version, false);
+        batch["config"]["trim"] = json!(0.999);
+        let order = canonical_rows(&batch["shared"]);
+        permute_participant_columns(&mut batch["shared"], &order);
+        permute_participant_columns(&mut batch["outcomes"], &order);
+        let args = [
+            "run-batch",
+            "-",
+            "--report-detail",
+            "compact",
+            "--checkpoint-dir",
+        ];
+        let expected = w
+            .run(&[&args[..], &["canonical"]].concat(), &bytes(&batch), 0)
+            .stdout;
+        let manifest = w.read("canonical/batch_manifest.json");
+        assert_eq!(json(&manifest)["payload"]["config"]["trim"], 0.999);
+        let shared = batch["shared"].clone();
+        let shared_digest = if version == 1 {
+            margot_core::encoding::ordered_digest(
+                &serde_json::from_value::<margot_engine::BatchSharedCohort>(shared).unwrap(),
+            )
+        } else {
+            margot_core::encoding::ordered_digest(
+                &serde_json::from_value::<margot_engine::MultiWaveBatchSharedCohort>(shared)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(
+            json(&manifest)["payload"]["shared_cohort_digest"],
+            shared_digest,
+        );
+        let mut order: Vec<_> = (0..order.len()).collect();
+        order.rotate_left(7);
+        order.reverse();
+        permute_participant_columns(&mut batch["shared"], &order);
+        permute_participant_columns(&mut batch["outcomes"], &order);
+        assert_eq!(
+            w.run(&[&args[..], &["permuted"]].concat(), &bytes(&batch), 0)
+                .stdout,
+            expected
+        );
+        assert_eq!(w.read("permuted/batch_manifest.json"), manifest);
+        for name in batch["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["name"].as_str().unwrap())
+        {
+            let file = outcome_file(name);
+            assert_eq!(
+                w.read(format!("canonical/{file}")),
+                w.read(format!("permuted/{file}"))
+            );
+        }
+        assert_eq!(
+            w.run(&[&args[..], &["canonical"]].concat(), &bytes(&batch), 0)
+                .stdout,
+            expected
+        );
+
+        batch["config"]["trim"] = json!(0.99);
+        let failed = w.run(&[&args[..], &["canonical"]].concat(), &bytes(&batch), 2);
+        assert!(json(&failed.stdout)["error"]
+            .get("IncompatibleCheckpoint")
+            .is_some());
+    }
+}
+
+#[test]
+fn run_and_batch_accept_explicit_trim_and_legacy_aliases_in_both_schemas() {
+    for version in [1, 2] {
+        let version_config = if version == 1 {
+            json(COHORT)
+        } else {
+            serde_json::to_value(common::multi_wave::input(3, false, 16)).unwrap()
+        };
+        for (command, mut input) in [
+            ("run", version_config),
+            ("run-batch", batch_payload(version, false)),
+        ] {
+            let w = Work::new();
+            input["config"]["record_timings"] = json!(false);
+            let base_config = input["config"].clone();
+            let mut submit = |trim: Option<Value>, profile: Option<&str>, code| {
+                input["config"] = base_config.clone();
+                let config = input["config"].as_object_mut().unwrap();
+                config.remove("profile");
+                config.remove("trim");
+                if let Some(trim) = trim {
+                    config.insert("trim".into(), trim);
+                }
+                if let Some(profile) = profile {
+                    config.insert("profile".into(), json!(profile));
+                }
+                let bytes = serde_json::to_vec(&input).unwrap();
+                w.run(&[command, "-", "--report-detail", "compact"], &bytes, code)
+                    .stdout
+            };
+            for (trim, alias) in [(1.0, "uncapped_reference"), (0.99, "pooled_quantile99")] {
+                let explicit = submit(Some(json!(trim)), None, 0);
+                assert_eq!(explicit, submit(None, Some(alias), 0));
+                assert_eq!(explicit, submit(Some(json!(trim)), Some(alias), 0));
+                let report = json(&explicit);
+                let result = if command == "run" {
+                    &report
+                } else {
+                    &report["outcomes"]["binary_rr"]
+                };
+                assert_eq!(result["config"]["trim"], trim);
+                assert_eq!(
+                    result["regularisation_status"],
+                    if trim == 1.0 { "untrimmed" } else { "trimmed" }
+                );
+                assert_eq!(result["regularisation_note"].is_null(), trim == 1.0);
+            }
+            for (trial, alias, error) in [
+                (None, None, "expected trim or profile"),
+                (
+                    Some(json!(0.999)),
+                    Some("pooled_quantile99"),
+                    "profile and trim disagree",
+                ),
+                (Some(json!(0)), None, "trim must be a finite number"),
+                (Some(json!(1.01)), None, "trim must be a finite number"),
+                (
+                    Some(Value::Null),
+                    Some("uncapped_reference"),
+                    "expected f64",
+                ),
+            ] {
+                let reply = submit(trial, alias, 2);
+                assert!(
+                    String::from_utf8_lossy(&reply).contains(error),
+                    "{command} v{version}: {}",
+                    String::from_utf8_lossy(&reply)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn inspect_legacy_trimmed_report_omits_synthesised_interval_note() {
+    let w = Work::new();
+    let mut input = json(COHORT);
+    input["config"]
+        .as_object_mut()
+        .unwrap()
+        .insert("profile".into(), json!("pooled_quantile99"));
+    let out = w.run(
+        &["run", "-", "--report-detail", "compact"],
+        &serde_json::to_vec(&input).unwrap(),
+        0,
+    );
+    let mut legacy = json(&out.stdout);
+    let obj = legacy.as_object_mut().unwrap();
+    obj.remove("regularisation_status");
+    obj.remove("regularisation_note");
+    obj["config"].as_object_mut().unwrap().remove("trim");
+    obj["config"]
+        .as_object_mut()
+        .unwrap()
+        .insert("profile".into(), json!("pooled_quantile99"));
+    let summary = json(
+        &w.run(
+            &["inspect", "-", "--format", "json"],
+            &serde_json::to_vec(&legacy).unwrap(),
+            0,
+        )
+        .stdout,
+    );
+    assert_eq!(summary["trim"], 0.99);
+    assert_eq!(summary["regularisation_status"], "trimmed");
+    assert!(summary["regularisation_note"].is_null());
 }

@@ -248,25 +248,26 @@ fn p06_response_capabilities_and_domain_are_checked() {
 fn p09_p29_inference_gates_are_additive_and_never_execute() {
     let mut r = request();
     r.study.inference = InferenceRequest::IntervalRequired;
-    error(&r, "causal_interval_unavailable_regularisation");
-    r.study.profile = Profile::UncappedReference;
+    error(&r, "causal_interval_basis_unknown");
+    r.study.trim = Trim::UNTRIMMED;
     error(&r, "causal_interval_basis_unknown");
     let p = plan(&r);
     assert_eq!(p.inference.causal_interval, IntervalBasis::Unknown);
     r.study.inference = InferenceRequest::PointAllowed;
-    r.study.profile = Profile::PooledQuantile99;
+    r.study.trim = Trim::try_from(0.99).unwrap();
     r.study.weight_mechanism = WeightMechanism::Estimated;
     let p = valid(&r);
     assert!(p
         .inference
         .reasons
         .contains(&"causal_interval_unavailable_weight_mechanism".into()));
-    assert!(p
-        .inference
-        .reasons
-        .contains(&"causal_interval_unavailable_regularisation".into()));
+    assert_eq!(p.regularisation_status, Some(RegularisationStatus::Trimmed));
+    assert_eq!(
+        p.regularisation_note,
+        Some("approximate plug-in Wald interval holding fitted nuisance functions and empirical thresholds fixed; regularisation bias is not quantified"),
+    );
     assert!(p.inference.reasons.len() > 2);
-    r.study.profile = Profile::UncappedReference;
+    r.study.trim = Trim::UNTRIMMED;
     assert_eq!(
         valid(&r).inference.causal_interval,
         IntervalBasis::Unavailable
@@ -557,7 +558,7 @@ fn p30_uncapped_graph_and_buffers_are_distinct() {
         (true, true, 1755),
     ] {
         let mut r = memory_request();
-        r.study.profile = Profile::UncappedReference;
+        r.study.trim = Trim::UNTRIMMED;
         r.execution.root_child_reuse = reuse;
         r.execution.terminal_q_sharing = terminal;
         let p = valid(&r);
@@ -700,4 +701,56 @@ fn canonical_float_fields_match_golden_bytes_and_digest() {
         encoding::digest(&value),
         "860c5e137268eb0733d48bddcd1400b749c240e109511b3ef33c82552e45836b"
     );
+}
+
+#[test]
+fn planning_resolves_trim_in_both_schema_versions_and_binds_it_to_the_request() {
+    use serde_json::{json, Value};
+
+    for version in [1, 2] {
+        let mut input = serde_json::to_value(request()).unwrap();
+        input["schema_version"] = json!(version);
+        let encode = |input: &Value| serde_json::to_vec(input).unwrap();
+        let explicit = encoding::parse(&encode(&input)).unwrap();
+        let study = input["study"].as_object_mut().unwrap();
+        study.remove("trim");
+        study.insert("profile".into(), json!("pooled_quantile99"));
+        let alias = encoding::parse(&encode(&input)).unwrap();
+        assert_eq!(encoding::digest(&explicit), encoding::digest(&alias));
+        let report = plan(&alias);
+        assert_eq!(report.status, OverallStatus::ConditionalPlan);
+        assert_eq!(report.schema_version, version);
+        assert_eq!(report.trim, Some(0.99));
+        assert_eq!(
+            report.regularisation_status,
+            Some(RegularisationStatus::Trimmed)
+        );
+
+        input["study"]["trim"] = json!(0.999);
+        assert!(encoding::parse(&encode(&input))
+            .unwrap_err()
+            .contains("profile and trim disagree"));
+        input["study"].as_object_mut().unwrap().remove("profile");
+        let changed = encoding::parse(&encode(&input)).unwrap();
+        assert_ne!(encoding::digest(&explicit), encoding::digest(&changed));
+        for invalid in [
+            json!(0.0),
+            json!(-1),
+            json!(1.01),
+            json!("0.999"),
+            Value::Null,
+        ] {
+            input["study"]["trim"] = invalid;
+            assert!(encoding::parse(&encode(&input)).is_err());
+        }
+        input["study"].as_object_mut().unwrap().remove("trim");
+        assert!(encoding::parse(&encode(&input))
+            .unwrap_err()
+            .contains("expected trim or profile"));
+        input["study"]["profile"] = json!("uncapped_reference");
+        assert_eq!(
+            encoding::parse(&encode(&input)).unwrap().study.trim,
+            Trim::UNTRIMMED
+        );
+    }
 }

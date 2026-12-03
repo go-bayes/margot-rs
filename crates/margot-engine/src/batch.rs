@@ -8,10 +8,11 @@ use crate::pipeline::{
 use crate::{EngineError, PipelineOptions, PolicyImages, Result, RunConfig, RunReport};
 use crate::{MultiWavePolicyImages, MultiWaveRunConfig, MultiWaveRunReport};
 use margot_core::encoding::ordered_digest;
-use margot_core::OutcomeKind;
+use margot_core::{OutcomeKind, RegularisationStatus};
 pub use margot_data::Missingness as MissingnessStatus;
 use margot_data::{
-    validate_terminal_observations, CohortColumns, Covariate, ObservationReason, PreparedCohort,
+    canonical_participant_rows, reorder_column, validate_terminal_observations, CohortColumns,
+    Covariate, ObservationReason, PreparedCohort,
 };
 use margot_data::{MultiWaveCohort, MultiWaveCohortColumns, MultiWaveCovariate};
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,9 @@ pub struct BatchTimings {
 pub struct BatchRunReport {
     pub schema_version: u32,
     pub engine_version: String,
+    pub trim: f64,
+    pub regularisation_status: RegularisationStatus,
+    pub regularisation_note: Option<&'static str>,
     /// Digest of the held-out g1, q1 and g2 predictions in participant order.
     pub shared_laws_digest: String,
     pub outcomes: BTreeMap<String, RunReport>,
@@ -94,6 +98,30 @@ pub struct BatchRunReport {
 }
 
 impl BatchSharedCohort {
+    fn reorder(&mut self, rows: &[usize]) -> Result<()> {
+        reorder_column(&mut self.participant_id, rows)?;
+        if let Some(clusters) = &mut self.cluster_id {
+            reorder_column(clusters, rows)?;
+        }
+        reorder_column(&mut self.baseline_population_weight, rows)?;
+        for values in &mut self.exposure {
+            reorder_column(values, rows)?;
+        }
+        for col in self.covariates.values_mut() {
+            reorder_column(&mut col.values, rows)?;
+        }
+        reorder_column(&mut self.r1_mask, rows)?;
+        reorder_column(&mut self.r2_mask, rows)?;
+        if let Some(reasons) = &mut self.r1_observation_reason {
+            reorder_column(reasons, rows)?;
+        }
+        reorder_column(&mut self.r2_observation_reason, rows)?;
+        for values in self.original_missingness.values_mut() {
+            reorder_column(values, rows)?;
+        }
+        Ok(())
+    }
+
     fn prepare(self, spec: &BatchOutcomeSpec) -> Result<PreparedCohort> {
         let mut missingness = self.original_missingness;
         missingness.insert("Y".into(), spec.outcome_original_missingness.clone());
@@ -224,8 +252,19 @@ impl BatchRunInput {
         self.run_with_options(&PipelineOptions::default())
     }
 
-    pub fn run_with_options(self, options: &PipelineOptions) -> Result<BatchRunReport> {
+    pub fn run_with_options(mut self, options: &PipelineOptions) -> Result<BatchRunReport> {
         let configs = self.validate()?;
+        let rows = canonical_participant_rows(&self.shared.participant_id);
+        if !rows.iter().copied().eq(0..rows.len()) {
+            self.shared.reorder(&rows)?;
+            for spec in &mut self.outcomes {
+                reorder_column(&mut spec.r3_mask, &rows)?;
+                reorder_column(&mut spec.r3_observation_reason, &rows)?;
+                reorder_column(&mut spec.outcome, &rows)?;
+                reorder_column(&mut spec.outcome_original_missingness, &rows)?;
+            }
+        }
+        // Input columns are already in canonical order for the outcome bindings.
         let checkpoint = options
             .checkpoint_dir
             .as_deref()
@@ -310,6 +349,9 @@ impl BatchRunInput {
         Ok(BatchRunReport {
             schema_version: RUN_SCHEMA,
             engine_version: env!("CARGO_PKG_VERSION").into(),
+            trim: self.config.trim.value(),
+            regularisation_status: self.config.trim.status(),
+            regularisation_note: self.config.trim.status().note(),
             shared_laws_digest: progress.digest,
             outcomes: progress.outcomes,
             batch_timings: progress.timings,
@@ -483,6 +525,9 @@ pub struct MultiWaveBatchRunInput {
 pub struct MultiWaveBatchRunReport {
     pub schema_version: u32,
     pub engine_version: String,
+    pub trim: f64,
+    pub regularisation_status: RegularisationStatus,
+    pub regularisation_note: Option<&'static str>,
     pub waves: usize,
     pub shared_laws_digest: String,
     pub outcomes: BTreeMap<String, MultiWaveRunReport>,
@@ -490,6 +535,30 @@ pub struct MultiWaveBatchRunReport {
 }
 
 impl MultiWaveBatchSharedCohort {
+    fn reorder(&mut self, rows: &[usize]) -> Result<()> {
+        reorder_column(&mut self.participant_id, rows)?;
+        if let Some(clusters) = &mut self.cluster_id {
+            reorder_column(clusters, rows)?;
+        }
+        reorder_column(&mut self.baseline_population_weight, rows)?;
+        for values in &mut self.exposure {
+            reorder_column(values, rows)?;
+        }
+        for col in self.covariates.values_mut() {
+            reorder_column(&mut col.values, rows)?;
+        }
+        for values in &mut self.observation_masks {
+            reorder_column(values, rows)?;
+        }
+        for values in &mut self.observation_reason {
+            reorder_column(values, rows)?;
+        }
+        for values in self.original_missingness.values_mut() {
+            reorder_column(values, rows)?;
+        }
+        Ok(())
+    }
+
     fn prepare(mut self, first: &MultiWaveBatchOutcomeSpec) -> Result<MultiWaveCohort> {
         self.original_missingness
             .insert("Y".into(), first.outcome_original_missingness.clone());
@@ -518,16 +587,20 @@ impl MultiWaveBatchRunInput {
         self.run_with_options(&PipelineOptions::default())
     }
 
-    pub fn run_with_options(self, options: &PipelineOptions) -> Result<MultiWaveBatchRunReport> {
+    pub fn run_with_options(
+        mut self,
+        options: &PipelineOptions,
+    ) -> Result<MultiWaveBatchRunReport> {
         if self.schema_version != 2 {
             return Err(EngineError::Invalid(
                 "unsupported multi-wave batch schema".into(),
             ));
         }
-        let first_spec = self
-            .outcomes
-            .first()
-            .ok_or_else(|| EngineError::Invalid("batch requires at least one outcome".into()))?;
+        if self.outcomes.is_empty() {
+            return Err(EngineError::Invalid(
+                "batch requires at least one outcome".into(),
+            ));
+        }
         if self.shared.original_missingness.contains_key("Y") {
             return Err(EngineError::Invalid(
                 "shared original_missingness must exclude Y".into(),
@@ -577,11 +650,22 @@ impl MultiWaveBatchRunInput {
                 nesting_depth_limit: self.config.nesting_depth_limit,
             });
         }
+        let rows = canonical_participant_rows(&self.shared.participant_id);
+        if !rows.iter().copied().eq(0..rows.len()) {
+            self.shared.reorder(&rows)?;
+            for spec in &mut self.outcomes {
+                reorder_column(&mut spec.final_mask, &rows)?;
+                reorder_column(&mut spec.final_observation_reason, &rows)?;
+                reorder_column(&mut spec.outcome, &rows)?;
+                reorder_column(&mut spec.outcome_original_missingness, &rows)?;
+            }
+        }
+        // Input columns are already in canonical order for the outcome bindings.
         let checkpoint = options
             .checkpoint_dir
             .as_deref()
             .map(|dir| (dir, ordered_digest(&self.shared)));
-        let first = self.shared.prepare(first_spec)?;
+        let first = self.shared.prepare(&self.outcomes[0])?;
         let base = &self.config.fitting;
         let images = [&self.natural, &self.shift];
         let plan = MultiWavePlan::new(&first, images, &self.config)?;
@@ -653,6 +737,9 @@ impl MultiWaveBatchRunInput {
         Ok(MultiWaveBatchRunReport {
             schema_version: 2,
             engine_version: env!("CARGO_PKG_VERSION").into(),
+            trim: base.trim.value(),
+            regularisation_status: base.trim.status(),
+            regularisation_note: base.trim.status().note(),
             waves: first.occasions(),
             shared_laws_digest: progress.digest,
             outcomes: progress.outcomes,

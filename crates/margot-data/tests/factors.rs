@@ -4,6 +4,15 @@ use margot_data::*;
 static FINAL: CapScope = CapScope::FinalCohort;
 
 #[test]
+fn pooled_type_seven_retains_a_tiny_positive_rank() {
+    let raw = |value| RawJointStepFactor::from_observed_value("lower", &FINAL, value).unwrap();
+    let cap = PooledCap::fit("lower", FINAL.clone(), &[[raw(0.0), raw(1.0)]], 1e-18)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cap.threshold(), 1e-18);
+}
+
+#[test]
 fn occasion_support_requires_positive_finite_baseline_weights() {
     let ratio = PolicySpec::new(vec![0, 1], vec![0, 1])
         .unwrap()
@@ -41,7 +50,7 @@ fn multi_wave_factors_reject_duplicate_ids_even_when_law_count_matches() {
         .collect();
     let policies = vec![PolicySpec::new(vec![0, 1], vec![0, 1]).unwrap(); 2];
     assert!(matches!(
-        compute_multi_wave_factors(&rows, &laws, &policies, &[true; 2], "arm", &FINAL, false),
+        compute_multi_wave_factors(&rows, &laws, &policies, &[true; 2], "arm", &FINAL, 1.0),
         Err(DataError("duplicate factor participant ID"))
     ));
 }
@@ -91,7 +100,9 @@ fn pooled_type7_includes_all_zeros_and_keeps_raw_factors() {
         [zero, pos(0.5)],
         [pos(1.0), pos(0.1)],
     ];
-    let cap = PooledCap::fit("lower", CapScope::FinalCohort, &rows).unwrap();
+    let cap = PooledCap::fit("lower", CapScope::FinalCohort, &rows, 0.99)
+        .unwrap()
+        .unwrap();
     // Sorted pool [0,0,0,1,2,10]. R type 7: h=5.95, 2 + .95*(10-2).
     assert_eq!(cap.threshold().to_bits(), 0x4023333333333334);
     assert_eq!(
@@ -117,7 +128,9 @@ fn pooled_type7_includes_all_zeros_and_keeps_raw_factors() {
     assert_eq!(cap.apply(rows[2][1]).unwrap().value(), cap.threshold());
     let scope = CapScope::Training("s".into());
     let train = RawJointStepFactor::observed("lower", &scope, one, 1.0).unwrap();
-    let training = PooledCap::fit("lower", scope.clone(), &[[train, train]]).unwrap();
+    let training = PooledCap::fit("lower", scope.clone(), &[[train, train]], 0.99)
+        .unwrap()
+        .unwrap();
     assert!(training.apply(rows[2][1]).is_err());
     assert!(cap.apply(train).is_err());
     let other_scope = CapScope::Training("another split".into());
@@ -125,14 +138,27 @@ fn pooled_type7_includes_all_zeros_and_keeps_raw_factors() {
     assert!(training.apply(other).is_err());
     let wrong_arm = RawJointStepFactor::observed("other", &FINAL, one, 1.0).unwrap();
     assert!(cap.apply(wrong_arm).is_err());
-    assert!(PooledCap::fit("lower", CapScope::FinalCohort, &[[train, train]]).is_err());
-    assert!(PooledCap::fit("lower", CapScope::FinalCohort, &[[wrong_arm, train]]).is_err());
-    assert!(PooledCap::fit("lower", CapScope::FinalCohort, &[[zero, zero]]).is_err());
+    assert!(PooledCap::fit("lower", CapScope::FinalCohort, &[[train, train]], 0.99).is_err());
+    assert!(PooledCap::fit("lower", CapScope::FinalCohort, &[[wrong_arm, train]], 0.99).is_err());
+    assert!(PooledCap::fit("lower", CapScope::FinalCohort, &[[zero, zero]], 0.99).is_err());
+    assert!(
+        PooledCap::fit("lower", CapScope::FinalCohort, &[[zero, zero]], 1.0)
+            .unwrap()
+            .is_none()
+    );
+    for invalid in [0.0, -0.1, 1.01, f64::NAN, f64::INFINITY] {
+        assert!(PooledCap::fit("lower", CapScope::FinalCohort, &rows, invalid).is_err());
+    }
+    let almost_uncapped = PooledCap::fit("lower", CapScope::FinalCohort, &rows, 0.999)
+        .unwrap()
+        .unwrap();
+    assert!((almost_uncapped.threshold() - 9.96).abs() < 1e-14);
     let mut almost_all_zero = vec![[zero, zero]; 50];
     almost_all_zero[0][0] = pos(1.0);
     // Big-endian IEEE doubles from R's quantile(x, .99, type = 7).
     assert_eq!(
-        PooledCap::fit("lower", CapScope::FinalCohort, &almost_all_zero)
+        PooledCap::fit("lower", CapScope::FinalCohort, &almost_all_zero, 0.99)
+            .unwrap()
             .unwrap()
             .threshold()
             .to_bits(),
@@ -143,7 +169,8 @@ fn pooled_type7_includes_all_zeros_and_keeps_raw_factors() {
         ([pos(1.0), pos(1.0)], 0x3ff0000000000000),
     ] {
         assert_eq!(
-            PooledCap::fit("lower", CapScope::FinalCohort, &[row])
+            PooledCap::fit("lower", CapScope::FinalCohort, &[row], 0.99)
+                .unwrap()
                 .unwrap()
                 .threshold()
                 .to_bits(),
@@ -197,7 +224,7 @@ fn multi_wave_type_seven_includes_structural_zeros_and_identity_mass() {
         &[true, false, false],
         "arm",
         &FINAL,
-        true,
+        0.99,
     )
     .unwrap();
     // The 98th and 99th order statistics are 4 and 8. R's type-7 index is
@@ -210,4 +237,40 @@ fn multi_wave_type_seven_includes_structural_zeros_and_identity_mass() {
     assert_eq!(fit.support[0].zero_observed_mass, 0);
     assert_eq!(fit.support[1].zero_observed_mass, 32);
     assert_eq!(fit.support[2].positive_above_cap, 1);
+    let threshold = fit.support[2].cap_threshold.unwrap();
+    assert_eq!(fit.support[0].retained_factor_mass_fraction, Some(1.0));
+    assert_eq!(fit.support[1].retained_factor_mass_fraction, Some(1.0));
+    assert!(
+        (fit.support[2].retained_factor_mass_fraction.unwrap() - (31.0 + threshold) / 39.0).abs()
+            < 1e-14
+    );
+}
+
+#[test]
+fn retained_mass_uses_positive_observed_factors_and_handles_large_sums() {
+    let positive = RawJointStepFactor::from_observed_value("arm", &FINAL, f64::MAX).unwrap();
+    let zero = RawJointStepFactor::from_observed_value("arm", &FINAL, 0.0).unwrap();
+    let censored = RawJointStepFactor::censored("arm", &FINAL);
+    let steps = [[positive, zero], [positive, censored]];
+    for (cap, expected) in [(None, 1.0), (Some(f64::MAX / 4.0), 0.25)] {
+        let support = occasion_support(
+            [2.0, 3.0].into_iter(),
+            &steps,
+            &[[None; 2]; 2],
+            &[false; 2],
+            cap,
+        )
+        .unwrap();
+        assert_eq!(support[0].retained_factor_mass_fraction, Some(expected));
+        assert_eq!(support[1].retained_factor_mass_fraction, None);
+        assert_eq!(support[0].cap_threshold, cap);
+    }
+
+    let empty = vec![vec![zero, zero]];
+    assert!(
+        MultiWaveCap::fit_multi_wave("arm", FINAL.clone(), &empty, 1.0)
+            .unwrap()
+            .is_none()
+    );
+    assert!(MultiWaveCap::fit_multi_wave("arm", FINAL.clone(), &empty, 0.999).is_err());
 }

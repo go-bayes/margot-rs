@@ -7,9 +7,9 @@ use crate::ensemble::{
 use crate::{EngineError, Result};
 use margot_core::{
     encoding::{ordered_digest, ordered_sequence},
-    OutcomeKind, SamplingUnit,
+    OutcomeKind, RegularisationStatus, SamplingUnit,
 };
-pub use margot_core::{InferenceRequest, Profile as RegularisationProfile, WeightMechanism};
+pub use margot_core::{InferenceRequest, Trim, WeightMechanism};
 use margot_data::*;
 use margot_learners::ResponseKind;
 pub use margot_sdr::RiskRatioEstimate;
@@ -72,7 +72,8 @@ pub struct PipelineConfig {
     pub stage_one: Vec<Candidate>,
     pub outcome_kind: OutcomeKind,
     pub combiner: Combiner,
-    pub profile: RegularisationProfile,
+    #[serde(flatten)]
+    pub trim: Trim,
     pub inference: InferenceRequest,
     pub weight_mechanism: Option<WeightMechanism>,
     #[serde(default = "timings_default")]
@@ -208,6 +209,8 @@ pub struct Estimate {
     pub variance: Option<f64>,
     pub standard_error: Option<f64>,
     pub confidence_interval: Option<[f64; 2]>,
+    #[serde(flatten)]
+    pub diagnostics: margot_sdr::EstimateDiagnostics,
     #[serde(default)]
     pub augmented_outcome: BTreeMap<String, f64>,
     #[serde(default)]
@@ -223,6 +226,7 @@ impl Estimate {
             variance: se.map(|s| s * s),
             standard_error: se,
             confidence_interval: est.confidence_interval,
+            diagnostics: est.diagnostics,
             augmented_outcome: est
                 .contributions
                 .iter()
@@ -262,6 +266,8 @@ pub struct LmtpRunReport {
     pub engine_version: ReportLabel,
     #[serde(serialize_with = "report_config")]
     pub config: PipelineConfig,
+    pub regularisation_status: RegularisationStatus,
+    pub regularisation_note: Option<String>,
     pub cohort_digest: String,
     pub domain: Vec<i32>,
     pub policy_images: [PolicyImages; 2],
@@ -749,7 +755,7 @@ impl Runner<'_> {
                 arm_name,
                 &scope,
             )?;
-            let cap = cap(self.config.profile, arm_name, &scope, &raw.steps)?;
+            let cap = cap(self.config.trim, arm_name, &scope, &raw.steps)?;
             let stats = support(&training, &raw, cap.as_ref());
             self.training_factors.push(TrainingFactors {
                 context: context.into(),
@@ -970,14 +976,12 @@ fn laws_in_row_order<'a>(
     Ok(rows.iter().map(|row| laws.get(row.id)))
 }
 fn cap(
-    profile: RegularisationProfile,
+    trim: Trim,
     arm: &str,
     scope: &CapScope,
     steps: &[[RawJointStepFactor; 2]],
 ) -> Result<Option<PooledCap>> {
-    Ok((profile == RegularisationProfile::PooledQuantile99)
-        .then(|| PooledCap::fit(arm, scope.clone(), steps))
-        .transpose()?)
+    Ok(PooledCap::fit(arm, scope.clone(), steps, trim.value())?)
 }
 fn support(rows: &[BaselineRow<'_>], raw: &Factors<'_>, cap: Option<&PooledCap>) -> [Support; 2] {
     occasion_support(
@@ -1379,9 +1383,6 @@ pub(crate) fn validate_outcome(
 ) -> Result<()> {
     if config.inference == InferenceRequest::IntervalRequired {
         let mut reasons = Vec::new();
-        if config.profile == RegularisationProfile::PooledQuantile99 {
-            reasons.push("causal_interval_unavailable_regularisation".into());
-        }
         if config.weight_mechanism != Some(WeightMechanism::KnownBaselineRule) {
             reasons.push("causal_interval_unavailable_weight_mechanism".into());
         }
@@ -1550,8 +1551,8 @@ pub(crate) fn run_on_folds(
         BTreeMap::new()
     };
     let caps = [
-        cap(config.profile, ARMS[0], &scope, &raw[0].steps)?,
-        cap(config.profile, ARMS[1], &scope, &raw[1].steps)?,
+        cap(config.trim, ARMS[0], &scope, &raw[0].steps)?,
+        cap(config.trim, ARMS[1], &scope, &raw[1].steps)?,
     ];
     let natural_factors = factor_report(&baseline, &raw[0], caps[0].as_ref(), &digests, detail);
     let shift_factors = factor_report(&baseline, &raw[1], caps[1].as_ref(), &digests, detail);
@@ -1593,7 +1594,7 @@ pub(crate) fn run_on_folds(
         Specification {
             natural_arm: ARMS[0],
             shifted_arm: ARMS[1],
-            profile: config.profile,
+            trim: config.trim,
             sampling_unit,
             weight_mechanism,
         },
@@ -1626,6 +1627,8 @@ pub(crate) fn run_on_folds(
         },
         engine_version: env!("CARGO_PKG_VERSION"),
         config: config.clone(),
+        regularisation_status: config.trim.status(),
+        regularisation_note: config.trim.status().note().map(String::from),
         cohort_digest: cohort.content_digest(),
         domain: domain.into(),
         policy_images,

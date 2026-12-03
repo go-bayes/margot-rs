@@ -2,9 +2,11 @@
 //! Two-occasion SDR from supplied cross-fitted predictions in baseline row order.
 //! The caller supplies both policies for the same target, outcome scale and validation rows.
 //! Intervals for the uncapped functional assume the M5 nuisance-rate and sampling conditions.
+//! Trimmed Wald intervals and correction-shift standard errors hold the fitted nuisance
+//! functions and empirical cap thresholds fixed.
 
 pub use margot_core::{
-    InferenceRequest, OutcomeKind as OutcomeScale, Profile, SamplingUnit, WeightMechanism,
+    InferenceRequest, OutcomeKind as OutcomeScale, SamplingUnit, Trim, WeightMechanism,
 };
 use margot_data::{
     CapScope, DataError, ObservationState, RawJointStepFactor, RegularisedJointStepFactor,
@@ -21,23 +23,37 @@ pub enum StepFactor<'a> {
     Capped(RegularisedJointStepFactor<'a>),
 }
 impl StepFactor<'_> {
+    fn raw_value(self) -> f64 {
+        match self {
+            Self::Uncapped(raw) => raw.value(),
+            Self::Capped(factor) => factor.raw().value(),
+        }
+    }
+
+    fn value(self) -> f64 {
+        match self {
+            Self::Uncapped(raw) => raw.value(),
+            Self::Capped(factor) => factor.value(),
+        }
+    }
+
     fn checked(
         self,
         arm: &str,
-        profile: Profile,
+        trim: Trim,
         state: ObservationState,
         cap: &mut Option<f64>,
     ) -> Result<f64> {
-        let (raw, value) = match (profile, self) {
-            (Profile::UncappedReference, Self::Uncapped(raw)) => (raw, raw.value()),
-            (Profile::PooledQuantile99, Self::Capped(f)) => {
+        let raw = match (trim.is_trimmed(), self) {
+            (false, Self::Uncapped(raw)) => raw,
+            (true, Self::Capped(f)) if f.trim() == trim => {
                 if cap.is_some_and(|c| c != f.threshold()) {
                     return Err(DataError("multiple final thresholds for one arm"));
                 }
                 *cap = Some(f.threshold());
-                (f.raw(), f.value())
+                f.raw()
             }
-            _ => return Err(DataError("step factor does not match requested profile")),
+            _ => return Err(DataError("step factor does not match requested trim")),
         };
         if raw.arm() != arm
             || raw.cap_scope() != &CapScope::FinalCohort
@@ -47,7 +63,7 @@ impl StepFactor<'_> {
                 "step factor disagrees with arm, scope or observation transition",
             ));
         }
-        Ok(value)
+        Ok(self.value())
     }
 }
 
@@ -76,7 +92,7 @@ pub struct Participant<'a> {
 pub struct Specification<'a> {
     pub shifted_arm: &'a str,
     pub natural_arm: &'a str,
-    pub profile: Profile,
+    pub trim: Trim,
     pub sampling_unit: SamplingUnit,
     pub weight_mechanism: WeightMechanism,
 }
@@ -97,6 +113,16 @@ pub struct Estimate<'a> {
     pub contributions: Vec<Contribution<'a>>,
     /// U for each declared independent unit (singleton totals for participant sampling).
     pub unit_totals: BTreeMap<&'a str, f64>,
+    pub diagnostics: EstimateDiagnostics,
+}
+
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct EstimateDiagnostics {
+    pub max_cumulative_weight_unweighted: Option<f64>,
+    pub max_cumulative_weight_weighted: Option<f64>,
+    pub top_1pct_contrast_variance_share: Option<f64>,
+    pub untrimmed_correction_shift: Option<f64>,
+    pub untrimmed_correction_shift_se: Option<f64>,
 }
 /// Restore the fixed diagnostic labels carried in saved estimates.
 pub fn read_interval_reasons<'de, D: serde::Deserializer<'de>>(
@@ -174,8 +200,8 @@ fn phi(
     row: &Participant<'_>,
     predictions: ArmPredictions<'_>,
     arm: &str,
-    profile: Profile,
-    cap: &mut Option<f64>,
+    trim: Trim,
+    scores: &mut ArmScores,
 ) -> Result<f64> {
     let [_, r2, r3] = row.observed;
     use ObservationState::{ReachedCensored, TransitionObserved, Unreached};
@@ -191,8 +217,13 @@ fn phi(
     } else {
         ReachedCensored
     };
-    let h1 = predictions.factors[0].checked(arm, profile, first, cap)?;
-    let h2 = predictions.factors[1].checked(arm, profile, second, cap)?;
+    let h1 = predictions.factors[0].checked(arm, trim, first, &mut scores.threshold)?;
+    let h2 = predictions.factors[1].checked(arm, trim, second, &mut scores.threshold)?;
+    let next_shifted = [predictions.m2_shift, row.outcome];
+    let natural = [predictions.m1_nat, predictions.m2_nat];
+    scores.record(&predictions.factors, row.baseline_population_weight, |t| {
+        Ok(required(next_shifted[t])? - required(natural[t])?)
+    });
     if !r2 || h1 == 0.0 {
         return finite(predictions.m1_shift);
     }
@@ -203,6 +234,79 @@ fn phi(
         predictions.m2_nat,
     )?;
     augmented(predictions.m1_shift, h1, Some(phi2), predictions.m1_nat)
+}
+
+struct ArmScores {
+    augmented: Vec<f64>,
+    threshold: Option<f64>,
+    max_unweighted: Option<f64>,
+    max_weighted: Option<f64>,
+    correction_shift: Option<Vec<f64>>,
+}
+
+impl ArmScores {
+    fn new(n: usize, trim: Trim) -> Self {
+        Self {
+            augmented: Vec::with_capacity(n),
+            threshold: None,
+            max_unweighted: Some(0.0),
+            max_weighted: Some(0.0),
+            correction_shift: trim.is_trimmed().then(|| Vec::with_capacity(n)),
+        }
+    }
+
+    fn record(
+        &mut self,
+        steps: &[StepFactor<'_>],
+        weight: f64,
+        residual: impl Fn(usize) -> Result<f64>,
+    ) {
+        let log_cumulative: f64 = steps.iter().map(|step| step.value().ln()).sum();
+        let update_max = |max: Option<f64>, candidate: f64| {
+            max.zip(finite(candidate).ok()).map(|(a, b)| a.max(b))
+        };
+        self.max_unweighted = update_max(self.max_unweighted, log_cumulative.exp());
+        self.max_weighted = update_max(self.max_weighted, (weight.ln() + log_cumulative).exp());
+        if let Some(scores) = &mut self.correction_shift {
+            match correction_shift(steps, residual) {
+                Ok(score) => scores.push(score),
+                Err(_) => self.correction_shift = None,
+            }
+        }
+    }
+}
+
+// Evaluate the telescoping difference backwards on the same held-out regressions.
+fn correction_shift(
+    steps: &[StepFactor<'_>],
+    residual: impl Fn(usize) -> Result<f64>,
+) -> Result<f64> {
+    let reachable = steps.iter().take_while(|step| step.value() != 0.0).count();
+    let steps = &steps[..reachable];
+    let Some(first_binding) = steps
+        .iter()
+        .position(|step| step.raw_value() != step.value())
+    else {
+        return Ok(0.0);
+    };
+    let (mut raw_tail, mut shift) = (0.0, 0.0);
+    for t in (first_binding..steps.len()).rev() {
+        let step = steps[t];
+        let raw = step.raw_value();
+        let capped = step.value();
+        let tail = residual(t)? + raw_tail;
+        shift *= capped;
+        if raw != capped {
+            shift += (raw - capped) * tail;
+        }
+        if t > first_binding {
+            raw_tail = raw * tail;
+        }
+    }
+    for step in steps[..first_binding].iter().rev() {
+        shift *= step.value();
+    }
+    finite(shift)
 }
 
 struct WeightedId<'a> {
@@ -216,6 +320,73 @@ struct Baseline<'a> {
     scale: f64,
     scaled_total: f64,
 }
+
+struct ScoredEstimate<'a> {
+    estimate: Estimate<'a>,
+    centred_unit_totals: Vec<f64>,
+}
+
+fn centre(mut totals: Vec<f64>) -> Vec<f64> {
+    let mean = totals.iter().sum::<f64>() / totals.len() as f64;
+    for total in &mut totals {
+        *total -= mean;
+    }
+    totals
+}
+
+fn max_abs(values: &[f64]) -> f64 {
+    values
+        .iter()
+        .fold(0.0_f64, |scale, value| scale.max(value.abs()))
+}
+
+fn sample_adjustment(units: usize) -> f64 {
+    let k = units as f64;
+    k / (k - 1.0)
+}
+
+fn standard_error(centred: &[f64]) -> f64 {
+    let scale = max_abs(centred);
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let squares: f64 = centred.iter().map(|x| (x / scale).powi(2)).sum();
+    scale * (sample_adjustment(centred.len()) * squares).sqrt()
+}
+
+fn covariance(a: &[f64], b: &[f64]) -> Result<f64> {
+    let scale_a = max_abs(a);
+    let scale_b = max_abs(b);
+    if scale_a == 0.0 || scale_b == 0.0 {
+        return Ok(0.0);
+    }
+    let cross_products: f64 = a
+        .iter()
+        .zip(b)
+        .map(|(x, y)| (x / scale_a) * (y / scale_b))
+        .sum();
+    let scaled = sample_adjustment(a.len()) * cross_products;
+    let (small, large) = (scale_a.min(scale_b), scale_a.max(scale_b));
+    finite(if scaled.abs() < 1.0 {
+        (scaled * large) * small
+    } else {
+        (scaled * small) * large
+    })
+}
+
+fn top_1pct_variance_share(centred: &[f64]) -> Option<f64> {
+    let units = centred.len();
+    let scale = max_abs(centred);
+    if units < 2 || scale == 0.0 {
+        return None;
+    }
+    let mut magnitudes: Vec<_> = centred.iter().map(|x| x.abs()).collect();
+    magnitudes.sort_unstable_by(|a, b| b.total_cmp(a));
+    let mut squares = magnitudes.iter().map(|x| (x / scale).powi(2));
+    let top: f64 = squares.by_ref().take(units.div_ceil(100)).sum();
+    Some(top / (top + squares.sum::<f64>()))
+}
+
 impl<'a> Baseline<'a> {
     fn new(rows: Vec<WeightedId<'a>>, sampling: SamplingUnit) -> Result<Self> {
         if rows.is_empty() {
@@ -253,11 +424,11 @@ impl<'a> Baseline<'a> {
             scaled_total,
         })
     }
-    fn influence(&self, weight: f64, residual: f64) -> f64 {
-        (weight / self.scale) * (self.rows.len() as f64 / self.scaled_total) * residual
+    fn weight_share(&self, weight: f64) -> f64 {
+        (weight / self.scale) / self.scaled_total
     }
 
-    fn estimate(&self, values: &[f64], retain_contributions: bool) -> Result<Estimate<'a>> {
+    fn estimate(&self, values: &[f64], retain_contributions: bool) -> Result<ScoredEstimate<'a>> {
         // Normalise before multiplying by the outcome. Preserve constant responses exactly.
         let point = if values.iter().all(|&v| v == values[0]) {
             values[0]
@@ -265,7 +436,7 @@ impl<'a> Baseline<'a> {
             let mut sum = 0.0;
             let mut correction = 0.0;
             for (row, &v) in self.rows.iter().zip(values) {
-                let term = (row.baseline_population_weight / self.scale / self.scaled_total) * v;
+                let term = self.weight_share(row.baseline_population_weight) * v;
                 let next = sum + term;
                 correction += if f64::abs(sum) >= term.abs() {
                     (sum - next) + term
@@ -282,42 +453,51 @@ impl<'a> Baseline<'a> {
             0
         });
         let mut unit_totals = BTreeMap::new();
+        let mut normalised_totals = BTreeMap::new();
         for ((row, &phi), &unit) in self.rows.iter().zip(values).zip(&self.units) {
             let w = row.baseline_population_weight;
             let residual = phi - point;
-            let d = finite(self.influence(w, residual))?;
+            let weighted_residual = finite(self.weight_share(w) * residual)?;
+            let normalised = normalised_totals.entry(unit).or_insert(0.0);
+            *normalised = finite(*normalised + weighted_residual)?;
             if retain_contributions {
                 contributions.push(Contribution {
                     participant_id: row.id,
                     phi,
-                    d,
+                    d: finite(
+                        (w / self.scale) * (self.rows.len() as f64 / self.scaled_total) * residual,
+                    )?,
                 });
+                let total = unit_totals.entry(unit).or_insert(0.0);
+                *total = finite(*total + w * residual)?;
             }
-            let total = unit_totals.entry(unit).or_insert(0.0);
-            *total = finite(*total + w * residual)?;
         }
-        Ok(Estimate {
-            point,
-            contributions,
-            unit_totals,
-            standard_error: None,
-            confidence_interval: None,
+        Ok(ScoredEstimate {
+            estimate: Estimate {
+                point,
+                contributions,
+                unit_totals,
+                standard_error: None,
+                confidence_interval: None,
+                diagnostics: EstimateDiagnostics::default(),
+            },
+            centred_unit_totals: centre(normalised_totals.into_values().collect()),
         })
     }
 
-    // Scale unit totals before their cross-products to avoid squaring the raw weight scale.
-    fn covariance(&self, a: &Estimate<'_>, b: &Estimate<'_>) -> Result<f64> {
-        let k = a.unit_totals.len() as f64;
-        let normalise = |u: &f64| (u / self.scale) / self.scaled_total;
-        let mean_a = a.unit_totals.values().map(normalise).sum::<f64>() / k;
-        let mean_b = b.unit_totals.values().map(normalise).sum::<f64>() / k;
-        let sum: f64 = a
-            .unit_totals
-            .values()
-            .zip(b.unit_totals.values())
-            .map(|(a, b)| (normalise(a) - mean_a) * (normalise(b) - mean_b))
-            .sum();
-        finite(k / (k - 1.0) * sum)
+    fn report_correction_shift(
+        &self,
+        est: &mut Estimate<'_>,
+        scores: Option<&[f64]>,
+        emit_se: bool,
+    ) {
+        if let Some(shift) = scores.and_then(|scores| self.estimate(scores, false).ok()) {
+            est.diagnostics.untrimmed_correction_shift = Some(shift.estimate.point);
+            if emit_se && shift.centred_unit_totals.len() >= 2 {
+                est.diagnostics.untrimmed_correction_shift_se =
+                    finite(standard_error(&shift.centred_unit_totals)).ok();
+            }
+        }
     }
 
     fn risk_ratio(
@@ -351,23 +531,21 @@ impl<'a> Baseline<'a> {
         }
         // Work with weight-normalised participant influences so raw unit totals need
         // neither be squared nor divided back from subnormal weight scales.
-        let n = self.rows.len() as f64;
         let mut totals = BTreeMap::new();
         for (i, &unit) in self.units.iter().enumerate() {
-            let w = self.rows[i].baseline_population_weight;
-            let s = self.influence(w, shifted_phi[i] - a);
-            let t = self.influence(w, natural_phi[i] - b);
-            *totals.entry(unit).or_insert(0.0) += (s / n) / a - (t / n) / b;
+            let w = self.weight_share(self.rows[i].baseline_population_weight);
+            let s = w * (shifted_phi[i] - a) / a;
+            let t = w * (natural_phi[i] - b) / b;
+            *totals.entry(unit).or_insert(0.0) += s - t;
         }
-        let k = totals.len() as f64;
-        let mean = totals.values().sum::<f64>() / k;
-        let variance = k / (k - 1.0) * totals.values().map(|u| (u - mean).powi(2)).sum::<f64>();
-        if !variance.is_finite() {
+        let centred = centre(totals.into_values().collect());
+        let se = standard_error(&centred);
+        let variance = se.powi(2);
+        if centred.iter().any(|v| !v.is_finite()) || !variance.is_finite() {
             rr.interval_unavailable_reasons
                 .push("risk_ratio_nonfinite_log_variance");
             return rr;
         }
-        let se = variance.sqrt();
         rr.log_variance = Some(variance);
         rr.log_standard_error = Some(se);
         let interval = [
@@ -457,34 +635,31 @@ pub fn estimate_paired_with_contributions<'a>(
         })
         .collect::<Result<_>>()?;
     let cohort = Baseline::new(ids, spec.sampling_unit)?;
-    let mut shifted_threshold = None;
-    let mut natural_threshold = None;
-    let mut shifted_phi = Vec::with_capacity(rows.len());
-    let mut natural_phi = Vec::with_capacity(rows.len());
+    let mut shifted_scores = ArmScores::new(rows.len(), spec.trim);
+    let mut natural_scores = ArmScores::new(rows.len(), spec.trim);
 
     for row in rows {
         let shifted = phi(
             row,
             row.shifted,
             spec.shifted_arm,
-            spec.profile,
-            &mut shifted_threshold,
+            spec.trim,
+            &mut shifted_scores,
         )?;
         let natural = phi(
             row,
             row.natural,
             spec.natural_arm,
-            spec.profile,
-            &mut natural_threshold,
+            spec.trim,
+            &mut natural_scores,
         )?;
-        shifted_phi.push(shifted);
-        natural_phi.push(natural);
+        shifted_scores.augmented.push(shifted);
+        natural_scores.augmented.push(natural);
     }
     finish_paired(
         spec,
         cohort,
-        [shifted_phi, natural_phi],
-        [shifted_threshold, natural_threshold],
+        [shifted_scores, natural_scores],
         inference,
         outcome_scale == OutcomeScale::Binary || request_risk_ratio,
         retain_contributions,
@@ -494,26 +669,24 @@ pub fn estimate_paired_with_contributions<'a>(
 fn finish_paired<'a>(
     spec: Specification<'a>,
     cohort: Baseline<'a>,
-    [shifted_phi, natural_phi]: [Vec<f64>; 2],
-    [shifted_threshold, natural_threshold]: [Option<f64>; 2],
+    [shifted_scores, natural_scores]: [ArmScores; 2],
     inference: InferenceRequest,
     ratio: bool,
     retain_contributions: bool,
 ) -> Result<PairedSdrEstimate<'a>> {
+    let shifted_phi = &shifted_scores.augmented;
+    let natural_phi = &natural_scores.augmented;
     let difference = shifted_phi
         .iter()
-        .zip(&natural_phi)
+        .zip(natural_phi)
         .map(|(s, n)| finite(s - n))
         .collect::<Result<Vec<_>>>()?;
-    let mut shifted = cohort.estimate(&shifted_phi, retain_contributions)?;
-    let mut natural = cohort.estimate(&natural_phi, retain_contributions)?;
+    let mut shifted = cohort.estimate(shifted_phi, retain_contributions)?;
+    let mut natural = cohort.estimate(natural_phi, retain_contributions)?;
     let mut contrast = cohort.estimate(&difference, retain_contributions)?;
     drop(difference);
-    let independent_units = contrast.unit_totals.len();
+    let independent_units = contrast.centred_unit_totals.len();
     let mut reasons = Vec::new();
-    if spec.profile == Profile::PooledQuantile99 {
-        reasons.push("causal_interval_unavailable_regularisation");
-    }
     if spec.weight_mechanism != WeightMechanism::KnownBaselineRule {
         reasons.push("causal_interval_unavailable_weight_mechanism");
     }
@@ -528,9 +701,13 @@ fn finish_paired<'a>(
     }
     let mut arm_covariance = None;
     if reasons.is_empty() {
-        arm_covariance = Some(cohort.covariance(&shifted, &natural)?);
-        for estimate in [&mut shifted, &mut natural, &mut contrast] {
-            let se = cohort.covariance(estimate, estimate)?.sqrt();
+        arm_covariance = Some(covariance(
+            &shifted.centred_unit_totals,
+            &natural.centred_unit_totals,
+        )?);
+        for scored in [&mut shifted, &mut natural, &mut contrast] {
+            let se = finite(standard_error(&scored.centred_unit_totals))?;
+            let estimate = &mut scored.estimate;
             estimate.standard_error = Some(se);
             estimate.confidence_interval = Some([
                 finite(estimate.point - NORMAL_975 * se)?,
@@ -540,29 +717,44 @@ fn finish_paired<'a>(
     }
     let risk_ratio = ratio.then(|| {
         cohort.risk_ratio(
-            shifted.point,
-            natural.point,
-            &shifted_phi,
-            &natural_phi,
+            shifted.estimate.point,
+            natural.estimate.point,
+            shifted_phi,
+            natural_phi,
             &reasons,
         )
     });
-    if !retain_contributions {
-        for estimate in [&mut shifted, &mut natural, &mut contrast] {
-            estimate.unit_totals.clear();
-        }
+    let emit_shift_se = reasons.is_empty();
+    for (estimate, scores) in [
+        (&mut shifted.estimate, &shifted_scores),
+        (&mut natural.estimate, &natural_scores),
+    ] {
+        estimate.diagnostics.max_cumulative_weight_unweighted = scores.max_unweighted;
+        estimate.diagnostics.max_cumulative_weight_weighted = scores.max_weighted;
+        cohort.report_correction_shift(estimate, scores.correction_shift.as_deref(), emit_shift_se);
+    }
+    contrast
+        .estimate
+        .diagnostics
+        .top_1pct_contrast_variance_share = top_1pct_variance_share(&contrast.centred_unit_totals);
+    if let (Some(shifted), Some(natural)) = (
+        shifted_scores.correction_shift,
+        natural_scores.correction_shift,
+    ) {
+        let paired: Vec<_> = shifted.iter().zip(&natural).map(|(s, n)| s - n).collect();
+        cohort.report_correction_shift(&mut contrast.estimate, Some(&paired), emit_shift_se);
     }
     Ok(PairedSdrEstimate {
         risk_ratio,
         specification: spec,
-        shifted,
-        natural,
-        contrast,
+        shifted: shifted.estimate,
+        natural: natural.estimate,
+        contrast: contrast.estimate,
         independent_units,
         interval_unavailable_reasons: reasons,
         arm_covariance,
-        shifted_threshold,
-        natural_threshold,
+        shifted_threshold: shifted_scores.threshold,
+        natural_threshold: natural_scores.threshold,
     })
 }
 
@@ -620,11 +812,7 @@ pub fn evaluate_multi_wave<'a>(
         return Err(DataError("invalid occasion count"));
     }
     let mut ids = Vec::with_capacity(rows.len());
-    let mut values = [
-        Vec::with_capacity(rows.len()),
-        Vec::with_capacity(rows.len()),
-    ];
-    let mut caps = [None, None];
+    let mut scores = std::array::from_fn(|_| ArmScores::new(rows.len(), spec.trim));
     let mut factors = vec![0.0; waves];
     for row in rows {
         if row.observed.len() != waves + 1
@@ -652,6 +840,7 @@ pub fn evaluate_multi_wave<'a>(
         .into_iter()
         .enumerate()
         {
+            let arm_scores = &mut scores[a];
             if [p.factors.len(), p.m_shifted.len(), p.m_natural.len()]
                 .iter()
                 .any(|&n| n != waves)
@@ -666,8 +855,16 @@ pub fn evaluate_multi_wave<'a>(
                 } else {
                     ObservationState::ReachedCensored
                 };
-                *h = p.factors[t].checked(arm, spec.profile, state, &mut caps[a])?;
+                *h = p.factors[t].checked(arm, spec.trim, state, &mut arm_scores.threshold)?;
             }
+            arm_scores.record(&p.factors, row.baseline_population_weight, |t| {
+                let next = if t + 1 == waves {
+                    row.outcome
+                } else {
+                    p.m_shifted[t + 1]
+                };
+                Ok(required(next)? - required(p.m_natural[t])?)
+            });
             // The first zero step discards the response from all subsequent occasions.
             let last = factors.iter().position(|&h| h == 0.0).unwrap_or(waves - 1);
             let mut next = row.outcome;
@@ -678,16 +875,40 @@ pub fn evaluate_multi_wave<'a>(
                     0.0
                 });
             }
-            values[a].push(required(next)?);
+            arm_scores.augmented.push(required(next)?);
         }
     }
     finish_paired(
         spec,
         Baseline::new(ids, spec.sampling_unit)?,
-        values,
-        caps,
+        scores,
         inference,
         outcome_scale == OutcomeScale::Binary || request_risk_ratio,
         retain_contributions,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use margot_data::PooledCap;
+
+    #[test]
+    fn zero_refit_shift_matches_one_wave_score_difference() {
+        let scope = CapScope::FinalCohort;
+        let raw = |v| RawJointStepFactor::from_observed_value("shift", &scope, v).unwrap();
+        let cap = PooledCap::fit("shift", scope.clone(), &[[raw(2.0), raw(4.0)]], 0.5)
+            .unwrap()
+            .unwrap();
+        let step = StepFactor::Capped(cap.apply(raw(4.0)).unwrap());
+        let (assigned, outcome, observed) = (7.0, 11.0, 9.0);
+        let augmented = |factor| assigned + factor * (outcome - observed);
+        assert_eq!(
+            correction_shift(&[step], |_| Ok(outcome - observed)).unwrap(),
+            augmented(4.0) - augmented(3.0),
+        );
+        let huge = StepFactor::Capped(cap.apply(raw(f64::MAX)).unwrap());
+        assert_eq!(correction_shift(&[huge, huge], |_| Ok(0.0)).unwrap(), 0.0);
+        assert!(correction_shift(&[huge, huge], |_| Ok(2.0)).is_err());
+    }
 }

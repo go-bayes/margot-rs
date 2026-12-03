@@ -26,11 +26,96 @@ pub struct PlanRequest {
     pub inventory: ComponentInventory,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Profile {
+enum Profile {
     PooledQuantile99,
     UncappedReference,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "TrimInput")]
+pub struct Trim {
+    trim: f64,
+}
+
+#[derive(Deserialize)]
+struct TrimInput {
+    #[serde(default, deserialize_with = "present")]
+    trim: Option<f64>,
+    #[serde(default, deserialize_with = "present")]
+    profile: Option<Profile>,
+}
+
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
+impl TryFrom<TrimInput> for Trim {
+    type Error = &'static str;
+
+    fn try_from(input: TrimInput) -> Result<Self, Self::Error> {
+        let legacy = input.profile.map(|profile| match profile {
+            Profile::PooledQuantile99 => 0.99,
+            Profile::UncappedReference => 1.0,
+        });
+        match (input.trim, legacy) {
+            (Some(trim), Some(alias)) if trim != alias => Err("profile and trim disagree"),
+            (trim, alias) => Self::try_from(trim.or(alias).ok_or("expected trim or profile")?),
+        }
+    }
+}
+
+impl TryFrom<f64> for Trim {
+    type Error = &'static str;
+
+    fn try_from(trim: f64) -> Result<Self, Self::Error> {
+        if trim > 0.0 && trim <= 1.0 {
+            Ok(Self { trim })
+        } else {
+            Err("trim must be a finite number in (0, 1]")
+        }
+    }
+}
+
+impl Trim {
+    pub const UNTRIMMED: Self = Self { trim: 1.0 };
+
+    pub fn value(self) -> f64 {
+        self.trim
+    }
+
+    pub fn is_trimmed(self) -> bool {
+        self.trim < 1.0
+    }
+
+    pub fn status(self) -> RegularisationStatus {
+        if self.is_trimmed() {
+            RegularisationStatus::Trimmed
+        } else {
+            RegularisationStatus::Untrimmed
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegularisationStatus {
+    Untrimmed,
+    Trimmed,
+}
+
+impl RegularisationStatus {
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            Self::Untrimmed => None,
+            Self::Trimmed => Some(
+                "approximate plug-in Wald interval holding fitted nuisance functions and empirical thresholds fixed; regularisation bias is not quantified",
+            ),
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -84,7 +169,8 @@ pub struct StudySpec {
     pub weight_mechanism: WeightMechanism,
     pub baseline_eligibility: String,
     pub sampling_unit: SamplingUnit,
-    pub profile: Profile,
+    #[serde(flatten)]
+    pub trim: Trim,
     pub inference: InferenceRequest,
     pub ascertainment: Ascertainment,
     pub observation_order: Vec<String>,
@@ -240,7 +326,7 @@ impl Diagnostic {
                 "future_or_unknown_predictor" => "remove the predictor from the named history or correct its declared measurement time".into(),
                 "post_assignment_weight" | "weight_dependency_invalid" => "specify a baseline weight with dependencies retained in each history".into(),
                 "candidate_missing" => "declare the requested candidate and its capabilities".into(),
-                "causal_interval_basis_unknown" | "causal_interval_unavailable_regularisation" | "causal_interval_unavailable_weight_mechanism" => "request point estimation or document a separately justified interval method".into(),
+                "causal_interval_basis_unknown" | "causal_interval_unavailable_weight_mechanism" => "request point estimation or document a separately justified interval method".into(),
                 _ => format!("provide {required} at {path}"),
             },
         })
@@ -294,6 +380,9 @@ pub struct PlanReport {
     pub planner_version: String,
     pub canonical_encoding: String,
     pub request_digest: Option<String>,
+    pub trim: Option<f64>,
+    pub regularisation_status: Option<RegularisationStatus>,
+    pub regularisation_note: Option<&'static str>,
     pub canonical_request: serde_json::Value,
     pub status: OverallStatus,
     pub axes: BTreeMap<String, Axis>,

@@ -7,7 +7,7 @@ margot_rs_plan(request, out_file = NULL, overwrite = FALSE,
   bin = margot_rs_locate_bin(), allow_in_repo = FALSE)
 }
 \arguments{
-\item{request}{A list of planning metadata or the path to a JSON planning request. Planning uses metadata about an analysis. A prepared cohort is input for \code{\link{margot_rs_run}}.}
+\item{request}{A list of planning metadata or the path to a JSON planning request. For the two-occasion planning contract, supply \code{study$trim} in \eqn{(0, 1]} or a legacy \code{study$profile} as described in \code{\link{margot_rs_prepare_input}}. The executable requires an explicit choice. A prepared cohort is input for \code{\link{margot_rs_run}}.}
 \item{out_file}{Optional JSON file for the returned plan.}
 \item{overwrite}{Logical. Permit replacement of an existing output file.}
 \item{bin}{Path to the \code{margot-rs} executable.}

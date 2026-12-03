@@ -14,11 +14,11 @@ pub fn schema(req: &PlanRequest, ds: &mut Vec<Failure>) {
     let data = &req.data;
     check!(
         ds,
-        req.schema_version == SCHEMA_VERSION,
+        matches!(req.schema_version, SCHEMA_VERSION | 2),
         "schema_version_unsupported",
         "schema_version",
         req.schema_version,
-        "version 1"
+        "version 1 or 2"
     );
     check!(
         ds,
@@ -38,7 +38,7 @@ pub fn schema(req: &PlanRequest, ds: &mut Vec<Failure>) {
     );
 }
 
-pub fn profile(req: &PlanRequest, ds: &mut Vec<Failure>) {
+pub fn study(req: &PlanRequest, ds: &mut Vec<Failure>) {
     let s = &req.study;
     let data = &req.data;
     check!(
@@ -79,7 +79,7 @@ pub fn profile(req: &PlanRequest, ds: &mut Vec<Failure>) {
         "truncation_unsupported",
         "study.ascertainment",
         format!("{:?}", s.ascertainment),
-        "no death or competing events under this profile"
+        "no death or competing events under this planning contract"
     );
     check!(
         ds,
@@ -615,9 +615,6 @@ pub fn resource_settings(req: &PlanRequest, ds: &mut Vec<Failure>) {
 
 pub fn inference(req: &PlanRequest) -> InferenceStatus {
     let mut reasons = Vec::new();
-    if req.study.profile == Profile::PooledQuantile99 {
-        reasons.push("causal_interval_unavailable_regularisation".into());
-    }
     match req.study.weight_mechanism {
         WeightMechanism::Estimated => {
             reasons.push("causal_interval_unavailable_weight_mechanism".into())
@@ -642,10 +639,7 @@ pub fn inference(req: &PlanRequest) -> InferenceStatus {
         "numerical_validation_unverified".into(),
     ]);
     InferenceStatus {
-        causal_interval: if req.study.profile == Profile::PooledQuantile99
-            || req.study.weight_mechanism == WeightMechanism::Estimated
-            || units < 2
-        {
+        causal_interval: if req.study.weight_mechanism == WeightMechanism::Estimated || units < 2 {
             IntervalBasis::Unavailable
         } else {
             IntervalBasis::Unknown

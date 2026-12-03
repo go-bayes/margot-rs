@@ -345,8 +345,23 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight, exposures
         !all(x %in% c("recorded", "unknown", "after_dropout", "item_missing", "administrative")) ||
         (name %in% c(exposure_names, "Y") && any(x[reached[[name]]] != "recorded"))) stop("invalid original_missingness for ", name)
   }
+  has_trim <- "trim" %in% names(config)
+  has_profile <- "profile" %in% names(config)
+  if (has_trim) {
+    trim <- config[["trim"]]
+    if (!is.numeric(trim) || length(trim) != 1L || !is.null(dim(trim)) ||
+        !is.finite(trim) || trim <= 0 || trim > 1) stop("trim must be a single finite number in (0, 1]")
+    config$trim <- as.numeric(trim)
+  }
+  if (has_profile) {
+    legacy <- c(uncapped_reference = 1, pooled_quantile99 = 0.99)
+    profile <- config[["profile"]]
+    if (!is.character(profile) || length(profile) != 1L || !is.null(dim(profile)) ||
+        !profile %in% names(legacy)) stop("invalid profile")
+    if (has_trim && config$trim != legacy[[profile]]) stop("profile and trim disagree")
+  }
+  if (!has_trim && !has_profile) config$trim <- 0.999
   choices <- list(combiner = c("simplex", "normalised_nnls"),
-                  profile = c("uncapped_reference", "pooled_quantile99"),
                   inference = c("point_only", "point_allowed", "interval_required"))
   if (!is.null(config$weight_mechanism)) choices$weight_mechanism <- c("known_baseline_rule", "estimated", "unknown")
   if (!is.null(config$report_detail)) choices$report_detail <- c("full", "compact")
@@ -492,7 +507,8 @@ margot_rs_read_tables <- function(result) {
     if (!length(header_line) || !nzchar(trimws(header_line))) stop("Empty CSV header in ", path)
     columns <- names(utils::read.csv(text = header_line, check.names = FALSE))
     # outcome labels such as "001" and "NA" must survive import unchanged
-    labels <- c("outcome", "estimand", "scale", "unavailable_reasons", "arm", "role",
+    labels <- c("outcome", "estimand", "scale", "unavailable_reasons", "regularisation_status",
+                "regularisation_note", "arm", "role",
                 "candidate", "failure_reason", "phase", "resumed_component")
     classes <- ifelse(columns %in% labels, "character", NA_character_)
     classes[columns %in% c("interval_available", "failed", "skipped_identity_exposure_law")] <- "logical"
@@ -500,7 +516,10 @@ margot_rs_read_tables <- function(result) {
                            "observed", "zero_observed_mass", "positive_above_cap", "fold")] <- "integer"
     classes[columns %in% c("point", "standard_error", "ci_low", "ci_high", "exposure_outside_fraction",
                            "raw_joint_outside_fraction", "effective_sample_size", "cap_threshold",
-                           "fraction_positive_above_cap", "weight", "validation_loss", "seconds", "count")] <- "numeric"
+                           "fraction_positive_above_cap", "retained_factor_mass_fraction", "trim",
+                           "max_cumulative_weight_unweighted", "max_cumulative_weight_weighted",
+                           "top_1pct_contrast_variance_share", "untrimmed_correction_shift",
+                           "untrimmed_correction_shift_se", "weight", "validation_loss", "seconds", "count")] <- "numeric"
     utils::read.csv(path, colClasses = classes, na.strings = "", stringsAsFactors = FALSE,
                     check.names = FALSE, encoding = "UTF-8")
   })
@@ -612,9 +631,18 @@ margot_rs_read_tables <- function(result) {
   structure(result, class = "margot_rs_result")
 }
 
+.margot_rs_print_regularisation <- function(x) {
+  trim <- if (is.null(x$trim)) x$config$trim else x$trim
+  if (!is.null(trim) && !is.null(x$regularisation_status)) {
+    cat("Trim ", trim, " (", x$regularisation_status, ")\n", sep = "")
+  }
+  if (!is.null(x$regularisation_note)) cat(x$regularisation_note, "\n", sep = "")
+}
+
 print.margot_rs_batch_result <- function(x, ...) {
   count <- length(x$outcomes)
   cat("margot batch (", count, if (count == 1L) " outcome" else " outcomes", ")\n", sep = "")
+  .margot_rs_print_regularisation(x)
   for (name in names(x$outcomes)) {
     point <- x$outcomes[[name]]$contrast$point
     value <- if (is.null(point)) "unavailable" else format(point, digits = 6L)
@@ -630,6 +658,7 @@ print.margot_rs_result <- function(x, ...) {
     paste0("95% CI [", fmt(ci[[1L]]), ", ", fmt(ci[[2L]]), "]")
   }
   cat("margot ", x$status, "\n", sep = "")
+  .margot_rs_print_regularisation(x)
   for (name in c("natural", "shift", "contrast")) {
     arm <- x[[name]]
     cat(name, fmt(arm$point), " SE", fmt(arm$standard_error), " ", interval(arm$confidence_interval, x$interval_unavailable_reasons), "\n")

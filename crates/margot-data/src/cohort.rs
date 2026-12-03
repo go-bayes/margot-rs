@@ -85,6 +85,58 @@ pub struct PreparedCohort {
     columns: CohortColumns,
     canonical_rows: Vec<usize>,
 }
+
+/// Baseline row indices in lexicographic participant-ID order.
+pub fn canonical_participant_rows(ids: &[String]) -> Vec<usize> {
+    let mut rows: Vec<_> = (0..ids.len()).collect();
+    rows.sort_unstable_by_key(|&i| &ids[i]);
+    rows
+}
+
+/// Permute a participant-aligned column using indices from the full cohort.
+pub fn reorder_column<T: Clone>(column: &mut Vec<T>, rows: &[usize]) -> Result<()> {
+    if column.len() != rows.len() || rows.iter().any(|&i| i >= column.len()) {
+        return Err(DataError("incomplete participant-aligned column"));
+    }
+    *column = rows.iter().map(|&i| column[i].clone()).collect();
+    Ok(())
+}
+
+pub(crate) struct CanonicalColumn<'a, T>(pub &'a [T], pub &'a [usize]);
+
+impl<T: Serialize> Serialize for CanonicalColumn<'_, T> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        let Self(values, rows) = self;
+        serializer.collect_seq(rows.iter().map(|&i| &values[i]))
+    }
+}
+
+pub(crate) fn canonical_columns<'a, T>(
+    columns: &'a [Vec<T>],
+    rows: &'a [usize],
+) -> Vec<CanonicalColumn<'a, T>> {
+    columns.iter().map(|v| CanonicalColumn(v, rows)).collect()
+}
+
+// Keep the declared field order of both input cohort schemas for existing report digests.
+#[derive(Serialize)]
+pub(crate) struct CanonicalCohortColumns<'a, C> {
+    pub participant_id: CanonicalColumn<'a, String>,
+    pub cluster_id: Option<CanonicalColumn<'a, String>>,
+    pub baseline_population_weight: CanonicalColumn<'a, f64>,
+    pub exposure_domain: &'a [i32],
+    pub exposure: Vec<CanonicalColumn<'a, Option<i32>>>,
+    pub covariates: BTreeMap<&'a str, C>,
+    pub history_map: &'a [Vec<String>],
+    pub weight_dependencies: &'a [String],
+    pub observation_masks: Vec<CanonicalColumn<'a, bool>>,
+    pub original_missingness: BTreeMap<&'a str, CanonicalColumn<'a, Missingness>>,
+    pub observation_reason: Vec<CanonicalColumn<'a, ObservationReason>>,
+    pub outcome: CanonicalColumn<'a, Option<f64>>,
+}
 const EXPOSURES: [&str; 2] = ["A1", "A2"];
 
 pub(crate) fn check_transition(
@@ -273,8 +325,7 @@ impl PreparedCohort {
                 }
             }
         }
-        let mut canonical_rows: Vec<_> = (0..n).collect();
-        canonical_rows.sort_unstable_by_key(|&i| &c.participant_id[i]);
+        let canonical_rows = canonical_participant_rows(&c.participant_id);
         Ok(Self {
             columns: c,
             canonical_rows,
@@ -750,7 +801,7 @@ impl PreparedCohort {
     /// Include even masked source values, with every column aligned by participant identity.
     pub fn canonical_content_digest(&self) -> String {
         fn column<T: Serialize>(values: &[T], order: &[usize]) -> String {
-            ordered_digest(&order.iter().map(|&i| &values[i]).collect::<Vec<_>>())
+            ordered_digest(&CanonicalColumn(values, order))
         }
         let c = &self.columns;
         let order = &self.canonical_rows;
@@ -777,7 +828,44 @@ impl PreparedCohort {
     }
 
     pub fn content_digest(&self) -> String {
-        ordered_digest(&self.columns)
+        #[derive(Serialize)]
+        struct CanonicalCovariate<'a> {
+            available: Stage,
+            values: CanonicalColumn<'a, Option<f64>>,
+        }
+
+        let c = &self.columns;
+        let rows = &self.canonical_rows;
+        ordered_digest(&CanonicalCohortColumns {
+            participant_id: CanonicalColumn(&c.participant_id, rows),
+            cluster_id: c.cluster_id.as_ref().map(|v| CanonicalColumn(v, rows)),
+            baseline_population_weight: CanonicalColumn(&c.baseline_population_weight, rows),
+            exposure_domain: &c.exposure_domain,
+            exposure: canonical_columns(&c.exposure, rows),
+            covariates: c
+                .covariates
+                .iter()
+                .map(|(name, v)| {
+                    (
+                        name.as_str(),
+                        CanonicalCovariate {
+                            available: v.available,
+                            values: CanonicalColumn(&v.values, rows),
+                        },
+                    )
+                })
+                .collect(),
+            history_map: &c.history_map,
+            weight_dependencies: &c.weight_dependencies,
+            observation_masks: canonical_columns(&c.observation_masks, rows),
+            original_missingness: c
+                .original_missingness
+                .iter()
+                .map(|(name, v)| (name.as_str(), CanonicalColumn(v, rows)))
+                .collect(),
+            observation_reason: canonical_columns(&c.observation_reason, rows),
+            outcome: CanonicalColumn(&c.outcome, rows),
+        })
     }
 }
 impl<'a, C: CohortIdentity> Partition<'a, C> {

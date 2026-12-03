@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0-alpha.1] - 2026-12-03
+
 ### Changed
 - Sort rows by participant ID before fitting, predicting and computing digests for cohorts, folds and batch checkpoints in both run schemas. Reordering untimed inputs now produces identical reports.
 - Accept explicit `trim` in `(0, 1]` for pooled type-7 quantiles of the joint step factors. A value of `1.0` uses the raw factors. The R input builders default to `0.999`. Rust requires an explicit value or a matching legacy `profile` alias. Canonical requests and configs now serialise `trim` in place of `profile`, changing digests on legacy inputs, and zero-based type-7 rank arithmetic may differ by at most one ULP from earlier thresholds.

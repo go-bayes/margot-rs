@@ -103,7 +103,7 @@ work=$(mktemp -d)
 
 | Subcommand | Role | Main options |
 |---|---|---|
-| `plan` | Validates a two-occasion (schema v1) request, reporting nested fit counts, memory bounds and missing evidence. | `--out FILE`, `--overwrite` |
+| `plan` | Validates a two-occasion metadata request (schema v1 or v2), reporting nested fit counts, memory bounds and missing evidence. | `--out FILE`, `--overwrite` |
 | `run` | Fits an individual outcome (schema v1 or v2) and writes the JSON report. | `--threads N`, `--report-detail full\|compact`, `--checkpoint-dir DIR` (v1 only), `--out FILE`, `--overwrite` |
 | `run-batch` | Fits multiple outcomes on a shared cohort (schema v1 or v2). | `--threads N`, `--report-detail full\|compact`, `--checkpoint-dir DIR`, `--out FILE`, `--overwrite` |
 | `inspect` | Prints a readable summary or structured JSON from a plan, run or batch report. | `--format text\|json` |
@@ -118,7 +118,7 @@ Multi-wave analyses track time-varying covariates, exposures and monotone dropou
 - **Chronological data layout:** Pass exposure columns and observation masks in chronological order. The first mask includes every baseline participant; each later mask marks who remains under observation through the next exposure or the final outcome. After dropout, outcome values must be `NA` in R (`null` in JSON).
 - **R preparation:** Call `margot_rs_prepare_multi_wave_input()` with `covariates_by_occasion` listing covariates first measured at each occasion (for example, `list("W", character(), "L3")`). Each occasion automatically retains earlier covariates and earlier exposures. Policies can be shared across occasions or passed as a chronological list of policy images.
 - **Backward recursion and nesting depth:** Within each outer training fold, `margot-rs` works backwards from the final outcome using held-out inner folds to construct training responses for earlier regressions. The default nesting depth is `1` for two waves and `2` for three or more waves (`config.nesting_depth_limit` accepts `0` through $T - 1$, with an upper bound of 1,024 regression chains per outer fold). Outer validation units stay strictly held out at every depth.
-- **Trimming under `pooled_quantile99`:** Setting `config.profile` to `"pooled_quantile99"` trims extreme joint contributions at the 99th percentile pooled across all occasions. Because trimming alters asymptotic uncertainty, trimmed runs return point estimates and mark confidence intervals as unavailable.
+- **Trimming:** Set `config.trim` to a probability in $(0,1]$. If the trim probability is less than $1$, the pooled type-7 quantile across all occasions sets the upper bound for the joint exposure and observation factors. The R builders default to `0.999`. A value of `1.0` uses the raw factors. Eligible trimmed runs report approximate plug-in Wald intervals. The intervals and the standard error for `untrimmed_correction_shift` hold the fitted nuisance functions and empirical cap thresholds fixed. Regularisation bias remains unquantified.
 
 See the [worked R examples](r/tests/test_client.R) for a three-occasion script and the [multi-wave design note](docs/design/t-wave-generalisation.md) for the recursion details.
 

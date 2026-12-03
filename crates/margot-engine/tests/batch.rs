@@ -3,9 +3,7 @@ pub mod common;
 
 use common::batch as fixture;
 use margot_data::{Missingness, ObservationReason};
-use margot_engine::{
-    BatchRunInput, EngineError, PolicyImages, RegularisationProfile, ReportDetail,
-};
+use margot_engine::{BatchRunInput, EngineError, PolicyImages, ReportDetail, Trim};
 use serde_json::{json, to_vec};
 
 #[test]
@@ -190,7 +188,7 @@ fn compact_mixed_batch_matches_standalone_and_replays_at_eight_threads() {
     batch.outcomes.truncate(2);
     batch.config.report_detail = ReportDetail::Compact;
     batch.config.max_threads = 1;
-    batch.config.profile = RegularisationProfile::UncappedReference;
+    batch.config.trim = Trim::UNTRIMMED;
     // Fit a boosted tree alongside the forest on the shared observation rows.
     batch.config.observation.push(
         serde_json::from_value(json!({
@@ -205,7 +203,7 @@ fn compact_mixed_batch_matches_standalone_and_replays_at_eight_threads() {
     for (spec, mut single) in batch.outcomes.iter().zip(singles) {
         single.config.report_detail = ReportDetail::Compact;
         single.config.max_threads = 1;
-        single.config.profile = batch.config.profile;
+        single.config.trim = batch.config.trim;
         single.config.observation = batch.config.observation.clone();
         let report = &serial.outcomes[&spec.name];
         assert!(report.cross_fitted_laws.is_empty());
@@ -277,7 +275,7 @@ fn a_new_stage_one_penalty_grid_adds_only_its_nested_shared_fits() {
         {"algorithm":"ridge", "penalty_grid":{"folds":2, "penalties":[1.0, 0.1]}}
     ]))
     .unwrap();
-    batch.config.profile = RegularisationProfile::UncappedReference;
+    batch.config.trim = Trim::UNTRIMMED;
     batch.config.record_timings = true;
     for spec in &mut batch.outcomes[1..] {
         spec.stage_one = Some(tuned.clone());
@@ -290,7 +288,7 @@ fn a_new_stage_one_penalty_grid_adds_only_its_nested_shared_fits() {
         2 * (3 + 3 * 2) * 3
     );
     let mut reference = singles.remove(1);
-    reference.config.profile = RegularisationProfile::UncappedReference;
+    reference.config.trim = Trim::UNTRIMMED;
     reference.config.stage_one = tuned;
     let single = reference.run().unwrap();
     let paired = &result.outcomes["binary_rr"];
@@ -494,19 +492,16 @@ fn invalid_batches_fail_before_fitting() {
 
 #[test]
 fn three_wave_batch_matches_each_standalone_at_both_details_and_thread_budgets() {
-    for profile in [
-        RegularisationProfile::UncappedReference,
-        RegularisationProfile::PooledQuantile99,
-    ] {
+    for trim in [Trim::UNTRIMMED, Trim::try_from(0.99).unwrap()] {
         for detail in [ReportDetail::Full, ReportDetail::Compact] {
             let (mut batch, singles) = fixture::three_wave();
             batch.config.fitting.report_detail = detail;
-            batch.config.fitting.profile = profile;
+            batch.config.fitting.trim = trim;
             batch.config.fitting.inference = margot_engine::InferenceRequest::PointAllowed;
             let mut expected = Vec::new();
             for (spec, mut single) in batch.outcomes.iter().zip(singles) {
                 single.config.fitting.report_detail = detail;
-                single.config.fitting.profile = profile;
+                single.config.fitting.trim = trim;
                 single.config.fitting.inference = batch.config.fitting.inference;
                 expected.push((spec.name.clone(), to_vec(&single.run().unwrap()).unwrap()));
             }

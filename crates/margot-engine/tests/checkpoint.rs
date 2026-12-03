@@ -215,7 +215,7 @@ fn incompatible_cohort_policy_and_learner_settings_leave_the_manifest_intact() {
     let original = fs::read(&path).unwrap();
     let shared = dir.0.join("shared_fold_0.json");
     let original_laws = fs::read(&shared).unwrap();
-    for change in 0..6 {
+    for change in 0..7 {
         let mut changed = configured();
         match change {
             0 => *changed.cohort.outcome.iter_mut().flatten().next().unwrap() += 0.125,
@@ -223,10 +223,11 @@ fn incompatible_cohort_policy_and_learner_settings_leave_the_manifest_intact() {
             2 => changed.config.terminal[0].controls.penalty += 0.01,
             3 => changed.shift = PolicyImages::ByOccasion([vec![1, 1], vec![0, 1]]),
             4 => changed.config.skip_identity_exposure_laws = false,
-            _ => {
+            5 => {
                 changed.config.observation_r3.as_mut().unwrap()[0].algorithm =
                     margot_engine::ensemble::Algorithm::Logistic;
             }
+            _ => changed.config.trim = margot_core::Trim::try_from(0.999).unwrap(),
         }
         assert!(
             matches!(changed.run_with_options(&dir.options()), Err(EngineError::IncompatibleCheckpoint { expected, found }) if expected != found)
@@ -254,6 +255,7 @@ fn manifest_binds_workspace_source_target_and_compiler() {
     let path = dir.0.join("manifest.json");
     let mut manifest: serde_json::Value =
         serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(manifest["trim"], report.config.trim.value());
     let mut fit = serde_json::to_value(&report.config).unwrap();
     fit.as_object_mut().unwrap().retain(|k, _| {
         matches!(
@@ -268,7 +270,7 @@ fn manifest_binds_workspace_source_target_and_compiler() {
                 | "outcome_kind"
                 | "combiner"
                 | "all_zero_policy"
-                | "profile"
+                | "trim"
         )
     });
     assert_eq!(fit.as_object().unwrap().len(), 11);
@@ -279,7 +281,7 @@ fn manifest_binds_workspace_source_target_and_compiler() {
     assert!(!target.is_empty() && rustc.starts_with("rustc "));
     let digest = |s: &str, t: &str, r: &str| {
         ordered_digest(&(
-            2_u32,
+            3_u32,
             report.schema_version,
             report.engine_version,
             s,

@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
-use margot_data::{CapScope, PolicySpec, PooledCap, RawExposureRatio, RawJointStepFactor};
+use margot_data::{
+    CapScope, MultiWaveCap, PolicySpec, PooledCap, RawExposureRatio, RawJointStepFactor,
+};
 use margot_sdr::*;
 
 static FINAL: CapScope = CapScope::FinalCohort;
 const SPEC: Specification<'static> = Specification {
     shifted_arm: "lower",
     natural_arm: "natural",
-    profile: Profile::UncappedReference,
+    trim: Trim::UNTRIMMED,
     sampling_unit: SamplingUnit::Cluster,
     weight_mechanism: WeightMechanism::KnownBaselineRule,
 };
@@ -165,6 +167,52 @@ fn rescaling_changes_only_unnormalised_totals() {
 }
 
 #[test]
+fn tiny_weights_and_outcomes_preserve_standard_errors_and_variance_share() {
+    let rows = example();
+    let reference = estimate_paired(SPEC, &rows).unwrap();
+    let reference_share = reference
+        .contrast
+        .diagnostics
+        .top_1pct_contrast_variance_share
+        .unwrap();
+    for outcome_scale in [1e-25, 1e-175] {
+        let mut small = rows.clone();
+        for row in &mut small {
+            row.outcome = row.outcome.map(|y| y * outcome_scale);
+            for arm in [&mut row.shifted, &mut row.natural] {
+                arm.m1_shift *= outcome_scale;
+                for value in [&mut arm.m1_nat, &mut arm.m2_shift, &mut arm.m2_nat] {
+                    *value = value.map(|m| m * outcome_scale);
+                }
+            }
+        }
+        for weight_scale in [1.0, 1e-300] {
+            let mut scaled = small.clone();
+            for row in &mut scaled {
+                row.baseline_population_weight *= weight_scale;
+            }
+            let fit = estimate_paired(SPEC, &scaled).unwrap();
+            for (actual, expected) in [
+                (&fit.shifted, &reference.shifted),
+                (&fit.natural, &reference.natural),
+                (&fit.contrast, &reference.contrast),
+            ] {
+                let se = actual.standard_error.unwrap();
+                assert!(se.is_finite() && se > 0.0);
+                close(se / outcome_scale / expected.standard_error.unwrap(), 1.0);
+            }
+            close(
+                fit.contrast
+                    .diagnostics
+                    .top_1pct_contrast_variance_share
+                    .unwrap(),
+                reference_share,
+            );
+        }
+    }
+}
+
+#[test]
 fn exact_regressions_or_exact_joint_factors_recover_intervention_truth() {
     // Enumerate independent equiprobable A1, A2, observation coins and +/-1 outcome noise.
     // Y = 1 + 2*A1 + 3*A2 + noise; setting both exposures to zero gives mean one.
@@ -252,7 +300,7 @@ fn exact_regressions_or_exact_joint_factors_recover_intervention_truth() {
     }
 }
 
-fn apply_caps(rows: &mut [Participant<'_>]) {
+fn apply_caps(rows: &mut [Participant<'_>], trim: f64) {
     for arm in ["lower", "natural"] {
         let raw: Vec<_> = rows
             .iter()
@@ -268,7 +316,9 @@ fn apply_caps(rows: &mut [Participant<'_>]) {
                 })
             })
             .collect();
-        let cap = PooledCap::fit(arm, FINAL.clone(), &raw).unwrap();
+        let cap = PooledCap::fit(arm, FINAL.clone(), &raw, trim)
+            .unwrap()
+            .unwrap();
         for (row, raw) in rows.iter_mut().zip(raw) {
             let dest = if arm == "lower" {
                 &mut row.shifted
@@ -278,6 +328,20 @@ fn apply_caps(rows: &mut [Participant<'_>]) {
             dest.factors = raw.map(|f| StepFactor::Capped(cap.apply(f).unwrap()));
         }
     }
+}
+
+#[test]
+fn rejects_factors_from_a_different_trim_probability() {
+    let mut rows = example();
+    apply_caps(&mut rows, 0.5);
+    let spec = Specification {
+        trim: Trim::try_from(0.99).unwrap(),
+        ..SPEC
+    };
+    assert_eq!(
+        estimate_paired(spec, &rows).unwrap_err().0,
+        "step factor does not match requested trim",
+    );
 }
 
 #[test]
@@ -312,22 +376,19 @@ fn unavailable_intervals_keep_the_point_and_all_applicable_reasons() {
         result.shifted.standard_error.is_none() && result.shifted.confidence_interval.is_none()
     );
     let mut capped = rows.clone();
-    apply_caps(&mut capped);
+    apply_caps(&mut capped, 0.99);
     let result = estimate_paired(
         Specification {
-            profile: Profile::PooledQuantile99,
+            trim: Trim::try_from(0.99).unwrap(),
             ..SPEC
         },
         &capped,
     )
     .unwrap();
-    assert_eq!(
-        result.interval_unavailable_reasons,
-        ["causal_interval_unavailable_regularisation"]
-    );
-    assert!(result.arm_covariance.is_none());
+    assert!(result.interval_unavailable_reasons.is_empty());
+    assert!(result.arm_covariance.is_some());
     for arm in [&result.shifted, &result.natural, &result.contrast] {
-        assert!(arm.standard_error.is_none() && arm.confidence_interval.is_none());
+        assert!(arm.standard_error.is_some() && arm.confidence_interval.is_some());
         assert!(arm.point.is_finite());
     }
     assert_eq!(result.shifted_threshold, Some(2.0));
@@ -339,13 +400,13 @@ fn unavailable_intervals_keep_the_point_and_all_applicable_reasons() {
     let result = estimate_paired(
         Specification {
             weight_mechanism: WeightMechanism::Unknown,
-            profile: Profile::PooledQuantile99,
+            trim: Trim::try_from(0.99).unwrap(),
             ..SPEC
         },
         &capped,
     )
     .unwrap();
-    assert_eq!(result.interval_unavailable_reasons.len(), 3);
+    assert_eq!(result.interval_unavailable_reasons.len(), 2);
 }
 
 #[test]
@@ -383,10 +444,10 @@ fn externally_supplied_step_is_capped_before_backward_recursion() {
     rows[0].shifted.factors[1] = StepFactor::Uncapped(h2);
     let raw = estimate_paired(SPEC, &rows).unwrap();
     close(raw.shifted.contributions[0].phi, 15.0);
-    apply_caps(&mut rows);
+    apply_caps(&mut rows, 0.99);
     let capped = estimate_paired(
         Specification {
-            profile: Profile::PooledQuantile99,
+            trim: Trim::try_from(0.99).unwrap(),
             ..SPEC
         },
         &rows,
@@ -399,6 +460,22 @@ fn externally_supplied_step_is_capped_before_backward_recursion() {
         3.0 + 2.0 * (4.0 + 3.86 - 2.0),
     );
     close(capped.shifted.point, (14.72 + 8.0 + 3.0 + 8.0) / 8.0);
+    close(
+        capped
+            .shifted
+            .diagnostics
+            .untrimmed_correction_shift
+            .unwrap(),
+        raw.shifted.point - capped.shifted.point,
+    );
+    assert_eq!(
+        capped.natural.diagnostics.untrimmed_correction_shift,
+        Some(0.0)
+    );
+    assert_eq!(
+        capped.natural.diagnostics.untrimmed_correction_shift_se,
+        Some(0.0)
+    );
     for invalid in [-0.1, f64::INFINITY, f64::NAN] {
         assert!(RawJointStepFactor::from_observed_value("lower", &FINAL, invalid).is_err());
     }
@@ -578,12 +655,12 @@ fn risk_ratio_preserves_defined_points_and_reports_each_inference_gate() {
         .is_some());
     }
     let mut gated = rows;
-    apply_caps(&mut gated);
+    apply_caps(&mut gated, 0.99);
     for row in &mut gated {
         row.cluster = Some("one");
     }
     let spec = Specification {
-        profile: Profile::PooledQuantile99,
+        trim: Trim::try_from(0.99).unwrap(),
         weight_mechanism: WeightMechanism::Unknown,
         ..SPEC
     };
@@ -605,7 +682,6 @@ fn risk_ratio_preserves_defined_points_and_reports_each_inference_gate() {
     assert_eq!(
         rr.interval_unavailable_reasons,
         [
-            "causal_interval_unavailable_regularisation",
             "causal_interval_unavailable_weight_mechanism",
             "causal_interval_unavailable_too_few_units"
         ]
@@ -815,4 +891,257 @@ fn first_zero_step_skips_overflow_between_two_zeros() {
         &[Some(0.0); 3],
         1.0,
     );
+}
+
+#[test]
+fn trimmed_three_wave_scores_use_the_same_regressions_for_the_zero_refit_shift() {
+    let shift_raw = [[4., 3., 2.], [2., 8., 1.], [5., 0., 0.]];
+    let natural_raw = [[1., 1., 10.], [2., 2., 1.], [1., 0., 0.]];
+    let raw_steps = |arm: &'static str, values: [[f64; 3]; 3]| {
+        values
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                row.into_iter()
+                    .enumerate()
+                    .map(|(t, factor)| match (i, t) {
+                        (2, 1) => RawJointStepFactor::censored(arm, &FINAL),
+                        (2, 2) => RawJointStepFactor::unreached(arm, &FINAL),
+                        _ => RawJointStepFactor::from_observed_value(arm, &FINAL, factor).unwrap(),
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let shift_steps = raw_steps("lower", shift_raw);
+    let natural_steps = raw_steps("natural", natural_raw);
+    let build = |trim: Trim| {
+        let fit_cap = |arm, steps| {
+            MultiWaveCap::fit_multi_wave(arm, FINAL.clone(), steps, trim.value()).unwrap()
+        };
+        let shift_cap = fit_cap("lower", &shift_steps);
+        let natural_cap = fit_cap("natural", &natural_steps);
+        (0..3)
+            .map(|i| {
+                let dropout = i == 2;
+                let arm = |steps: &[RawJointStepFactor<'static>],
+                           cap: Option<&MultiWaveCap>,
+                           shifted: [f64; 3],
+                           natural: [f64; 3]| MultiWaveArmPredictions {
+                    factors: steps
+                        .iter()
+                        .map(|&step| match cap {
+                            Some(cap) => StepFactor::Capped(cap.apply(step).unwrap()),
+                            None => StepFactor::Uncapped(step),
+                        })
+                        .collect(),
+                    m_shifted: vec![
+                        Some(shifted[0]),
+                        Some(shifted[1]),
+                        (!dropout).then_some(shifted[2]),
+                    ],
+                    m_natural: vec![
+                        Some(natural[0]),
+                        (!dropout).then_some(natural[1]),
+                        (!dropout).then_some(natural[2]),
+                    ],
+                };
+                MultiWaveParticipant {
+                    id: ["p0", "p1", "p2"][i],
+                    cluster: Some(["a", "a", "b"][i]),
+                    baseline_population_weight: [2., 1., 3.][i],
+                    observed: vec![true, true, !dropout, !dropout],
+                    outcome: [Some(7.), Some(6.), None][i],
+                    shifted: arm(
+                        &shift_steps[i],
+                        shift_cap.as_ref(),
+                        [2., 3., 4.],
+                        [1., 2., 3.],
+                    ),
+                    natural: arm(
+                        &natural_steps[i],
+                        natural_cap.as_ref(),
+                        [1., 2., 3.],
+                        [1.; 3],
+                    ),
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let fit = |trim| {
+        evaluate_multi_wave(
+            Specification { trim, ..SPEC },
+            &build(trim),
+            InferenceRequest::IntervalRequired,
+            OutcomeScale::Continuous,
+            true,
+            false,
+        )
+        .unwrap()
+    };
+    let raw = fit(Trim::UNTRIMMED);
+    let trimmed = fit(Trim::try_from(0.75).unwrap());
+    assert_eq!(trimmed.shifted_threshold, Some(4.0));
+    assert_eq!(trimmed.natural_threshold, Some(2.0));
+    for (arm, unweighted, weighted) in
+        [(&trimmed.shifted, 24.0, 48.0), (&trimmed.natural, 4.0, 4.0)]
+    {
+        close(
+            arm.diagnostics.max_cumulative_weight_unweighted.unwrap(),
+            unweighted,
+        );
+        close(
+            arm.diagnostics.max_cumulative_weight_weighted.unwrap(),
+            weighted,
+        );
+    }
+    // Row shifts are [0, 40, 2] and [48, 0, 0], with cluster units {p0,p1} and {p2}.
+    for (uncapped, capped, shift, se) in [
+        (&raw.shifted, &trimmed.shifted, 46. / 6., 34. / 6.),
+        (&raw.natural, &trimmed.natural, 16., 16.),
+        (&raw.contrast, &trimmed.contrast, -50. / 6., 62. / 6.),
+    ] {
+        close(
+            capped.diagnostics.untrimmed_correction_shift.unwrap(),
+            shift,
+        );
+        close(
+            capped.diagnostics.untrimmed_correction_shift_se.unwrap(),
+            se,
+        );
+        close(uncapped.point - capped.point, shift);
+        assert!(uncapped.diagnostics.untrimmed_correction_shift.is_none());
+        assert!(capped.confidence_interval.is_some());
+    }
+    assert!(trimmed.risk_ratio.unwrap().confidence_interval.is_some());
+}
+
+#[test]
+fn nonbinding_cap_keeps_finite_final_products_and_zero_correction_shift() {
+    let trim = Trim::try_from(0.99).unwrap();
+    let arm = |name| {
+        let raw = [1e200, 1e200, 1e-200]
+            .map(|v| RawJointStepFactor::from_observed_value(name, &FINAL, v).unwrap())
+            .to_vec();
+        let cap = MultiWaveCap::fit_multi_wave(
+            name,
+            FINAL.clone(),
+            std::slice::from_ref(&raw),
+            trim.value(),
+        )
+        .unwrap()
+        .unwrap();
+        MultiWaveArmPredictions {
+            factors: raw
+                .into_iter()
+                .map(|step| StepFactor::Capped(cap.apply(step).unwrap()))
+                .collect(),
+            m_natural: vec![Some(0.0); 3],
+            m_shifted: vec![Some(0.0); 3],
+        }
+    };
+    let rows =
+        [("p1", 1.0), ("p2", 2.0)].map(|(id, baseline_population_weight)| MultiWaveParticipant {
+            id,
+            cluster: None,
+            baseline_population_weight,
+            observed: vec![true; 4],
+            outcome: Some(0.0),
+            shifted: arm("lower"),
+            natural: arm("natural"),
+        });
+    let result = evaluate_multi_wave(
+        Specification {
+            trim,
+            sampling_unit: SamplingUnit::Participant,
+            ..SPEC
+        },
+        &rows,
+        InferenceRequest::IntervalRequired,
+        OutcomeScale::Continuous,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(result.shifted_threshold, Some(1e200));
+    for estimate in [&result.shifted, &result.natural] {
+        close(
+            estimate
+                .diagnostics
+                .max_cumulative_weight_unweighted
+                .unwrap()
+                / 1e200,
+            1.0,
+        );
+        close(
+            estimate.diagnostics.max_cumulative_weight_weighted.unwrap() / 2e200,
+            1.0,
+        );
+    }
+    for estimate in [&result.shifted, &result.natural, &result.contrast] {
+        assert_eq!(estimate.diagnostics.untrimmed_correction_shift, Some(0.0));
+        assert_eq!(
+            estimate.diagnostics.untrimmed_correction_shift_se,
+            Some(0.0)
+        );
+    }
+}
+
+#[test]
+fn top_one_percent_uses_paired_cluster_scores_and_rounds_up() {
+    let clusters: Vec<_> = (0..101).map(|i| format!("cluster-{i:03}")).collect();
+    let ids: Vec<_> = (0..202).map(|i| format!("p{i:03}")).collect();
+    let make_rows = |constant| {
+        ids.iter()
+            .enumerate()
+            .map(|(i, id)| {
+                // Four non-zero cluster totals, with zero mean. Each cluster has two rows.
+                let signal = if constant {
+                    0.0
+                } else {
+                    [5.0, -5.0, 2.0, -2.0].get(i / 2).copied().unwrap_or(0.0)
+                };
+                let arm = |name, m1_shift| ArmPredictions {
+                    factors: [
+                        StepFactor::Uncapped(RawJointStepFactor::censored(name, &FINAL)),
+                        StepFactor::Uncapped(RawJointStepFactor::unreached(name, &FINAL)),
+                    ],
+                    m1_shift,
+                    m1_nat: None,
+                    m2_shift: None,
+                    m2_nat: None,
+                };
+                Participant {
+                    id,
+                    cluster: Some(&clusters[i / 2]),
+                    baseline_population_weight: 1.0,
+                    observed: [true, false, false],
+                    outcome: None,
+                    shifted: arm("lower", signal + 10.0),
+                    natural: arm("natural", 10.0),
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let rows = make_rows(false);
+    let fit = estimate_paired_sdr(SPEC, &rows, InferenceRequest::PointOnly).unwrap();
+    close(
+        fit.contrast
+            .diagnostics
+            .top_1pct_contrast_variance_share
+            .unwrap(),
+        200. / 232.,
+    );
+    assert!(estimate_paired(SPEC, &rows[..2])
+        .unwrap()
+        .contrast
+        .diagnostics
+        .top_1pct_contrast_variance_share
+        .is_none());
+    let constant = estimate_paired(SPEC, &make_rows(true)).unwrap();
+    assert!(constant
+        .contrast
+        .diagnostics
+        .top_1pct_contrast_variance_share
+        .is_none());
 }

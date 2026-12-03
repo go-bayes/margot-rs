@@ -49,20 +49,9 @@ pub fn reserve(budget: u64, percent: u8) -> Result<u64, Failure> {
         (budget % 100 * u64::from(percent)).div_ceil(100),
     )
 }
-pub fn context_bytes(c: u64, profile: Profile) -> Result<u64, Failure> {
+pub fn context_bytes(c: u64, trim: Trim) -> Result<u64, Failure> {
     // R3: index + probabilities + factors + Q + targets + OOF + scratch + weights/response + state.
-    let fixed = 8
-        + 64
-        + 32
-        + 64
-        + 48
-        + 16
-        + 8
-        + if profile == Profile::PooledQuantile99 {
-            16
-        } else {
-            0
-        };
+    let fixed = 8 + 64 + 32 + 64 + 48 + 16 + 8 + if trim.is_trimmed() { 16 } else { 0 };
     add(fixed, mul(96, c)?)
 }
 pub fn plan(req: &PlanRequest, g: &Graph) -> Result<Option<ResourcePlan>, Failure> {
@@ -83,7 +72,7 @@ pub fn plan(req: &PlanRequest, g: &Graph) -> Result<Option<ResourcePlan>, Failur
     } else {
         n
     };
-    let bytes_per_row = context_bytes(c, req.study.profile)?;
+    let bytes_per_row = context_bytes(c, req.study.trim)?;
     let context = mul(live_rows, bytes_per_row)?;
     let adapter = mul(mul(mul(env.dense_matrices, 8)?, root_rows)?, p)?;
     let models = mul(c, env.model_bytes_per_candidate)?;
@@ -99,15 +88,8 @@ pub fn plan(req: &PlanRequest, g: &Graph) -> Result<Option<ResourcePlan>, Failur
         .min(u64::from(req.execution.thread_tokens))
         .min(u64::from(req.execution.requested_workers))
         .min(u64::from(req.execution.outer_folds)) as u16;
-    let final_per_row = 8 * 2 * 2
-        + 16 * 2 * 2
-        + 16 * 2
-        + 24
-        + if req.study.profile == Profile::PooledQuantile99 {
-            16
-        } else {
-            0
-        };
+    let final_per_row =
+        8 * 2 * 2 + 16 * 2 * 2 + 16 * 2 + 24 + if req.study.trim.is_trimmed() { 16 } else { 0 };
     let final_phase = add(mul(n, final_per_row)?, env.worker_io_bytes)?;
     let mut retained = mul(g.ledger.unique_fits, env.serialised_model_bytes)?;
     let mut largest = env.serialised_model_bytes;

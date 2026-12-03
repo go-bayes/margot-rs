@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod common;
-use margot_core::{InferenceRequest, OutcomeKind, Profile, WeightMechanism};
+use margot_core::{InferenceRequest, OutcomeKind, Trim, WeightMechanism};
 use margot_data::{
     assign_folds, assign_nested_folds, CohortColumns, Covariate, Missingness, ObservationReason,
     PreparedCohort, Role, Stage,
@@ -593,37 +593,34 @@ fn outer_outcome_mutation_leaves_every_owned_training_fit_unchanged() {
     assert!((variance - paired).abs() < 1e-10);
 }
 #[test]
-fn capped_and_unknown_weight_intervals_are_gated() {
+fn trimmed_intervals_are_labelled_and_weight_requirements_apply() {
     let mut input = population(false);
-    input.config.profile = Profile::PooledQuantile99;
+    input.config.trim = Trim::try_from(0.99).unwrap();
     input.config.inference = InferenceRequest::PointAllowed;
     let report = input.run().unwrap();
-    assert!(report.contrast.standard_error.is_none());
-    assert!(report.arm_covariance.is_none());
+    assert!(report.contrast.standard_error.is_some());
+    assert!(report.arm_covariance.is_some());
     assert!(report.shift_factors.threshold.is_some());
     assert!(report
         .training_factors
         .iter()
         .all(|r| r.threshold.is_some()));
-    assert!(report
-        .interval_unavailable_reasons
-        .iter()
-        .any(|s| s.contains("regularisation")));
-    for (profile, mechanism) in [
-        (
-            Profile::PooledQuantile99,
-            Some(WeightMechanism::KnownBaselineRule),
-        ),
-        (Profile::UncappedReference, None),
-        (Profile::UncappedReference, Some(WeightMechanism::Estimated)),
-    ] {
-        let mut input = population(false);
-        input.config.profile = profile;
-        input.config.weight_mechanism = mechanism;
-        assert!(matches!(
-            input.run(),
-            Err(EngineError::IntervalUnavailable(_))
-        ));
+    assert_eq!(
+        report.regularisation_status,
+        margot_core::RegularisationStatus::Trimmed
+    );
+    assert!(report.regularisation_note.unwrap().contains("bias"));
+    assert!(report.interval_unavailable_reasons.is_empty());
+    for trim in [Trim::UNTRIMMED, Trim::try_from(0.999).unwrap()] {
+        for mechanism in [None, Some(WeightMechanism::Estimated)] {
+            let mut input = population(false);
+            input.config.trim = trim;
+            input.config.weight_mechanism = mechanism;
+            assert!(matches!(
+                input.run(),
+                Err(EngineError::IntervalUnavailable(_))
+            ));
+        }
     }
     let mut input = population(false);
     input.config.inference = InferenceRequest::PointOnly;
@@ -796,7 +793,7 @@ fn stage_one_inner_targets_and_fits_exclude_the_inner_validation_outcome() {
 #[test]
 fn final_cap_pools_all_held_out_steps_once_and_reports_strict_exceedances() {
     let mut input = population(false);
-    input.config.profile = Profile::PooledQuantile99;
+    input.config.trim = Trim::try_from(0.99).unwrap();
     input.config.inference = InferenceRequest::PointAllowed;
     // Each cluster has one rare, reached A1=1, with one extra success in cluster zero.
     // Its outer fold has five held-out successes and the lowest fitted exposure mass.
@@ -1242,14 +1239,11 @@ fn binary_report_pairs_log_influences_before_aggregating_by_sampling_unit() {
 #[test]
 fn binary_report_gates_log_intervals_and_continuous_ratios_require_opt_in() {
     let mut input = population(true);
-    input.config.profile = Profile::PooledQuantile99;
+    input.config.trim = Trim::try_from(0.99).unwrap();
     input.config.inference = InferenceRequest::PointAllowed;
     let rr = input.run().unwrap().risk_ratio.unwrap();
-    assert!(rr.ratio.unwrap() > 0.0 && rr.confidence_interval.is_none());
-    assert_eq!(
-        rr.interval_unavailable_reasons,
-        ["causal_interval_unavailable_regularisation"]
-    );
+    assert!(rr.ratio.unwrap() > 0.0 && rr.confidence_interval.is_some());
+    assert!(rr.interval_unavailable_reasons.is_empty());
     let mut input = population(true);
     input.config.inference = InferenceRequest::IntervalRequired;
     input.config.terminal = vec![candidate(Algorithm::Mean)];

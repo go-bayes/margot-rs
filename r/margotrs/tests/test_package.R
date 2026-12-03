@@ -352,6 +352,30 @@ test_client_inputs <- function(root) {
   continuous <- do.call(margot_rs_prepare_input, c(two, list(outcome = "score2")))
   binary <- do.call(margot_rs_prepare_input, c(two, list(outcome = "event2", outcome_kind = "binary")))
   stopifnot(identical(continuous$schema_version, 1L), identical(binary$config$outcome_kind, "binary"))
+  prepare_trim <- function(config) {
+    args <- c(two, list(outcome = "score2"))
+    args$config <- config
+    do.call(margot_rs_prepare_input, args)$config
+  }
+  stopifnot(identical(prepare_trim(config)$profile, "uncapped_reference"),
+            is.null(prepare_trim(config)$trim))
+  explicit <- config
+  explicit$profile <- NULL
+  stopifnot(identical(prepare_trim(explicit)$trim, 0.999))
+  for (trim in c(1, 0.999, 0.99)) {
+    explicit$trim <- trim
+    stopifnot(identical(prepare_trim(explicit)$trim, trim))
+  }
+  for (invalid_trim in list(NULL, NA_real_, NaN, Inf, -Inf, 0, -1, 1.01, "0.99", TRUE, c(0.99, 1), matrix(0.99))) {
+    explicit["trim"] <- list(invalid_trim)
+    expect_error(prepare_trim(explicit), "trim must be a single finite number")
+  }
+  explicit$profile <- "pooled_quantile99"
+  explicit$trim <- 0.999
+  expect_error(prepare_trim(explicit), "profile and trim disagree")
+  explicit$trim <- 0.99
+  stopifnot(identical(prepare_trim(explicit)$profile, explicit$profile),
+            identical(prepare_trim(explicit)$trim, explicit$trim))
   invalid <- two
   invalid$data$r3[1L] <- TRUE
   expect_error(do.call(margot_rs_prepare_input, c(invalid, list(outcome = "score2"))), "monotone")
@@ -401,6 +425,12 @@ test_client_inputs <- function(root) {
   stopifnot(identical(batch$schema_version, 2L), length(batch$shared$observation_masks) == 3L,
             identical(batch$outcomes[[1L]]$final_mask, I(d$r4)),
             identical(batch$outcomes[[2L]]$final_mask, I(d$r4_score)))
+  batch_args$config$profile <- NULL
+  stopifnot(identical(do.call(margot_rs_prepare_multi_wave_batch_input, batch_args)$config$trim, 0.999))
+  batch_args$config$profile <- "uncapped_reference"
+  batch_args$config$trim <- 0.99
+  expect_error(do.call(margot_rs_prepare_multi_wave_batch_input, batch_args), "profile and trim disagree")
+  batch_args$config$trim <- NULL
   batch_args$outcomes[[2L]]$name <- "event"
   expect_error(do.call(margot_rs_prepare_multi_wave_batch_input, batch_args), "unique")
 
@@ -417,6 +447,9 @@ test_client_inputs <- function(root) {
   score <- margot_rs_run(continuous, file.path(root, "score"), report_detail = "compact")
   estimates <- margot_rs_read_tables(score)$estimates
   stopifnot(inherits(score, "margot_rs_result"), is.finite(score$contrast$point),
+            all(estimates$regularisation_status == "untrimmed"),
+            identical(estimates$regularisation_note, rep(NA_character_, 3L)),
+            identical(estimates$untrimmed_correction_shift, rep(NA_real_, 3L)),
             isTRUE(all.equal(estimates$point[estimates$estimand == "contrast"], score$contrast$point)))
 
   out_dir <- dirname(score$paths$report)

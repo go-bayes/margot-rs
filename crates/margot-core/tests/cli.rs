@@ -15,7 +15,7 @@ fn invalid_fixtures_emit_the_same_report_from_stdin_and_file() {
         (
             "invalid-capped-interval.json",
             include_bytes!("../../../fixtures/invalid-capped-interval.json").as_slice(),
-            "causal_interval_unavailable_regularisation",
+            "causal_interval_basis_unknown",
         ),
     ] {
         let file_result = Command::new(env!("CARGO_BIN_EXE_margot-plan"))

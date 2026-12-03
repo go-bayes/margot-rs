@@ -199,7 +199,7 @@ impl<'a> Builder<'a> {
         )?;
         let mut final_scores = Vec::new();
         for (a, shards) in shards_by_arm.iter().enumerate() {
-            let cap = if req.study.profile == Profile::PooledQuantile99 {
+            let cap = if req.study.trim.is_trimmed() {
                 let mut deps = shards.clone();
                 deps.push(barrier);
                 Some(b.node(
@@ -351,7 +351,7 @@ impl<'a> Builder<'a> {
                     &self.parts.sets[set].membership_digest,
                     &self.parts.sets[set].metadata_digest,
                     &dependency_keys,
-                    self.req.study.profile,
+                    self.req.study.trim.value(),
                     combination,
                 )),
                 None,
@@ -787,7 +787,7 @@ impl<'a> Builder<'a> {
         child: bool,
     ) -> Result<ContextOutput, Failure> {
         self.ledger.training_contexts += 1;
-        let capped = self.req.study.profile == Profile::PooledQuantile99;
+        let capped = self.req.study.trim.is_trimmed();
         let roles = if child && !capped {
             vec!["g2", "q2"]
         } else {

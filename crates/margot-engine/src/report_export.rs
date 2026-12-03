@@ -5,8 +5,9 @@ use crate::{
 };
 use margot_core::{
     resources::ResourcePlan, Axis, Diagnostic, InferenceStatus, OutcomeKind, OverallStatus,
-    TaskCountLedger,
+    RegularisationStatus, TaskCountLedger, Trim,
 };
+use margot_sdr::EstimateDiagnostics;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -29,6 +30,11 @@ struct Header {
 struct PlanView {
     status: OverallStatus,
     request_digest: Option<String>,
+    trim: Option<f64>,
+    regularisation_status: Option<RegularisationStatus>,
+    regularisation_note: Option<String>,
+    #[serde(default)]
+    canonical_request: Value,
     axes: BTreeMap<String, Axis>,
     inference: InferenceStatus,
     graph: Option<PlanGraph>,
@@ -49,6 +55,8 @@ struct RunView<T> {
     effective_nesting_depth: Option<usize>,
     status: String,
     config: OutcomeConfig,
+    regularisation_status: Option<RegularisationStatus>,
+    regularisation_note: Option<String>,
     policy_images: [MultiWavePolicyImages; 2],
     domain: Vec<i32>,
     natural: Point,
@@ -67,6 +75,8 @@ struct OutcomeConfig {
     outcome_kind: OutcomeKind,
     #[serde(default)]
     request_risk_ratio: bool,
+    #[serde(flatten)]
+    trim: Trim,
 }
 
 #[derive(Deserialize)]
@@ -74,6 +84,8 @@ struct Point {
     point: f64,
     standard_error: Option<f64>,
     confidence_interval: Option<[f64; 2]>,
+    #[serde(flatten)]
+    diagnostics: EstimateDiagnostics,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -129,6 +141,14 @@ const ESTIMATES: &[&str] = &[
     "scale",
     "interval_available",
     "unavailable_reasons",
+    "trim",
+    "regularisation_status",
+    "regularisation_note",
+    "max_cumulative_weight_unweighted",
+    "max_cumulative_weight_weighted",
+    "top_1pct_contrast_variance_share",
+    "untrimmed_correction_shift",
+    "untrimmed_correction_shift_se",
 ];
 const SUPPORT: &[&str] = &[
     "arm",
@@ -147,6 +167,7 @@ const SUPPORT: &[&str] = &[
     "zero_observed_mass",
     "positive_above_cap",
     "skipped_identity_exposure_law",
+    "retained_factor_mass_fraction",
 ];
 const LEARNING: &[&str] = &[
     "fold",
@@ -225,6 +246,12 @@ fn learning_rows(records: &[Learning]) -> io::Result<Vec<Value>> {
 
 impl<T: Serialize> RunView<T> {
     fn summary(&self) -> io::Result<Value> {
+        let trim = self.config.trim;
+        let status = self.regularisation_status.unwrap_or_else(|| trim.status());
+        let note = self
+            .regularisation_note
+            .as_deref()
+            .or_else(|| status.note());
         let mut estimates = Vec::new();
         for (name, point) in [
             ("natural", &self.natural),
@@ -272,6 +299,25 @@ impl<T: Serialize> RunView<T> {
                 &rr.interval_unavailable_reasons,
             ));
         }
+        let empty = EstimateDiagnostics::default();
+        let diagnostics = [
+            &self.natural.diagnostics,
+            &self.shift.diagnostics,
+            &self.contrast.diagnostics,
+        ];
+        for (i, row) in estimates.iter_mut().enumerate() {
+            row["trim"] = json!(trim.value());
+            row["regularisation_status"] = json!(status);
+            row["regularisation_note"] = json!(note);
+            let Value::Object(fields) =
+                serde_json::to_value(diagnostics.get(i).copied().unwrap_or(&empty))?
+            else {
+                unreachable!("estimate diagnostics serialise as an object");
+            };
+            row.as_object_mut()
+                .expect("estimate row object")
+                .extend(fields);
+        }
         let mut support = Vec::new();
         for (arm, factors) in [
             ("natural", &self.natural_factors),
@@ -292,8 +338,11 @@ impl<T: Serialize> RunView<T> {
                     "exposure_outside_fraction": s.exposure_ratio_outside_fraction,
                     "raw_joint_outside_fraction": s.raw_joint_outside_fraction,
                     "effective_sample_size": s.effective_sample_size,
-                    "cap_threshold": factors.threshold,
+                    "cap_threshold": s.cap_threshold.or(factors.threshold),
                     "fraction_positive_above_cap": s.fraction_positive_above_cap,
+                    "retained_factor_mass_fraction": s.retained_factor_mass_fraction.or(
+                        (!trim.is_trimmed() && s.positive > 0).then_some(1.0)
+                    ),
                     "skipped_identity_exposure_law": s.skipped_identity_exposure_law,
                 }));
             }
@@ -330,6 +379,9 @@ impl<T: Serialize> RunView<T> {
             "report_type": "run",
             "schema_version": self.schema_version,
             "status": self.status,
+            "trim": trim.value(),
+            "regularisation_status": status,
+            "regularisation_note": note,
             "domain": self.domain,
             "policy_images": self.policy_images,
             "estimates": estimates,
@@ -357,6 +409,9 @@ struct BatchView<T> {
     waves: Option<usize>,
     outcomes: BTreeMap<String, RunView<T>>,
     batch_timings: Option<BatchTimings>,
+    trim: Option<f64>,
+    regularisation_status: Option<RegularisationStatus>,
+    regularisation_note: Option<String>,
 }
 
 impl<T: Serialize> BatchView<T> {
@@ -367,9 +422,19 @@ impl<T: Serialize> BatchView<T> {
             self.waves
                 .ok_or_else(|| io::Error::other("missing batch wave count"))?
         };
-        if self.outcomes.is_empty() {
-            return Err(io::Error::other("batch has no outcomes"));
-        }
+        let first = self
+            .outcomes
+            .first_key_value()
+            .ok_or_else(|| io::Error::other("batch has no outcomes"))?
+            .1;
+        let trim = self.trim.unwrap_or_else(|| first.config.trim.value());
+        let status = self
+            .regularisation_status
+            .unwrap_or_else(|| first.config.trim.status());
+        let note = self
+            .regularisation_note
+            .as_deref()
+            .or_else(|| status.note());
         let mut outcomes = BTreeMap::new();
         for (name, run) in self.outcomes {
             if run.schema_version != version || (version == 2 && run.occasions != Some(waves)) {
@@ -381,6 +446,7 @@ impl<T: Serialize> BatchView<T> {
         }
         Ok(json!({
             "report_type": "batch", "status": "completed", "schema_version": version, "waves": waves,
+            "trim": trim, "regularisation_status": status, "regularisation_note": note,
             "shared_laws_digest": self.shared_laws_digest, "outcomes": outcomes, "batch_timings": self.batch_timings,
         }))
     }
@@ -394,13 +460,19 @@ pub struct Summary(Value);
 pub fn summary(bytes: &[u8]) -> io::Result<Summary> {
     let header: Header = serde_json::from_slice(bytes)?;
     match (header.planner_version, header.engine_version) {
-        (Some(_), None) if header.schema_version == margot_core::SCHEMA_VERSION => {
+        (Some(_), None) if matches!(header.schema_version, margot_core::SCHEMA_VERSION | 2) => {
             let p: PlanView = serde_json::from_slice(bytes)?;
+            let legacy = serde_json::from_value::<Trim>(p.canonical_request["study"].clone()).ok();
+            let trim = p.trim.or_else(|| legacy.map(Trim::value));
+            let status = p.regularisation_status.or_else(|| legacy.map(Trim::status));
             Ok(json!({
                 "report_type": "plan",
                 "schema_version": header.schema_version,
                 "status": p.status,
                 "request_digest": p.request_digest,
+                "trim": trim,
+                "regularisation_status": status,
+                "regularisation_note": p.regularisation_note.as_deref().or_else(|| status.and_then(RegularisationStatus::note)),
                 "axes": p.axes,
                 "inference": p.inference,
                 "task_counts": p.graph.map(|g| g.ledger),
@@ -421,7 +493,7 @@ pub fn summary(bytes: &[u8]) -> io::Result<Summary> {
             serde_json::from_slice::<RunView<MultiWaveTimings>>(bytes)?.summary()
         }
         _ => Err(io::Error::other(
-            "expected a version-1 plan or a version-1 or version-2 run report",
+            "expected a version-1 or version-2 plan or run report",
         )),
     }
     .map(Summary)
@@ -471,6 +543,17 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
         field(&s["report_type"]),
         field(&s["status"])
     )?;
+    if !s["trim"].is_null() {
+        writeln!(
+            out,
+            "Trim {} ({})",
+            s["trim"],
+            field(&s["regularisation_status"])
+        )?;
+        if let Some(note) = s["regularisation_note"].as_str() {
+            writeln!(out, "{note}")?;
+        }
+    }
     if s["report_type"] == "batch" {
         writeln!(
             out,
@@ -595,6 +678,29 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                     field(&row["unavailable_reasons"])
                 )?;
             }
+            if !row["max_cumulative_weight_unweighted"].is_null() {
+                writeln!(
+                    out,
+                    "    Maximum cumulative factor {}, baseline-weighted maximum {}",
+                    show(row, "max_cumulative_weight_unweighted"),
+                    show(row, "max_cumulative_weight_weighted")
+                )?;
+            }
+            if !row["top_1pct_contrast_variance_share"].is_null() {
+                writeln!(
+                    out,
+                    "    Top 1% of units' contrast variance share {}",
+                    show(row, "top_1pct_contrast_variance_share")
+                )?;
+            }
+            if !row["untrimmed_correction_shift"].is_null() {
+                writeln!(
+                    out,
+                    "    Zero-refit untrimmed correction shift {} (SE {})",
+                    show(row, "untrimmed_correction_shift"),
+                    show(row, "untrimmed_correction_shift_se")
+                )?;
+            }
         }
         if s["risk_ratio"].is_null() {
             writeln!(out, "Ratio: {}", field(&s["risk_ratio_absence_reason"]))?;
@@ -606,9 +712,10 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                 row["reached_censored"], row["policy_zero"], row["positive"])?;
             writeln!(out, "    observed {}, zero observed mass {}, positive above cap {}, skipped identity exposure law {}",
                 row["observed"], row["zero_observed_mass"], row["positive_above_cap"], row["skipped_identity_exposure_law"])?;
-            writeln!(out, "    outside fractions: exposure {}, raw joint {}; ESS {}; cap threshold {}; fraction above cap {}",
+            writeln!(out, "    outside fractions: exposure {}, raw joint {}; ESS {}; cap threshold {}; fraction above cap {}; retained factor mass fraction {}",
                 show(row, "exposure_outside_fraction"), show(row, "raw_joint_outside_fraction"),
-                show(row, "effective_sample_size"), show(row, "cap_threshold"), show(row, "fraction_positive_above_cap"))?;
+                show(row, "effective_sample_size"), show(row, "cap_threshold"), show(row, "fraction_positive_above_cap"),
+                show(row, "retained_factor_mass_fraction"))?;
         }
         writeln!(out, "Learners by outer fold")?;
         table_text(out, &s["learning"], LEARNING)?;

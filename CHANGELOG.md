@@ -7,9 +7,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ## [Unreleased]
 
 ### Changed
+- Sort rows by participant ID before fitting, predicting and computing digests for cohorts, folds and batch checkpoints in both run schemas. Reordering untimed inputs now produces identical reports.
+- Accept explicit `trim` in `(0, 1]` for pooled type-7 quantiles of the joint step factors. A value of `1.0` uses the raw factors. The R input builders default to `0.999`. Rust requires an explicit value or a matching legacy `profile` alias.
 - Renamed the unified Rust CLI executable from `margot` to `margot-rs` (`cargo build --release --locked --bin margot-rs`) so it does not share a name with the `margot` R package.
 
 ### Added
+- Report approximate 95% plug-in Wald intervals for eligible trimmed runs. The intervals and the standard error for the untrimmed correction shift hold fitted nuisance functions and empirical cap thresholds fixed. Regularisation bias remains unquantified.
+- Report retained factor mass by arm and occasion, maximum cumulative factors by arm, the top 1% of independent units' share of contrast variance, and the zero-refit shift in the untrimmed correction with its own standard error. The JSON reports and CSV exports include all four summaries.
 - Design roadmap for `v0.2` covering configurable trimming with labelled confidence intervals, outcome-free positivity validation, unified exogenous transition kernels (including risk-ratio keep-or-set incremental policies) and schema-v2 checkpoint persistence for shared laws (`docs/design/v0-2-trimming-positivity-kernels.md`).
 - Acknowledgements section in `README.md` crediting the `lmtp` and `SuperLearner` authors and locked Rust/R dependencies.
 

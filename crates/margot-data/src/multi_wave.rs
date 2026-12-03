@@ -1,6 +1,9 @@
 //! Indexed cohort and fold-local views for schema version two.
-use crate::cohort::{check_transition, split, Column};
+use crate::cohort::{
+    canonical_columns, check_transition, split, CanonicalCohortColumns, CanonicalColumn, Column,
+};
 use crate::*;
+use margot_core::encoding::ordered_digest;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -60,8 +63,7 @@ impl MultiWaveCohort {
         {
             return Err(DataError("expected 2 to 64 exposures, one history and reason per occasion, and one additional terminal mask"));
         }
-        let mut canonical_rows: Vec<_> = (0..n).collect();
-        canonical_rows.sort_unstable_by_key(|&i| &c.participant_id[i]);
+        let canonical_rows = canonical_participant_rows(&c.participant_id);
         if n == 0
             || c.participant_id.iter().any(String::is_empty)
             || canonical_rows
@@ -234,7 +236,44 @@ impl MultiWaveCohort {
         self.columns.outcome.iter().flatten().copied()
     }
     pub fn content_digest(&self) -> String {
-        margot_core::encoding::ordered_digest(&self.columns)
+        #[derive(Serialize)]
+        struct CanonicalCovariate<'a> {
+            available_occasion: usize,
+            values: CanonicalColumn<'a, Option<f64>>,
+        }
+
+        let c = &self.columns;
+        let rows = &self.canonical_rows;
+        ordered_digest(&CanonicalCohortColumns {
+            participant_id: CanonicalColumn(&c.participant_id, rows),
+            cluster_id: c.cluster_id.as_ref().map(|v| CanonicalColumn(v, rows)),
+            baseline_population_weight: CanonicalColumn(&c.baseline_population_weight, rows),
+            exposure_domain: &c.exposure_domain,
+            exposure: canonical_columns(&c.exposure, rows),
+            covariates: c
+                .covariates
+                .iter()
+                .map(|(name, v)| {
+                    (
+                        name.as_str(),
+                        CanonicalCovariate {
+                            available_occasion: v.available_occasion,
+                            values: CanonicalColumn(&v.values, rows),
+                        },
+                    )
+                })
+                .collect(),
+            history_map: &c.history_map,
+            weight_dependencies: &c.weight_dependencies,
+            observation_masks: canonical_columns(&c.observation_masks, rows),
+            original_missingness: c
+                .original_missingness
+                .iter()
+                .map(|(name, v)| (name.as_str(), CanonicalColumn(v, rows)))
+                .collect(),
+            observation_reason: canonical_columns(&c.observation_reason, rows),
+            outcome: CanonicalColumn(&c.outcome, rows),
+        })
     }
     pub fn assign_folds(&self, folds: u16, seed: u64) -> Result<FoldAssignment<'_, Self>> {
         split(self, &self.canonical_rows, folds, seed, "outer")

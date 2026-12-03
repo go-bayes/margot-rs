@@ -10,7 +10,7 @@ use crate::pipeline::{
 use crate::{EngineError, Estimate, PipelineConfig, ReportDetail, Result};
 use margot_core::{
     encoding::{ordered_digest, ordered_sequence},
-    OutcomeKind, Profile, SamplingUnit, WeightMechanism,
+    OutcomeKind, RegularisationStatus, SamplingUnit, WeightMechanism,
 };
 use margot_data::*;
 use margot_learners::ResponseKind;
@@ -53,13 +53,35 @@ impl MultiWavePolicyImages {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
 pub struct MultiWaveRunConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nesting_depth_limit: Option<usize>,
     #[serde(flatten)]
     pub fitting: PipelineConfig,
+}
+
+impl<'de> Deserialize<'de> for MultiWaveRunConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::Value;
+
+        let Value::Object(mut config) = margot_core::encoding::deserialize_unique_json(de)? else {
+            return Err(D::Error::custom(
+                "expected a multi-wave configuration object",
+            ));
+        };
+        // Strip the v2 extension before the shared config resolves the flat trim fields.
+        let nesting_depth_limit =
+            serde_json::from_value(config.remove("nesting_depth_limit").unwrap_or(Value::Null))
+                .map_err(D::Error::custom)?;
+        let fitting =
+            PipelineConfig::deserialize(Value::Object(config)).map_err(D::Error::custom)?;
+        Ok(Self {
+            nesting_depth_limit,
+            fitting,
+        })
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -100,6 +122,8 @@ pub struct MultiWaveRunReport {
     pub effective_nesting_depth: usize,
     pub recursion: ReportLabel,
     pub config: MultiWaveRunConfig,
+    pub regularisation_status: RegularisationStatus,
+    pub regularisation_note: Option<String>,
     pub cohort_digest: String,
     pub domain: Vec<i32>,
     pub policy_images: [MultiWavePolicyImages; 2],
@@ -137,6 +161,8 @@ struct ReportWire {
     #[serde(deserialize_with = "crate::checkpoint::report_label")]
     recursion: ReportLabel,
     config: MultiWaveRunConfig,
+    regularisation_status: RegularisationStatus,
+    regularisation_note: Option<String>,
     cohort_digest: String,
     domain: Vec<i32>,
     policy_images: [MultiWavePolicyImages; 2],
@@ -190,6 +216,8 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
             effective_nesting_depth: wire.effective_nesting_depth,
             recursion: wire.recursion,
             config: wire.config,
+            regularisation_status: wire.regularisation_status,
+            regularisation_note: wire.regularisation_note,
             cohort_digest: wire.cohort_digest,
             domain: wire.domain,
             policy_images: wire.policy_images,
@@ -235,6 +263,8 @@ struct FullEstimate {
     variance: Option<f64>,
     standard_error: Option<f64>,
     confidence_interval: Option<[f64; 2]>,
+    #[serde(flatten)]
+    diagnostics: margot_sdr::EstimateDiagnostics,
     augmented_outcome: BTreeMap<String, f64>,
     participant_d: BTreeMap<String, f64>,
     unit_u: BTreeMap<String, f64>,
@@ -271,22 +301,26 @@ fn write_config<S: serde::Serializer>(
     scientific.serialize(out)
 }
 
-// Preserve v1's serialisation of empty maps. Version two omits participant fields
-// from compact reports, including nested candidate and penalty records.
-fn write_estimate<S: serde::Serializer>(
-    est: &Estimate,
-    out: S,
-) -> std::result::Result<S::Ok, S::Error> {
-    use serde::ser::SerializeStruct;
-    if !est.augmented_outcome.is_empty() {
-        return est.serialize(out);
+#[derive(Serialize)]
+struct CompactEstimate<'a> {
+    point: f64,
+    variance: Option<f64>,
+    standard_error: Option<f64>,
+    confidence_interval: Option<[f64; 2]>,
+    #[serde(flatten)]
+    diagnostics: &'a margot_sdr::EstimateDiagnostics,
+}
+
+impl<'a> From<&'a Estimate> for CompactEstimate<'a> {
+    fn from(est: &'a Estimate) -> Self {
+        Self {
+            point: est.point,
+            variance: est.variance,
+            standard_error: est.standard_error,
+            confidence_interval: est.confidence_interval,
+            diagnostics: &est.diagnostics,
+        }
     }
-    let mut row = out.serialize_struct("Estimate", 4)?;
-    row.serialize_field("point", &est.point)?;
-    row.serialize_field("variance", &est.variance)?;
-    row.serialize_field("standard_error", &est.standard_error)?;
-    row.serialize_field("confidence_interval", &est.confidence_interval)?;
-    row.end()
 }
 
 impl Serialize for MultiWaveRunReport {
@@ -296,10 +330,6 @@ impl Serialize for MultiWaveRunReport {
         #[derive(Serialize)]
         #[serde(transparent)]
         struct ConfigView<'a>(#[serde(serialize_with = "write_config")] &'a MultiWaveRunConfig);
-        #[derive(Serialize)]
-        #[serde(transparent)]
-        struct CompactEstimate<'a>(#[serde(serialize_with = "write_estimate")] &'a Estimate);
-
         #[derive(Serialize)]
         #[serde(transparent)]
         struct FullFactorView<'a>(
@@ -316,6 +346,8 @@ impl Serialize for MultiWaveRunReport {
         row.serialize_entry("effective_nesting_depth", &self.effective_nesting_depth)?;
         row.serialize_entry("recursion", self.recursion)?;
         row.serialize_entry("config", &ConfigView(&self.config))?;
+        row.serialize_entry("regularisation_status", &self.regularisation_status)?;
+        row.serialize_entry("regularisation_note", &self.regularisation_note)?;
         row.serialize_entry("cohort_digest", &self.cohort_digest)?;
         row.serialize_entry("domain", &self.domain)?;
         row.serialize_entry("policy_images", &self.policy_images)?;
@@ -349,7 +381,7 @@ impl Serialize for MultiWaveRunReport {
             if full {
                 row.serialize_entry(key, est)?;
             } else {
-                row.serialize_entry(key, &CompactEstimate(est))?;
+                row.serialize_entry(key, &CompactEstimate::from(est))?;
             }
         }
         row.serialize_entry("arm_covariance", &self.arm_covariance)?;
@@ -697,10 +729,10 @@ impl Runner<'_> {
         let scope = CapScope::Training(path.into());
         let mut steps: StepRows = Default::default();
         for (a, &arm) in ARMS.iter().enumerate() {
-            let pooled = self.config.profile == Profile::PooledQuantile99;
-            let window = |fit_cap| {
+            let pooled = self.config.trim.is_trimmed();
+            let window = |trim| {
                 if pooled {
-                    FactorWindow::Whole { fit_cap }
+                    FactorWindow::Whole { trim }
                 } else {
                     FactorWindow::UncappedFrom(start)
                 }
@@ -712,7 +744,7 @@ impl Runner<'_> {
                 self.skip,
                 arm,
                 &scope,
-                window(true),
+                window(self.config.trim.value()),
             )?;
             let cap = train.cap.as_ref();
             let apply = |raw: &MultiWaveArmFactors<'_>| -> Result<Vec<Vec<f64>>> {
@@ -739,7 +771,7 @@ impl Runner<'_> {
                     self.skip,
                     arm,
                     &scope,
-                    window(false),
+                    window(1.0),
                 )?;
                 steps[1][a] = apply(&valid)?;
             }
@@ -912,11 +944,7 @@ impl Runner<'_> {
                 "{path}: empty terminal training risk set"
             )));
         }
-        let law_start = if config.profile == Profile::UncappedReference {
-            start
-        } else {
-            0
-        };
+        let law_start = if !config.trim.is_trimmed() { start } else { 0 };
         let need_steps = train_predictions || !outer;
         let mut laws = self.laws(part, path, need_steps, law_start)?;
         let steps = if need_steps {
@@ -1217,7 +1245,7 @@ impl MultiWaveRunConfig {
                 &plan.skip,
                 ARMS[a],
                 &scope,
-                config.profile == Profile::PooledQuantile99,
+                config.trim.value(),
             )
         };
         let raw = [factors(0)?, factors(1)?];
@@ -1260,7 +1288,7 @@ impl MultiWaveRunConfig {
             Specification {
                 natural_arm: ARMS[0],
                 shifted_arm: ARMS[1],
-                profile: config.profile,
+                trim: config.trim,
                 sampling_unit,
                 weight_mechanism: config.weight_mechanism.unwrap_or(WeightMechanism::Unknown),
             },
@@ -1328,6 +1356,8 @@ impl MultiWaveRunConfig {
                 },
                 recursion: "indexed_backward_sdr_v2",
                 config: self.clone(),
+                regularisation_status: config.trim.status(),
+                regularisation_note: config.trim.status().note().map(String::from),
                 cohort_digest: cohort.content_digest(),
                 domain: domain.to_vec(),
                 policy_images: plan.images.map(Clone::clone),
@@ -1395,6 +1425,7 @@ mod tests {
             "schema_version": 2, "status": "completed_point_only", "engine_version": env!("CARGO_PKG_VERSION"),
             "occasions": 2, "nesting_mode": "full", "effective_nesting_depth": 1, "recursion": "indexed_backward_sdr_v2",
             "config": fixture["config"], "cohort_digest": "", "domain": [0, 1], "policy_images": [[0, 1], [1, 1]],
+            "regularisation_status": "untrimmed", "regularisation_note": null,
             "sampling_unit": "participant", "independent_units": 1, "fold_digest": "", "shared_law_digest": "",
             "outer_membership": {}, "cross_fitted_laws": {}, "natural_factors": factors, "shift_factors": factors,
             "training_factors": [], "natural": estimate, "shift": estimate, "contrast": estimate,

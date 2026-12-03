@@ -13,7 +13,7 @@ margot_rs_run_batch(input, out_dir, threads = NULL, overwrite = FALSE,
   checkpoint_dir = NULL, export_csv = TRUE)
 }
 \arguments{
-\item{input}{A prepared single-outcome or batch list. See \code{\link{margot_rs_prepare_input}}.}
+\item{input}{A prepared single-outcome or batch list. The input configuration selects the trim probability. See \code{\link{margot_rs_prepare_input}}.}
 \item{out_dir}{Directory for \file{input.json}, \file{report.json} and the optional \file{tables} subdirectory. The input and full report contain participant records.}
 \item{checkpoint_dir}{Optional directory for saving and resuming a version-1 single run or a batch of either version. Use the same directory to reuse verified components. Within a batch, the engine refits changed outcomes when the shared specification still matches. Version-2 single runs do not support checkpoints.}
 \item{threads}{Optional positive integer overriding the configured thread budget.}

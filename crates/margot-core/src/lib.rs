@@ -41,6 +41,9 @@ fn empty_report() -> PlanReport {
         planner_version: env!("CARGO_PKG_VERSION").into(),
         canonical_encoding: ENCODING.into(),
         request_digest: None,
+        trim: None,
+        regularisation_status: None,
+        regularisation_note: None,
         canonical_request: serde_json::Value::Null,
         status: OverallStatus::Invalid,
         axes,
@@ -87,18 +90,18 @@ impl PlanReport {
         report.axis(
             "schema",
             AxisStatus::Failed,
-            "request could not be read as strict version-1 JSON",
+            "request could not be read as strict planning JSON",
         );
         report.diagnostics.push(Diagnostic::error(
             "request_parse_or_io_error",
             "request",
             observed,
-            "readable finite version-1 JSON with unique fields",
+            "readable finite planning JSON with unique fields",
         ));
         report
     }
 }
-/// Validate strict version-1 planning metadata and retain parse failures in the report.
+/// Validate strict planning metadata and retain parse failures in the report.
 pub fn validate_request_str(input: &str) -> PlanReport {
     plan_json(input.as_bytes()).unwrap_or_else(PlanReport::parse_failure)
 }
@@ -109,6 +112,13 @@ pub fn plan_json(input: &[u8]) -> Result<PlanReport, String> {
 
 pub fn plan(req: &PlanRequest) -> PlanReport {
     let mut report = empty_report();
+    if matches!(req.schema_version, SCHEMA_VERSION | 2) {
+        report.schema_version = req.schema_version;
+    }
+    let regularisation = req.study.trim.status();
+    report.trim = Some(req.study.trim.value());
+    report.regularisation_status = Some(regularisation);
+    report.regularisation_note = regularisation.note();
     report.canonical_request = encoding::canonical(req);
     report.request_digest = Some(encoding::digest(req));
 
@@ -116,10 +126,10 @@ pub fn plan(req: &PlanRequest) -> PlanReport {
     report.axis(
         "schema",
         AxisStatus::Satisfied,
-        "version-1 planning contract",
+        "two-occasion planning contract",
     );
     report.check(req, "schema", validate::schema);
-    report.check(req, "schema", validate::profile);
+    report.check(req, "schema", validate::study);
     report.check(req, "capability", validate::capabilities);
     report.check(req, "data_evidence", validate::partition_inputs);
 
@@ -189,9 +199,7 @@ pub fn plan(req: &PlanRequest) -> PlanReport {
     if req.study.inference == InferenceRequest::IntervalRequired
         && inference.causal_interval != IntervalBasis::Available
     {
-        let code = if req.study.profile == Profile::PooledQuantile99 {
-            "causal_interval_unavailable_regularisation"
-        } else if inference.causal_interval == IntervalBasis::Unknown {
+        let code = if inference.causal_interval == IntervalBasis::Unknown {
             "causal_interval_basis_unknown"
         } else {
             inference

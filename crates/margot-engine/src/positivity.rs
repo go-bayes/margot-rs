@@ -1,0 +1,1106 @@
+//! Outcome-free cross-fitted support diagnostics for fixed exposure kernels.
+use crate::ensemble::{
+    fit_with, map_ordered, AllZeroPolicy, Candidate, Combiner, EnsembleSpec, FitOptions,
+    LearningRecord, Views,
+};
+use crate::multi_wave::{exposure_law_digests, indexed_task, outer_path, CompactLearning};
+use crate::pipeline::{predict, thread_budget};
+use crate::policy_report::{divide, fraction, read_tagged_policy, PolicyPrevalence};
+use crate::{EngineError, ReportDetail, Result};
+use margot_core::{SamplingUnit, Trim};
+use margot_data::*;
+use margot_learners::ResponseKind;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositivityConfig {
+    pub outer_folds: u16,
+    pub inner_folds: u16,
+    pub root_seed: u64,
+    pub combiner: Combiner,
+    #[serde(default)]
+    pub all_zero_policy: AllZeroPolicy,
+    pub exposure: Vec<Candidate>,
+    pub observation: Option<Vec<Candidate>>,
+    #[serde(default, deserialize_with = "read_trim")]
+    pub trim: Option<Trim>,
+    #[serde(default = "one_thread")]
+    pub max_threads: usize,
+    #[serde(default)]
+    pub record_timings: bool,
+    #[serde(default = "compact")]
+    pub report_detail: ReportDetail,
+}
+
+fn one_thread() -> usize {
+    1
+}
+fn compact() -> ReportDetail {
+    ReportDetail::Compact
+}
+fn read_trim<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<Trim>, D::Error> {
+    Option::<f64>::deserialize(de)?
+        .map(Trim::try_from)
+        .transpose()
+        .map_err(serde::de::Error::custom)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositivityInput {
+    pub schema_version: u32,
+    #[serde(deserialize_with = "blinded_cohort")]
+    pub cohort: ExposureCohortColumns,
+    #[serde(deserialize_with = "unique_policies")]
+    pub policies: BTreeMap<String, PolicyInput>,
+    pub config: PositivityConfig,
+}
+
+fn blinded_cohort<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<ExposureCohortColumns, D::Error> {
+    let cohort = ExposureCohortColumns::deserialize(de)?;
+    cohort
+        .validate_boundary()
+        .map_err(serde::de::Error::custom)?;
+    Ok(cohort)
+}
+
+fn unique_policies<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<BTreeMap<String, PolicyInput>, D::Error> {
+    use serde::de::Error;
+    let serde_json::Value::Object(policies) = margot_core::encoding::deserialize_unique_json(de)?
+    else {
+        return Err(D::Error::custom("expected a named policy object"));
+    };
+    policies
+        .into_iter()
+        .map(|(name, value)| {
+            read_tagged_policy(value)
+                .map(|policy| (name, policy))
+                .map_err(D::Error::custom)
+        })
+        .collect()
+}
+
+#[derive(Serialize)]
+pub struct PositivityReport {
+    pub schema_version: u32,
+    pub report_type: &'static str,
+    pub status: &'static str,
+    pub engine_version: &'static str,
+    pub report_detail: ReportDetail,
+    pub cohort_digest: String,
+    pub fold_digest: String,
+    pub domain: Vec<i32>,
+    pub baseline: BaselineSummary,
+    pub exposure_law_digests: Vec<String>,
+    pub exposure_laws: Vec<ExposureLawSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_laws: Option<Vec<ObservationLawSummary>>,
+    pub policies: BTreeMap<String, PositivityPolicyReport>,
+    pub timings: Option<PositivityTimings>,
+    #[serde(flatten)]
+    audit: Audit,
+}
+
+#[derive(Serialize)]
+struct Audit {
+    #[serde(serialize_with = "write_learning")]
+    learning: (ReportDetail, Vec<LearningRecord>),
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    outer_membership: BTreeMap<String, u16>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    cross_fitted_laws: AuditLaws,
+}
+
+fn write_learning<S: serde::Serializer>(
+    value: &(ReportDetail, Vec<LearningRecord>),
+    out: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    if value.0.is_full() {
+        value.1.serialize(out)
+    } else {
+        CompactLearning(&value.1).serialize(out)
+    }
+}
+
+#[derive(Serialize)]
+pub struct PositivityTimings {
+    pub fitting_seconds: f64,
+    pub scoring_seconds: f64,
+    pub total_seconds: f64,
+}
+
+#[derive(Serialize)]
+pub struct BaselineSummary {
+    pub n_participants: usize,
+    pub independent_units: usize,
+    pub sampling_unit: SamplingUnit,
+    pub baseline_weight_sum: f64,
+    pub baseline_ess: f64,
+    pub baseline_cluster_ess: Option<f64>,
+    pub censoring_mode: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct ExposureLawSummary {
+    pub occasion: usize,
+    pub reached: usize,
+    pub unreached: usize,
+    pub reached_weight_sum: f64,
+    pub exposure_law_digest: String,
+    pub zero_observed_mass: usize,
+    pub missing_predictions: usize,
+    pub min_positive_observed_mass: Option<f64>,
+    pub observed_mass_quantiles: Quantiles,
+    pub weighted_brier_score: Option<f64>,
+    pub weighted_log_loss: Option<f64>,
+    pub levels: Vec<ExposureLevelSummary>,
+}
+
+#[derive(Serialize)]
+pub struct ExposureLevelSummary {
+    pub level: i32,
+    pub observed_count: usize,
+    pub min_outer_train_count: usize,
+    pub zero_count_train_folds: usize,
+    pub observed_weighted_prevalence: Option<f64>,
+    pub mean_predicted_prob: Option<f64>,
+    pub predicted_prob_quantiles: Quantiles,
+    pub zero_predicted_mass_count: usize,
+    pub calibration: Vec<CalibrationBin>,
+}
+
+#[derive(Serialize)]
+pub struct CalibrationBin {
+    pub lower: f64,
+    pub upper: f64,
+    pub count: usize,
+    pub weight_sum: f64,
+    pub mean_predicted_prob: Option<f64>,
+    pub observed_weighted_prevalence: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct ObservationLawSummary {
+    pub occasion: usize,
+    pub reached: usize,
+    pub observed_next: usize,
+    pub censored_next: usize,
+    pub missing_predictions: usize,
+    pub weighted_retention_rate: Option<f64>,
+    pub zero_q_on_observed: usize,
+    pub min_positive_q_on_observed: Option<f64>,
+    pub observed_q_quantiles: Quantiles,
+    pub weighted_brier_score: Option<f64>,
+    pub weighted_log_loss: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct PositivityPolicyReport {
+    pub policy: PolicyInput,
+    pub policy_kind: &'static str,
+    pub blocking_reasons: Vec<&'static str>,
+    pub occasions: Vec<PolicyOccasion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_cap: Option<PreviewCap>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub raw_exposure_ratios: BTreeMap<String, Vec<Option<RatioDiagnostic>>>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+pub enum AuditRatioState {
+    Evaluated(PolicyRatioState),
+    Unavailable(&'static str),
+}
+
+#[derive(Serialize)]
+pub struct RatioDiagnostic {
+    pub state: AuditRatioState,
+    pub value: Option<f64>,
+}
+
+#[derive(Default, Serialize)]
+pub struct PolicyOccasion {
+    pub occasion: usize,
+    pub reached: usize,
+    pub policy_zero_count: usize,
+    pub policy_zero_fraction: Option<f64>,
+    pub mechanical_branch_count: usize,
+    pub mechanical_branch_fraction: Option<f64>,
+    pub mechanical_constants: Vec<f64>,
+    pub estimated_positive_count: usize,
+    pub estimated_zero_count: usize,
+    pub invalid_ratio_count: usize,
+    pub upper_tail_gt_10_fraction: Option<f64>,
+    pub lower_tail_lt_0_1_fraction: Option<f64>,
+    pub ratio_quantiles: Quantiles,
+    pub weighted_mean_ratio: Option<f64>,
+    pub zero_fitted_destination_mass_count: usize,
+    pub weighted_unsupported_policy_mass: f64,
+    pub unseen_demanded_level_in_training_fold_count: usize,
+    pub prevalence: Vec<PolicyPrevalence>,
+    pub exposure_only: Concentration,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_outcome_retention_adjusted: Option<Concentration>,
+}
+
+#[derive(Default, Serialize)]
+pub struct Concentration {
+    pub ess: Option<f64>,
+    pub cluster_ess: Option<f64>,
+    pub ess_ratio: Option<f64>,
+    pub cluster_ess_ratio: Option<f64>,
+}
+
+#[derive(Serialize)]
+pub struct PreviewCap {
+    pub preview_basis: &'static str,
+    pub trim: f64,
+    pub threshold: f64,
+    pub fraction_positive_above_cap: Option<f64>,
+    pub retained_factor_mass_fraction: Option<f64>,
+    pub capped_ess: Option<f64>,
+}
+
+pub type Quantiles = BTreeMap<&'static str, Option<f64>>;
+
+fn positive_min(values: &[f64]) -> Option<f64> {
+    values
+        .iter()
+        .copied()
+        .filter(|v| *v > 0.0)
+        .min_by(f64::total_cmp)
+}
+fn quantile(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
+    let rank = (sorted.len() - 1) as f64 * p;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    let h = rank.fract();
+    Some(if sorted[hi] == sorted[lo] {
+        sorted[lo]
+    } else {
+        (1.0 - h) * sorted[lo] + h * sorted[hi]
+    })
+}
+
+fn quantiles<const N: usize>(mut values: Vec<f64>, points: [(&'static str, f64); N]) -> Quantiles {
+    values.sort_unstable_by(f64::total_cmp);
+    points
+        .into_iter()
+        .map(|(name, p)| (name, quantile(&values, p)))
+        .collect()
+}
+fn ess(values: impl Iterator<Item = f64> + Clone) -> Option<f64> {
+    let max = values.clone().fold(0.0, f64::max);
+    let (sum, squares) = values.fold((0.0, 0.0), |(sum, squares), value| {
+        let scaled = value / max;
+        (sum + scaled, squares + scaled * scaled)
+    });
+    divide(sum * sum, squares)
+}
+
+fn concentration(
+    rows: &[ExposureRow<'_>],
+    logs: &[f64],
+    baseline: Option<&BaselineSummary>,
+) -> Concentration {
+    let max = logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !max.is_finite() {
+        return Concentration::default();
+    }
+    let values = || logs.iter().map(|log| (log - max).exp());
+    let participant = ess(values());
+    let cluster = if rows[0].cluster.is_some() {
+        let mut totals = BTreeMap::<&str, f64>::new();
+        for (row, value) in rows.iter().zip(values()) {
+            *totals
+                .entry(row.cluster.expect("clustered cohort"))
+                .or_default() += value;
+        }
+        ess(totals.values().copied())
+    } else {
+        None
+    };
+    Concentration {
+        ess: participant,
+        cluster_ess: cluster,
+        ess_ratio: baseline.and_then(|b| divide(participant?, b.baseline_ess)),
+        cluster_ess_ratio: baseline.and_then(|b| divide(cluster?, b.baseline_cluster_ess?)),
+    }
+}
+
+#[derive(Clone, Default, Serialize)]
+struct AuditLaw {
+    g: Option<Vec<f64>>,
+    q: Option<f64>,
+}
+
+type AuditLaws = BTreeMap<String, Vec<Option<AuditLaw>>>;
+
+struct FoldFit {
+    laws: AuditLaws,
+    learning: Vec<LearningRecord>,
+}
+
+fn fit_fold(
+    part: &ExposurePartition<'_>,
+    config: &PositivityConfig,
+    waves: usize,
+    domain: &[i32],
+    fold: u16,
+    threads: usize,
+) -> Result<FoldFit> {
+    let mut laws: AuditLaws = part
+        .row_ids(Side::Validation)
+        .map(|id| (id.into(), vec![None; waves]))
+        .collect();
+    let mut learning = Vec::new();
+    let path = outer_path(waves, fold);
+    let exposure_kind = ResponseKind::Categorical(domain.to_vec());
+    for t in 0..waves {
+        let tasks = [
+            Some((Role::Exposure(t), "g", &exposure_kind, &config.exposure)),
+            config
+                .observation
+                .as_ref()
+                .filter(|_| t + 1 < waves)
+                .map(|library| (Role::Observation(t), "q", &ResponseKind::Binary, library)),
+        ];
+        for (role, code, kind, library) in tasks.into_iter().flatten() {
+            let task = indexed_task(waves, &path, code, t);
+            // Preserve the fold split when a risk set has no available training response.
+            if part.predict_on(Side::Training, role)?.is_empty() {
+                continue;
+            }
+            let inner = part.nested_folds(config.inner_folds, config.root_seed, &task)?;
+            let mut empty = false;
+            for f in 0..config.inner_folds {
+                empty |= inner
+                    .partition(f)?
+                    .predict_on(Side::Training, role)?
+                    .is_empty();
+            }
+            if empty {
+                continue;
+            }
+            let (model, record) = fit_with(
+                part,
+                EnsembleSpec {
+                    kind,
+                    library,
+                    combiner: config.combiner,
+                    all_zero_policy: config.all_zero_policy,
+                    inner_folds: config.inner_folds,
+                    root_seed: config.root_seed,
+                },
+                &task,
+                &task,
+                FitOptions {
+                    detail: config.report_detail,
+                    threads,
+                },
+                &mut |p, _, score| {
+                    Ok(Views {
+                        train: p.training(role)?,
+                        score: score.then(|| p.score_rows(role)).transpose()?,
+                    })
+                },
+            )?;
+            let view = part.predict_on(Side::Validation, role)?;
+            let values = predict(&model, &view, None)?;
+            let width = model.prediction_width();
+            for (id, prediction) in view.row_ids().zip(values.chunks_exact(width)) {
+                let entry = laws.get_mut(id).expect("held-out participant");
+                let law = entry[t].get_or_insert_with(AuditLaw::default);
+                if code == "g" {
+                    law.g = Some(prediction.to_vec());
+                } else {
+                    law.q = Some(prediction[0]);
+                }
+            }
+            learning.push(record);
+        }
+    }
+    Ok(FoldFit { laws, learning })
+}
+
+struct OccasionData<'a> {
+    rows: &'a [ExposureRow<'a>],
+    laws: &'a AuditLaws,
+    membership: &'a BTreeMap<String, u16>,
+    domain: &'a [i32],
+    /// Occasion, outer fold, then exposure level.
+    training_counts: Vec<Vec<Vec<usize>>>,
+}
+
+impl OccasionData<'_> {
+    fn g(&self, id: &str, t: usize) -> Option<&[f64]> {
+        self.laws[id][t].as_ref()?.g.as_deref()
+    }
+    fn q(&self, id: &str, t: usize) -> Option<f64> {
+        self.laws[id][t].as_ref()?.q
+    }
+    fn index(&self, level: i32) -> usize {
+        self.domain
+            .iter()
+            .position(|&v| v == level)
+            .expect("validated exposure")
+    }
+    fn reached(&self, t: usize) -> impl Iterator<Item = (usize, &ExposureRow<'_>, usize)> {
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, row)| row.exposure[t].map(|a| (i, row, self.index(a))))
+    }
+}
+
+fn training_counts(
+    rows: &[ExposureRow<'_>],
+    domain: &[i32],
+    waves: usize,
+    folds: u16,
+    membership: &BTreeMap<String, u16>,
+) -> Vec<Vec<Vec<usize>>> {
+    (0..waves)
+        .map(|t| {
+            let mut totals = vec![0; domain.len()];
+            let mut held_out = vec![totals.clone(); usize::from(folds)];
+            for row in rows {
+                if let Some(a) = row.exposure[t] {
+                    let j = domain
+                        .iter()
+                        .position(|&d| d == a)
+                        .expect("validated exposure");
+                    totals[j] += 1;
+                    held_out[usize::from(membership[row.id])][j] += 1;
+                }
+            }
+            held_out.iter_mut().for_each(|fold| {
+                fold.iter_mut()
+                    .zip(&totals)
+                    .for_each(|(held, total)| *held = total - *held)
+            });
+            held_out
+        })
+        .collect()
+}
+
+fn exposure_summary(data: &OccasionData<'_>, t: usize, digest: &str) -> ExposureLawSummary {
+    let reached = data.reached(t).count();
+    let weight_sum = data.reached(t).map(|(_, row, _)| row.weight).sum();
+    let mut brier = 0.0;
+    let mut log_loss = 0.0;
+    let mut masses = Vec::new();
+    for (_, row, observed) in data.reached(t) {
+        if let Some(g) = data.g(row.id, t) {
+            masses.push(g[observed]);
+            brier += row.weight
+                * g.iter()
+                    .enumerate()
+                    .map(|(i, p)| (p - f64::from(u8::from(i == observed))).powi(2))
+                    .sum::<f64>();
+            log_loss -= row.weight * g[observed].ln();
+        }
+    }
+    let complete = masses.len() == reached;
+    ExposureLawSummary {
+        occasion: t + 1,
+        reached,
+        unreached: data.rows.len() - reached,
+        reached_weight_sum: weight_sum,
+        exposure_law_digest: digest.into(),
+        zero_observed_mass: masses.iter().filter(|&&p| p == 0.0).count(),
+        missing_predictions: reached - masses.len(),
+        min_positive_observed_mass: positive_min(&masses),
+        observed_mass_quantiles: quantiles(
+            masses,
+            [
+                ("p01", 0.01),
+                ("p05", 0.05),
+                ("p10", 0.10),
+                ("p50", 0.50),
+                ("p90", 0.90),
+            ],
+        ),
+        weighted_brier_score: complete.then(|| divide(brier, weight_sum)).flatten(),
+        weighted_log_loss: complete.then(|| divide(log_loss, weight_sum)).flatten(),
+        levels: data
+            .domain
+            .iter()
+            .enumerate()
+            .map(|(level, &value)| {
+                let mut observed_count = 0;
+                let mut observed_weight = 0.0;
+                let mut predictions = Vec::new();
+                let mut predicted_sum = 0.0;
+                let mut predicted_weight = 0.0;
+                let mut calibration = [(0, 0.0, 0.0, 0.0); 10];
+                for (_, row, observed) in data.reached(t) {
+                    let actual = f64::from(u8::from(observed == level));
+                    observed_count += usize::from(observed == level);
+                    observed_weight += row.weight * actual;
+                    if let Some(g) = data.g(row.id, t) {
+                        let p = g[level];
+                        predictions.push(p);
+                        predicted_sum += row.weight * p;
+                        predicted_weight += row.weight;
+                        let bin = ((10.0 * p) as usize).min(9);
+                        let (count, weight, fitted, seen) = &mut calibration[bin];
+                        *count += 1;
+                        *weight += row.weight;
+                        *fitted += row.weight * p;
+                        *seen += row.weight * actual;
+                    }
+                }
+                let training = || data.training_counts[t].iter().map(|fold| fold[level]);
+                ExposureLevelSummary {
+                    level: value,
+                    observed_count,
+                    min_outer_train_count: training().min().unwrap_or(0),
+                    zero_count_train_folds: training().filter(|&n| n == 0).count(),
+                    observed_weighted_prevalence: divide(observed_weight, weight_sum),
+                    mean_predicted_prob: divide(predicted_sum, predicted_weight),
+                    zero_predicted_mass_count: predictions.iter().filter(|&&p| p == 0.0).count(),
+                    predicted_prob_quantiles: quantiles(
+                        predictions,
+                        [
+                            ("min", 0.0),
+                            ("p01", 0.01),
+                            ("p05", 0.05),
+                            ("p50", 0.50),
+                            ("p95", 0.95),
+                            ("max", 1.0),
+                        ],
+                    ),
+                    calibration: calibration
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, (count, weight, fitted, observed))| CalibrationBin {
+                            lower: i as f64 / 10.0,
+                            upper: (i + 1) as f64 / 10.0,
+                            count,
+                            weight_sum: weight,
+                            mean_predicted_prob: divide(fitted, weight),
+                            observed_weighted_prevalence: divide(observed, weight),
+                        })
+                        .collect(),
+                }
+            })
+            .collect(),
+    }
+}
+
+fn observation_summary(data: &OccasionData<'_>, t: usize) -> ObservationLawSummary {
+    let mut values = Vec::new();
+    let mut reached = 0;
+    let mut observed_next = 0;
+    let mut missing_predictions = 0;
+    let mut total = 0.0;
+    let mut retained = 0.0;
+    let mut brier = 0.0;
+    let mut log_loss = 0.0;
+    for (_, row, _) in data.reached(t) {
+        reached += 1;
+        total += row.weight;
+        let observed = row.observed[t + 1];
+        if observed {
+            observed_next += 1;
+            retained += row.weight;
+        }
+        if let Some(q) = data.q(row.id, t) {
+            if observed {
+                values.push(q);
+            }
+            brier += row.weight * (q - f64::from(u8::from(observed))).powi(2);
+            log_loss -= row.weight * if observed { q.ln() } else { (-q).ln_1p() };
+        } else {
+            missing_predictions += 1;
+        }
+    }
+    ObservationLawSummary {
+        occasion: t + 1,
+        reached,
+        observed_next,
+        censored_next: reached - observed_next,
+        missing_predictions,
+        weighted_retention_rate: divide(retained, total),
+        zero_q_on_observed: values.iter().filter(|&&q| q == 0.0).count(),
+        min_positive_q_on_observed: positive_min(&values),
+        observed_q_quantiles: quantiles(
+            values,
+            [("p01", 0.01), ("p05", 0.05), ("p50", 0.50), ("p95", 0.95)],
+        ),
+        weighted_brier_score: if missing_predictions == 0 {
+            divide(brier, total)
+        } else {
+            None
+        },
+        weighted_log_loss: if missing_predictions == 0 {
+            divide(log_loss, total)
+        } else {
+            None
+        },
+    }
+}
+
+struct PolicyScore<'a> {
+    data: &'a OccasionData<'a>,
+    baseline: &'a BaselineSummary,
+    fit_q: bool,
+    full: bool,
+    blocking: BTreeSet<&'static str>,
+    exposure_logs: Vec<f64>,
+    joint_logs: Vec<f64>,
+    ratios: BTreeMap<String, Vec<Option<RatioDiagnostic>>>,
+    preview_steps: Option<Vec<Vec<f64>>>,
+}
+
+impl PolicyScore<'_> {
+    fn occasion(&mut self, kernel: &TransitionKernel, t: usize) -> PolicyOccasion {
+        let mut report = PolicyOccasion {
+            occasion: t + 1,
+            ..PolicyOccasion::default()
+        };
+        let mut levels = vec![(0.0, 0.0, 0, 0.0, 0); self.data.domain.len()];
+        let mut estimated = Vec::new();
+        let mut weight_sum = 0.0;
+        let mut weighted_ratio = 0.0;
+        let transition = self.fit_q && t + 1 < self.data.training_counts.len();
+        let mut adjusted = vec![f64::NEG_INFINITY; self.data.rows.len()];
+        let mut step = self
+            .preview_steps
+            .as_ref()
+            .filter(|_| transition || !self.fit_q)
+            .map(|_| vec![0.0; self.data.rows.len()]);
+
+        for (i, row) in self.data.rows.iter().enumerate() {
+            let Some(level) = row.exposure[t] else {
+                self.exposure_logs[i] = f64::NEG_INFINITY;
+                self.joint_logs[i] = f64::NEG_INFINITY;
+                continue;
+            };
+            let observed = self.data.index(level);
+            report.reached += 1;
+            weight_sum += row.weight;
+            levels[observed].0 += row.weight;
+            for (d, totals) in levels.iter_mut().enumerate() {
+                totals.1 += row.weight * kernel.probability(observed, d);
+            }
+            let mut ratio = 0.0;
+            if let Some(g) = self.data.g(row.id, t) {
+                let diagnostic = kernel.diagnostic_ratio(observed, g);
+                let state = diagnostic.state();
+                ratio = diagnostic.value();
+                let value = match state {
+                    PolicyRatioState::PolicyZero => {
+                        report.policy_zero_count += 1;
+                        Some(ratio)
+                    }
+                    PolicyRatioState::Identity | PolicyRatioState::Mechanical => {
+                        report.mechanical_branch_count += 1;
+                        if !report.mechanical_constants.contains(&ratio) {
+                            report.mechanical_constants.push(ratio);
+                        }
+                        Some(ratio)
+                    }
+                    PolicyRatioState::Positive => {
+                        estimated.push(ratio);
+                        Some(ratio)
+                    }
+                    PolicyRatioState::EstimatedZero => {
+                        report.estimated_zero_count += 1;
+                        Some(ratio)
+                    }
+                    PolicyRatioState::ZeroDenominator | PolicyRatioState::NonFinite => {
+                        report.invalid_ratio_count += 1;
+                        self.blocking
+                            .insert(if state == PolicyRatioState::NonFinite {
+                                "non_finite_ratio"
+                            } else {
+                                "zero_fitted_destination_mass"
+                            });
+                        None
+                    }
+                };
+                if self.full {
+                    self.ratios.get_mut(row.id).expect("audit row")[t] = Some(RatioDiagnostic {
+                        state: AuditRatioState::Evaluated(state),
+                        value,
+                    });
+                }
+                let mut unsupported = false;
+                let mut unseen = false;
+                for (d, totals) in levels.iter_mut().enumerate() {
+                    if let Some(mass) = kernel.unsupported_mass(d, g) {
+                        unsupported = true;
+                        totals.2 += 1;
+                        totals.3 += row.weight * mass;
+                        report.weighted_unsupported_policy_mass += row.weight * mass;
+                    }
+                    let train =
+                        &self.data.training_counts[t][usize::from(self.data.membership[row.id])];
+                    if train[d] == 0
+                        && g.iter().enumerate().any(|(source, &mass)| {
+                            source != d && mass > 0.0 && kernel.probability(source, d) > 0.0
+                        })
+                    {
+                        unseen = true;
+                        totals.4 += 1;
+                    }
+                }
+                report.zero_fitted_destination_mass_count += usize::from(unsupported);
+                report.unseen_demanded_level_in_training_fold_count += usize::from(unseen);
+            } else {
+                report.invalid_ratio_count += 1;
+                self.blocking.insert("empty_positive_support");
+                if self.full {
+                    self.ratios.get_mut(row.id).expect("audit row")[t] = Some(RatioDiagnostic {
+                        state: AuditRatioState::Unavailable("unavailable"),
+                        value: None,
+                    });
+                }
+            }
+            weighted_ratio += row.weight * ratio;
+            self.exposure_logs[i] += ratio.ln();
+            adjusted[i] = self.joint_logs[i] + ratio.ln();
+            if transition {
+                if row.observed[t + 1] {
+                    let q = self.data.q(row.id, t);
+                    if let Some(q) = q.filter(|q| *q > 0.0) {
+                        let joint = ratio / q;
+                        if joint.is_finite() {
+                            self.joint_logs[i] = adjusted[i] - q.ln();
+                            if let Some(step) = &mut step {
+                                step[i] = joint;
+                            }
+                        } else {
+                            self.blocking.insert("non_finite_ratio");
+                            self.joint_logs[i] = f64::NEG_INFINITY;
+                        }
+                    } else {
+                        self.blocking.insert(if q.is_some() {
+                            "zero_observation_denominator"
+                        } else {
+                            "empty_positive_support"
+                        });
+                        self.joint_logs[i] = f64::NEG_INFINITY;
+                    }
+                } else {
+                    self.joint_logs[i] = f64::NEG_INFINITY;
+                }
+            } else if !self.fit_q {
+                if let Some(step) = &mut step {
+                    step[i] = ratio;
+                }
+            }
+        }
+        if let Some(step) = step {
+            self.preview_steps
+                .as_mut()
+                .expect("requested preview")
+                .push(step);
+        }
+        report.policy_zero_fraction = fraction(report.policy_zero_count, report.reached);
+        report.mechanical_branch_fraction =
+            fraction(report.mechanical_branch_count, report.reached);
+        report.mechanical_constants.sort_unstable_by(f64::total_cmp);
+        report.estimated_positive_count = estimated.len();
+        report.upper_tail_gt_10_fraction = fraction(
+            estimated.iter().filter(|&&r| r > 10.0).count(),
+            estimated.len(),
+        );
+        report.lower_tail_lt_0_1_fraction = fraction(
+            estimated.iter().filter(|&&r| r < 0.1).count(),
+            estimated.len(),
+        );
+        report.ratio_quantiles = quantiles(
+            estimated,
+            [
+                ("p50", 0.50),
+                ("p90", 0.90),
+                ("p95", 0.95),
+                ("p99", 0.99),
+                ("max", 1.0),
+            ],
+        );
+        report.weighted_mean_ratio = (report.invalid_ratio_count == 0)
+            .then(|| divide(weighted_ratio, weight_sum))
+            .flatten();
+        report.prevalence = self
+            .data
+            .domain
+            .iter()
+            .zip(levels)
+            .map(
+                |(&level, (observed, shifted, zero, mass, unseen))| PolicyPrevalence {
+                    level,
+                    observed_weighted_prevalence: divide(observed, weight_sum),
+                    implied_shifted_prevalence: divide(shifted, weight_sum),
+                    zero_fitted_destination_mass_count: zero,
+                    weighted_unsupported_policy_mass: mass,
+                    unseen_demanded_level_in_training_fold_count: unseen,
+                },
+            )
+            .collect();
+        report.exposure_only =
+            concentration(self.data.rows, &self.exposure_logs, Some(self.baseline));
+        if self.fit_q {
+            report.pre_outcome_retention_adjusted = Some(concentration(
+                self.data.rows,
+                &adjusted,
+                Some(self.baseline),
+            ));
+        }
+        if report.zero_fitted_destination_mass_count > 0 {
+            self.blocking.insert("zero_fitted_destination_mass");
+        }
+        if report.unseen_demanded_level_in_training_fold_count > 0 {
+            self.blocking
+                .insert("unseen_demanded_level_in_training_fold");
+        }
+        if report.exposure_only.ess.is_none()
+            || report
+                .pre_outcome_retention_adjusted
+                .as_ref()
+                .is_some_and(|c| c.ess.is_none())
+        {
+            self.blocking.insert("empty_positive_support");
+        }
+        report
+    }
+
+    fn preview_cap(&mut self, trim: Trim) -> PreviewCap {
+        let steps = self.preview_steps.as_ref().expect("requested preview");
+        let mut values: Vec<_> = steps.iter().flatten().copied().collect();
+        values.sort_unstable_by(f64::total_cmp);
+        let threshold = quantile(&values, trim.value()).unwrap_or(0.0);
+        if threshold == 0.0 {
+            self.blocking.insert("empty_positive_support");
+        }
+        let positive = values.iter().filter(|&&v| v > 0.0).count();
+        let above = values.iter().filter(|&&v| v > threshold).count();
+        let max = values.last().copied().unwrap_or(0.0);
+        let retained_mass = values.iter().map(|v| v.min(threshold) / max).sum();
+        let total_mass = values.iter().map(|v| v / max).sum();
+        let logs = self
+            .data
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                row.weight.ln() + steps.iter().map(|v| v[i].min(threshold).ln()).sum::<f64>()
+            })
+            .collect::<Vec<_>>();
+        PreviewCap {
+            preview_basis: if self.fit_q {
+                "pre_outcome_joint_through_q_T_minus_1"
+            } else {
+                "exposure_only"
+            },
+            trim: trim.value(),
+            threshold,
+            fraction_positive_above_cap: fraction(above, positive),
+            retained_factor_mass_fraction: divide(retained_mass, total_mass),
+            capped_ess: concentration(self.data.rows, &logs, Some(self.baseline)).ess,
+        }
+    }
+}
+
+fn score_policy(
+    data: &OccasionData<'_>,
+    baseline: &BaselineSummary,
+    kernels: &[TransitionKernel],
+    config: &PositivityConfig,
+) -> PositivityPolicyReport {
+    let full = config.report_detail.is_full();
+    let trim = config.trim.filter(|trim| trim.is_trimmed());
+    let logs: Vec<_> = data.rows.iter().map(|row| row.weight.ln()).collect();
+    let mut score = PolicyScore {
+        data,
+        baseline,
+        full,
+        fit_q: config.observation.is_some(),
+        blocking: BTreeSet::new(),
+        exposure_logs: logs.clone(),
+        joint_logs: logs,
+        ratios: if full {
+            data.rows
+                .iter()
+                .map(|row| (row.id.into(), (0..kernels.len()).map(|_| None).collect()))
+                .collect()
+        } else {
+            BTreeMap::new()
+        },
+        preview_steps: trim.map(|_| Vec::new()),
+    };
+    let occasions = kernels
+        .iter()
+        .enumerate()
+        .map(|(t, k)| score.occasion(k, t))
+        .collect();
+    let preview_cap = trim.map(|trim| score.preview_cap(trim));
+    let policy = PolicyInput::resolved(kernels);
+    PositivityPolicyReport {
+        policy_kind: policy.kind(),
+        policy,
+        occasions,
+        preview_cap,
+        blocking_reasons: score.blocking.into_iter().collect(),
+        raw_exposure_ratios: score.ratios,
+    }
+}
+
+impl PositivityInput {
+    pub fn run(self) -> Result<PositivityReport> {
+        let started = Instant::now();
+        let c = self.config;
+        if self.schema_version != 1 {
+            return Err(DataError("unsupported positivity schema").into());
+        }
+        if c.outer_folds < 2
+            || c.inner_folds < 2
+            || c.max_threads == 0
+            || c.exposure.is_empty()
+            || c.observation.as_ref().is_some_and(Vec::is_empty)
+        {
+            return Err(DataError("expected at least two folds, a positive thread budget and nonempty learner libraries").into());
+        }
+        let cohort = ExposureCohort::new(self.cohort)?;
+        let waves = cohort.occasions();
+        if c.observation.is_some() && (cohort.complete() || waves < 2) {
+            return Err(DataError(
+                "observation fitting requires explicit masks and at least two exposure occasions",
+            )
+            .into());
+        }
+        let domain = cohort.exposure_domain();
+        let policies = self
+            .policies
+            .into_iter()
+            .map(|(name, policy)| {
+                if name.is_empty() || name.trim() != name || name.chars().any(char::is_control) {
+                    return Err(EngineError::Invalid(
+                        "policy names must be nonempty, trimmed and free of control characters"
+                            .into(),
+                    ));
+                }
+                Ok((name, policy.resolve(domain, waves)?))
+            })
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        let rows: Vec<_> = cohort.baseline_rows().collect();
+        let folds = cohort.assign_folds(c.outer_folds, c.root_seed)?;
+        let workers = c.max_threads.min(usize::from(c.outer_folds));
+        let mut laws = AuditLaws::new();
+        let mut learning = Vec::new();
+        let fold_indices: Vec<_> = (0..c.outer_folds).collect();
+        for group in fold_indices.chunks(workers) {
+            for result in map_ordered(group.to_vec(), group.len(), |f| {
+                fit_fold(
+                    &folds.partition(f)?,
+                    &c,
+                    waves,
+                    domain,
+                    f,
+                    thread_budget(c.max_threads, group.len(), usize::from(f) % workers),
+                )
+            })? {
+                let mut fit = result?;
+                laws.append(&mut fit.laws);
+                learning.append(&mut fit.learning);
+            }
+        }
+        let fitted = Instant::now();
+        let membership = folds
+            .membership()
+            .map(|(id, f)| (id.to_owned(), f))
+            .collect();
+        let data = OccasionData {
+            rows: &rows,
+            laws: &laws,
+            domain,
+            membership: &membership,
+            training_counts: training_counts(&rows, domain, waves, c.outer_folds, &membership),
+        };
+        let baseline_logs = rows.iter().map(|row| row.weight.ln()).collect::<Vec<_>>();
+        let baseline_concentration = concentration(&rows, &baseline_logs, None);
+        let baseline = BaselineSummary {
+            n_participants: rows.len(),
+            independent_units: if cohort.cluster_ids().is_some() {
+                rows.iter()
+                    .filter_map(|r| r.cluster)
+                    .collect::<BTreeSet<_>>()
+                    .len()
+            } else {
+                rows.len()
+            },
+            sampling_unit: if cohort.cluster_ids().is_some() {
+                SamplingUnit::Cluster
+            } else {
+                SamplingUnit::Participant
+            },
+            baseline_weight_sum: rows.iter().map(|row| row.weight).sum(),
+            baseline_ess: baseline_concentration
+                .ess
+                .expect("positive baseline weights"),
+            baseline_cluster_ess: baseline_concentration.cluster_ess,
+            censoring_mode: if cohort.complete() {
+                "complete"
+            } else {
+                "explicit"
+            },
+        };
+        let digests = exposure_law_digests(&laws, waves, |law| law.as_ref()?.g.as_deref());
+        let exposure_laws = digests
+            .iter()
+            .enumerate()
+            .map(|(t, digest)| exposure_summary(&data, t, digest))
+            .collect();
+        let observation_laws = c.observation.as_ref().map(|_| {
+            (0..waves - 1)
+                .map(|t| observation_summary(&data, t))
+                .collect()
+        });
+        let policies = policies
+            .into_iter()
+            .map(|(name, kernels)| (name, score_policy(&data, &baseline, &kernels, &c)))
+            .collect();
+        let full = c.report_detail.is_full();
+        Ok(PositivityReport {
+            schema_version: 1,
+            report_type: "positivity",
+            status: "completed",
+            engine_version: env!("CARGO_PKG_VERSION"),
+            report_detail: c.report_detail,
+            cohort_digest: cohort.content_digest(),
+            fold_digest: folds.row_digest().into(),
+            domain: domain.to_vec(),
+            baseline,
+            exposure_law_digests: digests,
+            exposure_laws,
+            observation_laws,
+            policies,
+            timings: c.record_timings.then(|| PositivityTimings {
+                fitting_seconds: fitted.duration_since(started).as_secs_f64(),
+                scoring_seconds: fitted.elapsed().as_secs_f64(),
+                total_seconds: started.elapsed().as_secs_f64(),
+            }),
+            audit: Audit {
+                learning: (c.report_detail, learning),
+                outer_membership: if full { membership } else { BTreeMap::new() },
+                cross_fitted_laws: if full { laws } else { BTreeMap::new() },
+            },
+        })
+    }
+}

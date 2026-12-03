@@ -4,7 +4,8 @@ Version: 0.1.0
 Authors@R: person("Joseph A", "Bulbulia", role = c("aut", "cre"), email = "joseph.bulbulia@gmail.com")
 Description: Prepare data and learner libraries for longitudinal modified
     treatment policy analyses. Run a separately installed 'margot' executable
-    for one or more outcomes, inspect reports and read exported tables.
+    for one or more outcomes, audit exposure support without outcomes,
+    inspect reports and read exported tables.
 License: MIT + file LICENSE
 Depends: R (>= 4.1.0)
 Imports: jsonlite (>= 1.8.0), stats, utils

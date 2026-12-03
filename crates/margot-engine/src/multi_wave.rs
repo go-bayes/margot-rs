@@ -31,7 +31,7 @@ type ArmTargets = [Targets; 2];
 type StepRows = [[Vec<Vec<f64>>; 2]; 2];
 // For each occasion and side, the two arms' V_t on reached participants.
 type SplitTargets = Vec<[ArmTargets; 2]>;
-type Evaluation = [f64; 2]; // observed and assigned exposure
+type Evaluation = [f64; 2]; // observed and kernel-averaged predictions
 type Predictions = BTreeMap<String, Vec<[Option<Evaluation>; 2]>>;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,15 +39,20 @@ type Predictions = BTreeMap<String, Vec<[Option<Evaluation>; 2]>>;
 pub enum MultiWavePolicyImages {
     Shared(Vec<i32>),
     ByOccasion(Vec<Vec<i32>>),
+    Tagged(#[serde(deserialize_with = "crate::policy_report::tagged_policy")] PolicyInput),
 }
 impl MultiWavePolicyImages {
-    fn resolve(&self, domain: &[i32], waves: usize) -> Result<Vec<PolicySpec>> {
+    fn resolve(&self, domain: &[i32], waves: usize) -> Result<Vec<TransitionKernel>> {
         match self {
-            Self::Shared(map) => Ok(vec![PolicySpec::new(domain.to_vec(), map.clone())?; waves]),
+            Self::Shared(map) => Ok(vec![
+                TransitionKernel::deterministic(domain, map.clone())?;
+                waves
+            ]),
             Self::ByOccasion(maps) if maps.len() == waves => maps
                 .iter()
-                .map(|m| Ok(PolicySpec::new(domain.to_vec(), m.clone())?))
+                .map(|m| Ok(TransitionKernel::deterministic(domain, m.clone())?))
                 .collect(),
+            Self::Tagged(policy) => Ok(policy.resolve(domain, waves)?),
             _ => Err(DataError("expected one policy map per occasion").into()),
         }
     }
@@ -127,11 +132,15 @@ pub struct MultiWaveRunReport {
     pub cohort_digest: String,
     pub domain: Vec<i32>,
     pub policy_images: [MultiWavePolicyImages; 2],
+    pub policy_kind: BTreeMap<String, String>,
+    pub resolved_policies: BTreeMap<String, crate::policy_report::RunPolicySummary>,
     pub sampling_unit: SamplingUnit,
     pub independent_units: usize,
     pub fold_digest: String,
     pub outer_membership: BTreeMap<String, u16>,
     pub cross_fitted_laws: Laws,
+    pub exposure_law_digests: Vec<String>,
+    pub exposure_content_digest: Option<String>,
     pub shared_law_digest: String,
     pub natural_factors: MultiWaveFactorReport,
     pub shift_factors: MultiWaveFactorReport,
@@ -166,6 +175,10 @@ struct ReportWire {
     cohort_digest: String,
     domain: Vec<i32>,
     policy_images: [MultiWavePolicyImages; 2],
+    #[serde(default)]
+    policy_kind: BTreeMap<String, String>,
+    #[serde(default)]
+    resolved_policies: BTreeMap<String, crate::policy_report::RunPolicySummary>,
     sampling_unit: SamplingUnit,
     independent_units: usize,
     fold_digest: String,
@@ -173,6 +186,9 @@ struct ReportWire {
     outer_membership: Option<BTreeMap<String, u16>>,
     #[serde(default, deserialize_with = "present_map")]
     cross_fitted_laws: Option<Laws>,
+    #[serde(default)]
+    exposure_law_digests: Vec<String>,
+    exposure_content_digest: Option<String>,
     shared_law_digest: String,
     natural_factors: Box<RawValue>,
     shift_factors: Box<RawValue>,
@@ -221,11 +237,15 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
             cohort_digest: wire.cohort_digest,
             domain: wire.domain,
             policy_images: wire.policy_images,
+            policy_kind: wire.policy_kind,
+            resolved_policies: wire.resolved_policies,
             sampling_unit: wire.sampling_unit,
             independent_units: wire.independent_units,
             fold_digest: wire.fold_digest,
             outer_membership: resolve_map(wire.outer_membership, detail, "outer_membership")?,
             cross_fitted_laws: resolve_map(wire.cross_fitted_laws, detail, "cross_fitted_laws")?,
+            exposure_law_digests: wire.exposure_law_digests,
+            exposure_content_digest: wire.exposure_content_digest,
             shared_law_digest: wire.shared_law_digest,
             natural_factors: factors(wire.natural_factors)?,
             shift_factors: factors(wire.shift_factors)?,
@@ -351,6 +371,8 @@ impl Serialize for MultiWaveRunReport {
         row.serialize_entry("cohort_digest", &self.cohort_digest)?;
         row.serialize_entry("domain", &self.domain)?;
         row.serialize_entry("policy_images", &self.policy_images)?;
+        row.serialize_entry("policy_kind", &self.policy_kind)?;
+        row.serialize_entry("resolved_policies", &self.resolved_policies)?;
         row.serialize_entry("sampling_unit", &self.sampling_unit)?;
         row.serialize_entry("independent_units", &self.independent_units)?;
         row.serialize_entry("fold_digest", &self.fold_digest)?;
@@ -361,6 +383,8 @@ impl Serialize for MultiWaveRunReport {
         } else {
             row.serialize_entry("learning", &CompactLearning(&self.learning))?;
         }
+        row.serialize_entry("exposure_law_digests", &self.exposure_law_digests)?;
+        row.serialize_entry("exposure_content_digest", &self.exposure_content_digest)?;
         row.serialize_entry("shared_law_digest", &self.shared_law_digest)?;
         for (key, factors) in [
             ("natural_factors", &self.natural_factors),
@@ -395,7 +419,7 @@ impl Serialize for MultiWaveRunReport {
     }
 }
 
-struct CompactLearning<'a>(&'a [LearningRecord]);
+pub(crate) struct CompactLearning<'a>(pub(crate) &'a [LearningRecord]);
 
 impl Serialize for CompactLearning<'_> {
     fn serialize<S: serde::Serializer>(&self, out: S) -> std::result::Result<S::Ok, S::Error> {
@@ -472,7 +496,7 @@ struct Runner<'a> {
     final_observation_cache: SharedLawCache,
     max_depth_built: usize,
     config: &'a PipelineConfig,
-    policies: &'a [Vec<PolicySpec>; 2],
+    policies: &'a [Vec<TransitionKernel>; 2],
     skip: &'a [bool],
     options: FitOptions,
     learning: Vec<LearningRecord>,
@@ -494,13 +518,42 @@ fn ordinary_fit(
     })
 }
 
+pub(crate) fn outer_path(waves: usize, fold: u16) -> String {
+    if waves == 2 {
+        format!("outer/{fold}/m1")
+    } else {
+        format!("outer/{fold}")
+    }
+}
+
+pub(crate) fn indexed_task(waves: usize, path: &str, role: &str, t: usize) -> String {
+    if waves == 2 {
+        format!("{path}/{role}{}", t + 1)
+    } else {
+        format!("{path}/{role}/{}", t + 1)
+    }
+}
+
+/// Hash ordered participant IDs and their held-out exposure vectors, including
+/// null entries for rows outside the risk set or a deliberately skipped law.
+pub(crate) fn exposure_law_digests<L>(
+    laws: &BTreeMap<String, Vec<L>>,
+    waves: usize,
+    masses: impl Fn(&L) -> Option<&[f64]>,
+) -> Vec<String> {
+    (0..waves)
+        .map(|t| {
+            ordered_digest(&ordered_sequence(
+                laws.iter()
+                    .map(|(id, row)| (id, masses(&row[t]).filter(|g| !g.is_empty()))),
+            ))
+        })
+        .collect()
+}
+
 impl Runner<'_> {
     fn task(&self, path: &str, role: &str, t: usize) -> String {
-        if self.skip.len() == 2 {
-            format!("{path}/{role}{}", t + 1)
-        } else {
-            format!("{path}/{role}/{}", t + 1)
-        }
+        indexed_task(self.skip.len(), path, role, t)
     }
 
     fn laws(
@@ -1105,7 +1158,7 @@ impl MultiWaveRunInput {
 
 pub(crate) struct MultiWavePlan<'a> {
     images: [&'a MultiWavePolicyImages; 2],
-    policies: [Vec<PolicySpec>; 2],
+    policies: [Vec<TransitionKernel>; 2],
     skip: Vec<bool>,
     depth: usize,
 }
@@ -1132,9 +1185,16 @@ impl<'a> MultiWavePlan<'a> {
                 DataError("expected two or more levels and an identity natural policy").into(),
             );
         }
+        let global_identity = policies[1].iter().all(TransitionKernel::is_identity);
+        let tagged = images
+            .iter()
+            .any(|p| matches!(p, MultiWavePolicyImages::Tagged(_)));
         let skip: Vec<_> = policies[1]
             .iter()
-            .map(|p| config.skip_identity_exposure_laws && p.is_identity())
+            .map(|p| {
+                config.skip_identity_exposure_laws
+                    && (global_identity || !tagged && p.is_identity())
+            })
             .collect();
         if config.max_threads == 0
             || config.inner_folds < 2
@@ -1202,11 +1262,7 @@ impl MultiWaveRunConfig {
                         learning: Vec::new(),
                         thresholds: Vec::new(),
                     };
-                    let path = if waves == 2 {
-                        format!("outer/{f}/m1")
-                    } else {
-                        format!("outer/{f}")
-                    };
+                    let path = outer_path(waves, f);
                     let part = folds.partition(f)?;
                     let plan = TargetPlan {
                         start: 0,
@@ -1237,6 +1293,15 @@ impl MultiWaveRunConfig {
         }
         let fitted = Instant::now();
         let scope = CapScope::FinalCohort;
+        let resolved_policies = crate::policy_report::run_policy_summaries(
+            plan.policies.each_ref().map(Vec::as_slice),
+            baseline
+                .iter()
+                .map(|r| (r.id, r.weight, r.exposure.as_slice())),
+            |id, t| laws[id][t].as_ref(),
+            folds.membership(),
+        )?;
+        let policy_kind = crate::policy_report::policy_kinds(&resolved_policies);
         let factors = |a: usize| {
             compute_multi_wave_factors(
                 &baseline,
@@ -1317,6 +1382,8 @@ impl MultiWaveRunConfig {
                 support: f.support,
             }
         });
+        let exposure_law_digests =
+            exposure_law_digests(&laws, waves, |law| law.as_ref().map(|law| law.g.as_slice()));
         let shared_law_digest = ordered_digest(&laws);
         // The individual report covers all laws. The batch identity excludes the final q.
         let batch_digest = if caches.first().is_some_and(Option::is_some) {
@@ -1361,6 +1428,8 @@ impl MultiWaveRunConfig {
                 cohort_digest: cohort.content_digest(),
                 domain: domain.to_vec(),
                 policy_images: plan.images.map(Clone::clone),
+                policy_kind,
+                resolved_policies,
                 sampling_unit,
                 independent_units: result.independent_units,
                 fold_digest: folds.row_digest().into(),
@@ -1374,6 +1443,8 @@ impl MultiWaveRunConfig {
                 } else {
                     BTreeMap::new()
                 },
+                exposure_law_digests,
+                exposure_content_digest: Some(cohort.exposure_content_digest()),
                 shared_law_digest,
                 natural_factors,
                 shift_factors,

@@ -12,6 +12,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Renamed the unified Rust CLI executable from `margot` to `margot-rs` (`cargo build --release --locked --bin margot-rs`) so it does not share a name with the `margot` R package.
 
 ### Added
+- Accept tagged deterministic maps, transition matrices and the risk-ratio intervention of Díaz and Williams in both estimation schemas. Average fitted outcome predictions over discrete destinations and report observed and implied exposure prevalence.
+- Add the outcome-free `margot-rs positivity` command and pure-R client for 1 to 64 occasions. Audit several policies on shared held-out laws, compare digests of exposure predictions with schema-v2 estimates, and inspect or export summaries of support.
 - Report approximate 95% plug-in Wald intervals for eligible trimmed runs. The intervals and the standard error for the untrimmed correction shift hold fitted nuisance functions and empirical cap thresholds fixed. Regularisation bias remains unquantified.
 - Report retained factor mass by arm and occasion, maximum cumulative factors by arm, the top 1% of independent units' share of contrast variance, and the zero-refit shift in the untrimmed correction with its own standard error. The JSON reports and CSV exports include all four summaries.
 - Design roadmap for `v0.2` covering configurable trimming with labelled confidence intervals, outcome-free positivity validation, unified exogenous transition kernels (including risk-ratio keep-or-set incremental policies) and schema-v2 checkpoint persistence for shared laws (`docs/design/v0-2-trimming-positivity-kernels.md`).

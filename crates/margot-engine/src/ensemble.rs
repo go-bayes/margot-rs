@@ -8,8 +8,8 @@ use crate::{
 };
 use margot_core::encoding::{digest, ordered_digest, ordered_sequence, seed};
 use margot_data::{
-    assign_nested_folds, check_probabilities, CohortIdentity, DataError, Partition, PolicySpec,
-    PredictionView, PreparedCohort, Role, ScoringView, TrainingView,
+    assign_nested_folds, check_probabilities, CohortIdentity, DataError, Partition, PredictionView,
+    PreparedCohort, Role, ScoringView, TrainingView, TransitionKernel,
 };
 use margot_learners::*;
 use serde::{Deserialize, Serialize};
@@ -219,14 +219,14 @@ pub struct Ensemble {
 // Scoring only needs the current rows. Limit the predictor matrix live alongside a fit.
 pub(crate) fn prediction_batches<'a>(
     view: &'a PredictionView<'a>,
-    policy: Option<&'a PolicySpec>,
+    policy: Option<&'a TransitionKernel>,
 ) -> impl Iterator<Item = Result<DesignMatrix>> + 'a {
     prediction_batches_of(view, policy, 1024)
 }
 
 fn prediction_batches_of<'a>(
     view: &'a PredictionView<'a>,
-    policy: Option<&'a PolicySpec>,
+    policy: Option<&'a TransitionKernel>,
     batch_size: usize,
 ) -> impl Iterator<Item = Result<DesignMatrix>> + 'a {
     (0..view.len()).step_by(batch_size).map(move |start| {

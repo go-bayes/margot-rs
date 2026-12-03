@@ -218,22 +218,153 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight, exposures
   batch
 }
 
+.margot_rs_integer_levels <- function(x) {
+  is.numeric(x) && is.null(dim(x)) && length(x) > 0L && all(is.finite(x)) &&
+    all(x == trunc(x) & x >= -2^31 & x < 2^31)
+}
+
+margot_rs_policy_map <- function(images = NULL, by_occasion = NULL) {
+  if (is.null(images) == is.null(by_occasion)) stop("supply images or by_occasion")
+  vector <- function(x) {
+    if (!.margot_rs_integer_levels(x)) stop("expected integer policy images")
+    I(unname(x))
+  }
+  if (!is.null(images)) return(list(kind = "deterministic_map", images = vector(images)))
+  if (!is.list(by_occasion) || !length(by_occasion)) stop("expected one image vector per occasion")
+  list(kind = "deterministic_map", by_occasion = unname(lapply(by_occasion, vector)))
+}
+
+margot_rs_policy_risk_ratio_ipsi <- function(treated_level, delta) {
+  if (!.margot_rs_integer_levels(treated_level) || length(treated_level) != 1L) {
+    stop("treated_level must be a single integer")
+  }
+  if (!is.numeric(delta) || !is.null(dim(delta)) || !length(delta) || any(!is.finite(delta) | delta <= 0)) {
+    stop("delta must contain finite positive numbers")
+  }
+  list(kind = "risk_ratio_ipsi", treated_level = unname(treated_level),
+       delta = if (length(delta) == 1L) unname(delta) else I(unname(delta)))
+}
+
+margot_rs_policy_kernel <- function(matrix = NULL, by_occasion = NULL) {
+  if (is.null(matrix) == is.null(by_occasion)) stop("supply matrix or by_occasion")
+  rows <- function(x) {
+    if (!is.matrix(x) || !is.numeric(x) || !nrow(x) || nrow(x) != ncol(x) ||
+        any(!is.finite(x) | x < 0 | x > 1) || any(abs(rowSums(x) - 1) > 1e-12)) {
+      stop("expected a square row-stochastic matrix")
+    }
+    lapply(seq_len(nrow(x)), function(i) I(unname(x[i, ])))
+  }
+  if (!is.null(matrix)) return(list(kind = "kernel", matrix = rows(matrix)))
+  if (!is.list(by_occasion) || !length(by_occasion)) stop("expected one matrix per occasion")
+  list(kind = "kernel", by_occasion = unname(lapply(by_occasion, rows)))
+}
+
+.margot_rs_prepare_policy <- function(policy, domain, waves, tagged = FALSE) {
+  image <- function(x) {
+    if (!.margot_rs_integer_levels(x) || length(x) != length(domain) || !all(x %in% domain)) {
+      stop("invalid policy images for exposure_domain")
+    }
+    I(unname(x))
+  }
+  occasion <- function(x, validate) {
+    if (!is.list(x) || length(x) != waves) stop("provide one policy per occasion")
+    unname(lapply(x, validate))
+  }
+  if (!is.list(policy)) {
+    images <- image(policy)
+    return(if (tagged) margot_rs_policy_map(images) else images)
+  }
+  if (is.null(policy$kind)) {
+    images <- occasion(policy, image)
+    return(if (tagged) margot_rs_policy_map(by_occasion = images) else images)
+  }
+  check_fields <- function(shared, indexed) {
+    if (anyDuplicated(names(policy)) || !all(names(policy) %in% c("kind", shared, indexed)) ||
+        is.null(policy[[shared]]) == is.null(policy[[indexed]])) stop("invalid tagged policy fields")
+  }
+  if (identical(policy$kind, "deterministic_map")) {
+    check_fields("images", "by_occasion")
+    return(if (!is.null(policy$images)) margot_rs_policy_map(image(policy$images)) else
+             margot_rs_policy_map(by_occasion = occasion(policy$by_occasion, image)))
+  }
+  if (identical(policy$kind, "risk_ratio_ipsi")) {
+    if (anyDuplicated(names(policy)) || !setequal(names(policy), c("kind", "treated_level", "delta"))) {
+      stop("invalid risk_ratio_ipsi fields")
+    }
+    result <- margot_rs_policy_risk_ratio_ipsi(policy$treated_level, policy$delta)
+    if (length(domain) != 2L || !result$treated_level %in% domain) stop("risk_ratio_ipsi requires a binary exposure_domain containing treated_level")
+    if (!length(result$delta) %in% c(1L, waves)) stop("provide a single delta or one delta per occasion")
+    return(result)
+  }
+  if (identical(policy$kind, "kernel")) {
+    check_fields("matrix", "by_occasion")
+    matrix_from_rows <- function(rows) {
+      if (!is.list(rows) || length(rows) != length(domain) ||
+          !all(vapply(rows, function(row) is.numeric(row) && length(row) == length(domain), logical(1L)))) {
+        stop("kernel dimensions differ from exposure_domain")
+      }
+      do.call(rbind, rows)
+    }
+    return(if (!is.null(policy$matrix)) margot_rs_policy_kernel(matrix_from_rows(policy$matrix)) else
+             margot_rs_policy_kernel(by_occasion = occasion(policy$by_occasion, matrix_from_rows)))
+  }
+  stop("unknown policy kind")
+}
+
+.margot_rs_identity_policy <- function(policy, domain) {
+  if (!is.list(policy)) return(all(policy == domain))
+  if (is.null(policy$kind)) return(all(vapply(policy, function(images) all(images == domain), logical(1L))))
+  switch(policy$kind,
+    deterministic_map = .margot_rs_identity_policy(if (is.null(policy$images)) policy$by_occasion else policy$images, domain),
+    risk_ratio_ipsi = all(policy$delta == 1),
+    kernel = {
+      matrices <- if (is.null(policy$matrix)) policy$by_occasion else list(policy$matrix)
+      all(vapply(matrices, function(rows) all(do.call(rbind, rows) == diag(length(domain))), logical(1L)))
+    },
+    FALSE
+  )
+}
+
+margot_rs_prepare_positivity_input <- function(data, id, weight, exposures, covariates_by_occasion,
+                                               exposure_domain, observation_masks, config, policies = list(),
+                                               cluster = NULL, weight_dependencies = character(),
+                                               original_missingness = NULL, observation_reason = NULL) {
+  if (!is.list(policies) || (length(policies) && (is.null(names(policies)) ||
+      anyNA(names(policies)) || any(!nzchar(names(policies))) ||
+      any(trimws(names(policies)) != names(policies)) || anyDuplicated(names(policies)) ||
+      any(grepl("\\p{Cc}", enc2utf8(names(policies)), perl = TRUE))))) {
+    stop("policies must have unique, nonempty, trimmed names without control characters")
+  }
+  .margot_rs_prepare(data, id, weight, exposures, covariates_by_occasion, NULL, cluster, observation_masks,
+                     exposure_domain, NULL, NULL, NULL, config, weight_dependencies, original_missingness,
+                     observation_reason, 2L, positivity_policies = if (length(policies)) policies else structure(list(), names = character()))
+}
+
 .margot_rs_prepare <- function(data, id, weight, exposures, covariates_by_occasion, outcome, cluster, masks,
                                exposure_domain, natural, shift, outcome_kind, config, weight_dependencies,
-                               original_missingness, observation_reason, schema_version) {
+                               original_missingness, observation_reason, schema_version, positivity_policies = NULL) {
   if (!is.data.frame(data) || !nrow(data) || anyDuplicated(names(data))) stop("expected a nonempty data.frame with unique column names")
   if (!is.list(config) || is.null(names(config)) || anyDuplicated(names(config))) stop("expected a named config list")
-  if (!is.null(config$outcome_kind) && !identical(config$outcome_kind, outcome_kind)) stop("conflicting outcome_kind in config")
-  config$outcome_kind <- outcome_kind
+  outcome_free <- !is.null(positivity_policies)
+  if (outcome_free) {
+    allowed <- c("outer_folds", "inner_folds", "root_seed", "combiner", "all_zero_policy",
+                 "exposure", "observation", "trim", "max_threads", "record_timings", "report_detail")
+    unknown <- setdiff(names(config), allowed)
+    if (length(unknown)) stop("invalid positivity config fields: ", paste(unknown, collapse = ", "))
+  } else {
+    if (!is.null(config$outcome_kind) && !identical(config$outcome_kind, outcome_kind)) stop("conflicting outcome_kind in config")
+    config$outcome_kind <- outcome_kind
+  }
   column_names <- function(x, size, label) {
     if (length(x) != size || (length(x) && (!is.character(x) || anyNA(x) ||
         any(!nzchar(x)) || !all(x %in% names(data))))) stop("invalid column names for ", label)
   }
-  for (name in c("id", "weight", "outcome")) column_names(get(name), 1L, name)
+  for (name in c("id", "weight", if (!outcome_free) "outcome")) column_names(get(name), 1L, name)
   waves <- if (schema_version == 1L) 2L else length(exposures)
-  .margot_rs_count(waves, "exposure occasions", 2, 64)
+  .margot_rs_count(waves, "exposure occasions", if (outcome_free) 1 else 2, 64)
   column_names(exposures, waves, "exposures")
-  column_names(masks, waves, "masks")
+  complete <- outcome_free && identical(masks, "complete")
+  if (!complete) column_names(masks, waves, "masks")
   if (!is.list(covariates_by_occasion) || length(covariates_by_occasion) != waves) {
     stop("provide one covariate vector per occasion")
   }
@@ -247,8 +378,11 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight, exposures
   if (!is.null(cluster)) column_names(cluster, 1L, "cluster")
   covariate_names <- unlist(covariates_by_occasion, use.names = FALSE)
   column_names(covariate_names, length(covariate_names), "covariates")
-  if (anyDuplicated(c(exposures, outcome, masks, covariate_names)) ||
-      any(covariate_names %in% c(exposure_names, "Y", mask_names, "participant_id", "cluster_id", "baseline_population_weight"))) {
+  if (anyDuplicated(c(exposures, outcome, if (!complete) masks, covariate_names)) ||
+      any(covariate_names %in% c(exposure_names, "Y", mask_names, "participant_id", "cluster_id", "baseline_population_weight")) ||
+      (outcome_free && any(grepl("^[AR][0-9]+$", covariate_names, ignore.case = TRUE) |
+                           tolower(covariate_names) %in% c("y", "outcome", "outcome_kind", "terminal", "stage_one",
+                                                           "final_mask", "observation_final", "final_observation_reason")))) {
     stop("duplicate roles or reserved covariate names")
   }
   ids <- function(name) {
@@ -271,33 +405,35 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight, exposures
     if (!(is.logical(x) || is.numeric(x)) || !is.null(dim(x)) || !all(x %in% c(0, 1))) stop("expected complete 0/1 masks in ", name)
     as.logical(x)
   }
-  observed <- c(list(rep(TRUE, nrow(data))), unname(lapply(masks, mask)))
-  for (t in seq_len(waves)) {
+  observed <- if (complete) {
+    rep(list(rep(TRUE, nrow(data))), waves)
+  } else if (outcome_free) {
+    unname(lapply(masks, mask))
+  } else {
+    c(list(rep(TRUE, nrow(data))), unname(lapply(masks, mask)))
+  }
+  if (!all(observed[[1L]])) stop("baseline mask must be true")
+  transitions <- seq_len(length(observed) - 1L)
+  for (t in transitions) {
     if (any(observed[[t + 1L]] & !observed[[t]])) stop("observation masks must be monotone")
   }
-  terminal <- observed[[waves + 1L]]
-  if (!is.numeric(exposure_domain) || !is.null(dim(exposure_domain)) || !length(exposure_domain) || any(!is.finite(exposure_domain)) ||
-      any(exposure_domain != trunc(exposure_domain) | exposure_domain < -2^31 | exposure_domain >= 2^31) ||
-      anyDuplicated(exposure_domain)) stop("expected distinct integer exposure levels")
-  policy <- function(map) {
-    image <- function(x) {
-      if (!is.numeric(x) || !is.null(dim(x)) || length(x) != length(exposure_domain) ||
-          !all(x %in% exposure_domain)) stop("invalid policy images for exposure_domain")
-      I(unname(x))
-    }
-    if (!is.list(map)) return(image(map))
-    if (length(map) != waves) stop(if (schema_version == 1L) "provide a shared policy or two occasion-specific images" else "provide a shared policy or one image vector per occasion")
-    unname(lapply(map, image))
+  if (!.margot_rs_integer_levels(exposure_domain) || anyDuplicated(exposure_domain) ||
+      (outcome_free && length(exposure_domain) < 2L)) stop("expected distinct integer exposure levels")
+  if (!outcome_free) {
+    natural_images <- .margot_rs_prepare_policy(natural, exposure_domain, waves)
+    shift_images <- .margot_rs_prepare_policy(shift, exposure_domain, waves)
   }
-  natural_images <- policy(natural)
-  shift_images <- policy(shift)
   exposure <- unname(lapply(exposures, numeric_column))
   for (x in exposure) if (!all(x[!is.na(x)] %in% exposure_domain)) stop("exposure outside declared domain")
-  y <- numeric_column(outcome)
-  if (any(!is.na(y[!terminal]))) stop("outcome present on a row with R", waves + 1L, " = 0")
-  if (outcome_kind == "binary" && !all(y[terminal] %in% c(0, 1))) stop("observed binary outcomes must be 0 or 1")
-  sources <- c(setNames(exposure, exposure_names), list(Y = y))
-  reached <- setNames(observed, c(exposure_names, "Y"))
+  sources <- setNames(exposure, exposure_names)
+  reached <- setNames(observed, c(exposure_names, if (!outcome_free) "Y"))
+  if (!outcome_free) {
+    terminal <- observed[[waves + 1L]]
+    y <- numeric_column(outcome)
+    if (any(!is.na(y[!terminal]))) stop("outcome present on a row with R", waves + 1L, " = 0")
+    if (outcome_kind == "binary" && !all(y[terminal] %in% c(0, 1))) stop("observed binary outcomes must be 0 or 1")
+    sources$Y <- y
+  }
   covariates <- structure(list(), names = character())
   history_map <- vector("list", waves)
   history <- character()
@@ -321,14 +457,19 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight, exposures
     if (anyNA(sources[[name]][reached[[name]]])) stop("missing reached value in ", name)
   }
   # masks alone identify the observation transition, not the cause of non-observation
+  if (complete) {
+    if (length(observation_reason)) stop("complete masks require empty or omitted observation_reason")
+    observation_reason <- list()
+    transitions <- integer()
+  }
   if (is.null(observation_reason)) {
-    observation_reason <- lapply(seq_len(waves), function(t) {
+    observation_reason <- lapply(transitions, function(t) {
       .margot_rs_reasons(observed[[t]], observed[[t + 1L]])
     })
   }
   reasons <- c("observed", "not_reached", "lost", "item_missing", "administrative", "unknown")
-  if (!is.list(observation_reason) || length(observation_reason) != waves) stop("expected one observation_reason vector per transition")
-  for (i in seq_len(waves)) {
+  if (!is.list(observation_reason) || length(observation_reason) != length(transitions)) stop("expected one observation_reason vector per transition")
+  for (i in transitions) {
     x <- observation_reason[[i]]
     if (!is.character(x) || length(x) != nrow(data) || !all(x %in% reasons) ||
         any((x == "not_reached") != !observed[[i]]) ||
@@ -360,9 +501,12 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight, exposures
         !profile %in% names(legacy)) stop("invalid profile")
     if (has_trim && config$trim != legacy[[profile]]) stop("profile and trim disagree")
   }
-  if (!has_trim && !has_profile) config$trim <- 0.999
-  choices <- list(combiner = c("simplex", "normalised_nnls"),
-                  inference = c("point_only", "point_allowed", "interval_required"))
+  if (!outcome_free && !has_trim && !has_profile) config$trim <- 0.999
+  choices <- list(combiner = c("simplex", "normalised_nnls"))
+  if (!outcome_free) choices$inference <- c("point_only", "point_allowed", "interval_required")
+  if (outcome_free && !is.null(config$all_zero_policy)) {
+    choices$all_zero_policy <- c("fail", "best_validation_loss")
+  }
   if (!is.null(config$weight_mechanism)) choices$weight_mechanism <- c("known_baseline_rule", "estimated", "unknown")
   if (!is.null(config$report_detail)) choices$report_detail <- c("full", "compact")
   for (name in names(choices)) {
@@ -384,17 +528,17 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight, exposures
   for (name in intersect(names(config), c("skip_identity_exposure_laws", "record_timings", "request_risk_ratio"))) {
     .margot_rs_flag(config[[name]], name)
   }
-  for (role in c("exposure", "observation", "observation_r3", "terminal", "stage_one")) {
+  roles <- if (outcome_free) c("exposure", if (!is.null(config$observation)) "observation") else
+    c("exposure", "observation", "observation_r3", "terminal", "stage_one")
+  if (outcome_free && "observation" %in% roles && (complete || waves < 2L)) {
+    stop("observation fitting requires explicit masks and at least two exposure occasions")
+  }
+  for (role in roles) {
     library <- config[[role]]
     if (role == "observation_r3" && is.null(library)) next
-    if (schema_version == 2L && role == "exposure" && identical(library, list()) &&
-        isTRUE(config$skip_identity_exposure_laws)) {
-      identity <- function(images) {
-        maps <- if (is.list(images)) images else list(images)
-        all(vapply(maps, function(x) all(x == exposure_domain), logical(1L)))
-      }
-      if (identity(natural_images) && identity(shift_images)) next
-    }
+    if (!outcome_free && schema_version == 2L && role == "exposure" && identical(library, list()) &&
+        isTRUE(config$skip_identity_exposure_laws) && .margot_rs_identity_policy(natural_images, exposure_domain) &&
+        .margot_rs_identity_policy(shift_images, exposure_domain)) next
     config[[role]] <- .margot_rs_check_library(library, role, outcome_kind)
   }
   cohort <- list(participant_id = participant_id, cluster_id = if (!is.null(cluster)) ids(cluster),
@@ -404,7 +548,14 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight, exposures
                  weight_dependencies = I(as.character(weight_dependencies)),
                  observation_masks = lapply(observed, I),
                  original_missingness = lapply(original_missingness, I),
-                 observation_reason = unname(lapply(observation_reason, I)), outcome = I(y))
+                 observation_reason = unname(lapply(observation_reason, I)))
+  if (outcome_free) {
+    cohort$observation_masks <- if (complete) list(kind = "complete") else
+      list(kind = "explicit", masks = cohort$observation_masks)
+    policies <- lapply(positivity_policies, .margot_rs_prepare_policy, domain = exposure_domain, waves = waves, tagged = TRUE)
+    return(list(schema_version = 1L, cohort = cohort, policies = policies, config = config))
+  }
+  cohort$outcome <- I(y)
   list(schema_version = schema_version, cohort = cohort, natural = natural_images, shift = shift_images, config = config)
 }
 
@@ -476,30 +627,43 @@ margot_rs_run_batch <- function(input, out_dir, threads = NULL, overwrite = FALS
   .margot_rs_execute_run("run-batch", input, out_dir, checkpoint_dir, threads, overwrite, export_csv, bin, allow_in_repo, report_detail)
 }
 
+margot_rs_positivity <- function(input, out_dir, threads = NULL, overwrite = FALSE, export_csv = TRUE,
+                                 bin = margot_rs_locate_bin(), allow_in_repo = FALSE,
+                                 report_detail = c("compact", "full")) {
+  .margot_rs_execute_run("positivity", input, out_dir, NULL, threads, overwrite, export_csv, bin,
+                         allow_in_repo, match.arg(report_detail))
+}
+
 .margot_rs_table_names <- c("estimates", "support", "learning", "timings")
 
-.margot_rs_table_paths <- function(directory) {
-  setNames(file.path(directory, paste0(.margot_rs_table_names, ".csv")), .margot_rs_table_names)
+.margot_rs_positivity_table_names <- c("policies", "support", "exposure_levels", "learning", "timings")
+
+.margot_rs_table_paths <- function(directory, table_names = .margot_rs_table_names) {
+  setNames(file.path(directory, paste0(table_names, ".csv")), table_names)
 }
 
 margot_rs_read_tables <- function(result) {
-  if (inherits(result, c("margot_rs_result", "margot_rs_batch_result"))) {
+  table_names <- if (inherits(result, "margot_rs_positivity_result")) .margot_rs_positivity_table_names else .margot_rs_table_names
+  if (inherits(result, c("margot_rs_result", "margot_rs_batch_result", "margot_rs_positivity_result"))) {
     paths <- result$paths$tables
     if (!length(paths)) stop("This result has no exported CSV tables. Run with export_csv = TRUE.")
-    paths <- paths[.margot_rs_table_names]
+    paths <- paths[table_names]
   } else if (is.character(result) && length(result) == 1L && !is.na(result) && dir.exists(result)) {
-    paths <- .margot_rs_table_paths(result)
-    present <- file_test("-f", paths)
     tables_dir <- file.path(result, "tables")
+    if (any(file_test("-f", c(file.path(result, "policies.csv"), file.path(tables_dir, "policies.csv"))))) {
+      table_names <- .margot_rs_positivity_table_names
+    }
+    paths <- .margot_rs_table_paths(result, table_names)
+    present <- file_test("-f", paths)
     if (!all(present) && dir.exists(tables_dir)) {
-      nested <- .margot_rs_table_paths(tables_dir)
+      nested <- .margot_rs_table_paths(tables_dir, table_names)
       if (all(file_test("-f", nested)) || !any(present)) paths <- nested
     }
   } else {
     stop("Supply a margot result or an existing directory containing the exported CSV tables.")
   }
   missing_tables <- is.na(paths) | !file_test("-f", paths)
-  if (any(missing_tables)) stop("Missing exported CSV tables: ", paste0(.margot_rs_table_names[missing_tables], ".csv", collapse = ", "))
+  if (any(missing_tables)) stop("Missing exported CSV tables: ", paste0(table_names[missing_tables], ".csv", collapse = ", "))
   lapply(paths, function(path) {
     size <- file.size(path)
     if (is.na(size) || size == 0) stop("Empty or unreadable exported CSV file: ", path)
@@ -509,17 +673,33 @@ margot_rs_read_tables <- function(result) {
     # outcome labels such as "001" and "NA" must survive import unchanged
     labels <- c("outcome", "estimand", "scale", "unavailable_reasons", "regularisation_status",
                 "regularisation_note", "arm", "role",
-                "candidate", "failure_reason", "phase", "resumed_component")
+                "candidate", "failure_reason", "phase", "resumed_component", "diagnostic", "policy_name",
+                "policy_kind", "policy", "blocking_reasons", "preview_basis", "exposure_law_digest",
+                "observed_mass_quantiles", "observed_q_quantiles", "mechanical_constants", "ratio_quantiles",
+                "predicted_prob_quantiles", "calibration")
     classes <- ifelse(columns %in% labels, "character", NA_character_)
     classes[columns %in% c("interval_available", "failed", "skipped_identity_exposure_law")] <- "logical"
     classes[columns %in% c("occasion", "reached", "unreached", "reached_censored", "policy_zero", "positive",
-                           "observed", "zero_observed_mass", "positive_above_cap", "fold")] <- "integer"
+                           "observed", "zero_observed_mass", "positive_above_cap", "fold",
+                           "missing_predictions", "observed_next", "censored_next", "zero_q_on_observed",
+                           "policy_zero_count", "mechanical_branch_count", "estimated_positive_count",
+                           "estimated_zero_count", "invalid_ratio_count", "zero_fitted_destination_mass_count",
+                           "unseen_demanded_level_in_training_fold_count", "observed_count", "min_outer_train_count",
+                           "zero_count_train_folds", "zero_predicted_mass_count")] <- "integer"
     classes[columns %in% c("point", "standard_error", "ci_low", "ci_high", "exposure_outside_fraction",
                            "raw_joint_outside_fraction", "effective_sample_size", "cap_threshold",
                            "fraction_positive_above_cap", "retained_factor_mass_fraction", "trim",
                            "max_cumulative_weight_unweighted", "max_cumulative_weight_weighted",
                            "top_1pct_contrast_variance_share", "untrimmed_correction_shift",
-                           "untrimmed_correction_shift_se", "weight", "validation_loss", "seconds", "count")] <- "numeric"
+                           "untrimmed_correction_shift_se", "weight", "validation_loss", "seconds", "count",
+                           "threshold", "capped_ess", "level", "reached_weight_sum", "min_positive_observed_mass",
+                           "weighted_brier_score", "weighted_log_loss", "weighted_retention_rate",
+                           "min_positive_q_on_observed", "policy_zero_fraction", "mechanical_branch_fraction",
+                           "upper_tail_gt_10_fraction", "lower_tail_lt_0_1_fraction", "weighted_mean_ratio",
+                           "weighted_unsupported_policy_mass", "exposure_ess", "exposure_cluster_ess",
+                           "exposure_ess_ratio", "exposure_cluster_ess_ratio", "retention_ess",
+                           "retention_cluster_ess", "retention_ess_ratio", "retention_cluster_ess_ratio",
+                           "observed_weighted_prevalence", "implied_shifted_prevalence", "mean_predicted_prob")] <- "numeric"
     utils::read.csv(path, colClasses = classes, na.strings = "", stringsAsFactors = FALSE,
                     check.names = FALSE, encoding = "UTF-8")
   })
@@ -561,7 +741,8 @@ margot_rs_read_tables <- function(result) {
   if (export_csv || dir.exists(tables_dir)) {
     tables_dir <- margot_rs_assert_external_dir(tables_dir, allow_in_repo)
   }
-  tables <- .margot_rs_table_paths(tables_dir)
+  table_names <- if (command == "positivity") .margot_rs_positivity_table_names else .margot_rs_table_names
+  tables <- .margot_rs_table_paths(tables_dir, table_names)
   input_path <- file.path(out_dir, "input.json")
   report_path <- file.path(out_dir, "report.json")
   primary <- c(input_path, report_path)
@@ -627,8 +808,9 @@ margot_rs_read_tables <- function(result) {
     warning("cannot delete retired CSV files: ", paste(retired[file.exists(retired)], collapse = ", "))
   }
   result <- c(report, list(paths = list(input = input_path, report = report_path, tables = if (export_csv) tables else character())))
-  if (command == "run-batch") return(structure(result, class = "margot_rs_batch_result"))
-  structure(result, class = "margot_rs_result")
+  class <- switch(command, "run-batch" = "margot_rs_batch_result",
+                  positivity = "margot_rs_positivity_result", "margot_rs_result")
+  structure(result, class = class)
 }
 
 .margot_rs_print_regularisation <- function(x) {
@@ -670,6 +852,18 @@ print.margot_rs_result <- function(x, ...) {
   }
   if (is.null(x$timings)) cat("Timings were not recorded.\n") else {
     cat("Elapsed", fmt(x$timings$total_seconds), "seconds;", length(x$timings$resumed_components), "components resumed\n")
+  }
+  invisible(x)
+}
+
+print.margot_rs_positivity_result <- function(x, ...) {
+  cat("Margot positivity audit\n")
+  cat(x$baseline$n_participants, "participants,", length(x$exposure_laws), "exposure occasions,",
+      x$baseline$independent_units, "independent units\n")
+  for (name in names(x$policies)) {
+    policy <- x$policies[[name]]
+    reasons <- if (length(policy$blocking_reasons)) paste(unlist(policy$blocking_reasons), collapse = ", ") else "none"
+    cat(name, "(", policy$policy_kind, ")  Blocking reasons ", reasons, "\n", sep = "")
   }
   invisible(x)
 }

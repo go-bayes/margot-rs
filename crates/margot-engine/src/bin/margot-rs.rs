@@ -5,7 +5,7 @@ use margot_core::{
 };
 use margot_engine::{
     report_export, BatchRunInput, EngineError, MultiWaveBatchRunInput, MultiWaveRunInput,
-    PipelineOptions, ReportDetail, RunConfig, RunInput,
+    PipelineOptions, PositivityInput, ReportDetail, RunConfig, RunInput,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,8 +19,9 @@ use std::{
 const HELP: &str = "margot-rs plan REQUEST.json|- [--out FILE] [--overwrite]
 margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
 margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
+margot-rs positivity INPUT.json|- [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
 margot-rs inspect REPORT.json|- [--format text|json]
-margot-rs export RUN_REPORT.json|- --out-dir DIR [--overwrite]
+margot-rs export REPORT.json|- --out-dir DIR [--overwrite]
 margot-rs --version | -V";
 
 #[derive(Default)]
@@ -48,16 +49,18 @@ impl Options {
                     .ok_or_else(|| invalid(format!("expected a value for {flag}")))
             };
             match (command, flag.as_str()) {
-                ("plan" | "run" | "run-batch", "--out") if opts.out.is_none() => {
+                ("plan" | "run" | "run-batch" | "positivity", "--out") if opts.out.is_none() => {
                     opts.out = Some(value()?.into())
                 }
-                ("plan" | "run" | "run-batch" | "export", "--overwrite") if !opts.overwrite => {
+                ("plan" | "run" | "run-batch" | "positivity" | "export", "--overwrite")
+                    if !opts.overwrite =>
+                {
                     opts.overwrite = true
                 }
                 ("run" | "run-batch", "--checkpoint-dir") if opts.checkpoint_dir.is_none() => {
                     opts.checkpoint_dir = Some(value()?.into())
                 }
-                ("run" | "run-batch", "--threads") if opts.threads.is_none() => {
+                ("run" | "run-batch" | "positivity", "--threads") if opts.threads.is_none() => {
                     opts.threads = Some(
                         value()?
                             .parse::<usize>()
@@ -66,7 +69,9 @@ impl Options {
                             .ok_or_else(|| invalid("--threads requires a positive integer"))?,
                     );
                 }
-                ("run" | "run-batch", "--report-detail") if opts.report_detail.is_none() => {
+                ("run" | "run-batch" | "positivity", "--report-detail")
+                    if opts.report_detail.is_none() =>
+                {
                     opts.report_detail = Some(match value()?.as_str() {
                         "full" => ReportDetail::Full,
                         "compact" => ReportDetail::Compact,
@@ -182,7 +187,7 @@ fn execute() -> Result<ExitCode, EngineError> {
     }
     if !matches!(
         command.as_str(),
-        "plan" | "run" | "run-batch" | "inspect" | "export"
+        "plan" | "run" | "run-batch" | "positivity" | "inspect" | "export"
     ) {
         return Err(invalid(HELP));
     }
@@ -205,6 +210,17 @@ fn execute() -> Result<ExitCode, EngineError> {
             if report.status == OverallStatus::Invalid {
                 return Ok(ExitCode::from(2));
             }
+        }
+        "positivity" => {
+            let mut input: PositivityInput =
+                serde_json::from_reader(reader(&path).map_err(invalid)?).map_err(invalid)?;
+            if let Some(threads) = opts.threads {
+                input.config.max_threads = threads;
+            }
+            if let Some(detail) = opts.report_detail {
+                input.config.report_detail = detail;
+            }
+            opts.emit(&input.run()?)?;
         }
         "run" | "run-batch" => {
             #[derive(Deserialize)]

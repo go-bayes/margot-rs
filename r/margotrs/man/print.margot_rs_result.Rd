@@ -2,7 +2,7 @@
 \alias{print.margot_rs_result}
 \alias{print.margot_rs_batch_result}
 \title{Print the fitted policy comparison}
-\description{For a single outcome, print the arm estimates, contrast, uncertainty, ratio when available, and timing status. For a batch, print the shifted-minus-natural contrast for each outcome. Both methods display the trim value and regularisation label when the report includes them.}
+\description{For a single outcome, print the arm estimates, contrast, uncertainty, ratio when available, degraded exposure-law warnings, and timing status. For a batch, print the shifted-minus-natural contrast, standard error, 95\% confidence interval or unavailability reasons, and any degraded exposure-law warnings for each outcome. Both methods display the trim value and regularisation label when the report includes them.}
 \usage{
 \method{print}{margot_rs_result}(x, ...)
 \method{print}{margot_rs_batch_result}(x, ...)

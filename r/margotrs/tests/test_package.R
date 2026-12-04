@@ -16,7 +16,8 @@ test_presets <- function(root) {
               proportional_odds = regression_json("proportional_odds"),
               forest = '{"algorithm":{"forest":{"n_trees":80,"mtry":null,"min_node_size":5,"max_depth":12,"max_bins":64,"sample_fraction":1}}}',
               hist_gbm = '{"algorithm":{"hist_gbm":{"n_rounds":80,"learning_rate":0.05,"max_depth":4,"max_bins":64,"l2_leaf":0.01,"min_child_weight":0.001,"min_split_gain":0}}}',
-              xbart = '{"algorithm":{"xbart":{"n_trees":25,"burn_in":6,"n_sweeps":12,"max_depth":5,"max_bins":64,"min_node_size":5,"prior_alpha":0.95,"prior_beta":1.25,"leaf_prior_scale":0.25}}}')
+              xbart_continuous = '{"algorithm":{"xbart":{"n_trees":25,"burn_in":6,"n_sweeps":12,"max_depth":5,"max_bins":64,"min_node_size":5,"prior_alpha":0.95,"prior_beta":1.25,"leaf_prior_scale":0.5}}}',
+              xbart_binary = '{"algorithm":{"xbart":{"n_trees":25,"burn_in":6,"n_sweeps":12,"max_depth":5,"max_bins":64,"min_node_size":5,"prior_alpha":0.95,"prior_beta":1.25,"leaf_prior_scale":2}}}')
   check_wire <- function(library, families) {
     margotrs:::.margot_rs_json(library, path)
     expected <- paste0("[", paste(golden[families], collapse = ","), "]")
@@ -24,7 +25,8 @@ test_presets <- function(root) {
   }
   for (kind in c("continuous", "binary")) {
     regression <- if (kind == "continuous") "ridge" else "logistic"
-    families <- c("mean", regression, "forest", "hist_gbm", "xbart")
+    xbart <- if (kind == "continuous") "xbart_continuous" else "xbart_binary"
+    families <- c("mean", regression, "forest", "hist_gbm", xbart)
     check_wire(margot_rs_library("linear", kind), families[1:2])
     check_wire(margot_rs_library("trees_4fam", kind), families[1:4])
     check_wire(margot_rs_library("five_fam_xbart", kind), families)
@@ -36,10 +38,13 @@ test_presets <- function(root) {
   }
   check_wire(margot_rs_library(outcome_kind = "continuous"), c("mean", "ridge"))
   custom <- margot_rs_library("five_fam_xbart", "continuous", n_trees = 7, n_rounds = 3, xbart_trees = 4,
-                              xbart_burn_in = 0, xbart_sweeps = 2)
+                              xbart_burn_in = 0, xbart_sweeps = 2, xbart_prior_beta = 1.5,
+                              xbart_leaf_prior_scale = 0.75)
   stopifnot(identical(custom[[3L]]$algorithm$forest$n_trees, 7L),
             identical(custom[[4L]]$algorithm$hist_gbm$n_rounds, 3L),
-            identical(custom[[5L]]$algorithm$xbart[1:3], list(n_trees = 4L, burn_in = 0L, n_sweeps = 2L)))
+            identical(custom[[5L]]$algorithm$xbart[1:3], list(n_trees = 4L, burn_in = 0L, n_sweeps = 2L)),
+            identical(custom[[5L]]$algorithm$xbart$prior_beta, 1.5),
+            identical(custom[[5L]]$algorithm$xbart$leaf_prior_scale, 0.75))
   for (bad in list("tree", NA_character_, c("linear", "trees_4fam"), 1)) {
     expect_error(margot_rs_library(bad), "preset")
   }
@@ -52,20 +57,29 @@ test_presets <- function(root) {
   for (preset in c("exposure_linear", "exposure_nonlinear", "observation_linear", "observation_nonlinear")) {
     expect_error(margot_rs_library(preset, "continuous"), "does not take outcome_kind")
   }
-  tuning <- list(n_trees = 80L, n_rounds = 80L, xbart_trees = 25L, xbart_burn_in = 6L, xbart_sweeps = 12L)
+  tuning <- list(n_trees = 80L, n_rounds = 80L, xbart_trees = 25L, xbart_burn_in = 6L, xbart_sweeps = 12L,
+                 xbart_prior_beta = 1.25, xbart_leaf_prior_scale = 0.5)
   for (preset in c("linear", "exposure_linear", "observation_linear", "trees_4fam", "exposure_nonlinear", "observation_nonlinear")) {
     kind <- if (preset %in% c("linear", "trees_4fam")) "continuous" else NULL
-    unused <- if (preset %in% c("linear", "exposure_linear", "observation_linear")) tuning else tuning[3:5]
+    unused <- if (preset %in% c("linear", "exposure_linear", "observation_linear")) tuning else tuning[3:7]
     for (name in names(unused)) {
       expect_error(do.call(margot_rs_library, c(list(preset, kind), unused[name])), paste0("unused tuning arguments for ", preset, ": ", name))
     }
   }
-  for (name in names(tuning)) {
+  for (name in names(tuning)[1:5]) {
     args <- list("five_fam_xbart", "continuous")
     for (bad in list(-1L, 1.25, Inf, NA_real_, "2", matrix(2L), array(2L, c(1L, 1L, 1L)), c(1, 2), .Machine$integer.max + 1)) {
       expect_error(do.call(margot_rs_library, c(args, setNames(list(bad), name))), name)
     }
     if (name != "xbart_burn_in") expect_error(do.call(margot_rs_library, c(args, setNames(list(0L), name))), name)
+  }
+  stopifnot(identical(margot_rs_library("five_fam_xbart", "continuous", xbart_prior_beta = 0)[[5L]]$algorithm$xbart$prior_beta, 0))
+  expect_error(margot_rs_library("five_fam_xbart", "continuous", xbart_leaf_prior_scale = 0), "xbart_leaf_prior_scale")
+  for (name in c("xbart_prior_beta", "xbart_leaf_prior_scale")) {
+    args <- list("five_fam_xbart", "continuous")
+    for (bad in list(-1, Inf, NaN, NA_real_, "1", c(1, 2), matrix(1))) {
+      expect_error(do.call(margot_rs_library, c(args, setNames(list(bad), name))), name)
+    }
   }
 }
 
@@ -444,6 +458,62 @@ test_client_inputs <- function(root) {
   batch_args$outcomes[[2L]]$name <- "event"
   expect_error(do.call(margot_rs_prepare_multi_wave_batch_input, batch_args), "unique")
 
+  # weight = NULL emits unit weights, known_baseline_rule, and empty weight_dependencies
+  unweighted <- c(two, list(outcome = "score2"))
+  unweighted$weight <- NULL
+  unweighted$weight_dependencies <- NULL
+  unweighted$config$weight_mechanism <- NULL
+  unweighted$config$skip_identity_exposure_laws <- NULL
+  prep_u <- do.call(margot_rs_prepare_input, unweighted)
+  stopifnot(identical(as.numeric(prep_u$cohort$baseline_population_weight), rep(1, nrow(d))),
+            identical(prep_u$config$weight_mechanism, "known_baseline_rule"),
+            identical(as.character(prep_u$cohort$weight_dependencies), character(0)),
+            identical(prep_u$config$skip_identity_exposure_laws, TRUE))
+  unweighted$config$skip_identity_exposure_laws <- FALSE
+  stopifnot(identical(do.call(margot_rs_prepare_input, unweighted)$config$skip_identity_exposure_laws, FALSE))
+  unweighted$config$skip_identity_exposure_laws <- TRUE
+  unweighted$config$fail_on_degraded_exposure_law <- TRUE
+  stopifnot(identical(do.call(margot_rs_prepare_input, unweighted)$config$fail_on_degraded_exposure_law, TRUE))
+  unweighted$config$fail_on_degraded_exposure_law <- "yes"
+  expect_error(do.call(margot_rs_prepare_input, unweighted), "fail_on_degraded_exposure_law must be TRUE or FALSE")
+  unweighted$config$fail_on_degraded_exposure_law <- NULL
+  unweighted$weight_dependencies <- "w"
+  expect_error(do.call(margot_rs_prepare_input, unweighted), "non-empty weight_dependencies")
+  unweighted$weight_dependencies <- NULL
+  unweighted$config$weight_mechanism <- "estimated"
+  expect_error(do.call(margot_rs_prepare_input, unweighted), "known_baseline_rule")
+
+  # unweighted multi-wave and batch builders
+  u_multi <- c(three, list(outcome = "event3", outcome_kind = "binary", masks = c("r2", "r3", "r4")))
+  u_multi$weight <- NULL
+  u_multi$weight_dependencies <- NULL
+  u_multi$config$weight_mechanism <- NULL
+  prep_um <- do.call(margot_rs_prepare_multi_wave_input, u_multi)
+  stopifnot(identical(as.numeric(prep_um$cohort$baseline_population_weight), rep(1, nrow(d))),
+            identical(prep_um$config$weight_mechanism, "known_baseline_rule"))
+  u_batch <- c(three, list(masks = c("r2", "r3"), outcomes = specs))
+  u_batch$weight <- NULL
+  u_batch$weight_dependencies <- NULL
+  u_batch$config$weight_mechanism <- NULL
+  prep_ub <- do.call(margot_rs_prepare_multi_wave_batch_input, u_batch)
+  stopifnot(identical(as.numeric(prep_ub$shared$baseline_population_weight), rep(1, nrow(d))),
+            identical(prep_ub$config$weight_mechanism, "known_baseline_rule"))
+  u_batch$weight_dependencies <- "w"
+  expect_error(do.call(margot_rs_prepare_multi_wave_batch_input, u_batch), "non-empty weight_dependencies")
+
+  # supplied weight column with interval_required rejects omitted, unknown, or estimated weight_mechanism
+  for (bad_mech in list(NULL, "unknown", "estimated")) {
+    bad_w <- c(two, list(outcome = "score2"))
+    bad_w$config$inference <- "interval_required"
+    bad_w$config["weight_mechanism"] <- list(bad_mech)
+    expect_error(do.call(margot_rs_prepare_input, bad_w), "interval_required with a weight column")
+  }
+  ok_point <- c(two, list(outcome = "score2"))
+  ok_point$config$inference <- "point_allowed"
+  ok_point$config$weight_mechanism <- "unknown"
+  ok_point$weight_dependencies <- NULL
+  stopifnot(identical(do.call(margot_rs_prepare_input, ok_point)$config$weight_mechanism, "unknown"))
+
   if (!nzchar(Sys.getenv("MARGOT_RS_BIN"))) {
     message("Skipping live margot executable tests because MARGOT_RS_BIN is unset.")
     return(invisible(NULL))
@@ -528,6 +598,35 @@ test_print_run_recovery <- function() {
   run$schema_version <- 1L
   run$timings <- list(total_seconds = 1, resumed_components = list("shared_fold_0.json"))
   stopifnot("Elapsed 1 seconds; 1 components resumed" %in% capture.output(print(run)))
+
+  run$degraded_exposure_laws <- list(list(
+    task = "outer/0/g/2",
+    failed_candidates = list("1/proportional_odds"),
+    failure_reasons = list("MissingClasses"),
+    surviving_candidates = list("0/mean")
+  ))
+  text <- capture.output(print(run))
+  stopifnot(any(grepl("Warning: degraded exposure laws", text, fixed = TRUE)),
+            any(grepl("outer/0/g/2", text, fixed = TRUE)))
+
+  batch <- structure(list(
+    trim = 0.999,
+    regularisation_status = "trimmed_ratio_cap",
+    outcomes = list(
+      a = list(
+        contrast = list(point = 0.25, standard_error = 0.05, confidence_interval = list(0.15, 0.35)),
+        degraded_exposure_laws = run$degraded_exposure_laws
+      ),
+      b = list(
+        contrast = list(point = -0.1, standard_error = NULL, confidence_interval = NULL),
+        interval_unavailable_reasons = list("point_only_requested")
+      )
+    )
+  ), class = "margot_rs_batch_result")
+  btext <- capture.output(print(batch))
+  stopifnot(any(grepl("SE 0.05  95% CI [0.15, 0.35]", btext, fixed = TRUE)),
+            any(grepl("95% CI unavailable: point_only_requested", btext, fixed = TRUE)),
+            any(grepl("Warning: degraded exposure laws", btext, fixed = TRUE)))
 }
 
 test_positivity <- function(root) {
@@ -545,6 +644,12 @@ test_positivity <- function(root) {
                policies = list("001" = margot_rs_policy_risk_ratio_ipsi(1L, 2),
                                "NA" = c(1L, 1L), natural = margot_rs_policy_kernel(diag(2))))
   complete <- do.call(margot_rs_prepare_positivity_input, args)
+  unweighted_pos <- args
+  unweighted_pos$weight <- NULL
+  prep_upos <- do.call(margot_rs_prepare_positivity_input, unweighted_pos)
+  stopifnot(identical(as.numeric(prep_upos$cohort$baseline_population_weight), rep(1, nrow(data))))
+  unweighted_pos$weight_dependencies <- "a1"
+  expect_error(do.call(margot_rs_prepare_positivity_input, unweighted_pos), "non-empty weight_dependencies")
   stopifnot(identical(complete$cohort$observation_masks$kind, "complete"),
             identical(complete$policies[["001"]], margot_rs_policy_risk_ratio_ipsi(1L, 2)),
             identical(complete$policies[["NA"]]$kind, "deterministic_map"),

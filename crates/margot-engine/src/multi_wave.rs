@@ -1,8 +1,8 @@
 //! Schema-v2 split-local backward regression and held-out SDR.
 use crate::checkpoint::{LawCohort, LawRecovery, LawRequest, LawStore, ReportLabel};
 use crate::ensemble::{
-    fit_fixed_target, fit_with, map_ordered, Ensemble, EnsembleSpec, FitOptions, LearningRecord,
-    Views,
+    degraded_exposure_laws, fit_fixed_target, fit_with, map_ordered, DegradedExposureLaw, Ensemble,
+    EnsembleSpec, FitOptions, LearningRecord, Views,
 };
 use crate::pipeline::{
     ensemble_spec, predict, thread_budget, validate_outcome, LawFit, SharedLawCache,
@@ -146,6 +146,8 @@ pub struct MultiWaveRunReport {
     pub shift_factors: MultiWaveFactorReport,
     pub training_factors: Vec<MultiWaveTrainingFactors>,
     pub learning: Vec<LearningRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_exposure_laws: Vec<DegradedExposureLaw>,
     pub natural: Estimate,
     pub shift: Estimate,
     pub contrast: Estimate,
@@ -194,6 +196,8 @@ struct ReportWire {
     shift_factors: Box<RawValue>,
     training_factors: Vec<MultiWaveTrainingFactors>,
     learning: Vec<Box<RawValue>>,
+    #[serde(default)]
+    degraded_exposure_laws: Vec<DegradedExposureLaw>,
     natural: Box<RawValue>,
     shift: Box<RawValue>,
     contrast: Box<RawValue>,
@@ -255,6 +259,7 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
                 .into_iter()
                 .map(|raw| read_learning_row(&raw, detail))
                 .collect::<serde_json::Result<_>>()?,
+            degraded_exposure_laws: wire.degraded_exposure_laws,
             natural: estimate(wire.natural)?,
             shift: estimate(wire.shift)?,
             contrast: estimate(wire.contrast)?,
@@ -397,6 +402,9 @@ impl Serialize for MultiWaveRunReport {
             }
         }
         row.serialize_entry("training_factors", &self.training_factors)?;
+        if !self.degraded_exposure_laws.is_empty() {
+            row.serialize_entry("degraded_exposure_laws", &self.degraded_exposure_laws)?;
+        }
         for (key, est) in [
             ("natural", &self.natural),
             ("shift", &self.shift),
@@ -1317,7 +1325,7 @@ impl<'a> MultiWavePlan<'a> {
     ) -> Result<Self> {
         let waves = cohort.occasions();
         let config = &settings.fitting;
-        let depth = settings.nesting_depth_limit.unwrap_or((waves - 1).min(2));
+        let depth = settings.nesting_depth_limit.unwrap_or((waves - 1).min(1));
         if depth >= waves {
             return Err(DataError("nesting depth must be between zero and T minus one").into());
         }
@@ -1331,16 +1339,9 @@ impl<'a> MultiWavePlan<'a> {
                 DataError("expected two or more levels and an identity natural policy").into(),
             );
         }
-        let global_identity = policies[1].iter().all(TransitionKernel::is_identity);
-        let tagged = images
-            .iter()
-            .any(|p| matches!(p, MultiWavePolicyImages::Tagged(_)));
         let skip: Vec<_> = policies[1]
             .iter()
-            .map(|p| {
-                config.skip_identity_exposure_laws
-                    && (global_identity || !tagged && p.is_identity())
-            })
+            .map(|p| config.skip_identity_exposure_laws && p.is_identity())
             .collect();
         if config.max_threads == 0
             || config.inner_folds < 2
@@ -1358,6 +1359,10 @@ impl<'a> MultiWavePlan<'a> {
             skip,
             depth,
         })
+    }
+
+    pub(crate) fn depth(&self) -> usize {
+        self.depth
     }
 
     pub(crate) fn check_budget(&self, config: &PipelineConfig) -> Result<()> {
@@ -1557,6 +1562,16 @@ impl MultiWaveRunConfig {
             law_recovery: store.map(|_| law_recovery),
         });
 
+        let degraded = degraded_exposure_laws(&learning);
+        if config.fail_on_degraded_exposure_law && !degraded.is_empty() {
+            let tasks: Vec<_> = degraded.iter().map(|d| d.task.as_str()).collect();
+            return Err(EngineError::Invalid(format!(
+                "exposure law degraded to mean-only after candidate failure: {}",
+                tasks.join(", ")
+            )));
+        }
+        let mut resolved_config = self.clone();
+        resolved_config.nesting_depth_limit = Some(effective_nesting_depth);
         let measured_seconds =
             fold_seconds + timings.as_ref().map_or(0.0, |t| t.paired_sdr_seconds);
         Ok((
@@ -1572,11 +1587,13 @@ impl MultiWaveRunConfig {
                 effective_nesting_depth,
                 nesting_mode: if effective_nesting_depth == waves - 1 {
                     "full"
+                } else if effective_nesting_depth == 0 {
+                    "none"
                 } else {
-                    "capped_in_sample"
+                    "partial"
                 },
                 recursion: "indexed_backward_sdr_v2",
-                config: self.clone(),
+                config: resolved_config,
                 regularisation_status: config.trim.status(),
                 regularisation_note: config.trim.status().note().map(String::from),
                 cohort_digest: cohort.content_digest(),
@@ -1607,6 +1624,7 @@ impl MultiWaveRunConfig {
                 shift_factors,
                 training_factors,
                 learning,
+                degraded_exposure_laws: degraded,
                 natural: Estimate::from_sdr(result.natural),
                 shift: Estimate::from_sdr(result.shifted),
                 contrast: Estimate::from_sdr(result.contrast),

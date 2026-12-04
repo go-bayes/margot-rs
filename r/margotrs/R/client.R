@@ -61,7 +61,7 @@ margot_rs_assert_external_dir <- function(path, allow_in_repo = FALSE) {
   invisible(current)
 }
 
-margot_rs_prepare_input <- function(data, id, weight, exposures, baseline = character(),
+margot_rs_prepare_input <- function(data, id, weight = NULL, exposures, baseline = character(),
                                     concurrent = character(), outcome, cluster = NULL, masks,
                                     exposure_domain, natural, shift,
                                     outcome_kind = c("continuous", "binary"), config,
@@ -77,7 +77,7 @@ margot_rs_prepare_input <- function(data, id, weight, exposures, baseline = char
                      original_missingness, observation_reason, 1L)
 }
 
-margot_rs_prepare_multi_wave_input <- function(data, id, weight, exposures, covariates_by_occasion,
+margot_rs_prepare_multi_wave_input <- function(data, id, weight = NULL, exposures, covariates_by_occasion,
                                                outcome, cluster = NULL, masks, exposure_domain, natural, shift,
                                                outcome_kind = c("continuous", "binary"), config,
                                                weight_dependencies = NULL, original_missingness = NULL,
@@ -122,12 +122,19 @@ margot_rs_prepare_multi_wave_input <- function(data, id, weight, exposures, cova
 }
 
 # masks name the shared R2 through RT columns; each endpoint names its own final mask
-margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight, exposures, covariates_by_occasion,
+margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, exposures, covariates_by_occasion,
                                                      outcomes, cluster = NULL, masks, exposure_domain, natural,
-                                                     shift, config, weight_dependencies, original_missingness = NULL,
+                                                     shift, config, weight_dependencies = NULL, original_missingness = NULL,
                                                      observation_reason = NULL) {
   if (!is.list(config) || is.null(names(config)) || anyDuplicated(names(config))) stop("expected a named config list")
-  if (missing(weight_dependencies) || is.null(weight_dependencies)) stop("supply weight_dependencies explicitly")
+  if (is.null(weight)) {
+    if (!is.null(weight_dependencies) && length(weight_dependencies) > 0L) {
+      stop("weight = NULL cannot be combined with non-empty weight_dependencies")
+    }
+    weight_dependencies <- character(0)
+  } else if (missing(weight_dependencies) || is.null(weight_dependencies)) {
+    stop("supply weight_dependencies explicitly")
+  }
   if (!is.list(outcomes) || !length(outcomes)) stop("batch requires at least one outcome")
   waves <- length(exposures)
   if (!is.character(masks) || length(masks) != waves - 1L || !all(masks %in% names(data))) {
@@ -325,7 +332,7 @@ margot_rs_policy_kernel <- function(matrix = NULL, by_occasion = NULL) {
   )
 }
 
-margot_rs_prepare_positivity_input <- function(data, id, weight, exposures, covariates_by_occasion,
+margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposures, covariates_by_occasion,
                                                exposure_domain, observation_masks, config, policies = list(),
                                                cluster = NULL, weight_dependencies = character(),
                                                original_missingness = NULL, observation_reason = NULL) {
@@ -359,7 +366,7 @@ margot_rs_prepare_positivity_input <- function(data, id, weight, exposures, cova
     if (length(x) != size || (length(x) && (!is.character(x) || anyNA(x) ||
         any(!nzchar(x)) || !all(x %in% names(data))))) stop("invalid column names for ", label)
   }
-  for (name in c("id", "weight", if (!outcome_free) "outcome")) column_names(get(name), 1L, name)
+  for (name in c("id", if (!is.null(weight)) "weight", if (!outcome_free) "outcome")) column_names(get(name), 1L, name)
   waves <- if (schema_version == 1L) 2L else length(exposures)
   .margot_rs_count(waves, "exposure occasions", if (outcome_free) 1 else 2, 64)
   column_names(exposures, waves, "exposures")
@@ -398,8 +405,12 @@ margot_rs_prepare_positivity_input <- function(data, id, weight, exposures, cova
   }
   participant_id <- ids(id)
   if (anyDuplicated(participant_id)) stop("duplicate participant identifiers")
-  weights <- numeric_column(weight)
-  if (anyNA(weights) || any(weights <= 0)) stop("weights must be positive and finite")
+  if (is.null(weight)) {
+    weights <- rep(1, nrow(data))
+  } else {
+    weights <- numeric_column(weight)
+    if (anyNA(weights) || any(weights <= 0)) stop("weights must be positive and finite")
+  }
   mask <- function(name) {
     x <- data[[name]]
     if (!(is.logical(x) || is.numeric(x)) || !is.null(dim(x)) || !all(x %in% c(0, 1))) stop("expected complete 0/1 masks in ", name)
@@ -513,11 +524,28 @@ margot_rs_prepare_positivity_input <- function(data, id, weight, exposures, cova
     value <- config[[name]]
     if (!is.character(value) || length(value) != 1L || !value %in% choices[[name]]) stop("invalid ", name)
   }
-  if (is.null(weight_dependencies)) {
-    if (!is.null(config$weight_mechanism) && config$weight_mechanism != "unknown") {
-      stop("supply weight_dependencies explicitly for weight_mechanism = ", config$weight_mechanism)
+  if (is.null(weight)) {
+    if (!is.null(weight_dependencies) && length(weight_dependencies) > 0L) {
+      stop("weight = NULL cannot be combined with non-empty weight_dependencies")
+    }
+    if (!outcome_free) {
+      if (!is.null(config$weight_mechanism) && !identical(config$weight_mechanism, "known_baseline_rule")) {
+        stop("weight = NULL requires omitted or 'known_baseline_rule' weight_mechanism")
+      }
+      config$weight_mechanism <- "known_baseline_rule"
     }
     weight_dependencies <- character(0)
+  } else {
+    if (!outcome_free && identical(config$inference, "interval_required") &&
+        !identical(config$weight_mechanism, "known_baseline_rule")) {
+      stop("interval_required with a weight column requires config$weight_mechanism = 'known_baseline_rule'")
+    }
+    if (is.null(weight_dependencies)) {
+      if (!is.null(config$weight_mechanism) && config$weight_mechanism != "unknown") {
+        stop("supply weight_dependencies explicitly for weight_mechanism = ", config$weight_mechanism)
+      }
+      weight_dependencies <- character(0)
+    }
   }
   if (!is.character(weight_dependencies) || !is.null(dim(weight_dependencies)) ||
       anyNA(weight_dependencies) || anyDuplicated(weight_dependencies) ||
@@ -525,7 +553,11 @@ margot_rs_prepare_positivity_input <- function(data, id, weight, exposures, cova
   for (name in c("outer_folds", "inner_folds")) .margot_rs_count(config[[name]], name, 2, 65535)
   .margot_rs_count(config$root_seed, "root_seed", 0, 2^53 - 1)
   if (!is.null(config$max_threads)) .margot_rs_count(config$max_threads, "max_threads", 1)
-  for (name in intersect(names(config), c("skip_identity_exposure_laws", "record_timings", "request_risk_ratio"))) {
+  if (!outcome_free && !"skip_identity_exposure_laws" %in% names(config)) {
+    config$skip_identity_exposure_laws <- TRUE
+  }
+  for (name in intersect(names(config), c("skip_identity_exposure_laws", "record_timings",
+                                          "request_risk_ratio", "fail_on_degraded_exposure_law"))) {
     .margot_rs_flag(config[[name]], name)
   }
   roles <- if (outcome_free) c("exposure", if (!is.null(config$observation)) "observation") else
@@ -838,14 +870,32 @@ margot_rs_read_tables <- function(result) {
   if (!is.null(x$regularisation_note)) cat(x$regularisation_note, "\n", sep = "")
 }
 
+.margot_rs_print_degraded_exposure_laws <- function(degraded, indent = "") {
+  if (!length(degraded)) return(invisible(NULL))
+  labels <- vapply(degraded, function(item) {
+    failed <- paste(unlist(item$failed_candidates), collapse = ", ")
+    paste0(item$task, " (failed: ", failed, ")")
+  }, character(1L))
+  cat(indent, "Warning: degraded exposure laws fell back to marginal mean after candidate failure: ",
+      paste(labels, collapse = "; "), "\n", sep = "")
+}
+
 print.margot_rs_batch_result <- function(x, ...) {
+  fmt <- function(point) if (is.null(point)) "unavailable" else format(point, digits = 6L)
+  interval <- function(ci, reasons) {
+    if (is.null(ci)) return(paste("95% CI unavailable:", paste(unlist(reasons), collapse = ", ")))
+    paste0("95% CI [", fmt(ci[[1L]]), ", ", fmt(ci[[2L]]), "]")
+  }
   count <- length(x$outcomes)
   cat("margot batch (", count, if (count == 1L) " outcome" else " outcomes", ")\n", sep = "")
   .margot_rs_print_regularisation(x)
   for (name in names(x$outcomes)) {
-    point <- x$outcomes[[name]]$contrast$point
-    value <- if (is.null(point)) "unavailable" else format(point, digits = 6L)
-    cat(name, "  shifted minus natural = ", value, "\n", sep = "")
+    outcome <- x$outcomes[[name]]
+    contrast <- outcome$contrast
+    cat(name, "  shifted minus natural = ", fmt(contrast$point),
+        "  SE ", fmt(contrast$standard_error), "  ",
+        interval(contrast$confidence_interval, outcome$interval_unavailable_reasons), "\n", sep = "")
+    .margot_rs_print_degraded_exposure_laws(outcome$degraded_exposure_laws, indent = "  ")
   }
   invisible(x)
 }
@@ -858,6 +908,7 @@ print.margot_rs_result <- function(x, ...) {
   }
   cat("margot ", x$status, "\n", sep = "")
   .margot_rs_print_regularisation(x)
+  .margot_rs_print_degraded_exposure_laws(x$degraded_exposure_laws)
   for (name in c("natural", "shift", "contrast")) {
     arm <- x[[name]]
     cat(name, fmt(arm$point), " SE", fmt(arm$standard_error), " ", interval(arm$confidence_interval, x$interval_unavailable_reasons), "\n")

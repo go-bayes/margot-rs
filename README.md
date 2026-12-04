@@ -1,6 +1,6 @@
 # `margot-rs`
 
-> **Alpha release (`v0.1.0-alpha.1`):** `margot-rs` is early research software presently undergoing empirical validation and active optimisation. Input schemas, CLI options, learner presets and R helpers may change before `1.0.0`. Expect breaking changes.
+> **Alpha release (`v0.2.1-alpha.1`):** `margot-rs` is early research software presently undergoing empirical validation and active optimisation. Input schemas, CLI options, learner presets and R helpers may change before `1.0.0`. Expect breaking changes.
 
 `margot-rs` began with a practical goal: to speed up estimation in the `margot` R package, which wraps the R `lmtp` package (among other things). Both `lmtp` and `margot` estimate a cohort’s average outcome under a *longitudinal modified treatment policy (LMTP)*. As with the tango, it takes two regimes to define any causal estimand. The `lmtp` package offers remarkable flexibility in defining the policies to be compared. `lmtp` is an outstanding package. I encourage most users to start with `lmtp`—it is well validated and fast enough for most studies. However, our lab runs outcome-wide causal inference, which involves fitting dozens of models. A study can exhaust RAM even on the high-spec personal computers that we use. Even when RAM exhaustion is contained, estimation can take weeks in R.
 

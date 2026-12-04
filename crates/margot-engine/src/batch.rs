@@ -680,6 +680,13 @@ impl MultiWaveBatchRunInput {
         let base = &self.config.fitting;
         let images = [&self.natural, &self.shift];
         let plan = MultiWavePlan::new(&first, images, &self.config)?;
+        let resolved_base = MultiWaveRunConfig {
+            fitting: self.config.fitting.clone(),
+            nesting_depth_limit: Some(plan.depth()),
+        };
+        for config in &mut configs {
+            config.nesting_depth_limit = Some(plan.depth());
+        }
         for (spec, config) in self.outcomes.iter().zip(&configs) {
             plan.check_budget(&config.fitting)
                 .map_err(|cause| EngineError::BatchOutcome {
@@ -696,7 +703,7 @@ impl MultiWaveBatchRunInput {
                     digest,
                     images,
                     folds.row_digest(),
-                    self.config.batch_checkpoint_config(),
+                    resolved_base.batch_checkpoint_config(),
                     self.outcomes.iter().zip(&configs).map(|(spec, config)| {
                         OutcomeBinding::new(&spec.name, spec, config.batch_checkpoint_config())
                     }),

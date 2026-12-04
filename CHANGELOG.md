@@ -6,6 +6,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1-alpha.1] - 2026-12-04
+
+### Changed (behaviour-changing defaults & checkpoint invalidation)
+- **Workspace and R package versions synchronised:** Updated workspace `Cargo.toml` to `0.2.1-alpha.1` (previously stamped `0.1.0` in `engine_version`), `r/margotrs/DESCRIPTION` to `0.2.1.9000`, `CITATION.cff` and `README.md`. Bumped `LAW_STORE_SCHEMA` to `2`. Existing checkpoints and law stores from `v0.2.0-alpha.1` are invalidated by the version and source digest change; do not straddle production batches across the upgrade.
+- **Multi-wave nesting depth default and labels:** Omitted `nesting_depth_limit` in schema v2 now resolves to `(waves - 1).min(1)` (previously `(waves - 1).min(2)`) as a computational default, recording the resolved integer in `report.config.nesting_depth_limit`. Replaced the ambiguous `capped_in_sample` label with `full` (`depth == waves - 1`), `partial` (`0 < depth < waves - 1`) and `none` (`depth == 0`, in-sample training targets), while keeping legacy `capped_in_sample` readable during deserialisation.
+- **Identity-wave exposure skipping in both schemas:** Removed the `!tagged` exclusion in schema v1 and schema v2 so per-wave `skip_identity_exposure_laws` skips fitting `g_t` (while retaining `q_t`) whenever both resolved wave kernels are identity, including tagged by-occasion maps, transition matrices and risk-ratio IPSI policies. Defaulted `skip_identity_exposure_laws = TRUE` in the R client builders when omitted.
+- **Response-aware XBART prior scale in `margot_rs_library("five_fam_xbart", ...)`:** Default `xbart_leaf_prior_scale` is now `0.50` for `"continuous"` (standardised response scale, including `stage_one` pseudo-outcomes) and `2.0` for `"binary"` (logit scale), replacing the previous `0.25` shared default. Exposed `xbart_leaf_prior_scale` and `xbart_prior_beta` in `margot_rs_library()`.
+
+### Added
+- **Degraded exposure-law diagnostics:** Both schema-v1 and schema-v2 reports (full and compact), `margot-rs inspect`, and `print.margot_rs_result()` now surface `degraded_exposure_laws` whenever candidate failures (such as `MissingClasses`) eliminate every non-`mean` candidate on an unskipped exposure law, distinguishing failure-driven fallback from legitimate simplex selection of `mean`. Added opt-in `fail_on_degraded_exposure_law` to `PipelineConfig` and the R client.
+- **Unweighted convenience and prepare-time weight guards in R:** `margot_rs_prepare_input()`, `margot_rs_prepare_multi_wave_input()`, `margot_rs_prepare_multi_wave_batch_input()` and `margot_rs_prepare_positivity_input()` now accept `weight = NULL` (generating unit weights, `weight_mechanism = "known_baseline_rule"` and empty `weight_dependencies`). Supplied weight columns under `inference = "interval_required"` now fail fast at prepare time when `weight_mechanism` is omitted, `"unknown"`, or `"estimated"`. `print.margot_rs_batch_result()` now reports per-endpoint SEs, 95% CIs, or interval-unavailability reasons.
+
 ## [0.2.0-alpha.1] - 2026-12-03
 
 ### Changed

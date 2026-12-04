@@ -3,7 +3,8 @@ margot_rs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart
                                          "observation_linear", "observation_nonlinear"),
                               outcome_kind = NULL, n_trees = 80L,
                               n_rounds = 80L, xbart_trees = 25L, xbart_burn_in = 6L,
-                              xbart_sweeps = 12L) {
+                              xbart_sweeps = 12L, xbart_prior_beta = 1.25,
+                              xbart_leaf_prior_scale = NULL) {
   # reject ambiguous or abbreviated selectors in a saved analysis specification
   if (missing(preset)) preset <- preset[[1L]]
   if (!is.character(preset) || length(preset) != 1L || !is.null(dim(preset)) || is.na(preset)) stop("expected a preset name")
@@ -26,7 +27,9 @@ margot_rs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart
   has_xbart <- preset == "five_fam_xbart"
   unused <- c(n_trees = linear && !missing(n_trees), n_rounds = linear && !missing(n_rounds),
               xbart_trees = !has_xbart && !missing(xbart_trees), xbart_burn_in = !has_xbart && !missing(xbart_burn_in),
-              xbart_sweeps = !has_xbart && !missing(xbart_sweeps))
+              xbart_sweeps = !has_xbart && !missing(xbart_sweeps),
+              xbart_prior_beta = !has_xbart && !missing(xbart_prior_beta),
+              xbart_leaf_prior_scale = !has_xbart && !missing(xbart_leaf_prior_scale))
   if (any(unused)) stop("unused tuning arguments for ", preset, ": ", paste(names(unused)[unused], collapse = ", "))
 
   controls <- list(penalty = 0.1, tolerance = 1e-12, max_iterations = 150L)
@@ -45,10 +48,23 @@ margot_rs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart
     .margot_rs_count(xbart_trees, "xbart_trees", 1L)
     .margot_rs_count(xbart_burn_in, "xbart_burn_in", 0L)
     .margot_rs_count(xbart_sweeps, "xbart_sweeps", 1L)
+    if (!is.numeric(xbart_prior_beta) || length(xbart_prior_beta) != 1L || !is.null(dim(xbart_prior_beta)) ||
+        !is.finite(xbart_prior_beta) || xbart_prior_beta < 0) {
+      stop("xbart_prior_beta must be a single finite non-negative number")
+    }
+    if (is.null(xbart_leaf_prior_scale)) {
+      # continuous outcomes standardise to SD 1; binary outcomes fit on the unscaled logit scale
+      xbart_leaf_prior_scale <- if (outcome_kind == "binary") 2.0 else 0.50
+    } else if (!is.numeric(xbart_leaf_prior_scale) || length(xbart_leaf_prior_scale) != 1L ||
+               !is.null(dim(xbart_leaf_prior_scale)) || !is.finite(xbart_leaf_prior_scale) ||
+               xbart_leaf_prior_scale <= 0) {
+      stop("xbart_leaf_prior_scale must be a single finite positive number")
+    }
     # xbart_sweeps maps to XbartConfig.n_sweeps: retained sweeps; total = burn_in + n_sweeps
     xbart <- list(n_trees = as.integer(xbart_trees), burn_in = as.integer(xbart_burn_in),
                   n_sweeps = as.integer(xbart_sweeps), max_depth = 5L, max_bins = 64L,
-                  min_node_size = 5L, prior_alpha = 0.95, prior_beta = 1.25, leaf_prior_scale = 0.25)
+                  min_node_size = 5L, prior_alpha = 0.95, prior_beta = as.numeric(xbart_prior_beta),
+                  leaf_prior_scale = as.numeric(xbart_leaf_prior_scale))
     candidates[[5L]] <- list(algorithm = list(xbart = xbart))
   }
   candidates

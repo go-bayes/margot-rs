@@ -1,8 +1,9 @@
 //! M7 partition-local recursion. Both arms consume the same fitted observed laws.
 use crate::checkpoint::{label, Checkpoints, ReportLabel};
 use crate::ensemble::{
-    fit_ensemble_budgeted, fit_with, map_ordered, prediction_batches, AllZeroPolicy, Candidate,
-    Combiner, Ensemble, EnsembleSpec, FitOptions, LearningRecord, Prepare, Views,
+    degraded_exposure_laws, fit_ensemble_budgeted, fit_with, map_ordered, prediction_batches,
+    AllZeroPolicy, Candidate, Combiner, DegradedExposureLaw, Ensemble, EnsembleSpec, FitOptions,
+    LearningRecord, Prepare, Views,
 };
 use crate::{EngineError, Result};
 use margot_core::{
@@ -61,6 +62,8 @@ pub struct PipelineConfig {
     pub request_risk_ratio: bool,
     #[serde(default)]
     pub skip_identity_exposure_laws: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fail_on_degraded_exposure_law: bool,
     pub inner_folds: u16,
     pub root_seed: u64,
     pub exposure: Vec<Candidate>,
@@ -302,6 +305,8 @@ pub struct LmtpRunReport {
     pub shift_factors: ArmFactors,
     pub training_factors: Vec<TrainingFactors>,
     pub learning: Vec<LearningRecord>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_exposure_laws: Vec<DegradedExposureLaw>,
     pub natural: Estimate,
     pub shift: Estimate,
     pub contrast: Estimate,
@@ -1545,11 +1550,8 @@ pub(crate) fn run_on_folds(
     let domain = cohort.exposure_domain();
     let weight_mechanism = config.weight_mechanism.unwrap_or(WeightMechanism::Unknown);
     let workers = config.max_threads.min(usize::from(config.outer_folds));
-    let global_identity = policies.iter().flatten().all(|p| p.is_identity());
-    let tagged = policies.iter().flatten().any(|p| p.is_tagged());
     let skip_exposure = std::array::from_fn(|t| {
-        config.skip_identity_exposure_laws
-            && (global_identity || !tagged && policies.iter().all(|arm| arm[t].is_identity()))
+        config.skip_identity_exposure_laws && policies.iter().all(|arm| arm[t].is_identity())
     });
     let policy_images = policies.map(PolicyImages::from_policies);
     let checkpoints = options
@@ -1724,6 +1726,14 @@ pub(crate) fn run_on_folds(
             ));
         }
     }
+    let degraded = degraded_exposure_laws(&learning);
+    if config.fail_on_degraded_exposure_law && !degraded.is_empty() {
+        let tasks: Vec<_> = degraded.iter().map(|d| d.task.as_str()).collect();
+        return Err(EngineError::Invalid(format!(
+            "exposure law degraded to mean-only after candidate failure: {}",
+            tasks.join(", ")
+        )));
+    }
     times.paired_sdr_seconds = start.elapsed().as_secs_f64();
     let mut report = LmtpRunReport {
         schema_version: RUN_SCHEMA,
@@ -1757,6 +1767,7 @@ pub(crate) fn run_on_folds(
         shift_factors,
         training_factors,
         learning,
+        degraded_exposure_laws: degraded,
         natural: Estimate::from_sdr(result.natural),
         shift: Estimate::from_sdr(result.shifted),
         contrast: Estimate::from_sdr(result.contrast),

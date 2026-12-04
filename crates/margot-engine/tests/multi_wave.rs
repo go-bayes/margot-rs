@@ -104,8 +104,28 @@ fn three_wave_factorial_recovers_both_policies_with_dropout() {
             input.config.fitting.skip_identity_exposure_laws = true;
             let report = input.run().unwrap();
             assert_eq!(
-                (report.nesting_mode, report.effective_nesting_depth),
-                ("full", 2)
+                (
+                    report.nesting_mode,
+                    report.effective_nesting_depth,
+                    report.config.nesting_depth_limit
+                ),
+                ("partial", 1, Some(1))
+            );
+            let mut full_input = crate::input(3, binary, 16);
+            if identity_first {
+                full_input.shift =
+                    MultiWavePolicyImages::ByOccasion(vec![vec![0, 1], vec![1, 1], vec![1, 1]]);
+            }
+            full_input.config.fitting.skip_identity_exposure_laws = true;
+            full_input.config.nesting_depth_limit = Some(2);
+            let full_report = full_input.run().unwrap();
+            assert_eq!(
+                (
+                    full_report.nesting_mode,
+                    full_report.effective_nesting_depth,
+                    full_report.config.nesting_depth_limit
+                ),
+                ("full", 2, Some(2))
             );
             let serialised = serde_json::to_value(&report).unwrap();
             let fixed = serialised["learning"]
@@ -155,7 +175,7 @@ fn three_wave_factorial_recovers_both_policies_with_dropout() {
 #[test]
 fn four_wave_full_and_capped_nesting_replay_across_budgets() {
     let base = payload(&input(4, false, 32));
-    for depth in [2, 3] {
+    for depth in [0, 2, 3] {
         let mut v = base.clone();
         v["config"]["nesting_depth_limit"] = json!(depth);
         let mut projection = None;
@@ -165,12 +185,13 @@ fn four_wave_full_and_capped_nesting_replay_across_budgets() {
             let fit = run(v.clone());
             close(fit.contrast.point, 2.0);
             assert_eq!(fit.effective_nesting_depth, depth);
+            assert_eq!(fit.config.nesting_depth_limit, Some(depth));
             assert_eq!(
                 fit.nesting_mode,
-                if depth == 3 {
-                    "full"
-                } else {
-                    "capped_in_sample"
+                match depth {
+                    0 => "none",
+                    3 => "full",
+                    _ => "partial",
                 }
             );
             let bytes = serde_json::to_vec(&fit).unwrap();
@@ -683,11 +704,21 @@ fn six_occasions_share_one_tree_at_the_default_depth() {
     let mut x = selection_input(6, None, 64);
     x.config.fitting.report_detail = margot_engine::ReportDetail::Compact;
     let fit = x.run().unwrap();
-    assert_eq!(fit.effective_nesting_depth, 2);
-    assert_eq!(target_depth(&fit), 3);
-    for fold in 0..fit.config.fitting.outer_folds {
+    assert_eq!(fit.effective_nesting_depth, 1);
+    assert_eq!(fit.nesting_mode, "partial");
+    assert_eq!(fit.config.nesting_depth_limit, Some(1));
+    assert_eq!(target_depth(&fit), 2);
+
+    let mut depth_two = selection_input(6, Some(2), 64);
+    depth_two.config.fitting.report_detail = margot_engine::ReportDetail::Compact;
+    let fit_two = depth_two.run().unwrap();
+    assert_eq!(fit_two.effective_nesting_depth, 2);
+    assert_eq!(fit_two.nesting_mode, "partial");
+    assert_eq!(fit_two.config.nesting_depth_limit, Some(2));
+    assert_eq!(target_depth(&fit_two), 3);
+    for fold in 0..fit_two.config.fitting.outer_folds {
         let prefix = format!("outer/{fold}/");
-        let terminals = fit
+        let terminals = fit_two
             .learning
             .iter()
             .filter(|r| r.task.starts_with(&prefix) && r.task.ends_with("/m/6"))
@@ -698,7 +729,7 @@ fn six_occasions_share_one_tree_at_the_default_depth() {
             "{terminals} terminal fits in fold {fold}"
         );
     }
-    assert!(fit
+    assert!(fit_two
         .learning
         .iter()
         .filter(|r| r.library.len() == 4)
@@ -916,4 +947,99 @@ fn preflight_names_the_empty_terminal_validation_fold() {
         matches!(x.run(), Err(margot_engine::EngineError::Invalid(message))
         if message == "outer/0/m/3/inner/0: empty terminal validation risk set")
     );
+}
+
+#[test]
+fn default_nesting_labels_and_legacy_capped_in_sample_deserialise() {
+    let two_wave = input(2, false, 8).run().unwrap();
+    assert_eq!(
+        (
+            two_wave.effective_nesting_depth,
+            two_wave.nesting_mode,
+            two_wave.config.nesting_depth_limit
+        ),
+        (1, "full", Some(1))
+    );
+
+    let four_wave = input(4, false, 16).run().unwrap();
+    assert_eq!(
+        (
+            four_wave.effective_nesting_depth,
+            four_wave.nesting_mode,
+            four_wave.config.nesting_depth_limit
+        ),
+        (1, "partial", Some(1))
+    );
+
+    let mut legacy = serde_json::to_value(&four_wave).unwrap();
+    legacy["nesting_mode"] = json!("capped_in_sample");
+    let bytes = serde_json::to_vec(&legacy).unwrap();
+    let parsed: MultiWaveRunReport = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed.nesting_mode, "capped_in_sample");
+    let summary = margot_engine::report_export::summary(&bytes).unwrap();
+    let summary_json = serde_json::to_value(&summary).unwrap();
+    assert_eq!(summary_json["nesting_mode"], json!("capped_in_sample"));
+}
+
+#[test]
+fn degraded_exposure_law_surfaces_in_reports_and_fails_when_requested() {
+    let make_degraded = |detail, fail| {
+        let mut x = input(2, false, 8);
+        x.cohort.exposure_domain = vec![0, 1, 2];
+        x.natural = MultiWavePolicyImages::Shared(vec![0, 1, 2]);
+        x.shift = MultiWavePolicyImages::ByOccasion(vec![vec![0, 1, 2], vec![1, 1, 1]]);
+        x.config.fitting.skip_identity_exposure_laws = true;
+        x.config.fitting.report_detail = detail;
+        x.config.fitting.fail_on_degraded_exposure_law = fail;
+        x.config.fitting.exposure = serde_json::from_value(json!([
+            {"algorithm": "mean"},
+            {"algorithm": "proportional_odds"}
+        ]))
+        .unwrap();
+        x
+    };
+
+    for detail in [
+        margot_engine::ReportDetail::Full,
+        margot_engine::ReportDetail::Compact,
+    ] {
+        let report = make_degraded(detail, false).run().unwrap();
+        assert!(!report.degraded_exposure_laws.is_empty());
+        assert!(report.degraded_exposure_laws.iter().all(|d| {
+            d.failed_candidates == vec!["1/proportional_odds".to_owned()]
+                && d.surviving_candidates == vec!["0/mean".to_owned()]
+        }));
+        let bytes = serde_json::to_vec(&report).unwrap();
+        let summary = margot_engine::report_export::summary(&bytes).unwrap();
+        let summary_json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(
+            summary_json["degraded_exposure_laws"]
+                .as_array()
+                .unwrap()
+                .len(),
+            report.degraded_exposure_laws.len()
+        );
+        let mut text = Vec::new();
+        margot_engine::report_export::write_text(&mut text, &summary).unwrap();
+        assert!(String::from_utf8(text)
+            .unwrap()
+            .contains("exposure law(s) degraded to mean-only after candidate failure"));
+    }
+
+    assert!(matches!(
+        make_degraded(margot_engine::ReportDetail::Full, true).run(),
+        Err(margot_engine::EngineError::Invalid(message))
+            if message.contains("exposure law degraded to mean-only after candidate failure")
+    ));
+
+    // When a non-mean candidate succeeds, degraded_exposure_laws must stay empty.
+    let mut healthy = input(2, false, 8);
+    healthy.config.fitting.exposure = serde_json::from_value(json!([
+        {"algorithm": "mean"},
+        {"algorithm": "proportional_odds"}
+    ]))
+    .unwrap();
+    healthy.config.fitting.fail_on_degraded_exposure_law = true;
+    let ok = healthy.run().unwrap();
+    assert!(ok.degraded_exposure_laws.is_empty());
 }

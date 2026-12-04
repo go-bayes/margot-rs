@@ -673,12 +673,16 @@ fn zero_held_out_observation_probability_and_empty_risk_sets_are_reported() {
 }
 
 #[test]
-fn generic_occasion_kernels_match_ipsi_and_only_skip_globally_identity_tags() {
+fn generic_occasion_kernels_match_ipsi_and_skip_identity_occasions() {
     let mut run = serde_json::to_value(input(2, false, 8)).unwrap();
     run["config"]["skip_identity_exposure_laws"] = json!(true);
     run["shift"] = risk(json!([1.0, 2.0]));
     let ipsi = command_json("run", &[], &run);
-    assert!(ipsi["shift_factors"]["support"][0]
+    assert_eq!(
+        ipsi["shift_factors"]["support"][0]["skipped_identity_exposure_law"],
+        json!(true)
+    );
+    assert!(ipsi["shift_factors"]["support"][1]
         .get("skipped_identity_exposure_law")
         .is_none());
     run["shift"] = json!({"kind":"kernel","by_occasion":[[[1,0],[0,1]],[[0.5,0.5],[0,1]]]});
@@ -693,4 +697,30 @@ fn generic_occasion_kernels_match_ipsi_and_only_skip_globally_identity_tags() {
     ] {
         assert_eq!(ipsi[key], matrix[key], "{key}");
     }
+
+    // Tagged deterministic_map by_occasion skips identity occasions and matches non-skipped under trimming.
+    let mut tagged = serde_json::to_value(input(2, false, 8)).unwrap();
+    tagged["config"]["trim"] = json!(0.99);
+    tagged["config"].as_object_mut().unwrap().remove("profile");
+    tagged["natural"] = json!({"kind": "deterministic_map", "images": [0, 1]});
+    tagged["shift"] = json!({"kind": "deterministic_map", "by_occasion": [[0, 1], [1, 1]]});
+    tagged["config"]["skip_identity_exposure_laws"] = json!(true);
+    let skipped = command_json("run", &[], &tagged);
+    assert_eq!(
+        skipped["shift_factors"]["support"][0]["skipped_identity_exposure_law"],
+        json!(true)
+    );
+    assert!(skipped["shift_factors"]["support"][1]
+        .get("skipped_identity_exposure_law")
+        .is_none());
+    assert!(skipped["learning"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| !r["task"].as_str().unwrap().ends_with("/g1")));
+    tagged["config"]["skip_identity_exposure_laws"] = json!(false);
+    let unskipped = command_json("run", &[], &tagged);
+    assert_eq!(skipped["natural"], unskipped["natural"]);
+    assert_eq!(skipped["shift"], unskipped["shift"]);
+    assert_eq!(skipped["contrast"], unskipped["contrast"]);
 }

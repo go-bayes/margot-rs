@@ -2,19 +2,20 @@ cff-version: 1.2.0
 title: "margot-rs: Pure-Rust Longitudinal Modified Treatment Policy (LMTP) Estimation Engine"
 message: "If you use this software, please cite it using the metadata in this file."
 type: software
-version: "0.2.2-alpha.1"
-date-released: "2026-12-04"
+version: "0.3.0"
+date-released: "2026-12-05"
 license: MIT
 repository-code: "https://github.com/go-bayes/margot-rs"
 abstract: >-
-  Alpha release of a pure-Rust (#![forbid(unsafe_code)], zero-FFI) sequentially
-  doubly robust estimation engine for longitudinal modified treatment policies
-  (2 to 64 exposure occasions), including outcome-free positivity auditing,
-  unified exogenous transition kernels and risk-ratio incremental propensity
-  score interventions, configurable trimming with labelled plug-in intervals
-  and diagnostics, pure-Rust weighted linear, ordinal, random-forest, histogram
-  gradient boosting and XBART learners, atomic schema-v2 law checkpointing, and
-  an installable zero-FFI R client.
+  Pure-Rust (#![forbid(unsafe_code)], zero-FFI) sequentially doubly robust
+  estimation engine for longitudinal modified treatment policies (2 to 64
+  exposure occasions), including outcome-free positivity auditing, unified
+  exogenous transition kernels and risk-ratio incremental propensity score
+  interventions, configurable trimming with labelled plug-in intervals and
+  diagnostics, pure-Rust weighted linear, ordinal, random-forest, histogram
+  gradient boosting and XBART learners, atomic schema-v2 law checkpointing,
+  O(1)-memory streaming report assembly and export, and an installable zero-FFI
+  R client.
 authors:
   - given-names: "Joseph A."
     family-names: "Bulbulia"

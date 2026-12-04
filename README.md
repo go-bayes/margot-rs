@@ -1,6 +1,6 @@
 # `margot-rs`
 
-> **Alpha release (`v0.2.1-alpha.1`):** `margot-rs` is early research software presently undergoing empirical validation and active optimisation. Input schemas, CLI options, learner presets and R helpers may change before `1.0.0`. Expect breaking changes.
+> **Alpha release (`v0.2.2-alpha.1`):** `margot-rs` is early research software presently undergoing empirical validation and active optimisation. Input schemas, CLI options, learner presets and R helpers may change before `1.0.0`. Expect breaking changes.
 
 `margot-rs` began with a practical goal: to speed up estimation in the `margot` R package, which wraps the R `lmtp` package (among other things). Both `lmtp` and `margot` estimate a cohort’s average outcome under a *longitudinal modified treatment policy (LMTP)*. As with the tango, it takes two regimes to define any causal estimand. The `lmtp` package offers remarkable flexibility in defining the policies to be compared. `lmtp` is an outstanding package. I encourage most users to start with `lmtp`—it is well validated and fast enough for most studies. However, our lab runs outcome-wide causal inference, which involves fitting dozens of models. A study can exhaust RAM even on the high-spec personal computers that we use. Even when RAM exhaustion is contained, estimation can take weeks in R.
 
@@ -104,9 +104,9 @@ work=$(mktemp -d)
 | Subcommand | Role | Main options |
 |---|---|---|
 | `plan` | Validates a two-occasion metadata request (schema v1 or v2), reporting nested fit counts, memory bounds and missing evidence. | `--out FILE`, `--overwrite` |
-| `run` | Fits an individual outcome (schema v1 or v2) and writes the JSON report. | `--threads N`, `--report-detail full\|compact`, `--checkpoint-dir DIR`, `--out FILE`, `--overwrite` |
-| `run-batch` | Fits multiple outcomes on a shared cohort (schema v1 or v2). | `--threads N`, `--report-detail full\|compact`, `--checkpoint-dir DIR`, `--out FILE`, `--overwrite` |
-| `positivity` | Assesses support for exposure policies across 1 to 64 occasions in an outcome-free cohort. | `--checkpoint-dir DIR`, `--threads N`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
+| `run` | Fits an individual outcome (schema v1 or v2) and writes the JSON report. | `--threads N`, `--report-detail full\|compact\|eif`, `--checkpoint-dir DIR`, `--law-store-dir DIR`, `--out FILE`, `--overwrite` |
+| `run-batch` | Fits multiple outcomes on a shared cohort (schema v1 or v2). | `--threads N`, `--report-detail full\|compact\|eif`, `--checkpoint-dir DIR`, `--law-store-dir DIR`, `--continue-on-outcome-error`, `--out FILE`, `--overwrite` |
+| `positivity` | Assesses support for exposure policies across 1 to 64 occasions in an outcome-free cohort. | `--checkpoint-dir DIR`, `--law-store-dir DIR`, `--threads N`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
 | `inspect` | Prints a readable summary or structured JSON from a plan, run, batch or positivity report. | `--format text\|json` |
 | `export` | Writes aggregate CSV tables from a run, batch or positivity report. | `--out-dir DIR` (required), `--overwrite` |
 

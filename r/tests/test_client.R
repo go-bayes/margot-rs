@@ -76,7 +76,7 @@ test_client <- function() {
     config$report_detail <- invalid_detail
     expect_error(make_input(data, "z", "continuous", weight_dependencies = "W"), "invalid report_detail")
     expect_error(margot_rs_run(input, file.path(root, "bad-detail"), bin = bin,
-                               report_detail = invalid_detail), "report_detail must be full or compact")
+                               report_detail = invalid_detail), "report_detail must be full, compact or eif")
   }
   config$report_detail <- NULL
   stopifnot(identical(as.character(input$cohort$history_map[[2L]]), c("W", "A1", "L")),

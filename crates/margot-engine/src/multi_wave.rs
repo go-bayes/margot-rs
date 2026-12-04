@@ -1,5 +1,7 @@
 //! Schema-v2 split-local backward regression and held-out SDR.
-use crate::checkpoint::{LawCohort, LawRecovery, LawRequest, LawStore, ReportLabel};
+use crate::checkpoint::{
+    resolve_single_law_store_dir, LawCohort, LawRecovery, LawRequest, LawStore, ReportLabel,
+};
 use crate::ensemble::{
     degraded_exposure_laws, fit_fixed_target, fit_with, map_ordered, DegradedExposureLaw, Ensemble,
     EnsembleSpec, FitOptions, LearningRecord, Views,
@@ -15,7 +17,7 @@ use margot_core::{
 use margot_data::*;
 use margot_learners::ResponseKind;
 use margot_sdr::{
-    backward_step, evaluate_multi_wave, MultiWaveArmPredictions, MultiWaveParticipant,
+    backward_step, evaluate_multi_wave_with_detail, MultiWaveArmPredictions, MultiWaveParticipant,
     Specification, StepFactor,
 };
 use serde::{Deserialize, Serialize};
@@ -214,19 +216,33 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
     fn try_from(wire: ReportWire) -> serde_json::Result<Self> {
         let detail = wire.config.fitting.report_detail;
         let factors = |raw: Box<RawValue>| {
-            if detail.is_full() {
+            if detail.keeps_audit() {
                 FullFactors::deserialize(&*raw)
             } else {
                 MultiWaveFactorReport::deserialize(&*raw)
             }
         };
-        let estimate = |raw: Box<RawValue>| {
-            if detail.is_full() {
-                FullEstimate::deserialize(&*raw)
-            } else {
-                Estimate::deserialize(&*raw)
-            }
+        let estimate = |raw: Box<RawValue>| match detail {
+            ReportDetail::Full => FullEstimate::deserialize(&*raw),
+            ReportDetail::Eif => EifEstimate::deserialize(&*raw),
+            ReportDetail::Compact => Estimate::deserialize(&*raw),
         };
+        let natural = estimate(wire.natural)?;
+        let shift = estimate(wire.shift)?;
+        let contrast = estimate(wire.contrast)?;
+        if detail == ReportDetail::Eif {
+            if wire.interval_unavailable_reasons.is_empty() {
+                if natural.unit_d.is_empty() || shift.unit_d.is_empty() {
+                    return Err(serde::de::Error::custom(
+                        "eif report with eligible intervals requires non-empty arm unit_d",
+                    ));
+                }
+            } else if !natural.unit_d.is_empty() || !shift.unit_d.is_empty() {
+                return Err(serde::de::Error::custom(
+                    "eif report with unavailable intervals must not contain unit_d",
+                ));
+            }
+        }
         Ok(Self {
             schema_version: wire.schema_version,
             status: wire.status,
@@ -260,9 +276,9 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
                 .map(|raw| read_learning_row(&raw, detail))
                 .collect::<serde_json::Result<_>>()?,
             degraded_exposure_laws: wire.degraded_exposure_laws,
-            natural: estimate(wire.natural)?,
-            shift: estimate(wire.shift)?,
-            contrast: estimate(wire.contrast)?,
+            natural,
+            shift,
+            contrast,
             arm_covariance: wire.arm_covariance,
             risk_ratio: wire.risk_ratio,
             interval_unavailable_reasons: wire.interval_unavailable_reasons,
@@ -293,6 +309,66 @@ struct FullEstimate {
     augmented_outcome: BTreeMap<String, f64>,
     participant_d: BTreeMap<String, f64>,
     unit_u: BTreeMap<String, f64>,
+    #[serde(default)]
+    unit_d: BTreeMap<String, f64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EifEstimateWire {
+    point: f64,
+    variance: Option<f64>,
+    standard_error: Option<f64>,
+    confidence_interval: Option<[f64; 2]>,
+    #[serde(flatten)]
+    diagnostics: margot_sdr::EstimateDiagnostics,
+    #[serde(default)]
+    unit_d: BTreeMap<String, f64>,
+}
+
+struct EifEstimate;
+impl EifEstimate {
+    fn deserialize<'de, D: serde::Deserializer<'de>>(
+        de: D,
+    ) -> std::result::Result<Estimate, D::Error> {
+        let wire = EifEstimateWire::deserialize(de)?;
+        Ok(Estimate {
+            point: wire.point,
+            variance: wire.variance,
+            standard_error: wire.standard_error,
+            confidence_interval: wire.confidence_interval,
+            diagnostics: wire.diagnostics,
+            augmented_outcome: BTreeMap::new(),
+            participant_d: BTreeMap::new(),
+            unit_u: BTreeMap::new(),
+            unit_d: wire.unit_d,
+        })
+    }
+}
+
+#[derive(Serialize)]
+struct EifEstimateView<'a> {
+    point: f64,
+    variance: Option<f64>,
+    standard_error: Option<f64>,
+    confidence_interval: Option<[f64; 2]>,
+    #[serde(flatten)]
+    diagnostics: &'a margot_sdr::EstimateDiagnostics,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    unit_d: &'a BTreeMap<String, f64>,
+}
+
+impl<'a> From<&'a Estimate> for EifEstimateView<'a> {
+    fn from(est: &'a Estimate) -> Self {
+        Self {
+            point: est.point,
+            variance: est.variance,
+            standard_error: est.standard_error,
+            confidence_interval: est.confidence_interval,
+            diagnostics: &est.diagnostics,
+            unit_d: &est.unit_d,
+        }
+    }
 }
 
 // A present map must decode as a map, even when a compact report permits omission.
@@ -361,7 +437,8 @@ impl Serialize for MultiWaveRunReport {
             #[serde(serialize_with = "FullFactors::serialize")] &'a MultiWaveFactorReport,
         );
 
-        let full = self.config.fitting.report_detail.is_full();
+        let detail = self.config.fitting.report_detail;
+        let full = detail.keeps_audit();
         let mut row = out.serialize_map(None)?;
         row.serialize_entry("schema_version", &self.schema_version)?;
         row.serialize_entry("status", self.status)?;
@@ -410,10 +487,10 @@ impl Serialize for MultiWaveRunReport {
             ("shift", &self.shift),
             ("contrast", &self.contrast),
         ] {
-            if full {
-                row.serialize_entry(key, est)?;
-            } else {
-                row.serialize_entry(key, &CompactEstimate::from(est))?;
+            match detail {
+                ReportDetail::Full => row.serialize_entry(key, est)?,
+                ReportDetail::Eif => row.serialize_entry(key, &EifEstimateView::from(est))?,
+                ReportDetail::Compact => row.serialize_entry(key, &CompactEstimate::from(est))?,
             }
         }
         row.serialize_entry("arm_covariance", &self.arm_covariance)?;
@@ -633,30 +710,65 @@ impl Runner<'_> {
                     let (model, record) = ordinary_fit(part, role, spec, task, self.options)?;
                     request.predict(record, |view| predict(&model, view, None))
                 };
-                let fit = if let Some((store, cohort)) = self.law_store {
-                    let (fit, recovered) =
-                        store.get_or_fit(cohort, &request, self.options.detail, || {
-                            let started = Instant::now();
-                            let fit = fit()?;
-                            if shared {
+                let spec_digest = ordered_digest(&spec);
+                let wrap_shared = |err: EngineError| match err {
+                    EngineError::Checkpoint { .. } | EngineError::SharedLaw(_) => err,
+                    other if shared => EngineError::SharedLaw(Box::new(other)),
+                    other => other,
+                };
+                let fit = if shared {
+                    if let Some(hit) = self.shared_cache.lookup(
+                        task,
+                        predict_training,
+                        &partition_digest,
+                        &spec_digest,
+                        self.options.detail,
+                    )? {
+                        if self.law_store.is_some() {
+                            self.law_recovery.record(role, waves);
+                        }
+                        hit
+                    } else if let Some((store, cohort)) = self.law_store {
+                        let (fit, recovered) = store
+                            .get_or_fit(cohort, &request, self.options.detail, || {
+                                let started = Instant::now();
+                                let res = fit();
                                 self.shared_cache.fit_attempts += 1;
                                 self.shared_cache.fit_seconds += started.elapsed().as_secs_f64();
-                            }
-                            Ok(fit)
-                        })?;
+                                res
+                            })
+                            .map_err(wrap_shared)?;
+                        if recovered {
+                            self.law_recovery.record(role, waves);
+                        }
+                        self.shared_cache.insert(
+                            task,
+                            predict_training,
+                            &partition_digest,
+                            spec_digest,
+                            self.options.detail,
+                            fit.clone(),
+                        );
+                        fit
+                    } else {
+                        self.shared_cache
+                            .get_or_fit(
+                                task,
+                                predict_training,
+                                &partition_digest,
+                                spec_digest,
+                                self.options.detail,
+                                fit,
+                            )
+                            .map_err(wrap_shared)?
+                    }
+                } else if let Some((store, cohort)) = self.law_store {
+                    let (fit, recovered) =
+                        store.get_or_fit(cohort, &request, self.options.detail, fit)?;
                     if recovered {
                         self.law_recovery.record(role, waves);
                     }
                     fit
-                } else if shared {
-                    self.shared_cache.get_or_fit(
-                        task,
-                        include_training,
-                        &partition_digest,
-                        ordered_digest(&spec),
-                        self.options.detail,
-                        fit,
-                    )?
                 } else {
                     fit()?
                 };
@@ -1291,6 +1403,11 @@ impl MultiWaveRunInput {
         if self.schema_version != 2 {
             return Err(DataError("unsupported multi-wave schema").into());
         }
+        if options.continue_on_outcome_error {
+            return Err(EngineError::Invalid(
+                "--continue-on-outcome-error applies only to schema version 2 batches".into(),
+            ));
+        }
         let started = Instant::now();
         let cohort = MultiWaveCohort::new(self.cohort)?;
         let config = &self.config.fitting;
@@ -1299,11 +1416,12 @@ impl MultiWaveRunInput {
         validate_outcome(config, cohort.observed_outcomes())?;
         let folds = cohort.assign_folds(config.outer_folds, config.root_seed)?;
         let mut caches: Vec<_> = (0..config.outer_folds).map(|_| None).collect();
-        let store = options
-            .checkpoint_dir
-            .as_deref()
-            .map(LawStore::open)
-            .transpose()?;
+        let store = resolve_single_law_store_dir(
+            options.checkpoint_dir.as_deref(),
+            options.law_store_dir.as_deref(),
+        )?
+        .map(LawStore::open)
+        .transpose()?;
         self.config
             .run_on_folds(&cohort, &plan, &folds, &mut caches, store.as_ref(), started)
             .map(|(report, _, _)| report)
@@ -1507,7 +1625,7 @@ impl MultiWaveRunConfig {
                 shifted: arm(1)?,
             });
         }
-        let result = evaluate_multi_wave(
+        let result = evaluate_multi_wave_with_detail(
             Specification {
                 natural_arm: ARMS[0],
                 shifted_arm: ARMS[1],
@@ -1519,7 +1637,8 @@ impl MultiWaveRunConfig {
             config.inference,
             config.outcome_kind,
             config.request_risk_ratio,
-            detail.is_full(),
+            detail.keeps_audit(),
+            detail.keeps_eif(),
         )?;
         drop(participants);
         drop(predictions);
@@ -1565,10 +1684,12 @@ impl MultiWaveRunConfig {
         let degraded = degraded_exposure_laws(&learning);
         if config.fail_on_degraded_exposure_law && !degraded.is_empty() {
             let tasks: Vec<_> = degraded.iter().map(|d| d.task.as_str()).collect();
-            return Err(EngineError::Invalid(format!(
-                "exposure law degraded to mean-only after candidate failure: {}",
-                tasks.join(", ")
-            )));
+            return Err(EngineError::SharedLaw(Box::new(EngineError::Invalid(
+                format!(
+                    "exposure law degraded to mean-only after candidate failure: {}",
+                    tasks.join(", ")
+                ),
+            ))));
         }
         let mut resolved_config = self.clone();
         resolved_config.nesting_depth_limit = Some(effective_nesting_depth);

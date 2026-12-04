@@ -228,6 +228,55 @@ fn read_file(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+/// Canonicalise an existing path or its deepest existing ancestor plus trailing components.
+pub(crate) fn canonical_dir_path(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| failure("law_store", e))?
+            .join(path)
+    };
+    let mut tail = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        match cur.parent() {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    Ok(base)
+}
+
+/// Resolve a single-run or positivity law store directory from optional checkpoint and law-store flags.
+pub(crate) fn resolve_single_law_store_dir<'a>(
+    checkpoint_dir: Option<&'a Path>,
+    law_store_dir: Option<&'a Path>,
+) -> Result<Option<&'a Path>> {
+    match (checkpoint_dir, law_store_dir) {
+        (None, None) => Ok(None),
+        (Some(dir), None) | (None, Some(dir)) => Ok(Some(dir)),
+        (Some(cp), Some(ls)) => {
+            if canonical_dir_path(cp)? == canonical_dir_path(ls)? {
+                Ok(Some(cp))
+            } else {
+                Err(crate::EngineError::Invalid(
+                    "supply either --checkpoint-dir or --law-store-dir (or the same path), not two distinct directories"
+                        .into(),
+                ))
+            }
+        }
+    }
+}
+
 impl LawStore {
     pub(crate) fn open(root: &Path) -> Result<Self> {
         let lock = Arc::new(lock_directory(root)?);
@@ -287,6 +336,7 @@ impl LawStore {
         detail: ReportDetail,
         fit: impl FnOnce() -> Result<LawFit>,
     ) -> Result<(LawFit, bool)> {
+        let target_detail = detail.law_detail();
         let (key, width) = request.identity(cohort)?;
         let name = format!("law_{key}.json");
         let path = self.dir.join(&name);
@@ -305,8 +355,8 @@ impl LawStore {
                 predictions: Arc::new(saved.predictions),
             };
             request.verify(&name, width, &saved)?;
-            if stored.report_detail.is_full() || !detail.is_full() {
-                if stored.report_detail.is_full() && !detail.is_full() {
+            if stored.report_detail.keeps_audit() || !target_detail.keeps_audit() {
+                if stored.report_detail.keeps_audit() && !target_detail.keeps_audit() {
                     saved.project_compact();
                 }
                 return Ok((saved, true));
@@ -323,13 +373,13 @@ impl LawStore {
             record: &fit.record,
             predictions: &fit.predictions,
         };
-        let checksum = ordered_digest(&(&key, detail, &payload));
+        let checksum = ordered_digest(&(&key, target_detail, &payload));
         save_private_json(
             &path,
             true,
             &LawEnvelope {
                 key_digest: key,
-                report_detail: detail,
+                report_detail: target_detail,
                 checksum,
                 payload,
             },

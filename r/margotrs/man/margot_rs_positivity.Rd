@@ -5,7 +5,7 @@
 margot_rs_positivity(
   input, out_dir, threads = NULL, overwrite = FALSE, export_csv = TRUE,
   bin = margot_rs_locate_bin(), allow_in_repo = FALSE,
-  report_detail = NULL, checkpoint_dir = NULL
+  report_detail = NULL, checkpoint_dir = NULL, law_store_dir = NULL
 )
 }
 \arguments{
@@ -18,6 +18,7 @@ margot_rs_positivity(
 \item{bin}{Path to the executable \code{margot-rs}.}
 \item{allow_in_repo}{Whether to permit output and checkpoints inside a Git checkout.}
 \item{report_detail}{Use \code{"compact"} for summaries or \code{"full"} to retain predictions and ratios for each participant. With \code{NULL}, the engine uses \code{input$config$report_detail} if supplied and defaults to \code{"compact"} otherwise.}
+\item{law_store_dir}{Optional alias for \code{checkpoint_dir} naming the shared law store directory.}
 }
 \description{Fit held-out exposure laws and optional observation laws once, then score each policy on the same predictions.}
 \details{The report lists support failures, ratios determined by the policy, tails of estimated ratios and effective sample sizes. To obtain the implied prevalence at an occasion, the engine averages policy destination probabilities across reached participants using baseline weights. A completed audit can report blocking reasons for subsequent estimation. Compare \code{exposure_law_digests} with the corresponding field from a schema-version 2 run to confirm that the held-out predictions match. With timings enabled, \code{timings$recovered_shared_laws} counts the fits read from disk.}

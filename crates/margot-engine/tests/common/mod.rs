@@ -24,6 +24,7 @@ impl Directory {
     pub fn options(&self) -> PipelineOptions {
         PipelineOptions {
             checkpoint_dir: Some(self.0.clone()),
+            ..Default::default()
         }
     }
 }

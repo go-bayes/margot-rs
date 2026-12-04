@@ -582,7 +582,12 @@ impl PositivityView {
 }
 
 pub fn summary(bytes: &[u8]) -> io::Result<Summary> {
-    let header: Header = serde_json::from_slice(bytes)?;
+    summary_from_reader(io::Cursor::new(bytes))
+}
+
+pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<Summary> {
+    let header: Header = serde_json::from_reader(&mut reader)?;
+    reader.rewind()?;
     if header.report_type.as_deref() == Some("positivity") {
         if header.schema_version != 1 {
             return Err(io::Error::other(format!(
@@ -590,13 +595,13 @@ pub fn summary(bytes: &[u8]) -> io::Result<Summary> {
                 header.schema_version
             )));
         }
-        return serde_json::from_slice::<PositivityView>(bytes)?
+        return serde_json::from_reader::<_, PositivityView>(&mut reader)?
             .summary()
             .map(Summary);
     }
     match (header.planner_version, header.engine_version) {
         (Some(_), None) if matches!(header.schema_version, margot_core::SCHEMA_VERSION | 2) => {
-            let p: PlanView = serde_json::from_slice(bytes)?;
+            let p: PlanView = serde_json::from_reader(&mut reader)?;
             let legacy = serde_json::from_value::<Trim>(p.canonical_request["study"].clone()).ok();
             let trim = p.trim.or_else(|| legacy.map(Trim::value));
             let status = p.regularisation_status.or_else(|| legacy.map(Trim::status));
@@ -616,16 +621,16 @@ pub fn summary(bytes: &[u8]) -> io::Result<Summary> {
             }))
         }
         (None, Some(_)) if header.outcomes.is_some() && header.schema_version == RUN_SCHEMA => {
-            serde_json::from_slice::<BatchView<Timings>>(bytes)?.summary(RUN_SCHEMA)
+            serde_json::from_reader::<_, BatchView<Timings>>(&mut reader)?.summary(RUN_SCHEMA)
         }
         (None, Some(_)) if header.outcomes.is_some() && header.schema_version == 2 => {
-            serde_json::from_slice::<BatchView<MultiWaveTimings>>(bytes)?.summary(2)
+            serde_json::from_reader::<_, BatchView<MultiWaveTimings>>(&mut reader)?.summary(2)
         }
         (None, Some(_)) if header.schema_version == RUN_SCHEMA => {
-            serde_json::from_slice::<RunView<Timings>>(bytes)?.summary()
+            serde_json::from_reader::<_, RunView<Timings>>(&mut reader)?.summary()
         }
         (None, Some(_)) if header.schema_version == 2 => {
-            serde_json::from_slice::<RunView<MultiWaveTimings>>(bytes)?.summary()
+            serde_json::from_reader::<_, RunView<MultiWaveTimings>>(&mut reader)?.summary()
         }
         _ => Err(io::Error::other(
             "expected a version-1 or version-2 plan or run report",
@@ -1142,6 +1147,51 @@ pub fn check_destination(path: &Path, overwrite: bool) -> io::Result<()> {
 
 pub fn save_json(path: &Path, overwrite: bool, value: &impl Serialize) -> io::Result<()> {
     save_json_with_access(path, overwrite, value, FileAccess::Report)
+}
+
+pub fn save_streaming<T>(
+    path: &Path,
+    overwrite: bool,
+    write: impl FnOnce(&mut BufWriter<File>) -> crate::Result<T>,
+) -> crate::Result<T> {
+    let parent = report_parent(path).map_err(|e| crate::EngineError::Invalid(e.to_string()))?;
+    let mut result = None;
+    let mut write_err = None;
+    let staged = Staged::new(path, FileAccess::Report, |out| match write(out) {
+        Ok(val) => {
+            result = Some(val);
+            writeln!(out)
+        }
+        Err(err) => {
+            write_err = Some(err);
+            Err(io::Error::other("streaming report write aborted"))
+        }
+    });
+    if let Some(err) = write_err {
+        return Err(err);
+    }
+    let staged = staged.map_err(|e| crate::EngineError::Invalid(e.to_string()))?;
+    if overwrite {
+        check_file(path, true).map_err(|e| crate::EngineError::Invalid(e.to_string()))?;
+    }
+    if let Err(e) = staged.publish(path, overwrite, FileAccess::Report) {
+        if e.kind() == io::ErrorKind::AlreadyExists {
+            let saved = staged.persist();
+            let mut message = format!(
+                "output exists: {}; completed JSON retained at {}",
+                path.display(),
+                saved.display()
+            );
+            if let Err(sync) = sync_directory(parent) {
+                message.push_str(&format!(" (directory sync failed: {sync})"));
+            }
+            return Err(crate::EngineError::Invalid(message));
+        }
+        return Err(crate::EngineError::Invalid(e.to_string()));
+    }
+    drop(staged);
+    sync_directory(parent).map_err(|e| crate::EngineError::Invalid(e.to_string()))?;
+    Ok(result.expect("streaming write result"))
 }
 
 pub(crate) fn save_private_json(

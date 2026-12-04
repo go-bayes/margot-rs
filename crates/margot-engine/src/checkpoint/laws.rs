@@ -276,6 +276,8 @@ impl LawRequest<'_, '_> {
 #[derive(Serialize)]
 struct BinaryLawMetaWrite<'a, R: Serialize> {
     key_digest: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    build_stamp: Option<&'a str>,
     report_detail: ReportDetail,
     row_digests: [&'a str; 2],
     record: R,
@@ -285,6 +287,9 @@ struct BinaryLawMetaWrite<'a, R: Serialize> {
 #[serde(deny_unknown_fields)]
 struct BinaryLawMetaRead {
     key_digest: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    build_stamp: Option<String>,
     report_detail: ReportDetail,
     row_digests: [String; 2],
     record: Box<RawValue>,
@@ -295,9 +300,11 @@ fn encode_binary_law(key: &str, detail: ReportDetail, fit: &LawFit, name: &str) 
         fit.predictions[0].row_digest.as_str(),
         fit.predictions[1].row_digest.as_str(),
     ];
+    let current_stamp = ordered_digest(&BUILD_STAMP);
     let meta_bytes = if detail.keeps_audit() {
         serde_json::to_vec(&BinaryLawMetaWrite {
             key_digest: key,
+            build_stamp: Some(current_stamp.as_str()),
             report_detail: detail,
             row_digests,
             record: &*fit.record,
@@ -305,12 +312,16 @@ fn encode_binary_law(key: &str, detail: ReportDetail, fit: &LawFit, name: &str) 
     } else {
         serde_json::to_vec(&BinaryLawMetaWrite {
             key_digest: key,
+            build_stamp: Some(current_stamp.as_str()),
             report_detail: detail,
             row_digests,
             record: CompactLearningRecordView(&fit.record),
         })
     }
     .map_err(|e| failure(name, e))?;
+    if meta_bytes.len() > MAX_LAW_META_BYTES {
+        return Err(failure(name, "law metadata exceeds binary frame limit"));
+    }
     let meta_len = u32::try_from(meta_bytes.len())
         .map_err(|_| failure(name, "law metadata exceeds binary frame limit"))?;
     let v0 = &fit.predictions[0].values;
@@ -343,7 +354,7 @@ fn encode_binary_law(key: &str, detail: ReportDetail, fit: &LawFit, name: &str) 
 fn read_binary_law_stream(
     path: &Path,
     expected_key: &str,
-    max_value_count: usize,
+    expected_side_counts: [usize; 2],
     name: &str,
 ) -> Result<Option<(ReportDetail, LawFit)>> {
     match fs::symlink_metadata(path) {
@@ -364,6 +375,7 @@ fn read_binary_law_stream(
     if file_len < LAW_BINARY_HEADER_LEN as u64 {
         return Err(failure(name, "truncated binary law header"));
     }
+    let max_value_count = expected_side_counts[0].saturating_add(expected_side_counts[1]);
     let max_file_bytes = (LAW_BINARY_HEADER_LEN as u64)
         .saturating_add(MAX_LAW_META_BYTES as u64)
         .saturating_add(16)
@@ -413,43 +425,59 @@ fn read_binary_law_stream(
     hasher.update(&meta_bytes);
 
     let mut remaining = file_len - (LAW_BINARY_HEADER_LEN as u64) - (meta_len as u64);
-    let read_vec =
-        |file: &mut fs::File, hasher: &mut Sha256, remaining: &mut u64| -> Result<Vec<f64>> {
-            if *remaining < 8 {
-                return Err(failure(name, "truncated binary law prediction count"));
-            }
-            let mut len_buf = [0u8; 8];
-            file.read_exact(&mut len_buf)
+    let read_vec = |file: &mut fs::File,
+                    hasher: &mut Sha256,
+                    remaining: &mut u64,
+                    expected_count: usize|
+     -> Result<Vec<f64>> {
+        if *remaining < 8 {
+            return Err(failure(name, "truncated binary law prediction count"));
+        }
+        let mut len_buf = [0u8; 8];
+        file.read_exact(&mut len_buf)
+            .map_err(|e| failure(name, e))?;
+        hasher.update(len_buf);
+        *remaining -= 8;
+        let count_u64 = u64::from_le_bytes(len_buf);
+        let count = usize::try_from(count_u64)
+            .map_err(|_| failure(name, "binary law prediction count overflow"))?;
+        if count != expected_count {
+            return Err(failure(name, "binary law prediction row coverage mismatch"));
+        }
+        let byte_len = count_u64
+            .checked_mul(8)
+            .ok_or_else(|| failure(name, "binary law prediction byte length overflow"))?;
+        if byte_len > *remaining {
+            return Err(failure(name, "truncated binary law predictions"));
+        }
+        let mut values = Vec::with_capacity(count);
+        let mut chunk = [0u8; 8192];
+        let mut left_bytes = byte_len as usize;
+        while left_bytes > 0 {
+            let take = left_bytes.min(chunk.len());
+            file.read_exact(&mut chunk[..take])
                 .map_err(|e| failure(name, e))?;
-            hasher.update(len_buf);
-            *remaining -= 8;
-            let count_u64 = u64::from_le_bytes(len_buf);
-            let byte_len = count_u64
-                .checked_mul(8)
-                .ok_or_else(|| failure(name, "binary law prediction byte length overflow"))?;
-            if byte_len > *remaining {
-                return Err(failure(name, "truncated binary law predictions"));
+            hasher.update(&chunk[..take]);
+            for word in chunk[..take].chunks_exact(8) {
+                values.push(f64::from_le_bytes(word.try_into().unwrap()));
             }
-            let count = usize::try_from(count_u64)
-                .map_err(|_| failure(name, "binary law prediction count overflow"))?;
-            let mut values = Vec::with_capacity(count);
-            let mut chunk = [0u8; 8192];
-            let mut left_bytes = byte_len as usize;
-            while left_bytes > 0 {
-                let take = left_bytes.min(chunk.len());
-                file.read_exact(&mut chunk[..take])
-                    .map_err(|e| failure(name, e))?;
-                hasher.update(&chunk[..take]);
-                for word in chunk[..take].chunks_exact(8) {
-                    values.push(f64::from_le_bytes(word.try_into().unwrap()));
-                }
-                left_bytes -= take;
-            }
-            *remaining -= byte_len;
-            Ok(values)
-        };
-    let values0 = read_vec(&mut file, &mut hasher, &mut remaining)?;
-    let values1 = read_vec(&mut file, &mut hasher, &mut remaining)?;
+            left_bytes -= take;
+        }
+        *remaining -= byte_len;
+        Ok(values)
+    };
+    let values0 = read_vec(
+        &mut file,
+        &mut hasher,
+        &mut remaining,
+        expected_side_counts[0],
+    )?;
+    let values1 = read_vec(
+        &mut file,
+        &mut hasher,
+        &mut remaining,
+        expected_side_counts[1],
+    )?;
     if remaining != 0 {
         return Err(failure(name, "trailing bytes in binary law frame"));
     }
@@ -644,6 +672,45 @@ impl LawStore {
         self.disk_recoveries.snapshot()
     }
 
+    #[cfg(test)]
+    pub(crate) fn inflight_len(&self) -> usize {
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn law_file_exists(&self, key: &str) -> bool {
+        self.dir.join(format!("law_{key}.bin")).exists()
+    }
+
+    fn acquire_key_lock(&self, key: &str) -> (Arc<Mutex<()>>, LawInflightCleanup<'_>) {
+        let key_lock = {
+            let mut guard = self
+                .inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.entry(key.to_owned()).or_default().clone()
+        };
+        let cleanup = LawInflightCleanup {
+            map: &self.inflight,
+            key: key.to_owned(),
+        };
+        (key_lock, cleanup)
+    }
+
+    fn expected_side_counts(request: &LawRequest<'_, '_>, width: usize) -> [usize; 2] {
+        [
+            request.views[0]
+                .as_ref()
+                .map_or(0, |v| v.len().saturating_mul(width)),
+            request.views[1]
+                .as_ref()
+                .map_or(0, |v| v.len().saturating_mul(width)),
+        ]
+    }
+
     pub(crate) fn try_load(
         &self,
         cohort: &LawCohort,
@@ -652,26 +719,15 @@ impl LawStore {
     ) -> Result<Option<LawFit>> {
         let target_detail = detail.law_detail();
         let (key, width) = request.identity(cohort)?;
-        let key_lock = {
-            let mut guard = self
-                .inflight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.entry(key.clone()).or_default().clone()
-        };
+        let (key_lock, _cleanup) = self.acquire_key_lock(&key);
         let _single_flight = key_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = format!("law_{key}.bin");
         let path = self.dir.join(&name);
-        let max_values = request
-            .views
-            .iter()
-            .filter_map(|v| v.as_ref())
-            .map(|v| v.len().saturating_mul(width))
-            .sum::<usize>();
+        let expected_sides = Self::expected_side_counts(request, width);
         if let Some((stored_detail, mut saved)) =
-            read_binary_law_stream(&path, &key, max_values, &name)?
+            read_binary_law_stream(&path, &key, expected_sides, &name)?
         {
             request.verify(&name, width, &saved)?;
             if stored_detail.keeps_audit() || !target_detail.keeps_audit() {
@@ -694,13 +750,7 @@ impl LawStore {
     ) -> Result<()> {
         let target_detail = detail.law_detail();
         let (key, width) = request.identity(cohort)?;
-        let key_lock = {
-            let mut guard = self
-                .inflight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.entry(key.clone()).or_default().clone()
-        };
+        let (key_lock, _cleanup) = self.acquire_key_lock(&key);
         let _single_flight = key_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -723,26 +773,15 @@ impl LawStore {
     ) -> Result<(LawFit, bool)> {
         let target_detail = detail.law_detail();
         let (key, width) = request.identity(cohort)?;
-        let key_lock = {
-            let mut guard = self
-                .inflight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.entry(key.clone()).or_default().clone()
-        };
+        let (key_lock, _cleanup) = self.acquire_key_lock(&key);
         let _single_flight = key_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = format!("law_{key}.bin");
         let path = self.dir.join(&name);
-        let max_values = request
-            .views
-            .iter()
-            .filter_map(|v| v.as_ref())
-            .map(|v| v.len().saturating_mul(width))
-            .sum::<usize>();
+        let expected_sides = Self::expected_side_counts(request, width);
         if let Some((stored_detail, mut saved)) =
-            read_binary_law_stream(&path, &key, max_values, &name)?
+            read_binary_law_stream(&path, &key, expected_sides, &name)?
         {
             request.verify(&name, width, &saved)?;
             if stored_detail.keeps_audit() || !target_detail.keeps_audit() {
@@ -785,29 +824,107 @@ impl LawStore {
     }
 }
 
+struct LawInflightCleanup<'a> {
+    map: &'a Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    key: String,
+}
+
+impl Drop for LawInflightCleanup<'_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .get(&self.key)
+            .is_some_and(|lock| Arc::strong_count(lock) == 2)
+        {
+            guard.remove(&self.key);
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PruneReport {
     pub dry_run: bool,
     pub legacy_files_found: usize,
     pub legacy_bytes_found: u64,
+    #[serde(default)]
+    pub stale_v3_files_found: usize,
+    #[serde(default)]
+    pub stale_v3_bytes_found: u64,
     pub files_removed: usize,
     pub bytes_removed: u64,
 }
 
-/// Remove legacy pre-v3 law files (`laws/law_*.json` and root `laws/law_*.bin`) left behind
-/// after upgrading to `laws/v3/`. When `dry_run` is true, reports counts without deleting files.
+fn read_binary_law_build_stamp(path: &Path) -> Option<String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(super::nofollow_flag().ok()?);
+    }
+    let mut file = options.open(path).ok()?;
+    let mut header = [0u8; LAW_BINARY_HEADER_LEN];
+    file.read_exact(&mut header).ok()?;
+    if header[0..4] != LAW_BINARY_MAGIC {
+        return None;
+    }
+    let meta_len = u32::from_le_bytes(header[40..44].try_into().ok()?) as usize;
+    if meta_len > MAX_LAW_META_BYTES {
+        return None;
+    }
+    let mut meta_bytes = vec![0u8; meta_len];
+    file.read_exact(&mut meta_bytes).ok()?;
+    #[derive(Deserialize)]
+    struct StampOnly {
+        #[serde(default)]
+        build_stamp: Option<String>,
+    }
+    serde_json::from_slice::<StampOnly>(&meta_bytes)
+        .ok()
+        .and_then(|s| s.build_stamp)
+}
+
+fn verify_real_directory(path: &Path, name: &str) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(failure(name, e)),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(failure(
+                    name,
+                    "expected a real checkpoint directory, not a symlink",
+                ));
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Remove legacy pre-v3 law files (`laws/law_*.json` and root `laws/law_*.bin`) and, when
+/// `prune_stale_builds` is true, `laws/v3/law_*.bin` files written by earlier builds.
 pub fn prune_law_store(root: &Path, dry_run: bool) -> Result<PruneReport> {
+    prune_law_store_with_options(root, dry_run, false)
+}
+
+pub fn prune_law_store_with_options(
+    root: &Path,
+    dry_run: bool,
+    prune_stale_builds: bool,
+) -> Result<PruneReport> {
     let _lock = lock_directory(root)?;
     let laws_root = root.join(LAW_ROOT_DIRECTORY);
     let mut report = PruneReport {
         dry_run,
         ..Default::default()
     };
-    let entries = match fs::read_dir(&laws_root) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(report),
-        Err(e) => return Err(failure(LAW_ROOT_DIRECTORY, e)),
-    };
+    if !verify_real_directory(&laws_root, LAW_ROOT_DIRECTORY)? {
+        return Ok(report);
+    }
+    let entries = fs::read_dir(&laws_root).map_err(|e| failure(LAW_ROOT_DIRECTORY, e))?;
+    let mut removed_legacy = 0usize;
     for entry in entries {
         let entry = entry.map_err(|e| failure(LAW_ROOT_DIRECTORY, e))?;
         let path = entry.path();
@@ -825,13 +942,50 @@ pub fn prune_law_store(root: &Path, dry_run: bool) -> Result<PruneReport> {
             report.legacy_bytes_found = report.legacy_bytes_found.saturating_add(meta.len());
             if !dry_run {
                 fs::remove_file(&path).map_err(|e| failure(file_name, e))?;
+                removed_legacy += 1;
                 report.files_removed += 1;
                 report.bytes_removed = report.bytes_removed.saturating_add(meta.len());
             }
         }
     }
-    if !dry_run && report.files_removed > 0 {
+    if !dry_run && removed_legacy > 0 {
         sync_directory(&laws_root).map_err(|e| failure(LAW_ROOT_DIRECTORY, e))?;
+    }
+    if prune_stale_builds {
+        let current_stamp = ordered_digest(&BUILD_STAMP);
+        let v3_dir = laws_root.join(LAW_VERSION_DIRECTORY);
+        if verify_real_directory(&v3_dir, LAW_VERSION_DIRECTORY)? {
+            let mut removed_v3 = 0usize;
+            for entry in fs::read_dir(&v3_dir).map_err(|e| failure(LAW_VERSION_DIRECTORY, e))? {
+                let entry = entry.map_err(|e| failure(LAW_VERSION_DIRECTORY, e))?;
+                let path = entry.path();
+                let meta =
+                    fs::symlink_metadata(&path).map_err(|e| failure(LAW_VERSION_DIRECTORY, e))?;
+                if !meta.is_file() {
+                    continue;
+                }
+                let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if file_name.starts_with("law_") && file_name.ends_with(".bin") {
+                    let stamp = read_binary_law_build_stamp(&path);
+                    if stamp.as_deref() != Some(current_stamp.as_str()) {
+                        report.stale_v3_files_found += 1;
+                        report.stale_v3_bytes_found =
+                            report.stale_v3_bytes_found.saturating_add(meta.len());
+                        if !dry_run {
+                            fs::remove_file(&path).map_err(|e| failure(file_name, e))?;
+                            removed_v3 += 1;
+                            report.files_removed += 1;
+                            report.bytes_removed = report.bytes_removed.saturating_add(meta.len());
+                        }
+                    }
+                }
+            }
+            if !dry_run && removed_v3 > 0 {
+                sync_directory(&v3_dir).map_err(|e| failure(LAW_VERSION_DIRECTORY, e))?;
+            }
+        }
     }
     Ok(report)
 }
@@ -864,5 +1018,138 @@ impl LawRecovery {
         self.recovered_terminal_observation_laws += other.recovered_terminal_observation_laws;
         self.recovered_terminal_outcome_laws += other.recovered_terminal_outcome_laws;
         self.recovered_natural_stage_one_laws += other.recovered_natural_stage_one_laws;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ensemble::{Algorithm, Candidate, Combiner};
+    use crate::EngineError;
+    use margot_learners::Controls;
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "margot_{label}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn law_store_real_unwind_returns_shared_law_panic_and_cleans_inflight() {
+        let dir = temp_dir("law_store_unwind");
+        let store = LawStore::open(&dir).unwrap();
+        let cohort = LawCohort {
+            exposure: "exp_digest".into(),
+            waves: 2,
+            domain_width: 2,
+            terminal: None,
+        };
+        let library = vec![Candidate {
+            algorithm: Algorithm::Mean,
+            controls: Controls::default(),
+            penalty_grid: None,
+        }];
+        let kind = ResponseKind::Categorical(vec![0, 1]);
+        let spec = EnsembleSpec {
+            kind: &kind,
+            library: &library,
+            inner_folds: 2,
+            combiner: Combiner::Simplex,
+            all_zero_policy: crate::ensemble::AllZeroPolicy::default(),
+            root_seed: 42,
+        };
+        let req = LawRequest {
+            task: "outer/0/g/1",
+            role: Role::Exposure(0),
+            partition_digest: "part_digest",
+            spec,
+            views: [None, None],
+            context_digest: None,
+        };
+        let (key, _) = req.identity(&cohort).unwrap();
+        let err = store
+            .get_or_fit(&cohort, &req, ReportDetail::Eif, || {
+                panic!("real law store closure unwind")
+            })
+            .err()
+            .expect("expected SharedLaw(Panic)");
+        assert!(
+            matches!(err, EngineError::SharedLaw(ref inner) if matches!(**inner, EngineError::Panic { .. })),
+            "expected SharedLaw(Panic), got {err:?}"
+        );
+        assert!(!store.law_file_exists(&key));
+        assert_eq!(store.inflight_len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_rejects_symlinked_laws_dir_and_removes_stale_v3_builds() {
+        let dir = temp_dir("prune_stale");
+        let store = LawStore::open(&dir).unwrap();
+        let v3 = store.dir.clone();
+        drop(store);
+
+        // Create one stale-build v3 binary law and one current-build v3 binary law.
+        let stale_path = v3.join("law_stale.bin");
+        let current_path = v3.join("law_current.bin");
+        let make_stub = |stamp: &str| -> Vec<u8> {
+            let meta = serde_json::json!({
+                "key_digest": "k",
+                "build_stamp": stamp,
+                "report_detail": "eif",
+                "row_digests": ["", ""],
+                "record": {}
+            });
+            let meta_bytes = serde_json::to_vec(&meta).unwrap();
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&LAW_BINARY_MAGIC);
+            buf.extend_from_slice(&LAW_BINARY_VERSION.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 32]);
+            buf.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&meta_bytes);
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf.extend_from_slice(&0u64.to_le_bytes());
+            buf
+        };
+        fs::write(&stale_path, make_stub("old-build-stamp")).unwrap();
+        fs::write(&current_path, make_stub(&ordered_digest(&BUILD_STAMP))).unwrap();
+
+        let dry = prune_law_store_with_options(&dir, true, true).unwrap();
+        assert_eq!(dry.stale_v3_files_found, 1);
+        assert_eq!(dry.files_removed, 0);
+        assert!(stale_path.exists());
+
+        let live = prune_law_store_with_options(&dir, false, true).unwrap();
+        assert_eq!(live.stale_v3_files_found, 1);
+        assert_eq!(live.files_removed, 1);
+        assert!(!stale_path.exists());
+        assert!(current_path.exists());
+
+        // Symlinked `laws/` directory must be refused before reading entries.
+        #[cfg(unix)]
+        {
+            let sym_root = temp_dir("prune_symlink_root");
+            let outside = temp_dir("prune_outside");
+            let victim = outside.join("law_victim.bin");
+            fs::write(&victim, b"keep").unwrap();
+            std::os::unix::fs::symlink(&outside, sym_root.join(LAW_ROOT_DIRECTORY)).unwrap();
+            let err = prune_law_store_with_options(&sym_root, false, true).unwrap_err();
+            assert!(matches!(err, EngineError::Checkpoint { .. }), "{err:?}");
+            assert!(
+                victim.exists(),
+                "victim outside symlink must not be deleted"
+            );
+            let _ = fs::remove_dir_all(&sym_root);
+            let _ = fs::remove_dir_all(&outside);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

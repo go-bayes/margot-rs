@@ -942,6 +942,13 @@ test_lmtp_workflow_and_adapters <- function(root) {
     expect_error(margot_rs_as_lmtp(deg_fit), "degraded exposure law")
     l_deg <- margot_rs_as_lmtp(deg_fit, allow_degraded = TRUE)
     expect_error(margot_rs_contrast(l_deg, ref = l_deg), "degraded exposure")
+    deg_nuis_fit <- make_synth_fit()
+    deg_nuis_fit$degraded_nuisance_laws <- list(list(task = "outer/0/m2", failed_candidates = list("1/ridge"),
+                                                     failure_reasons = list("err"), surviving_candidates = list("0/mean")))
+    expect_error(margot_rs_as_lmtp(deg_nuis_fit), "degraded nuisance law")
+    l_deg_nuis <- margot_rs_as_lmtp(deg_nuis_fit, allow_degraded = TRUE)
+    expect_error(margot_rs_contrast(l_deg_nuis, ref = l_deg_nuis), "degraded nuisance")
+    stopifnot(is.finite(margot_rs_contrast(l_deg_nuis, ref = l_deg_nuis, allow_degraded = TRUE)$estimates$estimate))
     # Document and check finite-cluster centring convention against native ife:
     # equal cluster weights agree; unequal cluster sizes (1 and 2) with constant score 1 differ (0 vs 1/3).
     ife_uncentred <- ife::influence_func_estimate(x = 1, eif = c(1, 1, 1), weights = c(1, 1, 1), id = c("c1", "c2", "c2"))

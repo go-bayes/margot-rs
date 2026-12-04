@@ -147,6 +147,7 @@ fn admit_workspace(
 struct Solution {
     coefficients: Vec<f64>,
     standardized: Option<StandardizedPrediction>,
+    linear_origin: Option<(f64, f64, f64)>,
     iterations: usize,
     loss: f64,
     gradient: f64,
@@ -302,7 +303,7 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
             _ => {}
         }
     }
-    let solution = match method {
+    let mut solution = match method {
         Method::Mean => mean(&r, &weights, &classes)?,
         Method::Ordinal => ordinal::solve(&r, &weights, &classes, limited_memory)?,
         Method::Elastic {
@@ -313,9 +314,19 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
         Method::Ridge => ridge(&r, &weights)?,
         _ => Classification::new(&r, &weights, &classes, p, k, d)?.solve(limited_memory)?,
     };
-    finite(&solution.coefficients)?;
     if let Some(stdz) = &solution.standardized {
         finite(&stdz.coefficients)?;
+        finite(&[stdz.response_anchor, stdz.response_delta_mean])?;
+        for c in &mut solution.coefficients {
+            if !c.is_finite() {
+                *c = 0.0;
+            }
+        }
+    } else {
+        finite(&solution.coefficients)?;
+    }
+    if let Some((ya, ydm, b0)) = solution.linear_origin {
+        finite(&[ya, ydm, b0])?;
     }
     finite(&[solution.loss, solution.gradient, solution.relative_gradient])?;
     Ok(FittedModel {
@@ -324,6 +335,7 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
         names: r.features.names.clone(),
         coefficients: solution.coefficients,
         standardized: solution.standardized,
+        linear_origin: solution.linear_origin,
         diagnostics: FitDiagnostics {
             task_identity: r.task_identity.into(),
             request_source: r.request_source,
@@ -361,15 +373,36 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
         },
     })
 }
+fn anchored_response_moments(response: &[f64], w: &Weights) -> Result<(f64, f64), Failure> {
+    let first = w
+        .values
+        .iter()
+        .position(|&wi| wi > 0.0)
+        .ok_or(Failure::InvalidWeights)?;
+    let anchor = response[first];
+    let delta_mean: f64 = response
+        .iter()
+        .zip(&w.values)
+        .filter(|(_, &wi)| wi > 0.0)
+        .map(|(&y, &wi)| wi * (y - anchor))
+        .sum();
+    finite(&[anchor, delta_mean])?;
+    Ok((anchor, delta_mean))
+}
+
 fn mean(r: &FitRequest<'_>, w: &Weights, c: &Classes) -> Result<Solution, Failure> {
     let (coefficients, loss) = if *r.response_kind == ResponseKind::Real {
-        let mean: f64 = r.response.iter().zip(&w.values).map(|(y, w)| y * w).sum();
+        let (y_anchor, y_delta_mean) = anchored_response_moments(r.response, w)?;
+        let mean = y_anchor + y_delta_mean;
         let loss = r
             .response
             .iter()
             .zip(&w.values)
             .filter(|(_, w)| **w > 0.0)
-            .map(|(y, w)| 0.5 * w * (y - mean).powi(2))
+            .map(|(&y, &wi)| {
+                let d = (y - y_anchor) - y_delta_mean;
+                0.5 * wi * d * d
+            })
             .sum();
         (vec![mean], loss)
     } else {
@@ -393,6 +426,7 @@ fn mean(r: &FitRequest<'_>, w: &Weights, c: &Classes) -> Result<Solution, Failur
     Ok(Solution {
         coefficients,
         standardized: None,
+        linear_origin: None,
         loss,
         iterations: 0,
         gradient: 0.0,
@@ -418,6 +452,8 @@ pub(super) struct FeatureStandardizer {
 pub(crate) struct StandardizedPrediction {
     standardizer: FeatureStandardizer,
     coefficients: Vec<f64>,
+    response_anchor: f64,
+    response_delta_mean: f64,
 }
 
 impl StandardizedPrediction {
@@ -427,6 +463,20 @@ impl StandardizedPrediction {
 
     pub(crate) fn coefficients(&self) -> &[f64] {
         &self.coefficients
+    }
+
+    pub(crate) fn response_anchor(&self) -> f64 {
+        self.response_anchor
+    }
+
+    pub(crate) fn response_delta_mean(&self) -> f64 {
+        self.response_delta_mean
+    }
+
+    pub(super) fn with_response_origin(mut self, anchor: f64, delta_mean: f64) -> Self {
+        self.response_anchor = anchor;
+        self.response_delta_mean = delta_mean;
+        self
     }
 }
 
@@ -478,6 +528,8 @@ impl FeatureStandardizer {
         StandardizedPrediction {
             standardizer: self,
             coefficients: scaled_coefficients,
+            response_anchor: 0.0,
+            response_delta_mean: 0.0,
         }
     }
 
@@ -557,6 +609,7 @@ impl FeatureStandardizer {
 
 fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
     let stdz = FeatureStandardizer::from_request(r, w)?;
+    let (y_anchor, y_delta_mean) = anchored_response_moments(r.response, w)?;
     let p = r.features.names.len() + 1;
     let mut gram = vec![0.0; p * p];
     let mut rhs = vec![0.0; p];
@@ -572,9 +625,10 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
         } else {
             raw
         };
+        let dy = (r.response[i] - y_anchor) - y_delta_mean;
         for j in 0..p {
             let wx = weight * predictor(x, j);
-            rhs[j] += wx * r.response[i];
+            rhs[j] += wx * dy;
             for l in 0..=j {
                 gram[j * p + l] += wx * predictor(x, l);
             }
@@ -602,7 +656,8 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
             } else {
                 raw
             };
-            let residual = dot(beta, x) - r.response[i];
+            let dy = (r.response[i] - y_anchor) - y_delta_mean;
+            let residual = dot(beta, x) - dy;
             loss += 0.5 * weight * residual * residual;
             for j in 0..p {
                 let term = weight * residual * predictor(x, j);
@@ -622,14 +677,26 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
     if relative_gradient > r.controls.tolerance {
         return Err(Failure::DidNotConverge);
     }
-    let standardized = stdz.map(|s| {
+    let (standardized, linear_origin) = if let Some(s) = stdz {
         let scaled_beta = beta.clone();
         s.unscale_linear_blocks(&mut beta, p);
-        s.into_prediction(scaled_beta)
-    });
+        beta[0] += y_anchor + y_delta_mean;
+        (
+            Some(
+                s.into_prediction(scaled_beta)
+                    .with_response_origin(y_anchor, y_delta_mean),
+            ),
+            None,
+        )
+    } else {
+        let centred_b0 = beta[0];
+        beta[0] = y_anchor + (y_delta_mean + centred_b0);
+        (None, Some((y_anchor, y_delta_mean, centred_b0)))
+    };
     Ok(Solution {
         coefficients: beta,
         standardized,
+        linear_origin,
         iterations: 1,
         loss,
         gradient: norm(&g),
@@ -852,6 +919,7 @@ fn minimise(
             return Ok(Solution {
                 coefficients: beta,
                 standardized: None,
+                linear_origin: None,
                 iterations: iteration,
                 loss: state.loss,
                 gradient: norm(&state.gradient),

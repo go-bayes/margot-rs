@@ -24,7 +24,7 @@ mod laws;
 pub(crate) use laws::{
     check_batch_dir_relation, resolve_single_law_store_dir, LawCohort, LawRequest, LawStore,
 };
-pub use laws::{prune_law_store, LawRecovery, PruneReport};
+pub use laws::{prune_law_store, prune_law_store_with_options, LawRecovery, PruneReport};
 
 // Public report labels are static strings. Recover only labels emitted by the engine.
 pub(crate) type ReportLabel = &'static str;

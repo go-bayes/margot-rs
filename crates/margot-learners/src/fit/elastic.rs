@@ -92,7 +92,7 @@ pub(super) fn solve(
 ) -> Result<Solution, Failure> {
     let p = r.features.names.len();
     let n = r.features.rows();
-    let y_mean = inner(&w.values, r.response);
+    let (y_anchor, y_delta_mean) = anchored_response_moments(r.response, w)?;
     let mut anchors = vec![0.0; p];
     let mut delta_means = vec![0.0; p];
     let mut means = vec![0.0; p];
@@ -104,7 +104,13 @@ pub(super) fn solve(
         .response
         .iter()
         .zip(&w.values)
-        .map(|(y, &wi)| if wi > 0.0 { y - y_mean } else { 0.0 })
+        .map(|(&y, &wi)| {
+            if wi > 0.0 {
+                (y - y_anchor) - y_delta_mean
+            } else {
+                0.0
+            }
+        })
         .collect();
     let first = w.values.iter().position(|w| *w > 0.0).unwrap();
     for j in 0..p {
@@ -182,11 +188,11 @@ pub(super) fn solve(
     let mut active: Vec<_> = (0..p)
         .map(|j| beta[j] != 0.0 || score(j, &residual).abs() > l1)
         .collect();
-    let mut intercept = y_mean;
+    let mut intercept_delta = 0.0;
     for iter in 1..=r.controls.max_iterations {
         r.active()?;
         let offset = inner(&w.values, &residual);
-        intercept += offset;
+        intercept_delta += offset;
         for e in &mut residual {
             *e -= offset;
         }
@@ -260,14 +266,17 @@ pub(super) fn solve(
                 + 0.5 * l2 * inner(&beta, &beta);
             let standardized = if standardize {
                 let mut scaled_coef = Vec::with_capacity(p + 1);
-                scaled_coef.push(intercept);
+                scaled_coef.push(intercept_delta);
                 scaled_coef.extend_from_slice(&beta);
                 let stdz = FeatureStandardizer::from_anchored_moments(
                     anchors.clone(),
                     delta_means.clone(),
                     scales.clone(),
                 )?;
-                Some(stdz.into_prediction(scaled_coef))
+                Some(
+                    stdz.into_prediction(scaled_coef)
+                        .with_response_origin(y_anchor, y_delta_mean),
+                )
             } else {
                 None
             };
@@ -278,11 +287,18 @@ pub(super) fn solve(
                     *b = 0.0;
                 }
             }
-            let mut coefficients = vec![intercept - inner(&means, &beta)];
+            let centred_b0 = intercept_delta - inner(&means, &beta);
+            let linear_origin = if standardize {
+                None
+            } else {
+                Some((y_anchor, y_delta_mean, centred_b0))
+            };
+            let mut coefficients = vec![y_anchor + (y_delta_mean + centred_b0)];
             coefficients.extend(beta);
             return Ok(Solution {
                 coefficients,
                 standardized,
+                linear_origin,
                 iterations: iter,
                 gradient: absolute,
                 relative_gradient: relative,

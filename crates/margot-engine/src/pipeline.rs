@@ -324,6 +324,10 @@ pub struct Timings {
     pub paired_sdr_seconds: f64,
     pub total_seconds: f64,
 }
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct LmtpRunReport {
     pub schema_version: u32,
@@ -360,6 +364,18 @@ pub struct LmtpRunReport {
     pub degraded_exposure_laws: Vec<DegradedExposureLaw>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_nuisance_laws: Vec<DegradedExposureLaw>,
+    #[serde(default)]
+    pub nuisance_audit_performed: bool,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub failed_candidate_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_exposure_prob: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_observation_prob: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fraction_positive_above_cap: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub trim_binding_warning: bool,
     pub natural: Estimate,
     pub shift: Estimate,
     pub contrast: Estimate,
@@ -766,10 +782,10 @@ impl TerminalObsCache {
                 } else {
                     "non-string panic payload".to_owned()
                 };
-                return Err(EngineError::Panic {
+                return Err(EngineError::SharedLaw(Box::new(EngineError::Panic {
                     context: task.to_owned(),
                     message,
-                });
+                })));
             }
         };
         let mut guard = self
@@ -2043,6 +2059,30 @@ pub(crate) fn run_on_folds(
             &scope,
         )?,
     ];
+    let mut min_exposure_prob: Option<f64> = None;
+    let mut min_observation_prob: Option<f64> = None;
+    for row in &baseline {
+        if let Some(row_laws) = laws.get(row.id) {
+            for (t, opt_law) in row_laws.iter().enumerate() {
+                let Some(law) = opt_law else { continue };
+                min_observation_prob = Some(match min_observation_prob {
+                    Some(cur) => cur.min(law.q),
+                    None => law.q,
+                });
+                if !law.g.is_empty() {
+                    if let Some(obs_a) = row.exposure[t] {
+                        if let Ok(idx) = policies[0][t].index(obs_a) {
+                            let p = law.g[idx];
+                            min_exposure_prob = Some(match min_exposure_prob {
+                                Some(cur) => cur.min(p),
+                                None => p,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
     let detail = config.report_detail;
     let laws = if detail.is_full() {
         laws
@@ -2119,6 +2159,7 @@ pub(crate) fn run_on_folds(
     }
     let degraded = degraded_exposure_laws(&learning);
     let degraded_nuisance = degraded_nuisance_laws(&learning);
+    let failed_candidates = crate::ensemble::failed_candidate_count(&learning);
     if config.fail_on_degraded_exposure_law && !degraded.is_empty() {
         let tasks: Vec<_> = degraded.iter().map(|d| d.task.as_str()).collect();
         return Err(EngineError::Invalid(format!(
@@ -2126,6 +2167,17 @@ pub(crate) fn run_on_folds(
             tasks.join(", ")
         )));
     }
+    if config.fail_on_degraded_nuisance_law && !degraded_nuisance.is_empty() {
+        let tasks: Vec<_> = degraded_nuisance.iter().map(|d| d.task.clone()).collect();
+        return Err(EngineError::DegradedNuisanceLaw { tasks });
+    }
+    let max_fraction_positive_above_cap = natural_factors
+        .support
+        .iter()
+        .chain(shift_factors.support.iter())
+        .filter_map(|s| s.fraction_positive_above_cap)
+        .reduce(f64::max);
+    let trim_binding_warning = max_fraction_positive_above_cap.is_some_and(|f| f > 0.01);
     times.paired_sdr_seconds = start.elapsed().as_secs_f64();
     let mut report = LmtpRunReport {
         schema_version: RUN_SCHEMA,
@@ -2161,6 +2213,12 @@ pub(crate) fn run_on_folds(
         learning,
         degraded_exposure_laws: degraded,
         degraded_nuisance_laws: degraded_nuisance,
+        nuisance_audit_performed: true,
+        failed_candidate_count: failed_candidates,
+        min_exposure_prob,
+        min_observation_prob,
+        max_fraction_positive_above_cap,
+        trim_binding_warning,
         natural: Estimate::from_sdr(result.natural),
         shift: Estimate::from_sdr(result.shifted),
         contrast: Estimate::from_sdr(result.contrast),

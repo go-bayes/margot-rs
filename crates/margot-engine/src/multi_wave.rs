@@ -59,12 +59,15 @@ impl MultiWavePolicyImages {
     fn resolve(&self, domain: &[i32], waves: usize) -> Result<Vec<TransitionKernel>> {
         match self {
             Self::Shared(map) => Ok(vec![
-                TransitionKernel::deterministic(domain, map.clone())?;
+                TransitionKernel::deterministic_map(
+                    domain,
+                    map.clone()
+                )?;
                 waves
             ]),
             Self::ByOccasion(maps) if maps.len() == waves => maps
                 .iter()
-                .map(|m| Ok(TransitionKernel::deterministic(domain, m.clone())?))
+                .map(|m| Ok(TransitionKernel::deterministic_map(domain, m.clone())?))
                 .collect(),
             Self::Tagged(policy) => Ok(policy.resolve(domain, waves)?),
             _ => Err(DataError("expected one policy map per occasion").into()),
@@ -170,10 +173,16 @@ pub struct MultiWaveRunReport {
     pub degraded_nuisance_laws: Vec<DegradedExposureLaw>,
     #[serde(default)]
     pub nuisance_audit_performed: bool,
+    #[serde(default)]
+    pub failed_candidate_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_exposure_prob: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_observation_prob: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_fraction_positive_above_cap: Option<f64>,
+    #[serde(default)]
+    pub trim_binding_warning: bool,
     pub natural: Estimate,
     pub shift: Estimate,
     pub contrast: Estimate,
@@ -235,9 +244,15 @@ struct ReportWire {
     #[serde(default)]
     nuisance_audit_performed: bool,
     #[serde(default)]
+    failed_candidate_count: usize,
+    #[serde(default)]
     min_exposure_prob: Option<f64>,
     #[serde(default)]
     min_observation_prob: Option<f64>,
+    #[serde(default)]
+    max_fraction_positive_above_cap: Option<f64>,
+    #[serde(default)]
+    trim_binding_warning: bool,
     natural: Box<RawValue>,
     shift: Box<RawValue>,
     contrast: Box<RawValue>,
@@ -323,8 +338,11 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
             degraded_exposure_laws: wire.degraded_exposure_laws,
             degraded_nuisance_laws: wire.degraded_nuisance_laws,
             nuisance_audit_performed: wire.nuisance_audit_performed,
+            failed_candidate_count: wire.failed_candidate_count,
             min_exposure_prob: wire.min_exposure_prob,
             min_observation_prob: wire.min_observation_prob,
+            max_fraction_positive_above_cap: wire.max_fraction_positive_above_cap,
+            trim_binding_warning: wire.trim_binding_warning,
             natural,
             shift,
             contrast,
@@ -563,11 +581,20 @@ impl MultiWaveRunReport {
         if self.nuisance_audit_performed {
             row.serialize_entry("nuisance_audit_performed", &self.nuisance_audit_performed)?;
         }
+        if self.failed_candidate_count > 0 {
+            row.serialize_entry("failed_candidate_count", &self.failed_candidate_count)?;
+        }
         if let Some(p) = self.min_exposure_prob {
             row.serialize_entry("min_exposure_prob", &p)?;
         }
         if let Some(p) = self.min_observation_prob {
             row.serialize_entry("min_observation_prob", &p)?;
+        }
+        if let Some(f) = self.max_fraction_positive_above_cap {
+            row.serialize_entry("max_fraction_positive_above_cap", &f)?;
+        }
+        if self.trim_binding_warning {
+            row.serialize_entry("trim_binding_warning", &self.trim_binding_warning)?;
         }
         for (key, est) in [
             ("natural", &self.natural),
@@ -2199,6 +2226,7 @@ impl MultiWaveRunConfig {
 
         let degraded = degraded_exposure_laws(&learning);
         let degraded_nuisance = degraded_nuisance_laws(&learning);
+        let failed_candidates = crate::ensemble::failed_candidate_count(&learning);
         if config.fail_on_degraded_exposure_law && !degraded.is_empty() {
             let tasks: Vec<_> = degraded.iter().map(|d| d.task.as_str()).collect();
             return Err(EngineError::SharedLaw(Box::new(EngineError::Invalid(
@@ -2212,6 +2240,13 @@ impl MultiWaveRunConfig {
             let tasks: Vec<_> = degraded_nuisance.iter().map(|d| d.task.clone()).collect();
             return Err(EngineError::DegradedNuisanceLaw { tasks });
         }
+        let max_fraction_positive_above_cap = natural_factors
+            .support
+            .iter()
+            .chain(shift_factors.support.iter())
+            .filter_map(|s| s.fraction_positive_above_cap)
+            .reduce(f64::max);
+        let trim_binding_warning = max_fraction_positive_above_cap.is_some_and(|f| f > 0.01);
         let mut min_exposure_prob: Option<f64> = None;
         let mut min_observation_prob: Option<f64> = None;
         for row in &baseline {
@@ -2236,7 +2271,7 @@ impl MultiWaveRunConfig {
                 }
             }
         }
-        let requested_nesting_depth = Some(plan.depth);
+        let requested_nesting_depth = self.nesting_depth_limit.or(Some(plan.depth));
         let chain_bound = Some(planned_chain_count(config, plan.depth));
         let mut resolved_config = self.clone();
         resolved_config.nesting_depth_limit = Some(effective_nesting_depth);
@@ -2297,8 +2332,11 @@ impl MultiWaveRunConfig {
                 degraded_exposure_laws: degraded,
                 degraded_nuisance_laws: degraded_nuisance,
                 nuisance_audit_performed: true,
+                failed_candidate_count: failed_candidates,
                 min_exposure_prob,
                 min_observation_prob,
+                max_fraction_positive_above_cap,
+                trim_binding_warning,
                 natural: Estimate::from_sdr(result.natural),
                 shift: Estimate::from_sdr(result.shifted),
                 contrast: Estimate::from_sdr(result.contrast),

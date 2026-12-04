@@ -1098,3 +1098,145 @@ fn standardised_solvers_preserve_precision_under_extreme_shifts_and_scales() {
         }
     }
 }
+
+#[test]
+fn ridge_and_elastic_preserve_precision_under_response_translation_and_mixed_columns() {
+    let n = 16usize;
+    let ids: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+    let w: Vec<f64> = (0..n).map(|i| 0.5 + ((i * 7) % 11) as f64 * 0.3).collect();
+    let mut base_rows = Vec::with_capacity(n * 4);
+    let mut mixed_rows = Vec::with_capacity(n * 4);
+    let mut y_base = Vec::with_capacity(n);
+    let mut y_bin = Vec::with_capacity(n);
+    let mut y_cat = Vec::with_capacity(n);
+    for i in 0..n {
+        let t = (i as f64) - 7.5;
+        // Multiples of 2.0 are represented exactly at 1e16 (ULP(1e16) == 2.0).
+        let x0 = ((i as i64) - 8) as f64 * 2.0;
+        let x1 = (t * 0.7).sin();
+        let x2 = if i % 3 == 0 { 1.0 } else { -0.5 };
+        let x3 = (t * 0.3).cos() + 0.1 * t;
+        base_rows.extend_from_slice(&[x0, x1, x2, x3]);
+        mixed_rows.extend_from_slice(&[1e16_f64 + x0, 1e-100_f64 * x1, 1e100_f64 * x2, x3]);
+        let y = 1.2 + 0.25 * x0 - 0.6 * x1 + 0.4 * x2 + 0.3 * x3;
+        y_base.push(y);
+        y_bin.push(if y > 1.0 { 1.0 } else { 0.0 });
+        y_cat.push(if y < 0.0 {
+            0.0
+        } else if y < 2.2 {
+            1.0
+        } else {
+            2.0
+        });
+    }
+    let names: Vec<String> = (0..4).map(|j| format!("x{j}")).collect();
+    let x_base = DesignMatrix::new(ids.clone(), names.clone(), base_rows).unwrap();
+    let x_mixed = DesignMatrix::new(ids.clone(), names.clone(), mixed_rows).unwrap();
+    let cat_kind = ResponseKind::Categorical(vec![0, 1, 2]);
+    let default_controls = Controls::default();
+
+    // All 5 GLM solvers on 4-column mixed-scale/offset design.
+    let elastic = WeightedElasticNetLearner {
+        alpha: 0.5,
+        standardize: true,
+    };
+    let all_five: [(&dyn Learner, &ResponseKind, &[f64]); 5] = [
+        (&WeightedRidgeLearner, &ResponseKind::Real, &y_base),
+        (&elastic, &ResponseKind::Real, &y_base),
+        (&WeightedLogisticRidgeLearner, &ResponseKind::Binary, &y_bin),
+        (&WeightedMultinomialRidgeLearner, &cat_kind, &y_cat),
+        (&WeightedProportionalOddsLearner, &cat_kind, &y_cat),
+    ];
+    for (learner, kind, y) in all_five {
+        let base_m = learner
+            .fit(
+                FitRequest::unchecked_for_benchmark("m4_base", kind, &x_base, y, &w)
+                    .with_controls(default_controls),
+            )
+            .unwrap();
+        let alt_m = learner
+            .fit(
+                FitRequest::unchecked_for_benchmark("m4_mixed", kind, &x_mixed, y, &w)
+                    .with_controls(default_controls),
+            )
+            .unwrap();
+        for (a, b) in values(&base_m, &x_base)
+            .iter()
+            .zip(values(&alt_m, &x_mixed))
+        {
+            for (&va, &vb) in a.iter().zip(&b) {
+                close(va, vb, 1e-10);
+            }
+        }
+    }
+
+    // Response translations (1e7 and 1e12) on both ridge (std & unstd) and elastic_net.
+    let elastic_unstd = WeightedElasticNetLearner {
+        alpha: 0.5,
+        standardize: false,
+    };
+    let unstd_controls = Controls {
+        standardize: false,
+        ..default_controls
+    };
+    for (learner, ctrl, x_test) in [
+        (
+            &WeightedRidgeLearner as &dyn Learner,
+            default_controls,
+            &x_mixed,
+        ),
+        (
+            &WeightedRidgeLearner as &dyn Learner,
+            unstd_controls,
+            &x_base,
+        ),
+        (&elastic as &dyn Learner, default_controls, &x_mixed),
+        (&elastic_unstd as &dyn Learner, unstd_controls, &x_base),
+    ] {
+        let base_m = learner
+            .fit(
+                FitRequest::unchecked_for_benchmark(
+                    "y_base",
+                    &ResponseKind::Real,
+                    x_test,
+                    &y_base,
+                    &w,
+                )
+                .with_controls(ctrl),
+            )
+            .unwrap();
+        let base_pred = values(&base_m, x_test);
+        for offset in [1e7_f64, 1e12_f64] {
+            let y_shifted: Vec<f64> = y_base.iter().map(|&v| v + offset).collect();
+            let shifted_m = learner
+                .fit(
+                    FitRequest::unchecked_for_benchmark(
+                        "y_shifted",
+                        &ResponseKind::Real,
+                        x_test,
+                        &y_shifted,
+                        &w,
+                    )
+                    .with_controls(ctrl),
+                )
+                .unwrap();
+            let shifted_pred = values(&shifted_m, x_test);
+            // At 1e12, f64 ULP is ~2e-4 so (pred - offset) preserves precision up to ~1e-3;
+            // at 1e7, ULP is ~2e-9 so tolerance 1e-6 holds with huge margin.
+            let tol = if offset > 1e9 { 1e-3 } else { 1e-7 };
+            for (a, b) in base_pred.iter().zip(&shifted_pred) {
+                close(a[0], b[0] - offset, tol);
+            }
+        }
+    }
+
+    // Partial Controls deserialization uses defaults for omitted fields.
+    let partial: Controls = serde_json::from_str(r#"{"penalty": 1e-8}"#).unwrap();
+    assert_eq!(partial.penalty, 1e-8);
+    assert_eq!(partial.tolerance, Controls::default().tolerance);
+    assert_eq!(partial.max_iterations, Controls::default().max_iterations);
+    assert!(partial.standardize);
+    let empty: Controls = serde_json::from_str("{}").unwrap();
+    assert_eq!(empty.penalty, Controls::default().penalty);
+    assert!(empty.standardize);
+}

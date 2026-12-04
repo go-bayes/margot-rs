@@ -75,17 +75,12 @@ impl DesignMatrix {
     }
 }
 
-fn default_standardize() -> bool {
-    true
-}
-
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub struct Controls {
     pub penalty: f64,
     pub tolerance: f64,
     pub max_iterations: usize,
-    #[serde(default = "default_standardize")]
     pub standardize: bool,
 }
 impl Default for Controls {
@@ -336,6 +331,7 @@ pub struct FittedModel {
     names: Vec<String>,
     coefficients: Vec<f64>,
     standardized: Option<fit::StandardizedPrediction>,
+    linear_origin: Option<(f64, f64, f64)>,
     pub diagnostics: FitDiagnostics,
 }
 impl FittedModel {
@@ -438,7 +434,14 @@ impl FittedModel {
                 ModelForm::Constant => &self.coefficients,
                 ModelForm::Linear => {
                     buf.clear();
-                    buf.push(dot(coef, x));
+                    let pred = if let Some(stdz) = &self.standardized {
+                        stdz.response_anchor() + (stdz.response_delta_mean() + dot(coef, x))
+                    } else if let Some((ya, ydm, b0)) = self.linear_origin {
+                        ya + (ydm + (b0 + numeric::inner(&coef[1..], x)))
+                    } else {
+                        dot(coef, x)
+                    };
+                    buf.push(pred);
                     &buf
                 }
                 ModelForm::Ordinal(cuts) => {

@@ -200,6 +200,12 @@ impl TransitionKernel {
         })
     }
 
+    pub fn deterministic_map(domain: &[i32], images: Vec<i32>) -> Result<Self> {
+        let mut kernel = Self::deterministic(domain, images)?;
+        kernel.source = KernelSource::DeterministicMap;
+        Ok(kernel)
+    }
+
     pub fn matrix(domain: &[i32], mut matrix: Vec<Vec<f64>>) -> Result<Self> {
         if domain.is_empty()
             || domain.iter().collect::<BTreeSet<_>>().len() != domain.len()

@@ -556,6 +556,7 @@ pub(super) fn fit(
         })),
         coefficients: Vec::new(),
         standardized: None,
+        linear_origin: None,
         names: r.features.names().to_vec(),
         kind: r.response_kind.clone(),
         diagnostics: FitDiagnostics {

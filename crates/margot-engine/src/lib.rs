@@ -2,7 +2,7 @@
 //! Cluster-disjoint learning and paired, two-occasion SDR on an immutable cohort.
 pub mod batch;
 mod checkpoint;
-pub use checkpoint::{prune_law_store, LawRecovery, PruneReport};
+pub use checkpoint::{prune_law_store, prune_law_store_with_options, LawRecovery, PruneReport};
 pub mod ensemble;
 pub mod multi_wave;
 pub use multi_wave::*;

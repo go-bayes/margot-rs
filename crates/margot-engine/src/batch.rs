@@ -26,14 +26,136 @@ use serde::{Deserialize, Serialize};
 use std::{
     any::Any,
     collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    fs::{self, File},
+    io::{self, BufWriter, Write},
     panic::{catch_unwind, AssertUnwindSafe},
+    path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Condvar, Mutex,
     },
     thread,
     time::Instant,
 };
+
+static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct FullOutcomeSpill {
+    dir: PathBuf,
+    files: BTreeMap<String, PathBuf>,
+    first_exposure_law_digests: Vec<String>,
+    first_policy_kind: BTreeMap<String, String>,
+    seq: usize,
+}
+
+impl FullOutcomeSpill {
+    fn new() -> Result<Self> {
+        let id = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "margot-full-spill-{}-{id}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).map_err(|e| EngineError::Checkpoint {
+            component: "full_report_spill".into(),
+            cause: e.to_string(),
+        })?;
+        Ok(Self {
+            dir,
+            files: BTreeMap::new(),
+            first_exposure_law_digests: Vec::new(),
+            first_policy_kind: BTreeMap::new(),
+            seq: 0,
+        })
+    }
+
+    fn spill(&mut self, name: String, report: &MultiWaveRunReport) -> Result<()> {
+        if self.files.is_empty() {
+            self.first_exposure_law_digests = report.exposure_law_digests.clone();
+            self.first_policy_kind = report.policy_kind.clone();
+        }
+        let path = self.dir.join(format!("outcome_{}.json", self.seq));
+        self.seq += 1;
+        let file = File::create(&path).map_err(|e| EngineError::Checkpoint {
+            component: name.clone(),
+            cause: e.to_string(),
+        })?;
+        let mut out = BufWriter::with_capacity(64 * 1024, file);
+        serde_json::to_writer(&mut out, report).map_err(|e| EngineError::Checkpoint {
+            component: name.clone(),
+            cause: e.to_string(),
+        })?;
+        out.flush().map_err(|e| EngineError::Checkpoint {
+            component: name.clone(),
+            cause: e.to_string(),
+        })?;
+        self.files.insert(name, path);
+        Ok(())
+    }
+
+    fn write_batch_json(
+        &self,
+        meta: &MultiWaveBatchRunReport,
+        writer: &mut impl Write,
+    ) -> Result<()> {
+        let io_err = |e: io::Error| EngineError::Invalid(e.to_string());
+        let json_err = |e: serde_json::Error| EngineError::Invalid(e.to_string());
+        write!(writer, "{{\"schema_version\":").map_err(io_err)?;
+        serde_json::to_writer(&mut *writer, &meta.schema_version).map_err(json_err)?;
+        write!(writer, ",\"report_format_version\":2,\"status\":").map_err(io_err)?;
+        serde_json::to_writer(&mut *writer, meta.status).map_err(json_err)?;
+        write!(writer, ",\"engine_version\":").map_err(io_err)?;
+        serde_json::to_writer(&mut *writer, &meta.engine_version).map_err(json_err)?;
+        write!(writer, ",\"trim\":").map_err(io_err)?;
+        serde_json::to_writer(&mut *writer, &meta.trim).map_err(json_err)?;
+        write!(writer, ",\"regularisation_status\":").map_err(io_err)?;
+        serde_json::to_writer(&mut *writer, &meta.regularisation_status).map_err(json_err)?;
+        write!(writer, ",\"regularisation_note\":").map_err(io_err)?;
+        serde_json::to_writer(&mut *writer, &meta.regularisation_note).map_err(json_err)?;
+        write!(writer, ",\"waves\":").map_err(io_err)?;
+        serde_json::to_writer(&mut *writer, &meta.waves).map_err(json_err)?;
+        write!(writer, ",\"shared_laws_digest\":").map_err(io_err)?;
+        serde_json::to_writer(&mut *writer, &meta.shared_laws_digest).map_err(json_err)?;
+        write!(writer, ",\"exposure_law_digests\":").map_err(io_err)?;
+        serde_json::to_writer(&mut *writer, &meta.exposure_law_digests).map_err(json_err)?;
+        write!(writer, ",\"policy_kind\":").map_err(io_err)?;
+        serde_json::to_writer(&mut *writer, &meta.policy_kind).map_err(json_err)?;
+        write!(writer, ",\"outcomes\":{{").map_err(io_err)?;
+        for (i, (name, path)) in self.files.iter().enumerate() {
+            if i > 0 {
+                write!(writer, ",").map_err(io_err)?;
+            }
+            serde_json::to_writer(&mut *writer, name).map_err(json_err)?;
+            write!(writer, ":").map_err(io_err)?;
+            let mut src = File::open(path).map_err(io_err)?;
+            io::copy(&mut src, writer).map_err(io_err)?;
+        }
+        write!(writer, "}}").map_err(io_err)?;
+        if !meta.failed_outcomes.is_empty() {
+            write!(writer, ",\"failed_outcomes\":").map_err(io_err)?;
+            serde_json::to_writer(&mut *writer, &meta.failed_outcomes).map_err(json_err)?;
+        }
+        write!(writer, ",\"batch_timings\":").map_err(io_err)?;
+        serde_json::to_writer(&mut *writer, &meta.batch_timings).map_err(json_err)?;
+        write!(writer, "}}").map_err(io_err)?;
+        writer.flush().map_err(io_err)?;
+        Ok(())
+    }
+}
+
+impl Drop for FullOutcomeSpill {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
 
 fn panic_payload_message(payload: Box<dyn Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -72,18 +194,37 @@ fn outcome_failure_stage(cause: &EngineError) -> String {
 #[cfg(test)]
 #[derive(Clone, Debug)]
 enum TestFault {
-    WorkerFoldPanic { outcome: String, fold: u16 },
-    SharedLawPanic,
+    WorkerFoldPanic {
+        outcome: String,
+        fold: u16,
+    },
     CoordinatorPanicOnReady,
-    OutOfOrderFatal { outcome: String, fold: u16 },
+    OutOfOrderFatal {
+        outcome: String,
+        fold: u16,
+    },
+    HoldUntilCancelled {
+        outcome: String,
+        fold: u16,
+        entered: Arc<AtomicBool>,
+    },
+    WaitEnteredThenFatal {
+        outcome: String,
+        fold: u16,
+        entered: Arc<AtomicBool>,
+    },
 }
 
 #[cfg(test)]
-static TEST_FAULTS: Mutex<Vec<TestFault>> = Mutex::new(Vec::new());
+type TestFaults = Arc<Mutex<Vec<TestFault>>>;
 
 #[cfg(test)]
-fn take_test_fault(pred: impl Fn(&TestFault) -> bool) -> Option<TestFault> {
-    let mut guard = TEST_FAULTS
+fn take_test_fault(
+    faults: Option<&TestFaults>,
+    pred: impl Fn(&TestFault) -> bool,
+) -> Option<TestFault> {
+    let faults = faults?;
+    let mut guard = faults
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let pos = guard.iter().position(pred)?;
@@ -807,9 +948,7 @@ impl Serialize for MultiWaveBatchRunReport {
 
         let mut map = out.serialize_map(None)?;
         map.serialize_entry("schema_version", &self.schema_version)?;
-        if !shared_records.is_empty() {
-            map.serialize_entry("report_format_version", &2u32)?;
-        }
+        map.serialize_entry("report_format_version", &2u32)?;
         map.serialize_entry("status", self.status)?;
         map.serialize_entry("engine_version", &self.engine_version)?;
         map.serialize_entry("trim", &self.trim)?;
@@ -899,9 +1038,39 @@ impl MultiWaveBatchRunInput {
         self.run_with_options(&PipelineOptions::default())
     }
 
-    pub fn run_with_options(
+    pub fn run_with_options(self, options: &PipelineOptions) -> Result<MultiWaveBatchRunReport> {
+        #[cfg(test)]
+        {
+            self.run_with_options_internal(options, None, None)
+        }
+        #[cfg(not(test))]
+        {
+            self.run_with_options_internal(options, None)
+        }
+    }
+
+    /// Execute a multi-wave batch while spilling each completed Full-detail outcome report
+    /// to disk immediately on commit, keeping peak memory O(1) in outcome count while
+    /// writing byte-for-byte identical JSON to `writer`. Returns `true` if status is partial.
+    pub fn run_streaming_to_writer(
+        self,
+        options: &PipelineOptions,
+        writer: &mut impl Write,
+    ) -> Result<bool> {
+        let mut spill = FullOutcomeSpill::new()?;
+        #[cfg(test)]
+        let meta = self.run_with_options_internal(options, Some(&mut spill), None)?;
+        #[cfg(not(test))]
+        let meta = self.run_with_options_internal(options, Some(&mut spill))?;
+        spill.write_batch_json(&meta, writer)?;
+        Ok(meta.status == "partial")
+    }
+
+    fn run_with_options_internal(
         mut self,
         options: &PipelineOptions,
+        mut spill: Option<&mut FullOutcomeSpill>,
+        #[cfg(test)] test_faults: Option<TestFaults>,
     ) -> Result<MultiWaveBatchRunReport> {
         if self.schema_version != 2 {
             return Err(EngineError::Invalid(
@@ -1115,9 +1284,14 @@ impl MultiWaveBatchRunInput {
         let terminal_obs_cache = TerminalObsCache::default();
         let mut pending = VecDeque::new();
         for (spec, config) in runnable_outcomes.into_iter().zip(runnable_configs) {
-            if let Some(saved) = progress.outcomes.get_mut(&spec.name) {
+            if let Some(mut saved) = progress.outcomes.remove(&spec.name) {
                 if !config.fitting.record_timings {
                     saved.config.fitting.max_threads = config.fitting.max_threads;
+                }
+                if let Some(sp) = spill.as_deref_mut() {
+                    sp.spill(spec.name, &saved)?;
+                } else {
+                    progress.outcomes.insert(spec.name, saved);
                 }
                 continue;
             }
@@ -1137,13 +1311,13 @@ impl MultiWaveBatchRunInput {
         };
 
         let shared_exposure_digest = first.exposure_content_digest();
-        // Run either the single remaining outcome (or all outcomes when single-threaded), or
-        // warm the shared-law and terminal-observation caches on the first remaining outcome
-        // before streaming the rest through a bounded (outcome, outer_fold) work-stealing pool.
+        // Run serially only when there is a single remaining outcome or a single thread;
+        // otherwise stream every outcome immediately through the bounded (outcome, outer_fold)
+        // work-stealing pool, where FoldSharedCache and LawStore single-flight shared fits.
         let run_serial_count = if pending.len() <= 1 || base.max_threads <= 1 {
             pending.len()
         } else {
-            1
+            0
         };
         let mut working = None::<MultiWaveCohort>;
         for _ in 0..run_serial_count {
@@ -1151,6 +1325,30 @@ impl MultiWaveBatchRunInput {
                 break;
             };
             let started = Instant::now();
+            #[cfg(test)]
+            if take_test_fault(test_faults.as_ref(), |fault| {
+                matches!(fault, TestFault::WorkerFoldPanic { outcome, .. } if outcome == &spec.name)
+            })
+            .is_some()
+            {
+                let res = run_maybe_isolated(
+                    options.continue_on_outcome_error,
+                    &format!("{} serial", spec.name),
+                    || -> Result<()> { panic!("injected serial worker fold panic") },
+                );
+                let cause = res.unwrap_err();
+                if options.continue_on_outcome_error {
+                    failed_outcomes.insert(
+                        spec.name,
+                        BatchOutcomeFailure {
+                            stage: outcome_failure_stage(&cause),
+                            error: cause.to_string(),
+                        },
+                    );
+                    continue;
+                }
+                return Err(cause);
+            }
             let rebound;
             let is_anchor = spec.name == anchor_name;
             let outcome_result = if is_anchor {
@@ -1215,7 +1413,17 @@ impl MultiWaveBatchRunInput {
                     });
                 }
             };
-            progress.complete_fold_caches(spec.name, report, digest, seconds, &caches)?;
+            if let Some(sp) = spill.as_deref_mut() {
+                progress.save_outcome_checkpoint(&spec.name, &report, &digest)?;
+                let shared = progress.drain_fold_shared_timings(&caches);
+                if let Some(t) = &mut progress.timings {
+                    t.per_outcome_seconds
+                        .insert(spec.name.clone(), (seconds - shared).max(0.0));
+                }
+                sp.spill(spec.name, &report)?;
+            } else {
+                progress.complete_fold_caches(spec.name, report, digest, seconds, &caches)?;
+            }
         }
         drop(working);
 
@@ -1293,9 +1501,13 @@ impl MultiWaveBatchRunInput {
             let mut remaining: Vec<Option<(MultiWaveBatchOutcomeSpec, MultiWaveRunConfig)>> =
                 pending.into_iter().map(Some).collect();
             let total_rem = remaining.len();
-            let window = (max_threads.div_ceil(outer_folds) + 1)
-                .clamp(2, 8)
-                .min(total_rem);
+            let window = if spill.is_some() && base.report_detail.keeps_audit() {
+                1
+            } else {
+                (max_threads.div_ceil(outer_folds) + 1)
+                    .clamp(2, 8)
+                    .min(total_rem)
+            };
             // Compact/EIF reports are already checkpointed and small, so allow a larger
             // uncommitted buffer so one slow outcome never idles the rest of the pool.
             let uncommitted_cap = if base.report_detail.keeps_audit() {
@@ -1369,7 +1581,7 @@ impl MultiWaveBatchRunInput {
                                         #[cfg(test)]
                                         {
                                             if let Some(TestFault::WorkerFoldPanic { .. }) =
-                                                take_test_fault(|fault| {
+                                                take_test_fault(test_faults.as_ref(), |fault| {
                                                     matches!(
                                                         fault,
                                                         TestFault::WorkerFoldPanic {
@@ -1381,21 +1593,57 @@ impl MultiWaveBatchRunInput {
                                             {
                                                 panic!("injected worker fold panic");
                                             }
-                                            if let Some(TestFault::SharedLawPanic) =
-                                                take_test_fault(|fault| {
-                                                    matches!(fault, TestFault::SharedLawPanic)
-                                                })
-                                            {
-                                                return Err(EngineError::SharedLaw(Box::new(
-                                                    EngineError::Panic {
-                                                        context: format!("outer/{f}/g/1"),
-                                                        message: "injected shared law panic"
-                                                            .to_owned(),
-                                                    },
-                                                )));
+                                            if let Some(TestFault::HoldUntilCancelled {
+                                                entered,
+                                                ..
+                                            }) = take_test_fault(test_faults.as_ref(), |fault| {
+                                                matches!(
+                                                    fault,
+                                                    TestFault::HoldUntilCancelled {
+                                                        outcome,
+                                                        fold,
+                                                        ..
+                                                    } if outcome == &active.name && *fold == f
+                                                )
+                                            }) {
+                                                entered.store(true, Ordering::Release);
+                                                while !cancel.load(Ordering::Acquire) {
+                                                    std::thread::sleep(
+                                                        std::time::Duration::from_millis(2),
+                                                    );
+                                                }
+                                                return Err(EngineError::Cancelled);
+                                            }
+                                            if let Some(TestFault::WaitEnteredThenFatal {
+                                                entered,
+                                                ..
+                                            }) = take_test_fault(test_faults.as_ref(), |fault| {
+                                                matches!(
+                                                    fault,
+                                                    TestFault::WaitEnteredThenFatal {
+                                                        outcome,
+                                                        fold,
+                                                        ..
+                                                    } if outcome == &active.name && *fold == f
+                                                )
+                                            }) {
+                                                let deadline = Instant::now()
+                                                    + std::time::Duration::from_secs(5);
+                                                while !entered.load(Ordering::Acquire)
+                                                    && Instant::now() < deadline
+                                                {
+                                                    std::thread::sleep(
+                                                        std::time::Duration::from_millis(2),
+                                                    );
+                                                }
+                                                return Err(EngineError::Checkpoint {
+                                                    component: format!("{} fold {f}", active.name),
+                                                    cause: "injected fatal checkpoint error"
+                                                        .to_owned(),
+                                                });
                                             }
                                             if let Some(TestFault::OutOfOrderFatal { .. }) =
-                                                take_test_fault(|fault| {
+                                                take_test_fault(test_faults.as_ref(), |fault| {
                                                     matches!(
                                                         fault,
                                                         TestFault::OutOfOrderFatal {
@@ -1597,12 +1845,81 @@ impl MultiWaveBatchRunInput {
                                 report,
                                 seconds,
                             } => {
-                                progress.commit_fold_caches(name, *report, seconds, &caches);
+                                if let Some(sp) = spill.as_deref_mut() {
+                                    let shared = progress.drain_fold_shared_timings(&caches);
+                                    if let Some(t) = &mut progress.timings {
+                                        t.per_outcome_seconds
+                                            .insert(name.clone(), (seconds - shared).max(0.0));
+                                    }
+                                    if let Err(cause) = sp.spill(name, &report) {
+                                        cancel.store(true, Ordering::Release);
+                                        abort_err = Some(cause);
+                                        break 'schedule;
+                                    }
+                                } else {
+                                    progress.commit_fold_caches(name, *report, seconds, &caches);
+                                }
                             }
                             OutcomeDone::Failed { name, cause } => {
                                 progress.drain_fold_shared_timings(&caches);
                                 if is_fatal(&cause) {
+                                    cancel.store(true, Ordering::Release);
                                     abort_err = Some(cause);
+                                    break 'schedule;
+                                }
+                                if matches!(cause, EngineError::Cancelled)
+                                    && cancel.load(Ordering::Acquire)
+                                {
+                                    // Secondary cancellation from an in-flight fatal abort; wait
+                                    // for workers to drain and surface the true fatal cause.
+                                    let mut st = sync
+                                        .0
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    st.aborted = true;
+                                    sync.1.notify_all();
+                                    while st.active_workers > 0 {
+                                        st = sync
+                                            .1
+                                            .wait(st)
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    }
+                                    for slot_folds in &mut st.fold_results {
+                                        for res in slot_folds.iter_mut().flatten() {
+                                            if let Err(err) = res {
+                                                if is_fatal(err) {
+                                                    let taken = std::mem::replace(
+                                                        res,
+                                                        Err(EngineError::Invalid(String::new())),
+                                                    );
+                                                    abort_err = taken.err();
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if abort_err.is_some() {
+                                            break;
+                                        }
+                                    }
+                                    drop(st);
+                                    if abort_err.is_none() {
+                                        for slot in &mut finished[next_to_commit..] {
+                                            if matches!(
+                                                slot,
+                                                Some(OutcomeDone::Failed { cause, .. }) if is_fatal(cause)
+                                            ) {
+                                                if let Some(OutcomeDone::Failed { cause, .. }) =
+                                                    slot.take()
+                                                {
+                                                    abort_err = Some(cause);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if abort_err.is_none() {
+                                        abort_err = Some(cause);
+                                    }
                                     break 'schedule;
                                 }
                                 if options.continue_on_outcome_error {
@@ -1614,6 +1931,7 @@ impl MultiWaveBatchRunInput {
                                         },
                                     );
                                 } else {
+                                    cancel.store(true, Ordering::Release);
                                     abort_err = Some(EngineError::BatchOutcome {
                                         name,
                                         cause: Box::new(cause),
@@ -1707,8 +2025,10 @@ impl MultiWaveBatchRunInput {
                     };
 
                     #[cfg(test)]
-                    if take_test_fault(|f| matches!(f, TestFault::CoordinatorPanicOnReady))
-                        .is_some()
+                    if take_test_fault(test_faults.as_ref(), |f| {
+                        matches!(f, TestFault::CoordinatorPanicOnReady)
+                    })
+                    .is_some()
                     {
                         panic!("injected coordinator panic");
                     }
@@ -1767,6 +2087,7 @@ impl MultiWaveBatchRunInput {
                                             },
                                             Err(cause) => {
                                                 if is_fatal(&cause) {
+                                                    cancel.store(true, Ordering::Release);
                                                     abort_err = Some(cause);
                                                     let mut st = sync.0.lock().unwrap_or_else(
                                                         std::sync::PoisonError::into_inner,
@@ -1784,6 +2105,7 @@ impl MultiWaveBatchRunInput {
                                     }
                                     Err(cause) => {
                                         if is_fatal(&cause) {
+                                            cancel.store(true, Ordering::Release);
                                             abort_err = Some(cause);
                                             let mut st = sync
                                                 .0
@@ -1800,10 +2122,20 @@ impl MultiWaveBatchRunInput {
                                     }
                                 }
                             }
-                            Err(cause) => OutcomeDone::Failed {
-                                name: active.name.clone(),
-                                cause,
-                            },
+                            Err(cause) => {
+                                if matches!(cause, EngineError::Cancelled)
+                                    && cancel.load(Ordering::Acquire)
+                                {
+                                    // Secondary cancellation triggered by a fatal error on
+                                    // another outcome; do not record Cancelled as a root failure.
+                                    drop(active);
+                                    continue 'schedule;
+                                }
+                                OutcomeDone::Failed {
+                                    name: active.name.clone(),
+                                    cause,
+                                }
+                            }
                         }
                     };
                     drop(active);
@@ -1816,6 +2148,7 @@ impl MultiWaveBatchRunInput {
                     );
                 }
 
+                cancel.store(true, Ordering::Release);
                 {
                     let mut st = sync
                         .0
@@ -1835,7 +2168,10 @@ impl MultiWaveBatchRunInput {
                 return Err(err);
             }
         }
-        if progress.outcomes.is_empty() {
+        let completed_count = spill
+            .as_deref()
+            .map_or_else(|| progress.outcomes.len(), |sp| sp.files.len());
+        if completed_count == 0 {
             let summary: Vec<_> = failed_outcomes
                 .iter()
                 .map(|(k, v)| format!("{k}: {}", v.error))
@@ -1853,6 +2189,27 @@ impl MultiWaveBatchRunInput {
         } else {
             "partial"
         };
+        let (exposure_law_digests, policy_kind) = if let Some(sp) = spill.as_deref() {
+            (
+                sp.first_exposure_law_digests.clone(),
+                sp.first_policy_kind.clone(),
+            )
+        } else {
+            (
+                progress
+                    .outcomes
+                    .values()
+                    .next()
+                    .map(|r| r.exposure_law_digests.clone())
+                    .unwrap_or_default(),
+                progress
+                    .outcomes
+                    .values()
+                    .next()
+                    .map(|r| r.policy_kind.clone())
+                    .unwrap_or_default(),
+            )
+        };
         Ok(MultiWaveBatchRunReport {
             schema_version: 2,
             status,
@@ -1862,18 +2219,8 @@ impl MultiWaveBatchRunInput {
             regularisation_note: base.trim.status().note(),
             waves: first.occasions(),
             shared_laws_digest: progress.digest,
-            exposure_law_digests: progress
-                .outcomes
-                .values()
-                .next()
-                .map(|r| r.exposure_law_digests.clone())
-                .unwrap_or_default(),
-            policy_kind: progress
-                .outcomes
-                .values()
-                .next()
-                .map(|r| r.policy_kind.clone())
-                .unwrap_or_default(),
+            exposure_law_digests,
+            policy_kind,
             outcomes: progress.outcomes,
             failed_outcomes,
             batch_timings: progress.timings,
@@ -1966,11 +2313,69 @@ mod fault_tests {
         }
     }
 
-    fn set_faults(faults: Vec<TestFault>) {
-        let mut guard = TEST_FAULTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = faults;
+    fn make_faults(faults: Vec<TestFault>) -> Option<TestFaults> {
+        Some(Arc::new(Mutex::new(faults)))
+    }
+
+    #[test]
+    fn task_role_classifiers_cover_two_wave_and_multi_wave_names() {
+        assert!(crate::ensemble::is_exposure_task("outer/0/g1"));
+        assert!(crate::ensemble::is_exposure_task("outer/3/g2"));
+        assert!(crate::ensemble::is_exposure_task("outer/0/g/1"));
+        assert!(crate::ensemble::is_exposure_task("outer/0/m1/inner/2/g/3"));
+        assert!(!crate::ensemble::is_exposure_task("outer/0/q1"));
+        assert!(!crate::ensemble::is_exposure_task("outer/0/q/2"));
+        assert!(!crate::ensemble::is_exposure_task("outer/0/m2"));
+        assert!(!crate::ensemble::is_exposure_task("outer/0/m1/shift"));
+        assert!(!crate::ensemble::is_exposure_task("outer/0/g"));
+
+        assert!(is_batch_shared_task("outer/0/g1", 2));
+        assert!(is_batch_shared_task("outer/0/g/2", 3));
+        assert!(is_batch_shared_task("outer/0/q1", 2));
+        assert!(is_batch_shared_task("outer/0/q/1", 3));
+        assert!(!is_batch_shared_task("outer/0/q/3", 3));
+        assert!(!is_batch_shared_task("outer/0/m2", 2));
+        assert!(!is_batch_shared_task("outer/0/m1/natural", 2));
+    }
+
+    #[test]
+    fn shared_caches_and_law_store_convert_real_unwinds_to_shared_law_panic() {
+        use crate::pipeline::{FoldSharedCache, TerminalObsCache};
+
+        let fold_cache = FoldSharedCache::default();
+        let err = fold_cache
+            .get_or_fit(
+                "outer/0/g/1",
+                false,
+                "part_digest_1",
+                "spec_digest_1".into(),
+                ReportDetail::Eif,
+                || panic!("real fold cache unwind"),
+            )
+            .err()
+            .expect("expected error from FoldSharedCache unwind");
+        assert!(
+            matches!(err, EngineError::SharedLaw(ref inner) if matches!(**inner, EngineError::Panic { .. })),
+            "expected SharedLaw(Panic) from FoldSharedCache, got {err:?}"
+        );
+
+        let term_cache = TerminalObsCache::default();
+        let err = term_cache
+            .get_or_fit(
+                "outer/0/q/3",
+                "mask_digest_1",
+                false,
+                "part_digest_1",
+                "spec_digest_1".into(),
+                ReportDetail::Eif,
+                || panic!("real terminal obs cache unwind"),
+            )
+            .err()
+            .expect("expected error from TerminalObsCache unwind");
+        assert!(
+            matches!(err, EngineError::SharedLaw(ref inner) if matches!(**inner, EngineError::Panic { .. })),
+            "expected SharedLaw(Panic) from TerminalObsCache, got {err:?}"
+        );
     }
 
     #[test]
@@ -1979,78 +2384,150 @@ mod fault_tests {
             continue_on_outcome_error: true,
             ..Default::default()
         };
+        let fail_fast = PipelineOptions {
+            continue_on_outcome_error: false,
+            ..Default::default()
+        };
 
-        // 1. Worker fold panic under continue_on_outcome_error = true isolates y_1 with stage = "panic".
-        for threads in [4usize, 8usize] {
-            set_faults(vec![TestFault::WorkerFoldPanic {
-                outcome: "y_1".into(),
-                fold: 0,
-            }]);
+        // 1. Worker fold panic across {continue, fail-fast} x {1, 4, 16} threads.
+        for threads in [1usize, 4usize, 16usize] {
             let report = synthetic_multi_outcome_batch(4, threads)
-                .run_with_options(&isolated)
+                .run_with_options_internal(
+                    &isolated,
+                    None,
+                    make_faults(vec![TestFault::WorkerFoldPanic {
+                        outcome: "y_1".into(),
+                        fold: 0,
+                    }]),
+                )
                 .unwrap();
             assert_eq!(report.status, "partial");
             assert_eq!(report.failed_outcomes["y_1"].stage, "panic");
             assert!(report.outcomes.contains_key("y_0"));
             assert!(report.outcomes.contains_key("y_2"));
             assert!(report.outcomes.contains_key("y_3"));
+
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                let _ = synthetic_multi_outcome_batch(4, threads).run_with_options_internal(
+                    &fail_fast,
+                    None,
+                    make_faults(vec![TestFault::WorkerFoldPanic {
+                        outcome: "y_1".into(),
+                        fold: 0,
+                    }]),
+                );
+            }));
+            assert!(
+                panicked.is_err(),
+                "fail-fast worker panic must unwind at {threads} threads"
+            );
         }
 
-        // 2. Shared-law panic is ALWAYS fatal (SharedLaw), even with continue_on_outcome_error = true.
-        for threads in [4usize, 8usize] {
-            set_faults(vec![TestFault::SharedLawPanic]);
-            let err = synthetic_multi_outcome_batch(4, threads)
-                .run_with_options(&isolated)
-                .unwrap_err();
-            assert!(
-                matches!(err, EngineError::SharedLaw(_)),
-                "expected SharedLaw at {threads} threads, got {err:?}"
-            );
+        // 2. Fail-fast cancellation precedence: earlier outcome y_0 is held open until
+        //    later outcome y_1 triggers a fatal Checkpoint error and sets cancel.
+        //    y_0 returns Cancelled FIRST, yet the batch MUST surface Checkpoint, never Cancelled.
+        for (label, opts) in [("fail_fast", &fail_fast), ("continue", &isolated)] {
+            for threads in [4usize, 16usize] {
+                let entered = Arc::new(AtomicBool::new(false));
+                let err = synthetic_multi_outcome_batch(4, threads)
+                    .run_with_options_internal(
+                        opts,
+                        None,
+                        make_faults(vec![
+                            TestFault::HoldUntilCancelled {
+                                outcome: "y_0".into(),
+                                fold: 0,
+                                entered: Arc::clone(&entered),
+                            },
+                            TestFault::WaitEnteredThenFatal {
+                                outcome: "y_1".into(),
+                                fold: 0,
+                                entered: Arc::clone(&entered),
+                            },
+                        ]),
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(err, EngineError::Checkpoint { .. }),
+                    "{label} at {threads} threads must surface Checkpoint over Cancelled, got {err:?}"
+                );
+            }
         }
 
         // 3. Coordinator unwind triggers CoordinatorGuard so workers exit cleanly with zero deadlock.
-        set_faults(vec![TestFault::CoordinatorPanicOnReady]);
-        let panicked = catch_unwind(AssertUnwindSafe(|| {
-            let _ = synthetic_multi_outcome_batch(4, 4).run_with_options(&isolated);
-        }));
-        assert!(panicked.is_err());
+        for threads in [4usize, 16usize] {
+            let panicked = catch_unwind(AssertUnwindSafe(|| {
+                let _ = synthetic_multi_outcome_batch(4, threads).run_with_options_internal(
+                    &isolated,
+                    None,
+                    make_faults(vec![TestFault::CoordinatorPanicOnReady]),
+                );
+            }));
+            assert!(panicked.is_err());
+        }
 
-        // 4. Out-of-order fatal Checkpoint error on outcome > next_to_commit stops the batch
-        //    instead of reporting a silently truncated partial batch.
-        for threads in [4usize, 8usize] {
-            set_faults(vec![TestFault::OutOfOrderFatal {
-                outcome: "y_2".into(),
-                fold: 1,
-            }]);
-            let err = synthetic_multi_outcome_batch(4, threads)
-                .run_with_options(&isolated)
-                .unwrap_err();
-            assert!(
-                matches!(err, EngineError::Checkpoint { .. }),
-                "expected fatal Checkpoint at {threads} threads, got {err:?}"
-            );
+        // 4. Out-of-order fatal Checkpoint error stops the batch in both modes.
+        for opts in [&isolated, &fail_fast] {
+            for threads in [4usize, 16usize] {
+                let err = synthetic_multi_outcome_batch(4, threads)
+                    .run_with_options_internal(
+                        opts,
+                        None,
+                        make_faults(vec![TestFault::OutOfOrderFatal {
+                            outcome: "y_2".into(),
+                            fold: 1,
+                        }]),
+                    )
+                    .unwrap_err();
+                assert!(
+                    matches!(err, EngineError::Checkpoint { .. }),
+                    "expected fatal Checkpoint at {threads} threads, got {err:?}"
+                );
+            }
         }
 
         // 5. Mixed endpoint fold panic + fatal Checkpoint error: fatal Checkpoint ALWAYS wins.
-        for threads in [4usize, 8usize] {
-            set_faults(vec![
-                TestFault::WorkerFoldPanic {
-                    outcome: "y_1".into(),
-                    fold: 0,
-                },
-                TestFault::OutOfOrderFatal {
-                    outcome: "y_1".into(),
-                    fold: 1,
-                },
-            ]);
+        for threads in [4usize, 16usize] {
             let err = synthetic_multi_outcome_batch(4, threads)
-                .run_with_options(&isolated)
+                .run_with_options_internal(
+                    &isolated,
+                    None,
+                    make_faults(vec![
+                        TestFault::WorkerFoldPanic {
+                            outcome: "y_1".into(),
+                            fold: 0,
+                        },
+                        TestFault::OutOfOrderFatal {
+                            outcome: "y_1".into(),
+                            fold: 1,
+                        },
+                    ]),
+                )
                 .unwrap_err();
             assert!(
                 matches!(err, EngineError::Checkpoint { .. }),
                 "fatal Checkpoint must beat endpoint panic at {threads} threads, got {err:?}"
             );
         }
-        set_faults(Vec::new());
+    }
+
+    #[test]
+    fn full_detail_streaming_writer_matches_in_memory_serialization_byte_for_byte() {
+        let mut batch_mem = synthetic_multi_outcome_batch(3, 4);
+        batch_mem.config.fitting.report_detail = ReportDetail::Full;
+        let mut batch_stream = synthetic_multi_outcome_batch(3, 4);
+        batch_stream.config.fitting.report_detail = ReportDetail::Full;
+
+        let report = batch_mem
+            .run_with_options(&PipelineOptions::default())
+            .unwrap();
+        let mem_bytes = serde_json::to_vec(&report).unwrap();
+
+        let mut stream_bytes = Vec::new();
+        let partial = batch_stream
+            .run_streaming_to_writer(&PipelineOptions::default(), &mut stream_bytes)
+            .unwrap();
+        assert!(!partial);
+        assert_eq!(mem_bytes, stream_bytes);
     }
 }

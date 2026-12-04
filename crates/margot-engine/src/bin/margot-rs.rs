@@ -4,7 +4,7 @@ use margot_core::{
     encoding::canonical, schema::MAX_INPUT_BYTES, validate_request_str, OverallStatus, PlanReport,
 };
 use margot_engine::{
-    prune_law_store, report_export, BatchOutcomeFailure, BatchRunInput, EngineError,
+    prune_law_store_with_options, report_export, BatchOutcomeFailure, BatchRunInput, EngineError,
     MultiWaveBatchRunInput, MultiWaveRunInput, PipelineOptions, PositivityInput, ReportDetail,
     RunConfig, RunInput,
 };
@@ -22,7 +22,7 @@ const HELP: &str = "margot-rs plan REQUEST.json|- [--out FILE] [--overwrite]
 margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
 margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--continue-on-outcome-error] [--preflight-failures-json FILE] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
 margot-rs positivity INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
-margot-rs prune-law-store DIR [--dry-run] [--out FILE] [--overwrite]
+margot-rs prune-law-store DIR [--dry-run] [--stale-builds] [--out FILE] [--overwrite]
 margot-rs inspect REPORT.json|- [--format text|json]
 margot-rs export REPORT.json|- --out-dir DIR [--overwrite]
 margot-rs --version | -V";
@@ -35,6 +35,7 @@ struct Options {
     preflight_failures_json: Option<PathBuf>,
     continue_on_outcome_error: bool,
     dry_run: bool,
+    stale_builds: bool,
     threads: Option<usize>,
     report_detail: Option<ReportDetail>,
     format: Option<String>,
@@ -85,6 +86,9 @@ impl Options {
                 }
                 ("prune-law-store", "--dry-run") if !opts.dry_run => {
                     opts.dry_run = true;
+                }
+                ("prune-law-store", "--stale-builds") if !opts.stale_builds => {
+                    opts.stale_builds = true;
                 }
                 ("run" | "run-batch" | "positivity", "--threads") if opts.threads.is_none() => {
                     opts.threads = Some(
@@ -239,7 +243,11 @@ fn execute() -> Result<ExitCode, EngineError> {
             }
         }
         "prune-law-store" => {
-            let report = prune_law_store(&PathBuf::from(&path), opts.dry_run)?;
+            let report = prune_law_store_with_options(
+                &PathBuf::from(&path),
+                opts.dry_run,
+                opts.stale_builds,
+            )?;
             opts.emit(&report)?;
         }
         "positivity" => {
@@ -307,22 +315,38 @@ fn execute() -> Result<ExitCode, EngineError> {
                         serde_json::from_reader(input).map_err(invalid)?;
                     drop(spool);
                     opts.configure_run(&mut input.config.fitting);
-                    let report = input.run_with_options(&options)?;
-                    let partial = report.status == "partial";
-                    opts.emit(&report)?;
-                    if partial {
-                        return Ok(ExitCode::from(3));
+                    if input.config.fitting.report_detail == ReportDetail::Full
+                        && input.outcomes.len() > 1
+                    {
+                        let partial = if let Some(out_path) = &opts.out {
+                            report_export::save_streaming(out_path, opts.overwrite, |w| {
+                                input.run_streaming_to_writer(&options, w)
+                            })?
+                        } else {
+                            let mut out = BufWriter::new(io::stdout().lock());
+                            let partial = input.run_streaming_to_writer(&options, &mut out)?;
+                            writeln!(out).and_then(|()| out.flush()).map_err(invalid)?;
+                            partial
+                        };
+                        if partial {
+                            return Ok(ExitCode::from(3));
+                        }
+                    } else {
+                        let report = input.run_with_options(&options)?;
+                        let partial = report.status == "partial";
+                        opts.emit(&report)?;
+                        if partial {
+                            return Ok(ExitCode::from(3));
+                        }
                     }
                 }
                 _ => return Err(invalid("unsupported run input schema")),
             }
         }
         _ => {
-            let mut bytes = Vec::new();
-            reader(&path)
-                .and_then(|mut r| r.read_to_end(&mut bytes))
-                .map_err(invalid)?;
-            let summary = report_export::summary(&bytes).map_err(invalid)?;
+            let (spool, input) = open_run_input(&path).map_err(invalid)?;
+            let summary = report_export::summary_from_reader(input).map_err(invalid)?;
+            drop(spool);
             if let Some(dir) = opts.out_dir {
                 report_export::export(&dir, opts.overwrite, &summary).map_err(invalid)?;
             } else if opts.format.as_deref() == Some("json") {

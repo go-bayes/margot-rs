@@ -580,6 +580,7 @@ fn fit(
         form: ModelForm::Trees(fitted.model),
         coefficients: Vec::new(),
         standardized: None,
+        linear_origin: None,
         names: r.features.names.clone(),
         kind: r.response_kind.clone(),
         diagnostics: FitDiagnostics {
@@ -632,6 +633,9 @@ impl TreeTraining<'_> {
     fn bootstrap(&self, rows: &mut Vec<usize>, rng: &mut SplitMix64) {
         rows.clear();
         rows.extend((0..self.draws).map(|_| self.positive[rng.index(self.positive.len())]));
+        // Sorting preserves exact duplicate multiplicity while turning root-to-leaf gathers
+        // into monotonic sequential memory scans across the entire tree.
+        rows.sort_unstable();
     }
 
     fn scalar(&self, settings: TreeSettings, binary: bool) -> Result<Trained, Failure> {

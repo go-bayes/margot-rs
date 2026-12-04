@@ -302,6 +302,19 @@ pub(crate) fn degraded_exposure_laws(learning: &[LearningRecord]) -> Vec<Degrade
 pub(crate) fn degraded_nuisance_laws(learning: &[LearningRecord]) -> Vec<DegradedExposureLaw> {
     degraded_laws_matching(learning, |record| !is_exposure_task(&record.task))
 }
+
+pub(crate) fn failed_candidate_count(learning: &[LearningRecord]) -> usize {
+    learning
+        .iter()
+        .map(|record| {
+            record
+                .candidates
+                .iter()
+                .filter(|c| c.failure.is_some())
+                .count()
+        })
+        .sum()
+}
 pub(crate) fn validation_metric<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> std::result::Result<ReportLabel, D::Error> {

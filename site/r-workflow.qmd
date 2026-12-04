@@ -70,13 +70,13 @@ The `report_detail` argument controls how much per-participant output `margot-rs
 After `margot_rs_lmtp()` finishes, four functions cover day-to-day analysis and reporting:
 
 ```r
-# 1. Tidy table of all natural, shifted, contrast, and ratio estimates
+# 1. tidy table of natural, shifted, contrast, and ratio estimates
 eff <- margot_rs_effects(fit, estimand = "contrast")
 
-# 2. Run-wide support, degradation, and learner-weight diagnostics
+# 2. run-wide support, degradation, and learner-weight diagnostics
 diag <- margot_rs_diagnostics(fit)
 
-# 3. Direct contrast between two shift regimes (additive or risk ratio)
+# 3. direct contrast between two shift regimes (additive or risk ratio)
 ctr_add <- margot_rs_contrast(
   fit,
   outcome = "y_cont",
@@ -92,12 +92,12 @@ ctr_rr <- margot_rs_contrast(
   type = "rr"
 )
 
-# 4. Native lmtp / ife handoff (reproduces margot-rs SEs to < 3e-17)
+# 4. native lmtp / ife handoff (reproduces margot-rs ses to < 3e-17)
 lmtp_up   <- margot_rs_as_lmtp(fit, outcome = "y_cont", shift = "shift_up")
 lmtp_down <- margot_rs_as_lmtp(fit, outcome = "y_cont", shift = "shift_down")
 lmtp::lmtp_contrast(lmtp_up, ref = lmtp_down)
 
-# 5. Convert to margot tables and render an effect plot
+# 5. convert to margot tables and render an effect plot
 ml <- margot_rs_as_margot_lmtp(fit)
 plot_df <- transform(
   eff[eff$shift == "shift_up", ],

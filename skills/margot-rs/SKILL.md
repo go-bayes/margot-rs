@@ -46,7 +46,7 @@ Follow all eight rules before writing code, launching a run, or reporting estima
 ```r
 library(margotrs)
 
-# 1. Positivity audit without outcomes (populates shared law store)
+# 1. positivity audit without outcomes (populates shared law store)
 pos_cfg <- list(
   folds = 10L, inner_folds = 5L, trim = 0.999, seed = 2026L,
   exposure_library = margot_rs_library("exposure_nonlinear"),
@@ -70,7 +70,7 @@ pos <- margot_rs_positivity(
 )
 print(pos)
 
-# 2. Multi-outcome, multi-shift estimation reusing the shared law store
+# 2. multi-outcome, multi-shift estimation reusing shared law store
 fit <- margot_rs_lmtp(
   data = df, id = "pid", cluster = "cluster_id", weight = "wt",
   weight_mechanism = "known_baseline_rule", weight_dependencies = character(0),
@@ -94,7 +94,7 @@ fit <- margot_rs_lmtp(
   law_store_dir = file.path(study_out, "law_store")
 )
 
-# 3. Inspect diagnostics, effects, contrasts, and downstream adapters
+# 3. inspect diagnostics, effects, contrasts, and downstream adapters
 diag <- margot_rs_diagnostics(fit)
 eff  <- margot_rs_effects(fit)
 ctr  <- margot_rs_contrast(fit, outcome = "y_cont", shift_x = "shift_up", shift_ref = "shift_down")
@@ -106,11 +106,11 @@ ml   <- margot_rs_as_margot_lmtp(fit)
 ## 5. Canonical CLI workflow
 
 ```sh
-# Validate two-occasion planning metadata
+# validate two-occasion planning metadata
 margot-rs plan request.json --out plan.json
 margot-rs inspect plan.json
 
-# Run an outcome-wide batch with checkpointing, shared law store, and fault isolation
+# run outcome-wide batch with checkpointing, shared law store, and fault isolation
 margot-rs run-batch batch.json \
   --threads 10 \
   --report-detail eif \
@@ -119,12 +119,12 @@ margot-rs run-batch batch.json \
   --continue-on-outcome-error \
   --out "$WORK/report.json"
 
-# Stream-inspect or export CSV tables (constant memory even on multi-GB Full reports)
+# stream-inspect or export csv tables (constant memory even on multi-gb full reports)
 margot-rs inspect "$WORK/report.json" --format json
 margot-rs inspect "$WORK/report.json" --format json --include-eif > "$WORK/eif_view.json"
 margot-rs export "$WORK/report.json" --out-dir "$WORK/tables"
 
-# Clean obsolete law-store files after an engine upgrade
+# clean obsolete law-store files after an engine upgrade
 margot-rs prune-law-store "$WORK/law_store" --stale-builds --dry-run
 margot-rs prune-law-store "$WORK/law_store" --stale-builds
 ```

@@ -525,7 +525,7 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
     if (!is.character(value) || length(value) != 1L || !is.null(dim(value)) || !value %in% choices[[name]]) {
       stop("invalid ", name)
     }
-    config[[name]] <- unname(value)
+    config[[name]] <- as.character(value)
   }
   if (is.null(weight)) {
     if (!is.null(weight_dependencies) && length(weight_dependencies) > 0L) {

@@ -508,20 +508,22 @@ test_client_inputs <- function(root) {
     bad_w$config["weight_mechanism"] <- list(bad_mech)
     expect_error(do.call(margot_rs_prepare_input, bad_w), "interval_required with a weight column")
   }
-  # named character scalars must not bypass or falsely trip the weight guard
-  named_bad <- c(two, list(outcome = "score2"))
-  named_bad$config$inference <- c(mode = "interval_required")
-  named_bad$config$weight_mechanism <- c(mech = "unknown")
-  expect_error(do.call(margot_rs_prepare_input, named_bad), "interval_required with a weight column")
-  named_ok <- c(two, list(outcome = "score2"))
-  named_ok$config$inference <- c(mode = "interval_required")
-  named_ok$config$weight_mechanism <- c(mech = "known_baseline_rule")
-  prep_named <- do.call(margot_rs_prepare_input, named_ok)
-  stopifnot(identical(prep_named$config$inference, "interval_required"),
-            identical(prep_named$config$weight_mechanism, "known_baseline_rule"))
-  named_unweighted <- unweighted
-  named_unweighted$config$weight_mechanism <- c(mech = "known_baseline_rule")
-  stopifnot(identical(do.call(margot_rs_prepare_input, named_unweighted)$config$weight_mechanism, "known_baseline_rule"))
+  # named or attributed character scalars (including jsonlite::unbox) must not bypass or falsely trip the weight guard
+  for (wrap in list(function(s) c(tag = s), function(s) structure(s, label = "attr"), jsonlite::unbox)) {
+    attr_bad <- c(two, list(outcome = "score2"))
+    attr_bad$config$inference <- wrap("interval_required")
+    attr_bad$config$weight_mechanism <- wrap("unknown")
+    expect_error(do.call(margot_rs_prepare_input, attr_bad), "interval_required with a weight column")
+    attr_ok <- c(two, list(outcome = "score2"))
+    attr_ok$config$inference <- wrap("interval_required")
+    attr_ok$config$weight_mechanism <- wrap("known_baseline_rule")
+    prep_attr <- do.call(margot_rs_prepare_input, attr_ok)
+    stopifnot(identical(prep_attr$config$inference, "interval_required"),
+              identical(prep_attr$config$weight_mechanism, "known_baseline_rule"))
+    attr_unweighted <- unweighted
+    attr_unweighted$config$weight_mechanism <- wrap("known_baseline_rule")
+    stopifnot(identical(do.call(margot_rs_prepare_input, attr_unweighted)$config$weight_mechanism, "known_baseline_rule"))
+  }
   ok_point <- c(two, list(outcome = "score2"))
   ok_point$config$inference <- "point_allowed"
   ok_point$config$weight_mechanism <- "unknown"

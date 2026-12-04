@@ -1,0 +1,40 @@
+project:
+  type: website
+  output-dir: _site
+  resources:
+    - llms.txt
+
+website:
+  title: "margot-rs"
+  description: "Pure-Rust sequentially doubly robust estimation for longitudinal modified treatment policies"
+  site-url: https://go-bayes.github.io/margot-rs
+  repo-url: https://github.com/go-bayes/margot-rs
+  navbar:
+    left:
+      - text: "Quick Start"
+        href: index.qmd
+      - text: "R Workflow"
+        href: r-workflow.qmd
+      - text: "CLI & Checkpoints"
+        href: cli-and-checkpoints.qmd
+      - text: "Methods & Diagnostics"
+        href: methods-and-diagnostics.qmd
+      - text: "Validation"
+        href: validation.qmd
+      - text: "Reference"
+        href: reference.qmd
+    right:
+      - text: "Agent Guide"
+        href: https://raw.githubusercontent.com/go-bayes/margot-rs/main/skills/margot-rs/SKILL.md
+      - icon: github
+        href: https://github.com/go-bayes/margot-rs
+  page-footer:
+    left: "Built on the methodological foundations of Iván Díaz, Nicholas Williams and collaborators (`lmtp`)."
+    right: "MIT Licence · v0.3.0"
+
+format:
+  html:
+    theme: cosmo
+    toc: true
+    code-copy: true
+    link-external-newwindow: false

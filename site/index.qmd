@@ -1,0 +1,87 @@
+---
+title: "margot-rs"
+subtitle: "Pure-Rust longitudinal modified treatment policy estimation for outcome-wide causal studies"
+---
+
+`margot-rs` estimates causal effects under *longitudinal modified treatment policies (LMTPs)* in pure safe Rust (`#![forbid(unsafe_code)]`, zero FFI). The package builds directly on the methodological foundations and open-source design of Iván Díaz, Nicholas Williams and their collaborators in the [`lmtp`](https://github.com/nt-williams/lmtp) R package. For most applied studies, start with `lmtp`: it supports arbitrary custom shift functions and is well validated for standard cohort sizes.
+
+Reach for `margot-rs` when longitudinal or outcome-wide studies exhaust memory or take days to run in R. `margot-rs` compiles Díaz and Williams’s *sequentially doubly robust (SDR)* estimator together with weighted parametric and tree learners, cross-policy nuisance-law sharing and constant-memory streaming I/O into a pure-Rust executable. For example, on a 16-core Apple Silicon workstation, `margot-rs v0.3.0` completes 120 full 10-fold multi-wave fits (40,000 participants across 40 outcomes and 3 shifts) in roughly 34 minutes at 2.5 GB peak RAM, while reproducing `lmtp::lmtp_contrast()` standard errors to machine precision (`< 3e-17`) and achieving nominal 94%–96% coverage across 1,000-replicate Monte Carlo simulations.
+
+## Why `margot-rs` is fast and memory-bounded
+
+Three design choices account for the speed and memory profile of `margot-rs`:
+
+1. **Shared nuisance-law storage (`laws/v3/`):** Outcome-wide studies share the same exposure and pre-outcome observation processes across every outcome and every shift regime. `margot-rs` stores SHA-256-verified predictions in a framed binary store and reuses exposure, observation and natural-arm stage-one fits across outcomes and shifts instead of refitting them. On 40,000 participants across 40 outcomes, warm shifts average 11 to 12 seconds per outcome.
+2. **Native Rust parallelism without R worker copies:** R parallel pools duplicate large data frames across forked or socket workers, which quickly exhausts RAM. `margot-rs` keeps one cohort in memory and schedules outer folds, inner folds and candidate learners across a bounded thread pool inside the Rust executable.
+3. **Lightweight EIF reports and streaming large-report I/O:** The recommended `report_detail = "eif"` mode retains each independent unit's centred influence function (`unit_d`) for downstream contrasts while shrinking a 40-outcome report at $N = 40{,}000$ to roughly 20 MB. Even 4 to 8 GB `full` audit reports stream-assemble, resume and export in constant memory (15 to 32 MB in Rust; ~153 MB in R via disk-backed streaming).
+
+## Installation
+
+Build the Rust executable once from the repository root with Rust and Cargo installed, then install the pure-R `margotrs` client (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
+
+```sh
+git clone https://github.com/go-bayes/margot-rs.git
+cd margot-rs
+cargo build --release --locked --bin margot-rs
+export MARGOT_RS_BIN="$PWD/target/release/margot-rs"
+R CMD INSTALL r/margotrs
+```
+
+Confirm that the binary is reachable:
+
+```sh
+"$MARGOT_RS_BIN" --version
+# margot-rs 0.3.0 (schema 1)
+```
+
+Add `export MARGOT_RS_BIN="/path/to/margot-rs/target/release/margot-rs"` to your shell profile (or `MARGOT_RS_BIN=...` to `~/.Renviron`) so `margotrs` finds the executable automatically in every R session.
+
+## Your first analysis in R
+
+Suppose we have a three-occasion longitudinal cohort (`a1`, `a2`, `a3`) in wide format where the exposure takes integer levels `0`, `1`, `2` or `3`. We want to estimate the causal effect of shifting every participant up by one level where possible (`[1, 2, 3, 3]`) compared with the natural course (`[0, 1, 2, 3]`) on both a continuous outcome (`y_cont`) and a binary outcome (`y_bin`), adjusting for baseline covariates (`w1`, `w2`), time-varying covariates (`l2`, `l3`), monotone censoring (`r2`, `r3`, `r4`), baseline weights (`wt`) and cluster sampling (`cluster_id`).
+
+```r
+library(margotrs)
+
+fit <- margot_rs_lmtp(
+  data = cohort_df,
+  id = "pid",
+  cluster = "cluster_id",
+  weight = "wt",
+  weight_mechanism = "known_baseline_rule",
+  weight_dependencies = character(0),
+  exposures = c("a1", "a2", "a3"),
+  outcomes = c("y_cont", "y_bin"),
+  outcome_kinds = c(y_cont = "continuous", y_bin = "binary"),
+  baseline = c("w1", "w2"),
+  time_varying = list("l2", "l3"),
+  censoring = c("r2", "r3"),
+  final_masks = "r4",
+  shifts = list(shift_up = c(1L, 2L, 3L, 3L)),
+  exposure_domain = 0:3,
+  preset = "trees_4fam",
+  exposure_preset = "exposure_nonlinear",
+  observation_preset = "observation_nonlinear",
+  folds = 10L,
+  inner_folds = 5L,
+  trim = 0.999,
+  report_detail = "eif",
+  seed = 2026L,
+  threads = 8L,
+  out_dir = tempfile("margot-quickstart-"),
+  allow_in_repo = FALSE
+)
+
+margot_rs_effects(fit)
+margot_rs_diagnostics(fit)
+```
+
+Every call to `margot_rs_lmtp()` enforces three safeguards by default. First, it refuses to write outputs or checkpoints inside a Git repository unless you pass `allow_in_repo = TRUE` (reserved for small synthetic scripts). Second, it requires explicit `weight_mechanism` and `weight_dependencies` declarations whenever baseline weights are supplied alongside confidence intervals. Third, it records `interval_status` (`"nominal"`, `"approximate_binding_trim"` or `"unavailable"`) beside every estimate and contrast so heavy trimming never hides behind an unqualified confidence interval.
+
+## Where to go next
+
+- **[Applied R Workflow](r-workflow.qmd):** preparing wide-format longitudinal data, choosing learner presets (`trees_4fam` vs `five_fam_xbart`), choosing `report_detail`, computing cross-shift contrasts, and plotting with `margot` and `lmtp`.
+- **[CLI, Batches & Checkpoints](cli-and-checkpoints.qmd):** running `plan`, `positivity`, `run-batch`, `inspect`, `export`, and `prune-law-store`, resuming across thread counts, and handling crash recovery.
+- **[Statistical Contract & Support Audits](methods-and-diagnostics.qmd):** causal and statistical estimands, SDR recursion, outcome-free positivity audits, trimming labels and degradation counts.
+- **[Technical Appendix: Validation & Performance](validation.qmd):** 1,000-replicate Monte Carlo coverage, 6-wave independent parity, streaming memory profiles and multi-model development disclosure.
+- **[For coding agents](https://raw.githubusercontent.com/go-bayes/margot-rs/main/skills/margot-rs/SKILL.md):** installable `SKILL.md` operating manual and plain-text [`llms.txt`](llms.txt) index.

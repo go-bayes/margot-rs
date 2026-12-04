@@ -15,7 +15,7 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::ErrorKind,
+    io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -55,8 +55,20 @@ pub(crate) fn report_label<'de, D: serde::Deserializer<'de>>(
             "none",
             "capped_in_sample",
             "indexed_backward_sdr_v2",
+            "nominal",
+            "approximate_binding_trim",
+            "unavailable",
         ],
     )
+}
+
+pub(crate) fn opt_report_label<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Option<ReportLabel>, D::Error> {
+    match Option::<String>::deserialize(de)? {
+        None => Ok(None),
+        Some(s) => label(&s, &["nominal", "approximate_binding_trim", "unavailable"]).map(Some),
+    }
 }
 
 const CHECKPOINT_SCHEMA: u32 = 3;
@@ -95,14 +107,24 @@ impl Drop for RestoreDetail {
         READ_DETAIL.set(self.0);
     }
 }
-pub(crate) fn participant_map<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+pub(crate) fn compact_prediction_map<'de, D: serde::Deserializer<'de>>(
     de: D,
-) -> std::result::Result<BTreeMap<String, T>, D::Error> {
+) -> std::result::Result<crate::ensemble::CompactPredictionMap, D::Error> {
     if READ_DETAIL.get().is_full() {
-        BTreeMap::deserialize(de)
+        crate::ensemble::CompactPredictionMap::deserialize(de)
     } else {
         serde::de::IgnoredAny::deserialize(de)?;
-        Ok(BTreeMap::new())
+        Ok(crate::ensemble::CompactPredictionMap::default())
+    }
+}
+pub(crate) fn compact_fold_map<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<crate::ensemble::CompactFoldMap, D::Error> {
+    if READ_DETAIL.get().is_full() {
+        crate::ensemble::CompactFoldMap::deserialize(de)
+    } else {
+        serde::de::IgnoredAny::deserialize(de)?;
+        Ok(crate::ensemble::CompactFoldMap::default())
     }
 }
 pub(crate) fn fit_records<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
@@ -541,6 +563,262 @@ impl BatchCheckpoints {
             &BatchEnvelope { checksum, payload },
         )
         .map_err(|e| failure(file, e))
+    }
+
+    /// Stream-verify a canonical `Full`-detail schema-v2 outcome checkpoint directly on disk
+    /// with O(1) RAM, returning its verified metadata and the exact byte slice of its embedded
+    /// `"report"` JSON object. Returns `Ok(None)` if the file does not exist or uses a
+    /// non-canonical envelope layout (allowing the caller to fall back to standard `load`).
+    pub(crate) fn verify_outcome_checkpoint_streaming(
+        &self,
+        file: &str,
+    ) -> Result<Option<StreamedOutcomeCheckpoint>> {
+        let path = self.dir.join(file);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(failure(file, e)),
+            Ok(m) if !m.is_file() => {
+                return Err(failure(file, "expected a regular checkpoint file"))
+            }
+            _ => {}
+        }
+        let mut f = File::open(&path).map_err(|e| failure(file, e))?;
+        let file_len = f.metadata().map_err(|e| failure(file, e))?.len();
+        const PREFIX_PREFIX: &[u8] = b"{\"checksum\":\"";
+        const PREFIX_MID: &[u8] = b"\",\"payload\":";
+        let payload_start = (PREFIX_PREFIX.len() + 64 + PREFIX_MID.len()) as u64;
+        if file_len <= payload_start + 4 {
+            return Ok(None);
+        }
+        let mut head = [0u8; 89];
+        f.read_exact(&mut head).map_err(|e| failure(file, e))?;
+        if &head[..PREFIX_PREFIX.len()] != PREFIX_PREFIX
+            || &head[PREFIX_PREFIX.len() + 64..] != PREFIX_MID
+        {
+            return Ok(None);
+        }
+        let Ok(expected_checksum) =
+            std::str::from_utf8(&head[PREFIX_PREFIX.len()..PREFIX_PREFIX.len() + 64])
+        else {
+            return Ok(None);
+        };
+        let tail_len = file_len.min(32) as usize;
+        f.seek(SeekFrom::End(-(tail_len as i64)))
+            .map_err(|e| failure(file, e))?;
+        let mut tail = vec![0u8; tail_len];
+        f.read_exact(&mut tail).map_err(|e| failure(file, e))?;
+        let mut end_rel = tail_len;
+        while end_rel > 0 && tail[end_rel - 1].is_ascii_whitespace() {
+            end_rel -= 1;
+        }
+        if end_rel < 2 || tail[end_rel - 1] != b'}' || tail[end_rel - 2] != b'}' {
+            return Ok(None);
+        }
+        let payload_end = file_len - (tail_len - (end_rel - 1)) as u64;
+        if payload_end <= payload_start + 2 {
+            return Ok(None);
+        }
+        // Stream SHA-256 over `["<binding>","<file>",<payload>]` matching `ordered_digest`.
+        let mut hasher = Sha256::new();
+        hasher.update(b"[");
+        hasher.update(serde_json::to_vec(&self.binding).map_err(|e| failure(file, e))?);
+        hasher.update(b",");
+        hasher.update(serde_json::to_vec(file).map_err(|e| failure(file, e))?);
+        hasher.update(b",");
+        f.seek(SeekFrom::Start(payload_start))
+            .map_err(|e| failure(file, e))?;
+        let mut remaining = payload_end - payload_start;
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut header_probe = Vec::with_capacity(64 * 1024);
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let n = f.read(&mut buf[..to_read]).map_err(|e| failure(file, e))?;
+            if n == 0 {
+                return Err(failure(
+                    file,
+                    "unexpected EOF while hashing batch checkpoint",
+                ));
+            }
+            hasher.update(&buf[..n]);
+            if header_probe.len() < 64 * 1024 {
+                let take = n.min(64 * 1024 - header_probe.len());
+                header_probe.extend_from_slice(&buf[..take]);
+            }
+            remaining -= n as u64;
+        }
+        hasher.update(b"]");
+        let actual_checksum = format!("{:x}", hasher.finalize());
+        if actual_checksum != expected_checksum {
+            return Err(failure(file, "batch checkpoint checksum mismatch"));
+        }
+        // Locate `"report":` at top level of `SavedOutcome` in `header_probe`.
+        let Some(report_rel) = find_top_level_key_value_start(&header_probe, "report") else {
+            return Ok(None);
+        };
+        let report_start = payload_start + report_rel as u64;
+        let report_end = payload_end - 1;
+        if report_end <= report_start || header_probe[report_rel] != b'{' {
+            return Ok(None);
+        }
+        let mut prefix_json = Vec::with_capacity(report_rel + 5);
+        prefix_json.extend_from_slice(&header_probe[..report_rel]);
+        prefix_json.extend_from_slice(b"null}");
+        #[derive(Deserialize)]
+        struct SavedHeaderOnly {
+            binding: OutcomeBinding,
+            shared_laws_digest: String,
+            #[allow(dead_code)]
+            report: serde::de::IgnoredAny,
+        }
+        let saved_hdr: SavedHeaderOnly =
+            serde_json::from_slice(&prefix_json).map_err(|e| failure(file, e))?;
+        #[derive(Deserialize)]
+        struct ReportMetaOnly {
+            config: MultiWaveRunConfig,
+            #[serde(default)]
+            exposure_law_digests: Vec<String>,
+            #[serde(default)]
+            policy_kind: BTreeMap<String, String>,
+        }
+        f.seek(SeekFrom::Start(report_start))
+            .map_err(|e| failure(file, e))?;
+        let report_len = report_end - report_start;
+        let limited = io::Read::take(f, report_len);
+        let reader = BufReader::with_capacity(256 * 1024, limited);
+        let meta: ReportMetaOnly = serde_json::from_reader(reader).map_err(|e| failure(file, e))?;
+        Ok(Some(StreamedOutcomeCheckpoint {
+            path,
+            report_start,
+            report_len,
+            binding: saved_hdr.binding,
+            shared_laws_digest: saved_hdr.shared_laws_digest,
+            config: meta.config,
+            exposure_law_digests: meta.exposure_law_digests,
+            policy_kind: meta.policy_kind,
+        }))
+    }
+}
+
+pub(crate) struct StreamedOutcomeCheckpoint {
+    pub(crate) path: PathBuf,
+    pub(crate) report_start: u64,
+    pub(crate) report_len: u64,
+    pub(crate) binding: OutcomeBinding,
+    pub(crate) shared_laws_digest: String,
+    pub(crate) config: MultiWaveRunConfig,
+    pub(crate) exposure_law_digests: Vec<String>,
+    pub(crate) policy_kind: BTreeMap<String, String>,
+}
+
+fn find_top_level_key_value_start(bytes: &[u8], target_key: &str) -> Option<usize> {
+    let mut i = 0usize;
+    let len = bytes.len();
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && bytes[*idx].is_ascii_whitespace() {
+            *idx += 1;
+        }
+    };
+    let read_str = |idx: &mut usize| -> Option<String> {
+        if *idx >= len || bytes[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        let start = *idx;
+        let mut esc = false;
+        while *idx < len {
+            let b = bytes[*idx];
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                let s = std::str::from_utf8(&bytes[start..*idx]).ok()?.to_owned();
+                *idx += 1;
+                return Some(s);
+            }
+            *idx += 1;
+        }
+        None
+    };
+    let skip_val = |idx: &mut usize| -> Option<()> {
+        skip_ws(idx);
+        if *idx >= len {
+            return None;
+        }
+        match bytes[*idx] {
+            b'"' => {
+                let _ = read_str(idx)?;
+                Some(())
+            }
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut esc = false;
+                while *idx < len {
+                    let b = bytes[*idx];
+                    *idx += 1;
+                    if in_str {
+                        if esc {
+                            esc = false;
+                        } else if b == b'\\' {
+                            esc = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return Some(());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                None
+            }
+            _ => {
+                while *idx < len
+                    && !matches!(
+                        bytes[*idx],
+                        b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t'
+                    )
+                {
+                    *idx += 1;
+                }
+                Some(())
+            }
+        }
+    };
+    skip_ws(&mut i);
+    if i >= len || bytes[i] != b'{' {
+        return None;
+    }
+    i += 1;
+    loop {
+        skip_ws(&mut i);
+        if i >= len || bytes[i] == b'}' {
+            return None;
+        }
+        let key = read_str(&mut i)?;
+        skip_ws(&mut i);
+        if i >= len || bytes[i] != b':' {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if key == target_key {
+            return Some(i);
+        }
+        skip_val(&mut i)?;
+        skip_ws(&mut i);
+        if i < len && bytes[i] == b',' {
+            i += 1;
+        }
     }
 }
 

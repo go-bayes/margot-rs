@@ -314,12 +314,14 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
         Method::Ridge => ridge(&r, &weights)?,
         _ => Classification::new(&r, &weights, &classes, p, k, d)?.solve(limited_memory)?,
     };
+    let mut raw_coefficients_overflowed = false;
     if let Some(stdz) = &solution.standardized {
         finite(&stdz.coefficients)?;
         finite(&[stdz.response_anchor, stdz.response_delta_mean])?;
         for c in &mut solution.coefficients {
             if !c.is_finite() {
                 *c = 0.0;
+                raw_coefficients_overflowed = true;
             }
         }
     } else {
@@ -334,6 +336,7 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
         kind: r.response_kind.clone(),
         names: r.features.names.clone(),
         coefficients: solution.coefficients,
+        raw_coefficients_overflowed,
         standardized: solution.standardized,
         linear_origin: solution.linear_origin,
         diagnostics: FitDiagnostics {
@@ -373,7 +376,10 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
         },
     })
 }
-fn anchored_response_moments(response: &[f64], w: &Weights) -> Result<(f64, f64), Failure> {
+pub(super) fn anchored_response_moments(
+    response: &[f64],
+    w: &Weights,
+) -> Result<(f64, f64), Failure> {
     let first = w
         .values
         .iter()
@@ -440,7 +446,7 @@ fn predictor(x: &[f64], j: usize) -> f64 {
         x[j - 1]
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub(super) struct FeatureStandardizer {
     anchors: Vec<f64>,
     delta_means: Vec<f64>,
@@ -448,7 +454,7 @@ pub(super) struct FeatureStandardizer {
     inv_scales: Vec<f64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize)]
 pub(crate) struct StandardizedPrediction {
     standardizer: FeatureStandardizer,
     coefficients: Vec<f64>,

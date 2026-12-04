@@ -695,6 +695,102 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
 
 .margot_rs_read <- function(path) jsonlite::read_json(path, simplifyVector = FALSE)
 
+.margot_rs_read_report <- function(path, bin = NULL) {
+  threshold <- getOption("margot_rs.disk_backed_full_threshold_bytes", 64 * 1024 * 1024)
+  sz <- suppressWarnings(file.info(path)$size)
+  if (is.finite(sz) && sz > threshold) {
+    if (is.null(bin)) bin <- tryCatch(margot_rs_locate_bin(), error = function(e) NULL)
+    if (!is.null(bin) && file.exists(bin)) {
+      tmp_out <- tempfile(fileext = ".json")
+      tmp_err <- tempfile()
+      on.exit(unlink(c(tmp_out, tmp_err)), add = TRUE)
+      st <- system2(bin, shQuote(c("inspect", path, "--format", "json")), stdout = tmp_out, stderr = tmp_err)
+      if (identical(st, 0L) && file.exists(tmp_out) && file.info(tmp_out)$size > 0) {
+        rep <- jsonlite::read_json(tmp_out, simplifyVector = FALSE)
+        if (!is.null(rep$outcomes) && is.list(rep$outcomes)) {
+          for (nm in names(rep$outcomes)) {
+            est <- rep$outcomes[[nm]]$estimates
+            if (is.list(est)) {
+              for (k in c("natural", "shift", "contrast")) {
+                if (is.null(rep$outcomes[[nm]][[k]]) && !is.null(est[[k]])) {
+                  rep$outcomes[[nm]][[k]] <- est[[k]]
+                }
+              }
+            }
+          }
+        } else if (is.list(rep$estimates)) {
+          for (k in c("natural", "shift", "contrast")) {
+            if (is.null(rep[[k]]) && !is.null(rep$estimates[[k]])) {
+              rep[[k]] <- rep$estimates[[k]]
+            }
+          }
+        }
+        attr(rep, "margot_rs_disk_backed_full") <- TRUE
+        return(rep)
+      }
+    }
+  }
+  .margot_rs_read(path)
+}
+
+.margot_rs_pid_alive <- function(pid) {
+  if (!is.numeric(pid) || length(pid) != 1L || is.na(pid) || pid <= 0) return(TRUE)
+  pid_int <- as.integer(pid)
+  if (.Platform$OS.type == "unix") {
+    out <- tryCatch(
+      suppressWarnings(system2("ps", c("-p", as.character(pid_int), "-o", "pid="), stdout = TRUE, stderr = FALSE)),
+      error = function(e) "alive"
+    )
+    st <- attr(out, "status")
+    if (!is.null(st) && st != 0L) return(FALSE)
+    return(any(nzchar(trimws(out))))
+  }
+  TRUE
+}
+
+.margot_rs_worker_alive_for_dir <- function(lock, out_dir) {
+  if (.Platform$OS.type != "unix") return(FALSE)
+  lines <- tryCatch(
+    suppressWarnings(system2("ps", c("-eo", "pid=,args="), stdout = TRUE, stderr = FALSE)),
+    error = function(e) character()
+  )
+  if (!length(lines)) return(FALSE)
+  target_lock <- normalizePath(lock, mustWork = FALSE)
+  target_out <- normalizePath(out_dir, mustWork = FALSE)
+  any(grepl("margot-rs", lines, fixed = TRUE) &
+      (grepl(target_lock, lines, fixed = TRUE) | grepl(target_out, lines, fixed = TRUE)))
+}
+
+.margot_rs_try_recover_stale_lock <- function(lock, out_dir) {
+  owner_path <- file.path(lock, "owner.json")
+  if (!file.exists(owner_path)) return(FALSE)
+  owner <- tryCatch(jsonlite::read_json(owner_path, simplifyVector = TRUE), error = function(e) NULL)
+  if (is.null(owner) || is.null(owner$pid) || is.null(owner$host)) return(FALSE)
+  this_host <- as.character(Sys.info()[["nodename"]])
+  if (!identical(as.character(owner$host), this_host)) return(FALSE)
+  if (.margot_rs_pid_alive(owner$pid)) return(FALSE)
+  if (.margot_rs_worker_alive_for_dir(lock, out_dir)) return(FALSE)
+
+  # Owning R process and any child margot-rs worker on this host are verified dead.
+  # Restore any pre-overwrite backups BEFORE clearing the stale lock so interrupted
+  # overwrite runs never lose prior committed results.
+  prev_input <- file.path(lock, "previous-input")
+  prev_report <- file.path(lock, "previous-report")
+  input_path <- file.path(out_dir, "input.json")
+  report_path <- file.path(out_dir, "report.json")
+  if (file.exists(prev_input)) {
+    ok <- suppressWarnings(file.rename(prev_input, input_path))
+    if (!isTRUE(ok)) return(FALSE)
+  }
+  if (file.exists(prev_report)) {
+    ok <- suppressWarnings(file.rename(prev_report, report_path))
+    if (!isTRUE(ok)) return(FALSE)
+  }
+  if (unlink(lock, recursive = TRUE, expand = FALSE) != 0L) return(FALSE)
+  message("recovered stale margot-rs client lock from dead PID ", owner$pid, " in ", out_dir)
+  TRUE
+}
+
 .margot_rs_call <- function(bin, args, stdout, plan_output = NULL, partial_batch_output = NULL) {
   stderr <- tempfile()
   on.exit(unlink(stderr))
@@ -707,7 +803,7 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
     if (!is.null(plan$planner_version) && identical(plan$status, "invalid")) return(invisible(status))
   }
   if (!is.null(partial_batch_output) && status == 3L && file.exists(partial_batch_output)) {
-    partial <- tryCatch(.margot_rs_read(partial_batch_output), error = function(e) NULL)
+    partial <- tryCatch(.margot_rs_read_report(partial_batch_output, bin = bin), error = function(e) NULL)
     if (identical(partial$status, "partial") && length(partial$outcomes) > 0L && length(partial$failed_outcomes) > 0L) {
       return(invisible(status))
     }
@@ -792,7 +888,7 @@ margot_rs_read_tables <- function(result) {
     tables_dir <- file.path(result, "tables")
     report_path <- file.path(result, "report.json")
     if (file_test("-f", report_path)) {
-      report_type <- .margot_rs_read(report_path)[["report_type"]]
+      report_type <- .margot_rs_read_report(report_path)[["report_type"]]
       if (identical(report_type, "positivity")) {
         table_names <- .margot_rs_positivity_table_names
       } else if (!is.null(report_type) && !identical(report_type, "run") && !identical(report_type, "batch")) {
@@ -893,9 +989,20 @@ margot_rs_read_tables <- function(result) {
   }
   lock <- file.path(out_dir, ".margot-client.lock")
   if (!dir.create(lock, showWarnings = FALSE)) {
-    if (dir.exists(lock)) stop("output directory is locked: ", out_dir)
-    stop("cannot create lock directory: ", lock, " (check permissions and available space)")
+    if (dir.exists(lock)) {
+      if (!.margot_rs_try_recover_stale_lock(lock, out_dir) || !dir.create(lock, showWarnings = FALSE)) {
+        stop("output directory is locked: ", out_dir)
+      }
+    } else {
+      stop("cannot create lock directory: ", lock, " (check permissions and available space)")
+    }
   }
+  owner_meta <- list(
+    pid = Sys.getpid(),
+    host = as.character(Sys.info()[["nodename"]]),
+    started_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+  )
+  .margot_rs_json(owner_meta, file.path(lock, "owner.json"))
   keep_backups <- FALSE
   on.exit({
     if (!keep_backups && unlink(lock, recursive = TRUE, expand = FALSE) != 0L) warning("cannot remove run backups and lock: ", lock)
@@ -972,7 +1079,7 @@ margot_rs_read_tables <- function(result) {
   } else {
     .margot_rs_call(bin, args, stdout)
   }
-  report <- .margot_rs_read(staged_report)
+  report <- .margot_rs_read_report(staged_report, bin = bin)
   # retire the old tables together; rollback can restore each successful move
   if (length(stale)) {
     moved <- suppressWarnings(file.rename(stale, retired))

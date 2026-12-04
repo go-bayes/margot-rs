@@ -405,23 +405,28 @@ pub(super) fn fit(
     let w = &weights.values;
     let effective_n = 1.0 / w.iter().map(|w| w * w).sum::<f64>();
     let first = r.response[positive[0]];
-    let (centre, scale) = if binary {
+    let (centre, delta_mean, scale) = if binary {
         (
             link::log_positive(classes.mass[0]) - link::log_positive(classes.mass[1]),
+            0.0,
             1.0,
         )
     } else if positive.iter().all(|&i| r.response[i] == first) {
-        (first, 0.0)
+        (first, 0.0, 0.0)
     } else {
-        let mean: f64 = positive.iter().map(|&i| w[i] * r.response[i]).sum();
+        let (y_anchor, y_delta_mean) =
+            super::super::anchored_response_moments(r.response, &weights)?;
         let sd = positive
             .iter()
-            .map(|&i| w[i] * (r.response[i] - mean).powi(2))
+            .map(|&i| {
+                let d = (r.response[i] - y_anchor) - y_delta_mean;
+                w[i] * d * d
+            })
             .sum::<f64>()
             .sqrt();
-        (mean, sd)
+        (y_anchor, y_delta_mean, sd)
     };
-    finite(&[centre, scale])?;
+    finite(&[centre, delta_mean, scale])?;
     let mut trees = Vec::with_capacity(retained);
     let compute_diag = r.compute_training_diagnostics();
     // Binary fits accumulate the log sum of the observed class probabilities.
@@ -456,7 +461,7 @@ pub(super) fn fit(
                     let update = if r.response[i] == 1.0 { q / h } else { -p / h };
                     (score[i] + update, h)
                 } else {
-                    ((r.response[i] - centre) / scale, 1.0)
+                    (((r.response[i] - centre) - delta_mean) / scale, 1.0)
                 };
                 finite(&[z])?;
                 working[i] = z;
@@ -517,6 +522,7 @@ pub(super) fn fit(
     }
     let aggregation = Aggregation::Posterior {
         centre,
+        delta_mean,
         scale,
         sweeps: c.n_sweeps,
         n_trees: if scale > 0.0 { c.n_trees } else { 0 },
@@ -530,8 +536,9 @@ pub(super) fn fit(
                 let log_p = (posterior_sum[i] - (c.n_sweeps as f64).ln()).min(0.0);
                 (-log_p, log_p.exp_m1())
             } else {
-                let prediction = centre + scale * (posterior_sum[i] / c.n_sweeps as f64);
-                let error = prediction - r.response[i];
+                let centred_pred = scale * (posterior_sum[i] / c.n_sweeps as f64);
+                let centred_y = (r.response[i] - centre) - delta_mean;
+                let error = centred_pred - centred_y;
                 (0.5 * error * error, error)
             };
             loss += w[i] * row_loss;
@@ -555,6 +562,7 @@ pub(super) fn fit(
             trees,
         })),
         coefficients: Vec::new(),
+        raw_coefficients_overflowed: false,
         standardized: None,
         linear_origin: None,
         names: r.features.names().to_vec(),

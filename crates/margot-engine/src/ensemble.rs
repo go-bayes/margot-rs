@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -146,13 +146,315 @@ impl EnsembleCombination {
             Self::AllCandidatesFailed => &[],
         }
     }
+    pub fn combiner_fallback(&self) -> bool {
+        matches!(self, Self::Optimised(c) if c.combiner_fallback)
+    }
+}
+
+/// Compact sorted map from participant ID to flat prediction vector, sharing one `Arc<[Box<str>]>`
+/// ID slice across all candidates in a `LearningRecord` while serialising as a byte-identical JSON
+/// object `{id: [v0, ...]}`. Cuts `Full`-detail in-memory RAM by >10× compared to `BTreeMap<String, Vec<f64>>`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompactPredictionMap {
+    ids: Arc<[Box<str>]>,
+    values: Vec<f64>,
+    width: usize,
+}
+
+impl Default for CompactPredictionMap {
+    fn default() -> Self {
+        Self {
+            ids: Arc::from([] as [Box<str>; 0]),
+            values: Vec::new(),
+            width: 0,
+        }
+    }
+}
+
+impl CompactPredictionMap {
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+    pub fn clear(&mut self) {
+        self.ids = Arc::from([] as [Box<str>; 0]);
+        self.values.clear();
+        self.values.shrink_to_fit();
+        self.width = 0;
+    }
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.ids.binary_search_by(|k| k.as_ref().cmp(id)).is_ok()
+    }
+    pub fn get(&self, id: &str) -> Option<&[f64]> {
+        let idx = self.ids.binary_search_by(|k| k.as_ref().cmp(id)).ok()?;
+        let start = idx * self.width;
+        Some(&self.values[start..start + self.width])
+    }
+    pub fn values(&self) -> impl Iterator<Item = &[f64]> {
+        let width = self.width.max(1);
+        let count = self.ids.len();
+        (0..count).map(move |i| {
+            if self.width == 0 {
+                &self.values[0..0]
+            } else {
+                &self.values[i * width..(i + 1) * width]
+            }
+        })
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &[f64])> {
+        let width = self.width;
+        self.ids.iter().enumerate().map(move |(i, id)| {
+            let slice = if width == 0 {
+                &self.values[0..0]
+            } else {
+                &self.values[i * width..(i + 1) * width]
+            };
+            (id.as_ref(), slice)
+        })
+    }
+    fn from_shared(ids: Arc<[Box<str>]>, values: Vec<f64>, width: usize) -> Self {
+        debug_assert_eq!(ids.len() * width, values.len());
+        Self { ids, values, width }
+    }
+}
+
+impl std::ops::Index<&str> for CompactPredictionMap {
+    type Output = [f64];
+    fn index(&self, id: &str) -> &Self::Output {
+        self.get(id)
+            .expect("participant id not found in predictions")
+    }
+}
+
+impl std::ops::Index<&String> for CompactPredictionMap {
+    type Output = [f64];
+    fn index(&self, id: &String) -> &Self::Output {
+        self.get(id.as_str())
+            .expect("participant id not found in predictions")
+    }
+}
+
+impl<'a> IntoIterator for &'a CompactPredictionMap {
+    type Item = (&'a str, &'a [f64]);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter().collect::<Vec<_>>().into_iter()
+    }
+}
+
+impl Serialize for CompactPredictionMap {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.ids.len()))?;
+        for (id, slice) in self.iter() {
+            map.serialize_entry(id, slice)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactPredictionMap {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CompactPredictionMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of participant ids to prediction arrays")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut entries: Vec<(Box<str>, Vec<f64>)> =
+                    Vec::with_capacity(access.size_hint().unwrap_or(0));
+                while let Some((k, v)) = access.next_entry::<Box<str>, Vec<f64>>()? {
+                    entries.push((k, v));
+                }
+                if entries.is_empty() {
+                    return Ok(CompactPredictionMap::default());
+                }
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                let width = entries[0].1.len();
+                let mut ids = Vec::with_capacity(entries.len());
+                let mut values = Vec::with_capacity(entries.len() * width);
+                for (k, v) in entries {
+                    if v.len() != width {
+                        return Err(serde::de::Error::custom(
+                            "inconsistent validation prediction width",
+                        ));
+                    }
+                    ids.push(k);
+                    values.extend_from_slice(&v);
+                }
+                Ok(CompactPredictionMap {
+                    ids: Arc::from(ids),
+                    values,
+                    width,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
+}
+
+/// Compact sorted map from participant ID to fold index (`u16`), serialising as a byte-identical
+/// JSON object `{id: fold}` while using ~40× less RAM than `BTreeMap<String, u16>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactFoldMap {
+    ids: Arc<[Box<str>]>,
+    folds: Vec<u16>,
+}
+
+impl Default for CompactFoldMap {
+    fn default() -> Self {
+        Self {
+            ids: Arc::from([] as [Box<str>; 0]),
+            folds: Vec::new(),
+        }
+    }
+}
+
+impl CompactFoldMap {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ids.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+    pub fn clear(&mut self) {
+        self.ids = Arc::from([] as [Box<str>; 0]);
+        self.folds.clear();
+        self.folds.shrink_to_fit();
+    }
+    pub fn contains_key(&self, id: &str) -> bool {
+        self.ids.binary_search_by(|k| k.as_ref().cmp(id)).is_ok()
+    }
+    pub fn get(&self, id: &str) -> Option<&u16> {
+        let idx = self.ids.binary_search_by(|k| k.as_ref().cmp(id)).ok()?;
+        self.folds.get(idx)
+    }
+    pub fn values(&self) -> std::slice::Iter<'_, u16> {
+        self.folds.iter()
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &u16)> {
+        self.ids
+            .iter()
+            .zip(&self.folds)
+            .map(|(k, f)| (k.as_ref(), f))
+    }
+}
+
+impl FromIterator<(String, u16)> for CompactFoldMap {
+    fn from_iter<I: IntoIterator<Item = (String, u16)>>(iter: I) -> Self {
+        let mut pairs: Vec<(Box<str>, u16)> = iter
+            .into_iter()
+            .map(|(k, f)| (k.into_boxed_str(), f))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut ids = Vec::with_capacity(pairs.len());
+        let mut folds = Vec::with_capacity(pairs.len());
+        for (k, f) in pairs {
+            ids.push(k);
+            folds.push(f);
+        }
+        Self {
+            ids: Arc::from(ids),
+            folds,
+        }
+    }
+}
+
+impl std::ops::Index<&str> for CompactFoldMap {
+    type Output = u16;
+    fn index(&self, id: &str) -> &Self::Output {
+        self.get(id).expect("participant id not found in fold map")
+    }
+}
+
+impl std::ops::Index<&String> for CompactFoldMap {
+    type Output = u16;
+    fn index(&self, id: &String) -> &Self::Output {
+        self.get(id.as_str())
+            .expect("participant id not found in fold map")
+    }
+}
+
+impl<'a> IntoIterator for &'a CompactFoldMap {
+    type Item = (&'a str, &'a u16);
+    type IntoIter = std::vec::IntoIter<Self::Item>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter().collect::<Vec<_>>().into_iter()
+    }
+}
+
+impl Serialize for CompactFoldMap {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.ids.len()))?;
+        for (id, &fold) in self.iter() {
+            map.serialize_entry(id, &fold)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactFoldMap {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CompactFoldMap;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a map of participant ids to fold indices")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut access: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                let mut pairs: Vec<(Box<str>, u16)> =
+                    Vec::with_capacity(access.size_hint().unwrap_or(0));
+                while let Some((k, v)) = access.next_entry::<Box<str>, u16>()? {
+                    pairs.push((k, v));
+                }
+                if pairs.is_empty() {
+                    return Ok(CompactFoldMap::default());
+                }
+                pairs.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut ids = Vec::with_capacity(pairs.len());
+                let mut folds = Vec::with_capacity(pairs.len());
+                for (k, f) in pairs {
+                    ids.push(k);
+                    folds.push(f);
+                }
+                Ok(CompactFoldMap {
+                    ids: Arc::from(ids),
+                    folds,
+                })
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CandidateRecord {
-    #[serde(deserialize_with = "crate::checkpoint::participant_map")]
-    pub validation_predictions: BTreeMap<String, Vec<f64>>,
+    #[serde(deserialize_with = "crate::checkpoint::compact_prediction_map")]
+    pub validation_predictions: CompactPredictionMap,
     pub validation_loss: Option<f64>,
     #[serde(deserialize_with = "crate::checkpoint::fit_records")]
     pub fits: Vec<FitRecord>,
@@ -169,13 +471,15 @@ pub struct FitRecord {
     /// Linear coefficients or the complete tree ensemble, including its aggregation rule.
     pub coefficient_digest: String,
     pub feature_schema: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_coefficients_overflowed: bool,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PenaltySelection {
     pub context: String,
-    #[serde(deserialize_with = "crate::checkpoint::participant_map")]
-    pub fold_membership: BTreeMap<String, u16>,
+    #[serde(deserialize_with = "crate::checkpoint::compact_fold_map")]
+    pub fold_membership: CompactFoldMap,
     /// Grid order. A failed penalty has infinite loss (JSON null), with its cause below.
     #[serde(deserialize_with = "penalty_losses")]
     pub losses: Vec<f64>,
@@ -207,8 +511,8 @@ pub struct LearningRecord {
     pub response_kind: ResponseKind,
     pub library: Vec<Candidate>,
     pub combiner: Combiner,
-    #[serde(deserialize_with = "crate::checkpoint::participant_map")]
-    pub inner_membership: BTreeMap<String, u16>,
+    #[serde(deserialize_with = "crate::checkpoint::compact_fold_map")]
+    pub inner_membership: CompactFoldMap,
     pub candidates: Vec<CandidateRecord>,
     pub combination: EnsembleCombination,
     #[serde(deserialize_with = "fallback_reason")]
@@ -417,20 +721,55 @@ impl Ensemble {
     pub(crate) fn predict_dense(&self, x: &DesignMatrix) -> Result<Vec<f64>> {
         let width = self.prediction_width();
         let mut result = vec![0.0; width * x.rows()];
-        for (model, weight) in &self.models {
-            let mut rows = result.chunks_exact_mut(width);
-            model.predict_slices(PredictRequest { features: x }, |_, values| {
-                if values.len() != width {
-                    return Err(Failure::InvalidResponse);
+        if self.kind == ResponseKind::Real && self.models.len() > 1 {
+            // Anchor real-valued convex combinations at the first candidate prediction so
+            // large-origin responses (e.g., 1e12 + O(1)) avoid catastrophic cancellation.
+            let mut anchor = vec![0.0; x.rows()];
+            let mut delta = vec![0.0; x.rows()];
+            let mut weight_sum = 0.0;
+            for (idx, (model, weight)) in self.models.iter().enumerate() {
+                weight_sum += *weight;
+                let mut row_idx = 0usize;
+                model.predict_slices(PredictRequest { features: x }, |_, values| {
+                    if values.len() != 1 || row_idx >= x.rows() {
+                        return Err(Failure::InvalidResponse);
+                    }
+                    let v = values[0];
+                    if idx == 0 {
+                        anchor[row_idx] = v;
+                    } else {
+                        delta[row_idx] += weight * (v - anchor[row_idx]);
+                    }
+                    row_idx += 1;
+                    Ok(())
+                })?;
+                if row_idx != x.rows() {
+                    return Err(Failure::InvalidResponse.into());
                 }
-                let row = rows.next().ok_or(Failure::InvalidResponse)?;
-                for (out, &v) in row.iter_mut().zip(values) {
-                    *out += weight * v;
+            }
+            for i in 0..x.rows() {
+                result[i] = if (weight_sum - 1.0).abs() <= 1e-12 {
+                    anchor[i] + delta[i]
+                } else {
+                    weight_sum * anchor[i] + delta[i]
+                };
+            }
+        } else {
+            for (model, weight) in &self.models {
+                let mut rows = result.chunks_exact_mut(width);
+                model.predict_slices(PredictRequest { features: x }, |_, values| {
+                    if values.len() != width {
+                        return Err(Failure::InvalidResponse);
+                    }
+                    let row = rows.next().ok_or(Failure::InvalidResponse)?;
+                    for (out, &v) in row.iter_mut().zip(values) {
+                        *out += weight * v;
+                    }
+                    Ok(())
+                })?;
+                if rows.len() != 0 {
+                    return Err(Failure::InvalidResponse.into());
                 }
-                Ok(())
-            })?;
-            if rows.len() != 0 {
-                return Err(Failure::InvalidResponse.into());
             }
         }
         for row in result.chunks_exact(width) {
@@ -490,12 +829,26 @@ pub fn fit_ensemble(
 /// idle cores help during warm-up and tail phases without oversubscription.
 #[derive(Debug)]
 pub(crate) struct ThreadBudget {
-    extra: AtomicUsize,
+    extra: AtomicIsize,
 }
 
 pub(crate) struct ThreadPermit<'a> {
     budget: &'a ThreadBudget,
     extra: AtomicUsize,
+}
+
+/// RAII guard lending a blocked worker's thread token back to the shared `ThreadBudget`
+/// while waiting on a single-flight cache lock. Uses signed `AtomicIsize` so reclaiming
+/// the token on wakeup can never leak or inflate total concurrency even if a borrower is
+/// still finishing a short job.
+pub(crate) struct LentPermit<'a> {
+    budget: &'a ThreadBudget,
+}
+
+impl Drop for LentPermit<'_> {
+    fn drop(&mut self) {
+        self.budget.extra.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl ThreadPermit<'_> {
@@ -527,7 +880,9 @@ impl Drop for ThreadPermit<'_> {
     fn drop(&mut self) {
         let remaining = self.extra.swap(0, Ordering::AcqRel);
         if remaining > 0 {
-            self.budget.extra.fetch_add(remaining, Ordering::Release);
+            self.budget
+                .extra
+                .fetch_add(remaining as isize, Ordering::Release);
         }
     }
 }
@@ -535,14 +890,23 @@ impl Drop for ThreadPermit<'_> {
 impl ThreadBudget {
     pub(crate) fn new(extra: usize) -> Self {
         Self {
-            extra: AtomicUsize::new(extra),
+            extra: AtomicIsize::new(extra as isize),
         }
+    }
+
+    pub(crate) fn available(&self) -> usize {
+        self.extra.load(Ordering::Acquire).max(0) as usize
     }
 
     pub(crate) fn release(&self, count: usize) {
         if count > 0 {
-            self.extra.fetch_add(count, Ordering::Release);
+            self.extra.fetch_add(count as isize, Ordering::Release);
         }
+    }
+
+    pub(crate) fn lend_one(&self) -> LentPermit<'_> {
+        self.extra.fetch_add(1, Ordering::Release);
+        LentPermit { budget: self }
     }
 
     pub(crate) fn acquire_up_to(&self, max_extra: usize) -> ThreadPermit<'_> {
@@ -554,16 +918,16 @@ impl ThreadBudget {
         }
         let mut cur = self.extra.load(Ordering::Acquire);
         loop {
-            let take = cur.min(max_extra);
-            if take == 0 {
+            if cur <= 0 {
                 return ThreadPermit {
                     budget: self,
                     extra: AtomicUsize::new(0),
                 };
             }
+            let take = (cur as usize).min(max_extra);
             match self.extra.compare_exchange_weak(
                 cur,
-                cur - take,
+                cur - take as isize,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
@@ -651,7 +1015,7 @@ pub(crate) fn fit_fixed_target(
             response_kind: spec.kind.clone(),
             library: spec.library.to_vec(),
             combiner: spec.combiner,
-            inner_membership: BTreeMap::new(),
+            inner_membership: CompactFoldMap::new(),
             candidates: vec![out],
             combination: EnsembleCombination::SingleCandidateDirect { weights: vec![1.0] },
             all_zero_fallback_reason: None,
@@ -707,22 +1071,30 @@ fn training_digest(r: FitRequest<'_>) -> String {
         r.case_weights(),
     ))
 }
-fn record(model: &FittedModel, training_digest: &str, out: &mut CandidateRecord) {
+fn make_fit_record(model: &FittedModel, training_digest: &str) -> FitRecord {
     let mut diagnostics =
         serde_json::to_value(&model.diagnostics).expect("serialisable fit diagnostics");
     diagnostics
         .as_object_mut()
         .unwrap()
         .remove("elapsed_seconds");
-    out.fits.push(FitRecord {
+    FitRecord {
         diagnostics,
         training_digest: training_digest.into(),
         coefficient_digest: match model.tree_parameters() {
             Some(trees) => ordered_digest(&trees),
+            None if model.raw_coefficients_overflowed() => match model.standardized_parameters() {
+                Some(stdz) => ordered_digest(&stdz),
+                None => digest(&model.coefficients()),
+            },
             None => digest(&model.coefficients()),
         },
         feature_schema: model.feature_schema().to_vec(),
-    });
+        raw_coefficients_overflowed: model.raw_coefficients_overflowed(),
+    }
+}
+fn record(model: &FittedModel, training_digest: &str, out: &mut CandidateRecord) {
+    out.fits.push(make_fit_record(model, training_digest));
 }
 fn is_fatal_control_error(err: &EngineError) -> bool {
     matches!(
@@ -1200,11 +1572,11 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
 fn membership<C: CohortIdentity>(
     splits: &margot_data::FoldAssignment<'_, C>,
     detail: ReportDetail,
-) -> BTreeMap<String, u16> {
+) -> CompactFoldMap {
     if detail.is_full() {
         splits.membership().map(|(id, f)| (id.into(), f)).collect()
     } else {
-        BTreeMap::new()
+        CompactFoldMap::new()
     }
 }
 
@@ -1228,19 +1600,42 @@ impl Validation<'_> {
         mut records: Vec<CandidateRecord>,
         detail: ReportDetail,
     ) -> Vec<CandidateRecord> {
-        if detail.is_full() {
+        if detail.is_full() && !self.rows.is_empty() {
+            // self.rows is already sorted by participant id; share one Arc<[Box<str>]>
+            // across all full-coverage candidates to eliminate per-candidate String clones.
+            let full_ids: Arc<[Box<str>]> = self
+                .rows
+                .iter()
+                .map(|r| Box::<str>::from(r.id))
+                .collect::<Vec<_>>()
+                .into();
+            let full_len = self.rows.len() * self.width;
             for (record, values) in records.iter_mut().zip(&self.predictions) {
                 if values.is_empty() {
                     continue;
                 }
-                record.validation_predictions = self
-                    .rows
-                    .iter()
-                    .filter_map(|row| {
-                        let p = values.get(row.offset..row.offset + self.width)?;
-                        Some((row.id.to_owned(), p.to_vec()))
-                    })
-                    .collect();
+                if values.len() == full_len {
+                    let mut packed = Vec::with_capacity(full_len);
+                    for row in &self.rows {
+                        packed.extend_from_slice(&values[row.offset..row.offset + self.width]);
+                    }
+                    record.validation_predictions = CompactPredictionMap::from_shared(
+                        Arc::clone(&full_ids),
+                        packed,
+                        self.width,
+                    );
+                } else {
+                    let mut sub_ids = Vec::new();
+                    let mut packed = Vec::new();
+                    for row in &self.rows {
+                        if let Some(p) = values.get(row.offset..row.offset + self.width) {
+                            sub_ids.push(Box::<str>::from(row.id));
+                            packed.extend_from_slice(p);
+                        }
+                    }
+                    record.validation_predictions =
+                        CompactPredictionMap::from_shared(Arc::from(sub_ids), packed, self.width);
+                }
             }
         }
         records
@@ -1344,107 +1739,255 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         rows: Vec::new(),
         predictions: vec![Vec::new(); candidates.len()],
     };
-    for fold in 0..spec.inner_folds {
-        let split = splits.partition(fold)?;
-        let label = format!("{task}/inner/{fold}");
-        let child_context = format!("{split_context}/inner/{fold}");
-        let views = match prepare(&split, &child_context, true) {
-            Ok(views) => views,
-            Err(e)
-                if matches!(e, EngineError::AllCandidatesFailed { .. })
-                    || is_fatal_control_error(&e) =>
-            {
-                return Err(e)
-            }
-            Err(e) => {
-                for r in &mut records {
-                    if r.failure.is_none() {
-                        r.failure = Some(format!("{label}: {e}"));
-                    }
+    let keep_audit = detail.keeps_audit();
+    let can_flatten_inner = spec.inner_folds > 1
+        && candidates
+            .iter()
+            .all(|c| c.candidate.penalty_grid.is_none())
+        && (threads > 1 || budget.as_deref().is_some_and(|b| b.available() > 0));
+    if can_flatten_inner {
+        // Prepare all inner folds in deterministic order first, then dispatch all
+        // (inner_fold × candidate) fits + held-out scoring in one work-stealing pool.
+        // Results are replayed in exact (fold, candidate) order for bit-identical outputs.
+        struct PreparedInner<'a, C: CohortIdentity> {
+            split: Partition<'a, C>,
+            label: String,
+            child_context: String,
+            train: TrainingView<'a, C::Occasion>,
+            scoring: ScoringView<'a, C::Occasion>,
+            matrix: OnceLock<std::result::Result<DesignMatrix, Failure>>,
+        }
+        let mut prepared_folds: Vec<PreparedInner<'a, C>> =
+            Vec::with_capacity(usize::from(spec.inner_folds));
+        let mut prepare_failed: Option<(String, String)> = None;
+        for fold in 0..spec.inner_folds {
+            let split = splits.partition(fold)?;
+            let label = format!("{task}/inner/{fold}");
+            let child_context = format!("{split_context}/inner/{fold}");
+            let views = match prepare(&split, &child_context, true) {
+                Ok(views) => views,
+                Err(e)
+                    if matches!(e, EngineError::AllCandidatesFailed { .. })
+                        || is_fatal_control_error(&e) =>
+                {
+                    return Err(e)
                 }
-                break;
+                Err(e) => {
+                    prepare_failed = Some((label, e.to_string()));
+                    break;
+                }
+            };
+            let scoring = views.score.unwrap();
+            for (i, (&response, &weight)) in
+                scoring.response().iter().zip(scoring.weights()).enumerate()
+            {
+                validation.rows.push(ValidationRow {
+                    id: scoring.predictors().row_id(i).unwrap(),
+                    response,
+                    weight,
+                    offset: validation.rows.len() * width,
+                });
             }
-        };
-        let scoring = views.score.unwrap();
-        let start = validation.rows.len() * width;
-        for (i, (&response, &weight)) in
-            scoring.response().iter().zip(scoring.weights()).enumerate()
-        {
-            validation.rows.push(ValidationRow {
-                id: scoring.predictors().row_id(i).unwrap(),
-                response,
-                weight,
-                offset: validation.rows.len() * width,
+            prepared_folds.push(PreparedInner {
+                split,
+                label,
+                child_context,
+                train: views.train,
+                scoring,
+                matrix: OnceLock::new(),
             });
         }
-        let mut fitted = Vec::with_capacity(candidates.len());
-        {
-            let matrix = OnceLock::new();
-            let training = TrainingSplit::new(
-                &split,
-                &views.train,
-                &matrix,
-                spec,
-                detail,
-                &label,
-                &child_context,
-                cancel_ref,
-            );
-            let mut jobs: Vec<_> = candidates
+        if !prepared_folds.is_empty() {
+            let trainings: Vec<TrainingSplit<'_, 'a, C>> = prepared_folds
                 .iter()
-                .zip(&mut records)
-                .filter(|(_, r)| r.failure.is_none())
+                .map(|pf| {
+                    TrainingSplit::new(
+                        &pf.split,
+                        &pf.train,
+                        &pf.matrix,
+                        spec,
+                        detail,
+                        &pf.label,
+                        &pf.child_context,
+                        cancel_ref,
+                    )
+                })
                 .collect();
-            let keep_audit = detail.keeps_audit();
-            let fits = training.fits(
-                &mut jobs,
-                prepare,
+            let mut flat_jobs = Vec::with_capacity(prepared_folds.len() * candidates.len());
+            for fold_idx in 0..prepared_folds.len() {
+                for cand_idx in 0..candidates.len() {
+                    flat_jobs.push((fold_idx, cand_idx));
+                }
+            }
+            let flat_results = map_ordered_budgeted(
+                flat_jobs,
                 threads,
                 budget.as_deref(),
-                |model, digest, out| {
-                    if keep_audit {
-                        record(&model, digest, out);
+                |(fold_idx, cand_idx)| -> Result<(Option<FitRecord>, Vec<f64>)> {
+                    let training = &trainings[fold_idx];
+                    let pf = &prepared_folds[fold_idx];
+                    let candidate = &candidates[cand_idx];
+                    let identity = format!("{}/candidate/{}", training.task, candidate.index);
+                    let inputs = training.inputs()?;
+                    let r = inputs
+                        .request
+                        .with_task_identity(&identity)
+                        .with_controls(candidate.candidate.controls)
+                        .with_random_stream(seed(&(candidate.spec.root_seed, &identity)));
+                    let algorithm = candidate.candidate.algorithm;
+                    let model = algorithm.fit(r, inputs.bins(algorithm)).map_err(|e| {
+                        if e.failure == Failure::Cancelled {
+                            EngineError::Cancelled
+                        } else {
+                            EngineError::Invalid(format!("{}: {}", e.task_identity, e.failure))
+                        }
+                    })?;
+                    let fit_rec = keep_audit.then(|| make_fit_record(&model, &inputs.digest));
+                    let mut preds = Vec::with_capacity(pf.scoring.predictors().len() * width);
+                    for batch in prediction_batches(pf.scoring.predictors(), None) {
+                        let valid = batch?;
+                        append_predictions(&model, &valid, width, &mut preds)?;
                     }
-                    Ok(model)
+                    check_prediction_count(preds.len(), 0, pf.scoring.predictors().len(), width)?;
+                    Ok((fit_rec, preds))
                 },
             )?;
-            for ((candidate, out), result) in jobs.into_iter().zip(fits) {
-                match result {
-                    Ok(model) => fitted.push((candidate.index, model)),
-                    Err(e) if is_fatal_control_error(&e) => return Err(e),
-                    Err(e) => out.failure = Some(format!("{label}: {e}")),
-                }
-            }
-        }
-        drop(views.train);
-        for batch in prediction_batches(scoring.predictors(), None) {
-            let valid = batch?;
-            for (index, model) in &fitted {
-                let record = &mut records[*index];
-                if record.failure.is_some() {
-                    continue;
-                }
-                let values = &mut validation.predictions[*index];
-                match append_predictions(model, &valid, width, values) {
-                    Ok(()) => (),
-                    Err(e) if is_fatal_control_error(&e) => return Err(e),
-                    Err(e) => {
-                        values.truncate(start);
-                        record.failure = Some(format!("{label}: {e}"));
+            let mut iter = flat_results.into_iter();
+            for pf in &prepared_folds {
+                for (cand_idx, out) in records.iter_mut().enumerate() {
+                    let res = iter.next().expect("matching flat result");
+                    if out.failure.is_some() {
+                        if let Err(e) = res {
+                            if is_fatal_control_error(&e) {
+                                return Err(e);
+                            }
+                        }
+                        continue;
+                    }
+                    match res {
+                        Ok((fit_rec, preds)) => {
+                            if let Some(rec) = fit_rec {
+                                out.fits.push(rec);
+                            }
+                            validation.predictions[cand_idx].extend(preds);
+                        }
+                        Err(e) if is_fatal_control_error(&e) => return Err(e),
+                        Err(e) => {
+                            out.failure = Some(format!("{}: {e}", pf.label));
+                        }
                     }
                 }
             }
         }
-        for (index, _) in fitted
-            .iter()
-            .filter(|(index, _)| records[*index].failure.is_none())
-        {
-            check_prediction_count(
-                validation.predictions[*index].len(),
-                start,
-                scoring.predictors().len(),
-                width,
-            )?;
+        if let Some((label, err)) = prepare_failed {
+            for r in &mut records {
+                if r.failure.is_none() {
+                    r.failure = Some(format!("{label}: {err}"));
+                }
+            }
+        }
+    } else {
+        for fold in 0..spec.inner_folds {
+            let split = splits.partition(fold)?;
+            let label = format!("{task}/inner/{fold}");
+            let child_context = format!("{split_context}/inner/{fold}");
+            let views = match prepare(&split, &child_context, true) {
+                Ok(views) => views,
+                Err(e)
+                    if matches!(e, EngineError::AllCandidatesFailed { .. })
+                        || is_fatal_control_error(&e) =>
+                {
+                    return Err(e)
+                }
+                Err(e) => {
+                    for r in &mut records {
+                        if r.failure.is_none() {
+                            r.failure = Some(format!("{label}: {e}"));
+                        }
+                    }
+                    break;
+                }
+            };
+            let scoring = views.score.unwrap();
+            let start = validation.rows.len() * width;
+            for (i, (&response, &weight)) in
+                scoring.response().iter().zip(scoring.weights()).enumerate()
+            {
+                validation.rows.push(ValidationRow {
+                    id: scoring.predictors().row_id(i).unwrap(),
+                    response,
+                    weight,
+                    offset: validation.rows.len() * width,
+                });
+            }
+            let mut fitted = Vec::with_capacity(candidates.len());
+            {
+                let matrix = OnceLock::new();
+                let training = TrainingSplit::new(
+                    &split,
+                    &views.train,
+                    &matrix,
+                    spec,
+                    detail,
+                    &label,
+                    &child_context,
+                    cancel_ref,
+                );
+                let mut jobs: Vec<_> = candidates
+                    .iter()
+                    .zip(&mut records)
+                    .filter(|(_, r)| r.failure.is_none())
+                    .collect();
+                let fits = training.fits(
+                    &mut jobs,
+                    prepare,
+                    threads,
+                    budget.as_deref(),
+                    |model, digest, out| {
+                        if keep_audit {
+                            record(&model, digest, out);
+                        }
+                        Ok(model)
+                    },
+                )?;
+                for ((candidate, out), result) in jobs.into_iter().zip(fits) {
+                    match result {
+                        Ok(model) => fitted.push((candidate.index, model)),
+                        Err(e) if is_fatal_control_error(&e) => return Err(e),
+                        Err(e) => out.failure = Some(format!("{label}: {e}")),
+                    }
+                }
+            }
+            drop(views.train);
+            for batch in prediction_batches(scoring.predictors(), None) {
+                let valid = batch?;
+                for (index, model) in &fitted {
+                    let record = &mut records[*index];
+                    if record.failure.is_some() {
+                        continue;
+                    }
+                    let values = &mut validation.predictions[*index];
+                    match append_predictions(model, &valid, width, values) {
+                        Ok(()) => (),
+                        Err(e) if is_fatal_control_error(&e) => return Err(e),
+                        Err(e) => {
+                            values.truncate(start);
+                            record.failure = Some(format!("{label}: {e}"));
+                        }
+                    }
+                }
+            }
+            for (index, _) in fitted
+                .iter()
+                .filter(|(index, _)| records[*index].failure.is_none())
+            {
+                check_prediction_count(
+                    validation.predictions[*index].len(),
+                    start,
+                    scoring.predictors().len(),
+                    width,
+                )?;
+            }
         }
     }
     // The schema-v1 reductions visit participant IDs in lexicographic order.

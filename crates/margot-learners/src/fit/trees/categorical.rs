@@ -234,20 +234,26 @@ impl TreeTraining<'_> {
 
     pub(super) fn probability_forest(&self) -> Result<Trained, Failure> {
         let k = self.classes.domain.len();
-        // keep each draw's full weight until the class totals are summed in the leaf.
-        let terms: Vec<_> = self
-            .weights
-            .values
-            .iter()
-            .map(|&w| Totals::row(0.0, w))
-            .collect();
+        let n = self.weights.values.len();
+        let mut terms = vec![Totals::default(); n];
+        let mut counts = vec![0u32; n];
         let mut rows = Vec::with_capacity(self.draws);
         let mut scratch = TreeScratch::default();
         let mut trees = Vec::with_capacity(self.count);
         for t in 0..self.count {
             self.r.active()?;
             let mut rng = SplitMix64::for_tree(self.r.random_stream, t);
-            self.bootstrap(&mut rows, &mut rng);
+            self.bootstrap_collapsed(&mut counts, &mut rows, &mut rng);
+            // Keep each draw's full weight until the class totals are summed in the leaf,
+            // collapsing duplicate bootstrap draws via multiplicity in ascending row order.
+            for &i in &rows {
+                let mult = counts[i];
+                terms[i] = Totals::weighted_row(
+                    0.0,
+                    f64::from(mult) * self.weights.values[i],
+                    mult as usize,
+                );
+            }
             trees.push(
                 TreeBuilder {
                     scratch: &mut scratch,

@@ -1240,3 +1240,143 @@ fn ridge_and_elastic_preserve_precision_under_response_translation_and_mixed_col
     assert_eq!(empty.penalty, Controls::default().penalty);
     assert!(empty.standardize);
 }
+
+#[test]
+fn simplex_combiner_and_tree_learners_are_translation_invariant_at_huge_origins() {
+    // Two-row constant-vs-exact probe in both candidate orders across origins 0, 1e7, and 1e12.
+    let w2 = [1.0, 1.0];
+    for origin in [0.0_f64, 1e7_f64, 1e12_f64] {
+        let y = [origin - 1.0, origin + 1.0];
+        let p_mean_first = [origin, origin - 1.0, origin, origin + 1.0];
+        let c1 = SimplexCombiner
+            .fit_dense(&p_mean_first, 2, &y, &w2)
+            .unwrap();
+        assert!(!c1.combiner_fallback);
+        assert!(
+            (c1.weights[1] - 1.0).abs() < 1e-12 && c1.weights[0].abs() < 1e-12,
+            "origin={origin} mean-first weights={:?}",
+            c1.weights
+        );
+        let p_exact_first = [origin - 1.0, origin, origin + 1.0, origin];
+        let c2 = SimplexCombiner
+            .fit_dense(&p_exact_first, 2, &y, &w2)
+            .unwrap();
+        assert!(!c2.combiner_fallback);
+        assert!(
+            (c2.weights[0] - 1.0).abs() < 1e-12 && c2.weights[1].abs() < 1e-12,
+            "origin={origin} exact-first weights={:?}",
+            c2.weights
+        );
+    }
+
+    // Noisy response translation invariance across forest, hist_gbm, xbart, and SimplexCombiner.
+    let n = 120;
+    let mut x_vals = Vec::with_capacity(n * 2);
+    let mut y_base = Vec::with_capacity(n);
+    let mut w = Vec::with_capacity(n);
+    for i in 0..n {
+        let x0 = ((i as f64) - 60.0) / 20.0;
+        let x1 = ((i * 17 % 23) as f64 - 11.0) / 5.0;
+        let noise = (((i * 31 % 19) as f64) - 9.0) * 0.08;
+        x_vals.push(x0);
+        x_vals.push(x1);
+        y_base.push(0.5 + 1.2 * x0 - 0.6 * x1 + 0.25 * x0 * x1 + noise);
+        w.push(1.0 + (i % 5) as f64 * 0.25);
+    }
+    let x = DesignMatrix::new(
+        (0..n).map(|i| format!("r{i}")).collect(),
+        vec!["x0".into(), "x1".into()],
+        x_vals,
+    )
+    .unwrap();
+    let forest = WeightedForestLearner {
+        config: ForestConfig {
+            n_trees: 25,
+            max_depth: 6,
+            ..Default::default()
+        },
+    };
+    let gbm = WeightedHistGbmLearner {
+        config: HistGbmConfig {
+            n_rounds: 25,
+            max_depth: 3,
+            ..Default::default()
+        },
+    };
+    let xbart = WeightedXbartLearner {
+        config: XbartConfig {
+            n_trees: 8,
+            burn_in: 4,
+            n_sweeps: 8,
+            ..Default::default()
+        },
+    };
+    let learners: Vec<(&str, Box<dyn Learner>)> = vec![
+        ("mean", Box::new(WeightedMeanLearner)),
+        ("ridge", Box::new(WeightedRidgeLearner)),
+        ("forest", Box::new(forest)),
+        ("gbm", Box::new(gbm)),
+        ("xbart", Box::new(xbart)),
+    ];
+    let mut base_cols: Vec<Vec<f64>> = Vec::new();
+    for (name, l) in &learners {
+        let m = l
+            .fit(FitRequest::unchecked_for_benchmark(
+                name,
+                &ResponseKind::Real,
+                &x,
+                &y_base,
+                &w,
+            ))
+            .unwrap();
+        base_cols.push(values(&m, &x).into_iter().map(|r| r[0]).collect());
+    }
+    let flatten = |cols: &[Vec<f64>]| -> Vec<f64> {
+        let mut out = Vec::with_capacity(n * cols.len());
+        for i in 0..n {
+            for c in cols {
+                out.push(c[i]);
+            }
+        }
+        out
+    };
+    let base_comb = SimplexCombiner
+        .fit_dense(&flatten(&base_cols), learners.len(), &y_base, &w)
+        .unwrap();
+    assert!(!base_comb.combiner_fallback);
+    assert!(
+        base_comb.weights[0] < 0.2,
+        "mean should not dominate noisy signal: {:?}",
+        base_comb.weights
+    );
+
+    for offset in [1e7_f64, 1e12_f64] {
+        let y_sh: Vec<f64> = y_base.iter().map(|&v| v + offset).collect();
+        let mut sh_cols: Vec<Vec<f64>> = Vec::new();
+        for ((name, l), base_p) in learners.iter().zip(&base_cols) {
+            let m = l
+                .fit(FitRequest::unchecked_for_benchmark(
+                    name,
+                    &ResponseKind::Real,
+                    &x,
+                    &y_sh,
+                    &w,
+                ))
+                .unwrap();
+            let sh_p: Vec<f64> = values(&m, &x).into_iter().map(|r| r[0]).collect();
+            let tol = if offset > 1e9 { 5e-3 } else { 1e-6 };
+            for (a, b) in base_p.iter().zip(&sh_p) {
+                close(*a, *b - offset, tol);
+            }
+            sh_cols.push(sh_p);
+        }
+        let sh_comb = SimplexCombiner
+            .fit_dense(&flatten(&sh_cols), learners.len(), &y_sh, &w)
+            .unwrap();
+        assert!(!sh_comb.combiner_fallback);
+        let w_tol = if offset > 1e9 { 1e-4 } else { 1e-8 };
+        for (wa, wb) in base_comb.weights.iter().zip(&sh_comb.weights) {
+            close(*wa, *wb, w_tol);
+        }
+    }
+}

@@ -457,7 +457,7 @@ fn fit_fold(
                 request.predict(record, |view| predict(&model, view, None))
             };
             let result = if let Some((store, cohort)) = store {
-                store.get_or_fit(cohort, &request, config.report_detail, fit)
+                store.get_or_fit(cohort, &request, config.report_detail, true, None, fit)
             } else {
                 fit().map(|fit| (fit, false))
             };
@@ -472,7 +472,7 @@ fn fit_fold(
                         inner_membership: if config.report_detail.is_full() {
                             inner.membership().map(|(id, f)| (id.into(), f)).collect()
                         } else {
-                            BTreeMap::new()
+                            crate::ensemble::CompactFoldMap::new()
                         },
                         candidates,
                         combination: EnsembleCombination::AllCandidatesFailed,

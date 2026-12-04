@@ -173,7 +173,10 @@ impl Drop for StdinSpool {
 
 fn open_run_input(path: &str) -> io::Result<(Option<StdinSpool>, BufReader<File>)> {
     if path != "-" {
-        return Ok((None, BufReader::new(File::open(path)?)));
+        return Ok((
+            None,
+            BufReader::with_capacity(256 * 1024, File::open(path)?),
+        ));
     }
     let mut options = OpenOptions::new();
     options.create_new(true).read(true).write(true);
@@ -319,8 +322,10 @@ fn execute() -> Result<ExitCode, EngineError> {
                         && input.outcomes.len() > 1
                     {
                         let partial = if let Some(out_path) = &opts.out {
+                            let spill_parent =
+                                out_path.parent().filter(|p| !p.as_os_str().is_empty());
                             report_export::save_streaming(out_path, opts.overwrite, |w| {
-                                input.run_streaming_to_writer(&options, w)
+                                input.run_streaming_to_writer_in(&options, spill_parent, w)
                             })?
                         } else {
                             let mut out = BufWriter::new(io::stdout().lock());

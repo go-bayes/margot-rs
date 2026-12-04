@@ -1222,7 +1222,8 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
   do.call(rbind, rows)
 }
 
-.margot_rs_effects_from_tables <- function(est, shift_name, degraded_counts, degraded_nuisance_counts = integer(0)) {
+.margot_rs_effects_from_tables <- function(est, shift_name, degraded_counts, degraded_nuisance_counts = integer(0),
+                                           trim_binding_outcomes = character(0)) {
   if (!"outcome" %in% names(est)) est$outcome <- "outcome"
   # Join log_standard_error from log_risk_ratio / log_mean_ratio onto ratio rows.
   log_rows <- est[est$estimand %in% c("log_risk_ratio", "log_mean_ratio"), , drop = FALSE]
@@ -1251,6 +1252,10 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
   deg_nuis_n <- vapply(keep$outcome, function(y) {
     if (y %in% names(degraded_nuisance_counts)) degraded_nuisance_counts[[y]] else 0L
   }, integer(1L))
+  avail <- as.logical(keep$interval_available)
+  int_status <- ifelse(is.na(avail) | !avail, "unavailable",
+                       ifelse(as.character(keep$outcome) %in% trim_binding_outcomes,
+                              "approximate_binding_trim", "nominal"))
   data.frame(
     shift = rep(shift_name, nrow(keep)),
     outcome = as.character(keep$outcome),
@@ -1261,7 +1266,8 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
     ci_low = as.numeric(keep$ci_low),
     ci_high = as.numeric(keep$ci_high),
     p_value = pval,
-    interval_available = as.logical(keep$interval_available),
+    interval_available = avail,
+    interval_status = as.character(int_status),
     unavailable_reasons = as.character(keep$unavailable_reasons),
     trim = if ("trim" %in% names(keep)) as.numeric(keep$trim) else NA_real_,
     regularisation_status = if ("regularisation_status" %in% names(keep)) as.character(keep$regularisation_status) else NA_character_,
@@ -1270,6 +1276,25 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
     stringsAsFactors = FALSE,
     row.names = NULL
   )
+}
+
+.margot_rs_binding_trim_outcomes <- function(outcomes_list) {
+  nms <- names(outcomes_list)
+  if (is.null(nms)) nms <- rep("outcome", length(outcomes_list))
+  keep <- vapply(outcomes_list, function(o) {
+    f <- as.numeric(.margot_rs_or(o$max_fraction_positive_above_cap, NA_real_))
+    isTRUE(o$trim_binding_warning) || (is.finite(f) && f > 0.01)
+  }, logical(1L))
+  nms[keep]
+}
+
+.margot_rs_warn_binding_trim <- function(label, outcomes_list) {
+  max_cap <- suppressWarnings(max(vapply(outcomes_list, function(o) {
+    as.numeric(.margot_rs_or(o$max_fraction_positive_above_cap, NA_real_))
+  }, numeric(1L)), na.rm = TRUE))
+  if (is.finite(max_cap) && max_cap > 0.01) {
+    warning(sprintf("%s: max arm-occasion cell capped %.1f%% of positive weights (trim binding > 1%%); plug-in EIF intervals hold the empirical cap fixed, may under-cover, and are labelled 'approximate_binding_trim'", label, 100 * max_cap), call. = FALSE)
+  }
 }
 
 .margot_rs_object_tables <- function(obj) {
@@ -1290,17 +1315,12 @@ margot_rs_effects <- function(x, estimand = NULL, allow_partial = FALSE) {
                       names(batch$outcomes))
       deg_n <- setNames(vapply(names(batch$outcomes), function(y) length(batch$outcomes[[y]]$degraded_nuisance_laws), integer(1L)),
                         names(batch$outcomes))
-      .margot_rs_effects_from_tables(.margot_rs_object_tables(batch)$estimates, s, deg, deg_n)
+      trim_bind <- .margot_rs_binding_trim_outcomes(batch$outcomes)
+      .margot_rs_effects_from_tables(.margot_rs_object_tables(batch)$estimates, s, deg, deg_n, trim_bind)
     })
     out <- do.call(rbind, parts)
     for (s in names(x$shifts)) {
-      batch <- x$shifts[[s]]
-      max_cap <- suppressWarnings(max(vapply(batch$outcomes, function(o) {
-        as.numeric(.margot_rs_or(o$max_fraction_positive_above_cap, NA_real_))
-      }, numeric(1L)), na.rm = TRUE))
-      if (is.finite(max_cap) && max_cap > 0.01) {
-        warning(sprintf("shift '%s' capped %.1f%% of positive weights (trim binding > 1%%); plug-in EIF intervals hold the empirical cap fixed and may under-cover", s, 100 * max_cap), call. = FALSE)
-      }
+      .margot_rs_warn_binding_trim(sprintf("shift '%s'", s), x$shifts[[s]]$outcomes)
     }
   } else if (inherits(x, "margot_rs_batch_result")) {
     if ((identical(x$status, "partial") || length(x$failed_outcomes) > 0L) && !allow_partial) {
@@ -1310,27 +1330,22 @@ margot_rs_effects <- function(x, estimand = NULL, allow_partial = FALSE) {
                     names(x$outcomes))
     deg_n <- setNames(vapply(names(x$outcomes), function(y) length(x$outcomes[[y]]$degraded_nuisance_laws), integer(1L)),
                       names(x$outcomes))
-    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg, deg_n)
-    max_cap <- suppressWarnings(max(vapply(x$outcomes, function(o) {
-      as.numeric(.margot_rs_or(o$max_fraction_positive_above_cap, NA_real_))
-    }, numeric(1L)), na.rm = TRUE))
-    if (is.finite(max_cap) && max_cap > 0.01) {
-      warning(sprintf("batch capped %.1f%% of positive weights (trim binding > 1%%); plug-in EIF intervals hold the empirical cap fixed and may under-cover", 100 * max_cap), call. = FALSE)
-    }
+    trim_bind <- .margot_rs_binding_trim_outcomes(x$outcomes)
+    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg, deg_n, trim_bind)
+    .margot_rs_warn_binding_trim("batch", x$outcomes)
   } else if (inherits(x, "margot_rs_result")) {
     deg <- c(outcome = length(x$degraded_exposure_laws))
     deg_n <- c(outcome = length(x$degraded_nuisance_laws))
-    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg, deg_n)
-    max_cap <- as.numeric(.margot_rs_or(x$max_fraction_positive_above_cap, NA_real_))
-    if (is.finite(max_cap) && max_cap > 0.01) {
-      warning(sprintf("run capped %.1f%% of positive weights (trim binding > 1%%); plug-in EIF intervals hold the empirical cap fixed and may under-cover", 100 * max_cap), call. = FALSE)
-    }
+    trim_bind <- .margot_rs_binding_trim_outcomes(list(outcome = x))
+    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg, deg_n, trim_bind)
+    .margot_rs_warn_binding_trim("run", list(outcome = x))
   } else if (is.character(x) && length(x) == 1L && dir.exists(x)) {
     report_path <- file.path(x, "report.json")
     deg <- integer(0)
     deg_n <- integer(0)
+    trim_bind <- character(0)
     if (file_test("-f", report_path)) {
-      rep <- .margot_rs_read(report_path)
+      rep <- .margot_rs_read_report(report_path)
       if ((identical(rep$status, "partial") || length(rep$failed_outcomes) > 0L) && !allow_partial) {
         stop("refusing partial batch without allow_partial = TRUE")
       }
@@ -1339,12 +1354,16 @@ margot_rs_effects <- function(x, estimand = NULL, allow_partial = FALSE) {
                         names(rep$outcomes))
         deg_n <- setNames(vapply(names(rep$outcomes), function(y) length(rep$outcomes[[y]]$degraded_nuisance_laws), integer(1L)),
                           names(rep$outcomes))
+        trim_bind <- .margot_rs_binding_trim_outcomes(rep$outcomes)
+        .margot_rs_warn_binding_trim("batch", rep$outcomes)
       } else {
         deg <- c(outcome = length(rep$degraded_exposure_laws))
         deg_n <- c(outcome = length(rep$degraded_nuisance_laws))
+        trim_bind <- .margot_rs_binding_trim_outcomes(list(outcome = rep))
+        .margot_rs_warn_binding_trim("run", list(outcome = rep))
       }
     }
-    out <- .margot_rs_effects_from_tables(margot_rs_read_tables(x)$estimates, "shift", deg, deg_n)
+    out <- .margot_rs_effects_from_tables(margot_rs_read_tables(x)$estimates, "shift", deg, deg_n, trim_bind)
   } else {
     stop("expected a margot_rs_result, margot_rs_batch_result, margot_rs_lmtp_result, or output directory")
   }
@@ -1364,7 +1383,7 @@ margot_rs_diagnostics <- function(x) {
   } else if (is.character(x) && length(x) == 1L && dir.exists(x)) {
     tabs <- margot_rs_read_tables(x)
     report_path <- file.path(x, "report.json")
-    rep <- if (file_test("-f", report_path)) .margot_rs_read(report_path) else NULL
+    rep <- if (file_test("-f", report_path)) .margot_rs_read_report(report_path) else NULL
     obj <- if (!is.null(rep)) {
       cls <- if (!is.null(rep$outcomes)) "margot_rs_batch_result" else "margot_rs_result"
       structure(rep, class = cls, margot_rs_tables = tabs)
@@ -1437,17 +1456,22 @@ margot_rs_diagnostics <- function(x) {
       }))
     }
 
+    shift_failed_cands_dedup <- if (nrow(lrn)) sum(.margot_rs_is_true_vec(lrn$failed)) else NA_integer_
     outcomes_list <- if (inherits(obj, "margot_rs_batch_result") && length(obj$outcomes)) obj$outcomes else list(outcome = obj)
     first_outcome <- outcomes_list[[1L]]
     outcome_names <- names(outcomes_list)
     if (is.null(outcome_names)) outcome_names <- rep("outcome", length(outcomes_list))
     exp_probs <- vapply(outcomes_list, function(o) as.numeric(.margot_rs_or(o$min_exposure_prob, NA_real_)), numeric(1L))
+    dest_probs <- vapply(outcomes_list, function(o) as.numeric(.margot_rs_or(o$min_policy_destination_prob, NA_real_)), numeric(1L))
     obs_probs <- vapply(outcomes_list, function(o) as.numeric(.margot_rs_or(o$min_observation_prob, NA_real_)), numeric(1L))
     cap_fracs <- vapply(outcomes_list, function(o) as.numeric(.margot_rs_or(o$max_fraction_positive_above_cap, NA_real_)), numeric(1L))
     failed_cands <- vapply(outcomes_list, function(o) as.integer(.margot_rs_or(o$failed_candidate_count, 0L)), integer(1L))
+    comb_fallbacks <- vapply(outcomes_list, function(o) as.integer(.margot_rs_or(o$combiner_fallback_count, 0L)), integer(1L))
     min_exp_idx <- if (any(is.finite(exp_probs))) which.min(exp_probs) else NA_integer_
+    min_dest_idx <- if (any(is.finite(dest_probs))) which.min(dest_probs) else NA_integer_
     min_obs_idx <- if (any(is.finite(obs_probs))) which.min(obs_probs) else NA_integer_
     max_cap_val <- if (any(is.finite(cap_fracs))) max(cap_fracs, na.rm = TRUE) else NA_real_
+    failed_cand_total <- if (!is.na(shift_failed_cands_dedup)) as.integer(shift_failed_cands_dedup) else sum(failed_cands, na.rm = TRUE)
     summary_parts[[length(summary_parts) + 1L]] <- data.frame(
       shift = s,
       status = as.character(.margot_rs_or(obj$status, "completed")),
@@ -1459,11 +1483,14 @@ margot_rs_diagnostics <- function(x) {
       chain_bound = as.integer(.margot_rs_or(first_outcome$chain_bound, NA_integer_)),
       min_exposure_prob = if (!is.na(min_exp_idx)) exp_probs[[min_exp_idx]] else NA_real_,
       min_exposure_prob_outcome = if (!is.na(min_exp_idx)) outcome_names[[min_exp_idx]] else NA_character_,
+      min_policy_destination_prob = if (!is.na(min_dest_idx)) dest_probs[[min_dest_idx]] else NA_real_,
+      min_policy_destination_prob_outcome = if (!is.na(min_dest_idx)) outcome_names[[min_dest_idx]] else NA_character_,
       min_observation_prob = if (!is.na(min_obs_idx)) obs_probs[[min_obs_idx]] else NA_real_,
       min_observation_prob_outcome = if (!is.na(min_obs_idx)) outcome_names[[min_obs_idx]] else NA_character_,
       max_fraction_positive_above_cap = max_cap_val,
       trim_binding_warning = is.finite(max_cap_val) && max_cap_val > 0.01,
-      failed_candidate_count = sum(failed_cands, na.rm = TRUE),
+      failed_candidate_count = failed_cand_total,
+      combiner_fallback_count = sum(comb_fallbacks, na.rm = TRUE),
       nuisance_audit_performed = all(vapply(outcomes_list, function(o) isTRUE(o$nuisance_audit_performed), logical(1L))),
       completed_outcomes = if (inherits(obj, "margot_rs_batch_result")) length(obj$outcomes) else 1L,
       failed_outcomes = if (inherits(obj, "margot_rs_batch_result")) length(obj$failed_outcomes) else 0L,

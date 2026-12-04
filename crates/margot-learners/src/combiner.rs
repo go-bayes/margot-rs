@@ -14,6 +14,8 @@ pub struct Combination {
     pub kkt_residual: f64,
     pub relative_kkt_residual: f64,
     pub iterations: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub combiner_fallback: bool,
 }
 impl Combination {
     pub fn combine_probabilities(&self, predictions: &[&[f64]]) -> Result<Vec<f64>, Failure> {
@@ -51,33 +53,58 @@ fn check_prediction(p: &[f64]) -> Result<(), Failure> {
     }
 }
 
-struct LeastSquares<'a> {
-    values: &'a [f64],
-    y: &'a [f64],
+struct LeastSquares {
+    values: Vec<f64>,
+    y: Vec<f64>,
     weights: Vec<f64>,
     gram: Vec<f64>,
     rhs: Vec<f64>,
     p: usize,
 }
-impl<'a> LeastSquares<'a> {
-    fn new(values: &'a [f64], p: usize, y: &'a [f64], weights: &[f64]) -> Result<Self, Failure> {
+impl LeastSquares {
+    fn new(
+        raw_values: &[f64],
+        p: usize,
+        raw_y: &[f64],
+        weights: &[f64],
+        simplex: bool,
+    ) -> Result<Self, Failure> {
         if p == 0
-            || y.len().checked_mul(p) != Some(values.len())
-            || values.iter().chain(y).any(|v| !v.is_finite())
+            || raw_y.len().checked_mul(p) != Some(raw_values.len())
+            || raw_values.iter().chain(raw_y).any(|v| !v.is_finite())
         {
             return Err(Failure::InvalidDesign);
         }
-        let w = Weights::new(weights, y.len())?;
+        let w = Weights::new(weights, raw_y.len())?;
         let size = p
             .checked_mul(p)
             .filter(|v| *v <= 8_000_000)
             .ok_or(Failure::WorkspaceExceeded)?;
+        // Under the simplex constraint sum_j beta_j == 1, shifting each row by y_i is
+        // algebraically exact: sum_j beta_j p_ij - y_i == sum_j beta_j (p_ij - y_i).
+        // Solving in residual coordinates keeps Gram entries, gradients and KKT scales O(1)
+        // even when y has a 1e12 offset or large variance.
+        let (values, y) = if simplex {
+            let mut residuals = Vec::with_capacity(raw_values.len());
+            for (row, &yi) in raw_values.chunks_exact(p).zip(raw_y) {
+                for &v in row {
+                    residuals.push(v - yi);
+                }
+            }
+            finite(&residuals)?;
+            (residuals, vec![0.0; raw_y.len()])
+        } else {
+            (raw_values.to_vec(), raw_y.to_vec())
+        };
         let mut gram = vec![0.0; size];
         let mut rhs = vec![0.0; p];
         for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
             let row = &values[i * p..(i + 1) * p];
+            let yi = y[i];
             for (j, &a) in row.iter().enumerate() {
-                rhs[j] += weight * a * y[i];
+                if !simplex {
+                    rhs[j] += weight * a * yi;
+                }
                 for (l, &b) in row[..=j].iter().enumerate() {
                     gram[j * p + l] += weight * a * b;
                 }
@@ -98,6 +125,16 @@ impl<'a> LeastSquares<'a> {
             y,
             weights: w.values,
         })
+    }
+    fn objective(&self, beta: &[f64]) -> Result<f64, Failure> {
+        let mut loss = 0.0;
+        for (i, &w) in self.weights.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+            let row = &self.values[i * self.p..(i + 1) * self.p];
+            let err = inner(row, beta) - self.y[i];
+            loss += w * err * err;
+        }
+        finite(&[loss])?;
+        Ok(loss)
     }
     // Compute the signed gradient from residuals. G and b provide the componentwise scales.
     fn gradient(&self, beta: &[f64]) -> Result<Vec<f64>, Failure> {
@@ -203,18 +240,40 @@ impl<'a> LeastSquares<'a> {
                 if relative > TOL {
                     return Err(Failure::DidNotConverge);
                 }
-                let weights = if simplex {
+                let mut weights = if simplex {
                     beta.clone()
                 } else {
                     beta.iter().map(|v| v / sum).collect()
                 };
                 check_probabilities(&weights).map_err(|_| Failure::NumericalFailure)?;
+                let mut combiner_fallback = false;
+                if simplex {
+                    // Hard optimality invariant: a simplex combination must never perform
+                    // strictly worse than the best single candidate in residual coordinates.
+                    let sol_obj = self.objective(&weights)?;
+                    let mut best_j = 0;
+                    let mut best_obj = self.gram[0];
+                    for j in 1..self.p {
+                        let diag = self.gram[j * self.p + j];
+                        if diag < best_obj {
+                            best_obj = diag;
+                            best_j = j;
+                        }
+                    }
+                    if sol_obj > best_obj + 1e-12 * (1.0 + best_obj.abs()) {
+                        beta.fill(0.0);
+                        beta[best_j] = 1.0;
+                        weights = beta.clone();
+                        combiner_fallback = true;
+                    }
+                }
                 return Ok(Combination {
                     weights,
                     optimised: beta,
                     iterations,
                     kkt_residual: norm(&violation),
                     relative_kkt_residual: relative,
+                    combiner_fallback,
                 });
             };
             passive[t] = true;
@@ -276,7 +335,7 @@ impl NormalisedNnlsCombiner {
         y: &[f64],
         weights: &[f64],
     ) -> Result<Combination, Failure> {
-        LeastSquares::new(values, columns, y, weights)?.solve(false)
+        LeastSquares::new(values, columns, y, weights, false)?.solve(false)
     }
 }
 
@@ -299,6 +358,6 @@ impl SimplexCombiner {
         y: &[f64],
         weights: &[f64],
     ) -> Result<Combination, Failure> {
-        LeastSquares::new(values, columns, y, weights)?.solve(true)
+        LeastSquares::new(values, columns, y, weights, true)?.solve(true)
     }
 }

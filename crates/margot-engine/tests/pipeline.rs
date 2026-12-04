@@ -755,7 +755,7 @@ fn stage_one_inner_targets_and_fits_exclude_the_inner_validation_outcome() {
         .iter()
         .enumerate()
         .find(|(i, id)| {
-            record.inner_membership.get(*id) == Some(&0)
+            record.inner_membership.get(id) == Some(&0)
                 && changed.cohort.outcome[*i].is_some()
                 && changed.cohort.exposure[1][*i] == Some(1)
         })

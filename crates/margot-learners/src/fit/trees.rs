@@ -174,9 +174,13 @@ impl LearningRate {
 
 #[derive(Debug, Serialize)]
 enum Aggregation {
-    Average,
+    Average {
+        anchor: f64,
+        delta_mean: f64,
+    },
     Posterior {
         centre: f64,
+        delta_mean: f64,
         scale: f64,
         sweeps: usize,
         // The fitted parameters already encode sweep width in the tree count.
@@ -186,6 +190,8 @@ enum Aggregation {
     },
     Boost {
         initial: f64,
+        anchor: f64,
+        delta_mean: f64,
         rate: LearningRate,
         logistic: bool,
     },
@@ -193,13 +199,13 @@ enum Aggregation {
 impl Aggregation {
     fn initial(&self) -> f64 {
         match self {
-            Self::Average | Self::Posterior { .. } => 0.0,
+            Self::Average { .. } | Self::Posterior { .. } => 0.0,
             Self::Boost { initial, .. } => *initial,
         }
     }
     fn increment(&self, leaf: f64) -> f64 {
         match self {
-            Self::Average | Self::Posterior { .. } => leaf,
+            Self::Average { .. } | Self::Posterior { .. } => leaf,
             Self::Boost { rate, .. } => rate.increment(leaf),
         }
     }
@@ -223,6 +229,7 @@ impl TreeEnsemble {
         let prediction = match self.aggregation {
             Aggregation::Posterior {
                 centre,
+                delta_mean,
                 scale,
                 sweeps,
                 n_trees,
@@ -246,17 +253,24 @@ impl TreeEnsemble {
                     }
                     probability_sum / sweeps as f64
                 } else {
-                    centre + scale * (sum_trees()? / sweeps as f64)
+                    centre + (delta_mean + scale * (sum_trees()? / sweeps as f64))
                 }
             }
-            Aggregation::Average => sum_trees()? / self.trees.len() as f64,
-            Aggregation::Boost { logistic, .. } => {
+            Aggregation::Average { anchor, delta_mean } => {
+                anchor + (delta_mean + sum_trees()? / self.trees.len() as f64)
+            }
+            Aggregation::Boost {
+                anchor,
+                delta_mean,
+                logistic,
+                ..
+            } => {
                 let score = sum_trees()?;
                 super::finite(&[score])?;
                 if logistic {
                     link::probabilities(score).0
                 } else {
-                    score
+                    anchor + (delta_mean + score)
                 }
             }
         };
@@ -301,7 +315,7 @@ impl TreeModel {
         let n = features.rows();
         match self {
             Self::Scalar(model) => match model.aggregation {
-                Aggregation::Average => {
+                Aggregation::Average { anchor, delta_mean } => {
                     if model.trees.is_empty() {
                         return Err(Failure::NumericalFailure);
                     }
@@ -316,7 +330,7 @@ impl TreeModel {
                             }
                         }
                         for (offset, &sum) in sums[..len].iter().enumerate() {
-                            let pred = sum / inv_count;
+                            let pred = anchor + (delta_mean + sum / inv_count);
                             super::finite(&[pred])?;
                             emit(start + offset, &[pred])?;
                         }
@@ -325,6 +339,8 @@ impl TreeModel {
                 }
                 Aggregation::Boost {
                     initial,
+                    anchor,
+                    delta_mean,
                     rate,
                     logistic,
                 } => {
@@ -342,7 +358,7 @@ impl TreeModel {
                             let pred = if logistic {
                                 link::probabilities(score).0
                             } else {
-                                score
+                                anchor + (delta_mean + score)
                             };
                             super::finite(&[pred])?;
                             emit(start + offset, &[pred])?;
@@ -352,6 +368,7 @@ impl TreeModel {
                 }
                 Aggregation::Posterior {
                     centre,
+                    delta_mean,
                     scale,
                     sweeps,
                     n_trees,
@@ -397,7 +414,7 @@ impl TreeModel {
                                 }
                             }
                             for (offset, &sum) in sums[..len].iter().enumerate() {
-                                let pred = centre + scale * (sum / sweeps as f64);
+                                let pred = centre + (delta_mean + scale * (sum / sweeps as f64));
                                 super::finite(&[pred])?;
                                 emit(start + offset, &[pred])?;
                             }
@@ -579,6 +596,7 @@ fn fit(
     Ok(FittedModel {
         form: ModelForm::Trees(fitted.model),
         coefficients: Vec::new(),
+        raw_coefficients_overflowed: false,
         standardized: None,
         linear_origin: None,
         names: r.features.names.clone(),
@@ -630,12 +648,23 @@ struct Trained {
 }
 
 impl TreeTraining<'_> {
-    fn bootstrap(&self, rows: &mut Vec<usize>, rng: &mut SplitMix64) {
+    /// O(n) bootstrap multiplicity collapse: draws `self.draws` indices with replacement
+    /// in ascending row order, storing per-row multiplicities in `counts` and emitting each
+    /// unique drawn row once in `rows` (~37% fewer rows to scan and partition, zero quicksort).
+    fn bootstrap_collapsed(&self, counts: &mut [u32], rows: &mut Vec<usize>, rng: &mut SplitMix64) {
+        for &i in rows.iter() {
+            counts[i] = 0;
+        }
         rows.clear();
-        rows.extend((0..self.draws).map(|_| self.positive[rng.index(self.positive.len())]));
-        // Sorting preserves exact duplicate multiplicity while turning root-to-leaf gathers
-        // into monotonic sequential memory scans across the entire tree.
-        rows.sort_unstable();
+        for _ in 0..self.draws {
+            let idx = self.positive[rng.index(self.positive.len())];
+            counts[idx] += 1;
+        }
+        for &i in self.positive {
+            if counts[i] > 0 {
+                rows.push(i);
+            }
+        }
     }
 
     fn scalar(&self, settings: TreeSettings, binary: bool) -> Result<Trained, Failure> {
@@ -650,21 +679,34 @@ impl TreeTraining<'_> {
             draws,
         } = *self;
         let n = r.features.rows();
+        let (y_anchor, y_delta_mean) = if binary {
+            (0.0, 0.0)
+        } else {
+            super::anchored_response_moments(r.response, weights)?
+        };
+        let mut y_centred = if binary { Vec::new() } else { vec![0.0; n] };
+        if !binary {
+            for &i in positive {
+                y_centred[i] = (r.response[i] - y_anchor) - y_delta_mean;
+            }
+        }
         let aggregation = if let TreeSettings::HistGbm(c) = settings {
             Aggregation::Boost {
                 initial: if binary {
                     link::log_positive(classes.mass[0]) - link::log_positive(classes.mass[1])
                 } else {
-                    positive
-                        .iter()
-                        .map(|&i| weights.values[i] * r.response[i])
-                        .sum()
+                    0.0
                 },
+                anchor: y_anchor,
+                delta_mean: y_delta_mean,
                 rate: LearningRate(c.learning_rate),
                 logistic: binary,
             }
         } else {
-            Aggregation::Average
+            Aggregation::Average {
+                anchor: y_anchor,
+                delta_mean: y_delta_mean,
+            }
         };
         let need_scores = !growth.forest || r.compute_training_diagnostics();
         let mut scores = if need_scores {
@@ -676,25 +718,36 @@ impl TreeTraining<'_> {
         let mut trees = Vec::with_capacity(count);
         let mut tree = FlatTree::with_capacity(growth.max_nodes(draws));
         let mut rows = Vec::with_capacity(draws);
+        let mut counts = if growth.forest {
+            vec![0u32; n]
+        } else {
+            Vec::new()
+        };
         let mut scratch = TreeScratch::default();
         for t in 0..count {
             r.active()?;
             let mut rng = SplitMix64::for_tree(r.random_stream, t);
             if growth.forest {
                 // Sampling is uniform. Case weights act once in the empirical split loss.
-                // Multiplicities contribute to the bag's total, which stays fixed in descendants.
-                self.bootstrap(&mut rows, &mut rng);
-                let mass: f64 = rows.iter().map(|&i| weights.values[i]).sum();
+                // Multiplicity collapse preserves exact draw counts and weighted sums in
+                // ascending row order while cutting per-node scans by ~37%.
+                self.bootstrap_collapsed(&mut counts, &mut rows, &mut rng);
+                let mass: f64 = rows
+                    .iter()
+                    .map(|&i| f64::from(counts[i]) * weights.values[i])
+                    .sum();
                 for &i in &rows {
-                    let w = weights.values[i] / mass;
-                    terms[i] = Totals::row(-w * r.response[i], w);
+                    let mult = counts[i];
+                    let w = f64::from(mult) * weights.values[i] / mass;
+                    let y = if binary { r.response[i] } else { y_centred[i] };
+                    terms[i] = Totals::weighted_row(-w * y, w, mult as usize);
                 }
             } else {
                 rows.clear();
                 rows.extend_from_slice(positive);
                 for &i in &rows {
                     let w = weights.values[i];
-                    let y = r.response[i];
+                    let y = if binary { r.response[i] } else { y_centred[i] };
                     terms[i] = if binary {
                         let (p, q) = link::probabilities(scores[i]);
                         Totals::row(w * if y == 1.0 { -q } else { p }, w * p * q)
@@ -753,9 +806,11 @@ impl TreeTraining<'_> {
                         p
                     }
                 } else if growth.forest {
-                    scores[i] / count as f64 - y
+                    let pred = y_anchor + (y_delta_mean + scores[i] / count as f64);
+                    pred - y
                 } else {
-                    scores[i] - y
+                    let pred = y_anchor + (y_delta_mean + scores[i]);
+                    pred - y
                 };
                 loss += if logistic {
                     w * link::log_loss(scores[i], y)
@@ -867,6 +922,7 @@ mod tests {
             let model = TreeEnsemble {
                 aggregation: Aggregation::Posterior {
                     centre: 0.0,
+                    delta_mean: 0.0,
                     scale: 1.0,
                     sweeps,
                     n_trees,

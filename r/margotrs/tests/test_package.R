@@ -1346,8 +1346,45 @@ test_lmtp_workflow_and_adapters <- function(root) {
   stopifnot(is.list(margot_rs_as_lmtp(fit_deg_nuis, outcome = "y_cont", shift = "shift_up", allow_degraded = TRUE)))
   diag_sum <- margot_rs_diagnostics(fit)$summary
   stopifnot(all(c("requested_nesting_depth", "chain_bound", "min_exposure_prob",
-                  "min_observation_prob", "nuisance_audit_performed") %in% names(diag_sum)),
-            all(isTRUE(diag_sum$nuisance_audit_performed[[1L]])))
+                  "min_policy_destination_prob", "min_observation_prob",
+                  "combiner_fallback_count", "nuisance_audit_performed") %in% names(diag_sum)),
+            all(isTRUE(diag_sum$nuisance_audit_performed[[1L]])),
+            all(diag_sum$combiner_fallback_count == 0L))
+  eff_in_mem <- margot_rs_effects(fit)
+  stopifnot("interval_status" %in% names(eff_in_mem),
+            all(eff_in_mem$interval_status %in% c("nominal", "approximate_binding_trim", "unavailable")))
+  eff_dir <- margot_rs_effects(file.path(fit$meta$out_dir, "shift_down"))
+  stopifnot("interval_status" %in% names(eff_dir),
+            identical(eff_dir$interval_status, eff_in_mem$interval_status[eff_in_mem$shift == "shift_down"]))
+
+  # Stale R client lock recovery: dead same-host PID restores previous backups cleanly,
+  # while a live PID lock is strictly refused.
+  lock_dir_dead <- file.path(root, "stale_lock_dead")
+  dir.create(file.path(lock_dir_dead, ".margot-client.lock"), recursive = TRUE)
+  writeLines("prior-report", file.path(lock_dir_dead, ".margot-client.lock", "previous-report"))
+  writeLines("prior-input", file.path(lock_dir_dead, ".margot-client.lock", "previous-input"))
+  jsonlite::write_json(
+    list(pid = 999999L, host = as.character(Sys.info()[["nodename"]]), started_at = "2026-01-01T00:00:00Z"),
+    file.path(lock_dir_dead, ".margot-client.lock", "owner.json"),
+    auto_unbox = TRUE
+  )
+  recovered <- suppressMessages(
+    margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_dir_dead, ".margot-client.lock"), lock_dir_dead)
+  )
+  stopifnot(isTRUE(recovered),
+            !dir.exists(file.path(lock_dir_dead, ".margot-client.lock")),
+            identical(readLines(file.path(lock_dir_dead, "report.json")), "prior-report"),
+            identical(readLines(file.path(lock_dir_dead, "input.json")), "prior-input"))
+
+  lock_dir_live <- file.path(root, "stale_lock_live")
+  dir.create(file.path(lock_dir_live, ".margot-client.lock"), recursive = TRUE)
+  jsonlite::write_json(
+    list(pid = Sys.getpid(), host = as.character(Sys.info()[["nodename"]]), started_at = "2026-01-01T00:00:00Z"),
+    file.path(lock_dir_live, ".margot-client.lock", "owner.json"),
+    auto_unbox = TRUE
+  )
+  stopifnot(!isTRUE(margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_dir_live, ".margot-client.lock"), lock_dir_live)),
+            dir.exists(file.path(lock_dir_live, ".margot-client.lock")))
 }
 
 test_package <- function() {

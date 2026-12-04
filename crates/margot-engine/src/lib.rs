@@ -105,7 +105,11 @@ impl From<margot_data::DataError> for EngineError {
 }
 impl From<margot_learners::Failure> for EngineError {
     fn from(e: margot_learners::Failure) -> Self {
-        Self::Invalid(e.to_string())
+        if e == margot_learners::Failure::Cancelled {
+            Self::Cancelled
+        } else {
+            Self::Invalid(e.to_string())
+        }
     }
 }
 pub type Result<T> = std::result::Result<T, EngineError>;

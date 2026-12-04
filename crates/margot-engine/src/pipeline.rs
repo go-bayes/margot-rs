@@ -368,14 +368,24 @@ pub struct LmtpRunReport {
     pub nuisance_audit_performed: bool,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub failed_candidate_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub combiner_fallback_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_exposure_prob: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_policy_destination_prob: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_observation_prob: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_fraction_positive_above_cap: Option<f64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub trim_binding_warning: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::checkpoint::opt_report_label"
+    )]
+    pub interval_status: Option<ReportLabel>,
     pub natural: Estimate,
     pub shift: Estimate,
     pub contrast: Estimate,
@@ -524,10 +534,12 @@ pub(crate) struct SharedLawCache {
     pub(crate) fit_seconds: f64,
 }
 
+type InflightMap<K> = Mutex<HashMap<K, (Arc<Mutex<()>>, usize)>>;
+
 #[derive(Default)]
 pub(crate) struct FoldSharedCache {
     cache: RwLock<SharedLawCache>,
-    inflight: Mutex<HashMap<SharedLawKey, Arc<Mutex<()>>>>,
+    inflight: InflightMap<SharedLawKey>,
 }
 
 impl FoldSharedCache {
@@ -562,6 +574,7 @@ impl FoldSharedCache {
         partition_digest: &str,
         spec_digest: String,
         report_detail: ReportDetail,
+        budget: Option<&crate::ensemble::ThreadBudget>,
         fit: impl FnOnce() -> Result<(LawFit, bool, Option<f64>)>,
     ) -> Result<(LawFit, bool)> {
         if let Some(hit) = self.lookup(
@@ -584,10 +597,14 @@ impl FoldSharedCache {
                 .inflight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.entry(key.clone()).or_default().clone()
+            let entry = map
+                .entry(key.clone())
+                .or_insert_with(|| (Arc::new(Mutex::new(())), 0));
+            entry.1 += 1;
+            entry.0.clone()
         };
         struct InflightCleanup<'a, K: Eq + std::hash::Hash> {
-            map: &'a Mutex<HashMap<K, Arc<Mutex<()>>>>,
+            map: &'a InflightMap<K>,
             key: K,
         }
         impl<K: Eq + std::hash::Hash> Drop for InflightCleanup<'_, K> {
@@ -596,11 +613,11 @@ impl FoldSharedCache {
                     .map
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if map
-                    .get(&self.key)
-                    .is_some_and(|lock| Arc::strong_count(lock) == 2)
-                {
-                    map.remove(&self.key);
+                if let Some(entry) = map.get_mut(&self.key) {
+                    entry.1 = entry.1.saturating_sub(1);
+                    if entry.1 == 0 {
+                        map.remove(&self.key);
+                    }
                 }
             }
         }
@@ -608,9 +625,16 @@ impl FoldSharedCache {
             map: &self.inflight,
             key,
         };
-        let _single_flight = key_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _single_flight = match key_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _lent = budget.map(crate::ensemble::ThreadBudget::lend_one);
+                key_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+        };
         if let Some(hit) = self.lookup(
             task,
             include_training,
@@ -669,6 +693,14 @@ impl FoldSharedCache {
         guard.fit_seconds += seconds;
     }
 
+    #[cfg(test)]
+    pub(crate) fn inflight_len(&self) -> usize {
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
     pub(crate) fn drain_timings(&self) -> (usize, f64) {
         let mut guard = self
             .cache
@@ -693,11 +725,19 @@ struct TerminalObsKey {
 #[derive(Default)]
 pub(crate) struct TerminalObsCache {
     entries: RwLock<HashMap<TerminalObsKey, CachedLawFit>>,
-    inflight: Mutex<HashMap<TerminalObsKey, Arc<Mutex<()>>>>,
+    inflight: InflightMap<TerminalObsKey>,
 }
 
 impl TerminalObsCache {
     const MAX_ENTRIES: usize = 256;
+
+    #[cfg(test)]
+    pub(crate) fn inflight_len(&self) -> usize {
+        self.inflight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
 
     fn lookup(&self, key: &TerminalObsKey, report_detail: ReportDetail) -> Option<LawFit> {
         let guard = self
@@ -725,6 +765,8 @@ impl TerminalObsCache {
         partition_digest: &str,
         spec_digest: String,
         report_detail: ReportDetail,
+        is_shared_law: bool,
+        budget: Option<&crate::ensemble::ThreadBudget>,
         fit: impl FnOnce() -> Result<(LawFit, bool)>,
     ) -> Result<(LawFit, bool)> {
         let key = TerminalObsKey {
@@ -742,10 +784,14 @@ impl TerminalObsCache {
                 .inflight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.entry(key.clone()).or_default().clone()
+            let entry = map
+                .entry(key.clone())
+                .or_insert_with(|| (Arc::new(Mutex::new(())), 0));
+            entry.1 += 1;
+            entry.0.clone()
         };
         struct ObsInflightCleanup<'a> {
-            map: &'a Mutex<HashMap<TerminalObsKey, Arc<Mutex<()>>>>,
+            map: &'a InflightMap<TerminalObsKey>,
             key: TerminalObsKey,
         }
         impl Drop for ObsInflightCleanup<'_> {
@@ -754,11 +800,11 @@ impl TerminalObsCache {
                     .map
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                if map
-                    .get(&self.key)
-                    .is_some_and(|lock| Arc::strong_count(lock) == 2)
-                {
-                    map.remove(&self.key);
+                if let Some(entry) = map.get_mut(&self.key) {
+                    entry.1 = entry.1.saturating_sub(1);
+                    if entry.1 == 0 {
+                        map.remove(&self.key);
+                    }
                 }
             }
         }
@@ -766,9 +812,16 @@ impl TerminalObsCache {
             map: &self.inflight,
             key: key.clone(),
         };
-        let _single_flight = key_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _single_flight = match key_lock.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let _lent = budget.map(crate::ensemble::ThreadBudget::lend_one);
+                key_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+        };
         if let Some(hit) = self.lookup(&key, report_detail) {
             return Ok((hit, false));
         }
@@ -782,10 +835,15 @@ impl TerminalObsCache {
                 } else {
                     "non-string panic payload".to_owned()
                 };
-                return Err(EngineError::SharedLaw(Box::new(EngineError::Panic {
+                let panic_err = EngineError::Panic {
                     context: task.to_owned(),
                     message,
-                })));
+                };
+                return Err(if is_shared_law {
+                    EngineError::SharedLaw(Box::new(panic_err))
+                } else {
+                    panic_err
+                });
             }
         };
         let mut guard = self
@@ -921,6 +979,7 @@ impl SharedLawCache {
 struct Runner<'a> {
     threads: usize,
     shared_cache: Option<&'a mut SharedLawCache>,
+    cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     config: &'a PipelineConfig,
     domain: &'a [i32],
     policies: [OccasionPolicies<'a>; 2],
@@ -935,7 +994,7 @@ impl Runner<'_> {
             detail: self.config.report_detail,
             threads: self.threads,
             budget: None,
-            cancel: None,
+            cancel: self.cancel.clone(),
         }
     }
 
@@ -1975,6 +2034,7 @@ pub(crate) fn run_on_folds(
             )
         })
         .transpose()?;
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let fit = |f, cache: &mut Option<SharedLawCache>| {
         fit_outer_fold(
             f,
@@ -1982,6 +2042,7 @@ pub(crate) fn run_on_folds(
             Runner {
                 threads: thread_budget(config.max_threads, workers, usize::from(f)),
                 shared_cache: cache.as_mut(),
+                cancel: Some(Arc::clone(&cancel)),
                 config,
                 domain,
                 policies,
@@ -2000,10 +2061,17 @@ pub(crate) fn run_on_folds(
             outer.append(fit(first, &mut chunk[0])?);
         } else {
             let jobs = chunk.iter_mut().enumerate().collect();
+            let cancel_ref = &cancel;
             let results = map_ordered(jobs, workers, |(offset, cache)| {
                 let fold = first + offset as u16;
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fit(fold, cache)))
-                    .map_err(|payload| worker_panic(fold, payload.as_ref()))?
+                let res =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fit(fold, cache)))
+                        .map_err(|payload| worker_panic(fold, payload.as_ref()))
+                        .and_then(|r| r);
+                if res.is_err() {
+                    cancel_ref.store(true, std::sync::atomic::Ordering::Release);
+                }
+                res
             })?;
             for result in results {
                 outer.append(result?);
@@ -2171,6 +2239,10 @@ pub(crate) fn run_on_folds(
         let tasks: Vec<_> = degraded_nuisance.iter().map(|d| d.task.clone()).collect();
         return Err(EngineError::DegradedNuisanceLaw { tasks });
     }
+    let combiner_fallback_count: usize = learning
+        .iter()
+        .filter(|r| r.combination.combiner_fallback())
+        .count();
     let max_fraction_positive_above_cap = natural_factors
         .support
         .iter()
@@ -2178,6 +2250,13 @@ pub(crate) fn run_on_folds(
         .filter_map(|s| s.fraction_positive_above_cap)
         .reduce(f64::max);
     let trim_binding_warning = max_fraction_positive_above_cap.is_some_and(|f| f > 0.01);
+    let interval_status: Option<ReportLabel> = Some(if result.contrast.standard_error.is_none() {
+        "unavailable"
+    } else if trim_binding_warning {
+        "approximate_binding_trim"
+    } else {
+        "nominal"
+    });
     times.paired_sdr_seconds = start.elapsed().as_secs_f64();
     let mut report = LmtpRunReport {
         schema_version: RUN_SCHEMA,
@@ -2215,10 +2294,13 @@ pub(crate) fn run_on_folds(
         degraded_nuisance_laws: degraded_nuisance,
         nuisance_audit_performed: true,
         failed_candidate_count: failed_candidates,
+        combiner_fallback_count,
         min_exposure_prob,
+        min_policy_destination_prob: None,
         min_observation_prob,
         max_fraction_positive_above_cap,
         trim_binding_warning,
+        interval_status,
         natural: Estimate::from_sdr(result.natural),
         shift: Estimate::from_sdr(result.shifted),
         contrast: Estimate::from_sdr(result.contrast),
@@ -2300,6 +2382,7 @@ mod tests {
             Runner {
                 threads: 1,
                 shared_cache: cache,
+                cancel: None,
                 config,
                 domain,
                 policies,

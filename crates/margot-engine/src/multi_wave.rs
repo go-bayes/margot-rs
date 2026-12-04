@@ -1,13 +1,14 @@
 //! Schema-v2 split-local backward regression and held-out SDR.
 use crate::checkpoint::{
-    resolve_single_law_store_dir, LawCohort, LawRecovery, LawRequest, LawStore, ReportLabel,
+    opt_report_label, resolve_single_law_store_dir, LawCohort, LawRecovery, LawRequest, LawStore,
+    ReportLabel,
 };
 use crate::ensemble::{
     degraded_exposure_laws, degraded_nuisance_laws, fallback_reason, fit_fixed_target, fit_with,
     map_ordered_budgeted, map_ordered_with_tail_budget, penalty_losses, validation_metric,
-    Candidate, CandidateRecord, Combiner, DegradedExposureLaw, Ensemble, EnsembleCombination,
-    EnsembleSpec, FailedPenalty, FitOptions, FitRecord, LearningRecord, PenaltySelection,
-    ThreadBudget, Views,
+    Candidate, CandidateRecord, Combiner, CompactFoldMap, CompactPredictionMap,
+    DegradedExposureLaw, Ensemble, EnsembleCombination, EnsembleSpec, FailedPenalty, FitOptions,
+    FitRecord, LearningRecord, PenaltySelection, ThreadBudget, Views,
 };
 use crate::pipeline::{
     ensemble_spec, predict, thread_budget, validate_outcome, FoldSharedCache, LawFit,
@@ -175,14 +176,20 @@ pub struct MultiWaveRunReport {
     pub nuisance_audit_performed: bool,
     #[serde(default)]
     pub failed_candidate_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub combiner_fallback_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_exposure_prob: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_policy_destination_prob: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_observation_prob: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_fraction_positive_above_cap: Option<f64>,
     #[serde(default)]
     pub trim_binding_warning: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_status: Option<ReportLabel>,
     pub natural: Estimate,
     pub shift: Estimate,
     pub contrast: Estimate,
@@ -246,13 +253,19 @@ struct ReportWire {
     #[serde(default)]
     failed_candidate_count: usize,
     #[serde(default)]
+    combiner_fallback_count: usize,
+    #[serde(default)]
     min_exposure_prob: Option<f64>,
+    #[serde(default)]
+    min_policy_destination_prob: Option<f64>,
     #[serde(default)]
     min_observation_prob: Option<f64>,
     #[serde(default)]
     max_fraction_positive_above_cap: Option<f64>,
     #[serde(default)]
     trim_binding_warning: bool,
+    #[serde(default, deserialize_with = "opt_report_label")]
+    interval_status: Option<ReportLabel>,
     natural: Box<RawValue>,
     shift: Box<RawValue>,
     contrast: Box<RawValue>,
@@ -339,10 +352,13 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
             degraded_nuisance_laws: wire.degraded_nuisance_laws,
             nuisance_audit_performed: wire.nuisance_audit_performed,
             failed_candidate_count: wire.failed_candidate_count,
+            combiner_fallback_count: wire.combiner_fallback_count,
             min_exposure_prob: wire.min_exposure_prob,
+            min_policy_destination_prob: wire.min_policy_destination_prob,
             min_observation_prob: wire.min_observation_prob,
             max_fraction_positive_above_cap: wire.max_fraction_positive_above_cap,
             trim_binding_warning: wire.trim_binding_warning,
+            interval_status: wire.interval_status,
             natural,
             shift,
             contrast,
@@ -584,8 +600,14 @@ impl MultiWaveRunReport {
         if self.failed_candidate_count > 0 {
             row.serialize_entry("failed_candidate_count", &self.failed_candidate_count)?;
         }
+        if self.combiner_fallback_count > 0 {
+            row.serialize_entry("combiner_fallback_count", &self.combiner_fallback_count)?;
+        }
         if let Some(p) = self.min_exposure_prob {
             row.serialize_entry("min_exposure_prob", &p)?;
+        }
+        if let Some(p) = self.min_policy_destination_prob {
+            row.serialize_entry("min_policy_destination_prob", &p)?;
         }
         if let Some(p) = self.min_observation_prob {
             row.serialize_entry("min_observation_prob", &p)?;
@@ -595,6 +617,9 @@ impl MultiWaveRunReport {
         }
         if self.trim_binding_warning {
             row.serialize_entry("trim_binding_warning", &self.trim_binding_warning)?;
+        }
+        if let Some(status) = self.interval_status {
+            row.serialize_entry("interval_status", status)?;
         }
         for (key, est) in [
             ("natural", &self.natural),
@@ -794,7 +819,7 @@ impl Serialize for CompactLearning<'_> {
 struct CompactPenaltyDef {
     context: String,
     #[serde(default)]
-    fold_membership: BTreeMap<String, u16>,
+    fold_membership: CompactFoldMap,
     #[serde(deserialize_with = "penalty_losses")]
     losses: Vec<f64>,
     selected: Option<f64>,
@@ -805,7 +830,7 @@ struct CompactPenaltyDef {
 #[serde(deny_unknown_fields)]
 struct CompactCandidateDef {
     #[serde(default)]
-    validation_predictions: BTreeMap<String, Vec<f64>>,
+    validation_predictions: CompactPredictionMap,
     validation_loss: Option<f64>,
     #[serde(default)]
     fits: Vec<FitRecord>,
@@ -827,7 +852,7 @@ struct CompactLearningDef {
     library_id: Option<usize>,
     combiner: Combiner,
     #[serde(default)]
-    inner_membership: BTreeMap<String, u16>,
+    inner_membership: CompactFoldMap,
     candidates: Vec<CompactCandidateDef>,
     combination: EnsembleCombination,
     #[serde(deserialize_with = "fallback_reason")]
@@ -903,6 +928,7 @@ struct Runner<'a> {
     shared_cache: &'a FoldSharedCache,
     terminal_obs_cache: Option<&'a TerminalObsCache>,
     final_obs_digest: Option<&'a str>,
+    shared_terminal_obs: bool,
     law_store: Option<(&'a LawStore, &'a LawCohort)>,
     law_recovery: LawRecovery,
     max_depth_built: usize,
@@ -1046,6 +1072,7 @@ impl Runner<'_> {
                     other if shared => EngineError::SharedLaw(Box::new(other)),
                     other => other,
                 };
+                let budget_ref = self.options.budget.as_deref();
                 let fit = if shared {
                     let (fit, recovered) = self
                         .shared_cache
@@ -1055,6 +1082,7 @@ impl Runner<'_> {
                             &partition_digest,
                             spec_digest,
                             self.options.detail,
+                            budget_ref,
                             || {
                                 if let Some((store, cohort)) = self.law_store {
                                     let mut elapsed = None;
@@ -1062,6 +1090,8 @@ impl Runner<'_> {
                                         cohort,
                                         &request,
                                         self.options.detail,
+                                        true,
+                                        budget_ref,
                                         || {
                                             let started = Instant::now();
                                             let fit_res = fit();
@@ -1097,6 +1127,7 @@ impl Runner<'_> {
                 } else if let (Some(cache), Some(obs_digest)) =
                     (self.terminal_obs_cache, self.final_obs_digest)
                 {
+                    let is_shared_terminal = self.shared_terminal_obs;
                     let (fit, recovered) = cache.get_or_fit(
                         obs_digest,
                         task,
@@ -1104,9 +1135,18 @@ impl Runner<'_> {
                         &partition_digest,
                         spec_digest,
                         self.options.detail,
+                        is_shared_terminal,
+                        budget_ref,
                         || {
                             if let Some((store, cohort)) = self.law_store {
-                                store.get_or_fit(cohort, &request, self.options.detail, fit)
+                                store.get_or_fit(
+                                    cohort,
+                                    &request,
+                                    self.options.detail,
+                                    is_shared_terminal,
+                                    budget_ref,
+                                    fit,
+                                )
                             } else {
                                 Ok((fit()?, false))
                             }
@@ -1117,8 +1157,14 @@ impl Runner<'_> {
                     }
                     fit
                 } else if let Some((store, cohort)) = self.law_store {
-                    let (fit, recovered) =
-                        store.get_or_fit(cohort, &request, self.options.detail, fit)?;
+                    let (fit, recovered) = store.get_or_fit(
+                        cohort,
+                        &request,
+                        self.options.detail,
+                        self.shared_terminal_obs,
+                        budget_ref,
+                        fit,
+                    )?;
                     if recovered {
                         self.law_recovery.record(role, waves);
                     }
@@ -1637,29 +1683,36 @@ impl Runner<'_> {
                 DataError("terminal grid domain differs from the cohort exposure domain").into(),
             );
         }
-        let (fit, recovered) = store.get_or_fit(cohort, &request, self.options.detail, || {
-            let (model, record) = ordinary_fit(part, role, spec, task, self.options.clone())?;
-            request.predict(record, |view| {
-                // Store one scalar per participant and possible destination level.
-                // Earlier targets and policy averaging happen outside the store.
-                let mut values = vec![0.0; view.len() * domain.len()];
-                for (d, &level) in domain.iter().enumerate() {
-                    let assign =
-                        TransitionKernel::deterministic(domain, vec![level; domain.len()])?;
-                    let predicted = predict(&model, view, Some(&assign))?;
-                    if predicted.len() != view.len() {
-                        return Err(DataError(
-                            "terminal prediction count differs from the risk set",
-                        )
-                        .into());
+        let (fit, recovered) = store.get_or_fit(
+            cohort,
+            &request,
+            self.options.detail,
+            false,
+            self.options.budget.as_deref(),
+            || {
+                let (model, record) = ordinary_fit(part, role, spec, task, self.options.clone())?;
+                request.predict(record, |view| {
+                    // Store one scalar per participant and possible destination level.
+                    // Earlier targets and policy averaging happen outside the store.
+                    let mut values = vec![0.0; view.len() * domain.len()];
+                    for (d, &level) in domain.iter().enumerate() {
+                        let assign =
+                            TransitionKernel::deterministic(domain, vec![level; domain.len()])?;
+                        let predicted = predict(&model, view, Some(&assign))?;
+                        if predicted.len() != view.len() {
+                            return Err(DataError(
+                                "terminal prediction count differs from the risk set",
+                            )
+                            .into());
+                        }
+                        for (row, value) in values.chunks_exact_mut(domain.len()).zip(predicted) {
+                            row[d] = value;
+                        }
                     }
-                    for (row, value) in values.chunks_exact_mut(domain.len()).zip(predicted) {
-                        row[d] = value;
-                    }
-                }
-                Ok(values)
-            })
-        })?;
+                    Ok(values)
+                })
+            },
+        )?;
         if recovered {
             self.law_recovery.record(role, waves);
         }
@@ -1938,6 +1991,7 @@ impl MultiWaveRunInput {
                 &folds,
                 &caches,
                 None,
+                false,
                 store.as_ref(),
                 None,
                 false,
@@ -2028,6 +2082,7 @@ impl MultiWaveRunConfig {
         shared_cache: Option<&FoldSharedCache>,
         terminal_obs_cache: Option<&TerminalObsCache>,
         final_obs_digest: Option<&str>,
+        shared_terminal_obs: bool,
         law_store: Option<(&LawStore, &LawCohort)>,
         threads: usize,
         budget: Option<Arc<ThreadBudget>>,
@@ -2042,6 +2097,7 @@ impl MultiWaveRunConfig {
             shared_cache: shared_cache.unwrap_or(&local),
             terminal_obs_cache,
             final_obs_digest,
+            shared_terminal_obs,
             law_store,
             law_recovery: LawRecovery::default(),
             max_depth_built: 0,
@@ -2240,6 +2296,10 @@ impl MultiWaveRunConfig {
             let tasks: Vec<_> = degraded_nuisance.iter().map(|d| d.task.clone()).collect();
             return Err(EngineError::DegradedNuisanceLaw { tasks });
         }
+        let combiner_fallback_count: usize = learning
+            .iter()
+            .filter(|r| r.combination.combiner_fallback())
+            .count();
         let max_fraction_positive_above_cap = natural_factors
             .support
             .iter()
@@ -2247,7 +2307,16 @@ impl MultiWaveRunConfig {
             .filter_map(|s| s.fraction_positive_above_cap)
             .reduce(f64::max);
         let trim_binding_warning = max_fraction_positive_above_cap.is_some_and(|f| f > 0.01);
+        let interval_status: Option<ReportLabel> =
+            Some(if result.contrast.standard_error.is_none() {
+                "unavailable"
+            } else if trim_binding_warning {
+                "approximate_binding_trim"
+            } else {
+                "nominal"
+            });
         let mut min_exposure_prob: Option<f64> = None;
+        let mut min_policy_destination_prob: Option<f64> = None;
         let mut min_observation_prob: Option<f64> = None;
         for row in &baseline {
             if let Some(row_laws) = laws.get(row.id) {
@@ -2265,6 +2334,17 @@ impl MultiWaveRunConfig {
                                     Some(cur) => cur.min(p),
                                     None => p,
                                 });
+                                let kernel = &plan.policies[1][t];
+                                for d in 0..domain.len() {
+                                    if kernel.probability(idx, d) > 0.0 {
+                                        let pd = law.g[d];
+                                        min_policy_destination_prob =
+                                            Some(match min_policy_destination_prob {
+                                                Some(cur) => cur.min(pd),
+                                                None => pd,
+                                            });
+                                    }
+                                }
                             }
                         }
                     }
@@ -2333,10 +2413,13 @@ impl MultiWaveRunConfig {
                 degraded_nuisance_laws: degraded_nuisance,
                 nuisance_audit_performed: true,
                 failed_candidate_count: failed_candidates,
+                combiner_fallback_count,
                 min_exposure_prob,
+                min_policy_destination_prob,
                 min_observation_prob,
                 max_fraction_positive_above_cap,
                 trim_binding_warning,
+                interval_status,
                 natural: Estimate::from_sdr(result.natural),
                 shift: Estimate::from_sdr(result.shifted),
                 contrast: Estimate::from_sdr(result.contrast),
@@ -2358,6 +2441,7 @@ impl MultiWaveRunConfig {
         folds: &FoldAssignment<'_, MultiWaveCohort>,
         caches: &[Option<FoldSharedCache>],
         terminal_obs_cache: Option<&TerminalObsCache>,
+        shared_terminal_obs: bool,
         store: Option<&LawStore>,
         shared_exposure_digest: Option<&str>,
         isolate_panics: bool,
@@ -2388,44 +2472,13 @@ impl MultiWaveRunConfig {
                 EngineError::Checkpoint { .. }
                     | EngineError::IncompatibleCheckpoint { .. }
                     | EngineError::SharedLaw(_)
-            )
+            ) || (!isolate_panics && matches!(err, EngineError::Panic { .. }))
         };
         let run_one_fold = |i: usize,
                             cache: &Option<FoldSharedCache>,
                             fold_budget: Option<Arc<ThreadBudget>>|
          -> Result<OuterFoldOutput> {
-            let res = if isolate_panics {
-                match catch_unwind(AssertUnwindSafe(|| {
-                    self.run_outer_fold(
-                        cohort,
-                        plan,
-                        folds,
-                        i as u16,
-                        cache.as_ref(),
-                        terminal_obs_cache,
-                        final_obs_digest.as_deref(),
-                        store.zip(law_cohort.as_ref()),
-                        1,
-                        fold_budget,
-                        Some(Arc::clone(&local_cancel)),
-                    )
-                })) {
-                    Ok(r) => r,
-                    Err(payload) => {
-                        let message = if let Some(s) = payload.downcast_ref::<&str>() {
-                            (*s).to_owned()
-                        } else if let Some(s) = payload.downcast_ref::<String>() {
-                            s.clone()
-                        } else {
-                            "unknown panic payload".to_owned()
-                        };
-                        Err(EngineError::Panic {
-                            context: format!("fold {i}"),
-                            message,
-                        })
-                    }
-                }
-            } else {
+            let res = match catch_unwind(AssertUnwindSafe(|| {
                 self.run_outer_fold(
                     cohort,
                     plan,
@@ -2434,11 +2487,27 @@ impl MultiWaveRunConfig {
                     cache.as_ref(),
                     terminal_obs_cache,
                     final_obs_digest.as_deref(),
+                    shared_terminal_obs,
                     store.zip(law_cohort.as_ref()),
                     1,
                     fold_budget,
                     Some(Arc::clone(&local_cancel)),
                 )
+            })) {
+                Ok(r) => r,
+                Err(payload) => {
+                    let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_owned()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unknown panic payload".to_owned()
+                    };
+                    Err(EngineError::Panic {
+                        context: format!("fold {i}"),
+                        message,
+                    })
+                }
             };
             if let Err(ref err) = res {
                 if is_fatal_fold_err(err) {

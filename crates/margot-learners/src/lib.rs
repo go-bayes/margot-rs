@@ -330,6 +330,7 @@ pub struct FittedModel {
     kind: ResponseKind,
     names: Vec<String>,
     coefficients: Vec<f64>,
+    raw_coefficients_overflowed: bool,
     standardized: Option<fit::StandardizedPrediction>,
     linear_origin: Option<(f64, f64, f64)>,
     pub diagnostics: FitDiagnostics,
@@ -341,6 +342,15 @@ impl FittedModel {
     /// Tree ensembles expose their parameters through `tree_parameters` and have no coefficients.
     pub fn coefficients(&self) -> &[f64] {
         &self.coefficients
+    }
+    /// True when a standardised fit succeeded in scaled coordinates but raw-scale
+    /// back-transformation overflowed IEEE-754 finite range for one or more display entries.
+    pub fn raw_coefficients_overflowed(&self) -> bool {
+        self.raw_coefficients_overflowed
+    }
+    /// Exact centred-and-scaled prediction parameters when the model predicts in standardised coordinates.
+    pub fn standardized_parameters(&self) -> Option<impl Serialize + '_> {
+        self.standardized.as_ref()
     }
     /// Raw split thresholds, child indices, leaves and aggregation parameters for model identity.
     pub fn tree_parameters(&self) -> Option<impl Serialize + '_> {

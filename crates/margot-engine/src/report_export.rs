@@ -87,9 +87,21 @@ struct RunView<T> {
     #[serde(default)]
     nuisance_audit_performed: bool,
     #[serde(default)]
+    failed_candidate_count: usize,
+    #[serde(default)]
+    combiner_fallback_count: usize,
+    #[serde(default)]
     min_exposure_prob: Option<f64>,
     #[serde(default)]
+    min_policy_destination_prob: Option<f64>,
+    #[serde(default)]
     min_observation_prob: Option<f64>,
+    #[serde(default)]
+    max_fraction_positive_above_cap: Option<f64>,
+    #[serde(default)]
+    trim_binding_warning: bool,
+    #[serde(default)]
+    interval_status: Option<String>,
     timings: Option<T>,
 }
 
@@ -422,6 +434,15 @@ impl<T: Serialize> RunView<T> {
         }
         let mut learning = shared_learning_rows.to_vec();
         learning.extend(learning_rows(&self.learning, &self.learning_libraries)?);
+        let interval_status = self.interval_status.as_deref().unwrap_or_else(|| {
+            if self.contrast.standard_error.is_none() {
+                "unavailable"
+            } else if self.trim_binding_warning {
+                "approximate_binding_trim"
+            } else {
+                "nominal"
+            }
+        });
         let mut summary = json!({
             "report_type": "run",
             "schema_version": self.schema_version,
@@ -442,8 +463,14 @@ impl<T: Serialize> RunView<T> {
             "degraded_exposure_laws": self.degraded_exposure_laws,
             "degraded_nuisance_laws": self.degraded_nuisance_laws,
             "nuisance_audit_performed": self.nuisance_audit_performed,
+            "failed_candidate_count": self.failed_candidate_count,
+            "combiner_fallback_count": self.combiner_fallback_count,
             "min_exposure_prob": self.min_exposure_prob,
+            "min_policy_destination_prob": self.min_policy_destination_prob,
             "min_observation_prob": self.min_observation_prob,
+            "max_fraction_positive_above_cap": self.max_fraction_positive_above_cap,
+            "trim_binding_warning": self.trim_binding_warning,
+            "interval_status": interval_status,
             "timings": self.timings,
         });
         if self.schema_version == 2 {
@@ -585,29 +612,243 @@ pub fn summary(bytes: &[u8]) -> io::Result<Summary> {
     summary_from_reader(io::Cursor::new(bytes))
 }
 
-pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<Summary> {
-    let header: Header = serde_json::from_reader(&mut reader)?;
-    reader.rewind()?;
-    if header.report_type.as_deref() == Some("positivity") {
-        if header.schema_version != 1 {
-            return Err(io::Error::other(format!(
-                "unsupported positivity report schema version {}",
-                header.schema_version
-            )));
+enum SniffedKind {
+    Positivity(u32),
+    Plan(u32),
+    Batch(u32),
+    Run(u32),
+}
+
+/// Sniff top-level header keys from the first 16 KiB of a JSON report so multi-GB Full-detail
+/// batch reports are parsed in a single streaming pass without a full-file Header pre-scan.
+fn sniff_report_header(prefix: &[u8]) -> Option<SniffedKind> {
+    let mut i = 0usize;
+    let len = prefix.len();
+    let skip_ws = |idx: &mut usize| {
+        while *idx < len && prefix[*idx].is_ascii_whitespace() {
+            *idx += 1;
         }
-        return serde_json::from_reader::<_, PositivityView>(&mut reader)?
-            .summary()
-            .map(Summary);
+    };
+    let read_string = |idx: &mut usize| -> Option<String> {
+        if *idx >= len || prefix[*idx] != b'"' {
+            return None;
+        }
+        *idx += 1;
+        let start = *idx;
+        let mut escaped = false;
+        while *idx < len {
+            let b = prefix[*idx];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                let s = std::str::from_utf8(&prefix[start..*idx]).ok()?.to_owned();
+                *idx += 1;
+                return Some(s);
+            }
+            *idx += 1;
+        }
+        None
+    };
+    let skip_value = |idx: &mut usize| -> Option<()> {
+        skip_ws(idx);
+        if *idx >= len {
+            return None;
+        }
+        match prefix[*idx] {
+            b'"' => {
+                let _ = read_string(idx)?;
+                Some(())
+            }
+            b'{' | b'[' => {
+                let mut depth = 0usize;
+                let mut in_str = false;
+                let mut escaped = false;
+                while *idx < len {
+                    let b = prefix[*idx];
+                    *idx += 1;
+                    if in_str {
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                        } else if b == b'"' {
+                            in_str = false;
+                        }
+                    } else {
+                        match b {
+                            b'"' => in_str = true,
+                            b'{' | b'[' => depth += 1,
+                            b'}' | b']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    return Some(());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                None
+            }
+            _ => {
+                while *idx < len
+                    && !matches!(
+                        prefix[*idx],
+                        b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t'
+                    )
+                {
+                    *idx += 1;
+                }
+                Some(())
+            }
+        }
+    };
+
+    skip_ws(&mut i);
+    if i >= len || prefix[i] != b'{' {
+        return None;
     }
-    match (header.planner_version, header.engine_version) {
-        (Some(_), None) if matches!(header.schema_version, margot_core::SCHEMA_VERSION | 2) => {
+    i += 1;
+    let mut schema_version: Option<u32> = None;
+    let mut report_type: Option<String> = None;
+    let mut has_planner = false;
+    let mut has_engine = false;
+    let mut has_outcomes = false;
+    let mut has_single_marker = false;
+
+    loop {
+        skip_ws(&mut i);
+        if i >= len || prefix[i] == b'}' {
+            break;
+        }
+        let Some(key) = read_string(&mut i) else {
+            break;
+        };
+        skip_ws(&mut i);
+        if i >= len || prefix[i] != b':' {
+            break;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        match key.as_str() {
+            "schema_version" => {
+                let start = i;
+                while i < len && prefix[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if i == start {
+                    break;
+                }
+                schema_version = std::str::from_utf8(&prefix[start..i]).ok()?.parse().ok();
+            }
+            "report_type" => {
+                report_type = read_string(&mut i);
+            }
+            "planner_version" => {
+                has_planner = true;
+                if skip_value(&mut i).is_none() {
+                    break;
+                }
+            }
+            "engine_version" => {
+                has_engine = true;
+                if skip_value(&mut i).is_none() {
+                    break;
+                }
+            }
+            "outcomes" => {
+                has_outcomes = true;
+                // No need to skip the giant outcomes map once we know it is a batch report!
+                break;
+            }
+            "occasions" | "cohort_digest" | "inference_convention" => {
+                has_single_marker = true;
+                if skip_value(&mut i).is_none() {
+                    break;
+                }
+            }
+            _ => {
+                if skip_value(&mut i).is_none() {
+                    break;
+                }
+            }
+        }
+        skip_ws(&mut i);
+        if i < len && prefix[i] == b',' {
+            i += 1;
+        }
+    }
+
+    let version = schema_version?;
+    if report_type.as_deref() == Some("positivity") {
+        return Some(SniffedKind::Positivity(version));
+    }
+    if has_planner && !has_engine {
+        return Some(SniffedKind::Plan(version));
+    }
+    if has_engine && !has_planner {
+        if has_outcomes {
+            return Some(SniffedKind::Batch(version));
+        }
+        if has_single_marker {
+            return Some(SniffedKind::Run(version));
+        }
+    }
+    None
+}
+
+pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<Summary> {
+    let mut prefix = [0u8; 16 * 1024];
+    let mut filled = 0usize;
+    while filled < prefix.len() {
+        let n = reader.read(&mut prefix[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    reader.rewind()?;
+    let kind = if let Some(sniffed) = sniff_report_header(&prefix[..filled]) {
+        sniffed
+    } else {
+        let header: Header = serde_json::from_reader(&mut reader)?;
+        reader.rewind()?;
+        if header.report_type.as_deref() == Some("positivity") {
+            SniffedKind::Positivity(header.schema_version)
+        } else {
+            match (header.planner_version, header.engine_version) {
+                (Some(_), None) => SniffedKind::Plan(header.schema_version),
+                (None, Some(_)) if header.outcomes.is_some() => {
+                    SniffedKind::Batch(header.schema_version)
+                }
+                (None, Some(_)) => SniffedKind::Run(header.schema_version),
+                _ => {
+                    return Err(io::Error::other(
+                        "expected a version-1 or version-2 plan or run report",
+                    ))
+                }
+            }
+        }
+    };
+    match kind {
+        SniffedKind::Positivity(version) => {
+            if version != 1 {
+                return Err(io::Error::other(format!(
+                    "unsupported positivity report schema version {version}"
+                )));
+            }
+            serde_json::from_reader::<_, PositivityView>(&mut reader)?.summary()
+        }
+        SniffedKind::Plan(version) if matches!(version, margot_core::SCHEMA_VERSION | 2) => {
             let p: PlanView = serde_json::from_reader(&mut reader)?;
             let legacy = serde_json::from_value::<Trim>(p.canonical_request["study"].clone()).ok();
             let trim = p.trim.or_else(|| legacy.map(Trim::value));
             let status = p.regularisation_status.or_else(|| legacy.map(Trim::status));
             Ok(json!({
                 "report_type": "plan",
-                "schema_version": header.schema_version,
+                "schema_version": version,
                 "status": p.status,
                 "request_digest": p.request_digest,
                 "trim": trim,
@@ -620,16 +861,16 @@ pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<
                 "diagnostics": p.diagnostics,
             }))
         }
-        (None, Some(_)) if header.outcomes.is_some() && header.schema_version == RUN_SCHEMA => {
+        SniffedKind::Batch(RUN_SCHEMA) => {
             serde_json::from_reader::<_, BatchView<Timings>>(&mut reader)?.summary(RUN_SCHEMA)
         }
-        (None, Some(_)) if header.outcomes.is_some() && header.schema_version == 2 => {
+        SniffedKind::Batch(2) => {
             serde_json::from_reader::<_, BatchView<MultiWaveTimings>>(&mut reader)?.summary(2)
         }
-        (None, Some(_)) if header.schema_version == RUN_SCHEMA => {
+        SniffedKind::Run(RUN_SCHEMA) => {
             serde_json::from_reader::<_, RunView<Timings>>(&mut reader)?.summary()
         }
-        (None, Some(_)) if header.schema_version == 2 => {
+        SniffedKind::Run(2) => {
             serde_json::from_reader::<_, RunView<MultiWaveTimings>>(&mut reader)?.summary()
         }
         _ => Err(io::Error::other(

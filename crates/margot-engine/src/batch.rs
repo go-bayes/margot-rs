@@ -43,13 +43,7 @@ static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 enum SpillEntry {
     WholeFile(PathBuf),
-    CheckpointSlice {
-        file: File,
-        start: u64,
-        len: u64,
-        /// Replacement serialized `config` JSON object when `max_threads` changed on untimed resume.
-        patched_config_json: Option<Vec<u8>>,
-    },
+    CheckpointSlice { file: File, start: u64, len: u64 },
 }
 
 struct FullOutcomeSpill {
@@ -81,59 +75,6 @@ fn copy_exact_buffered(src: &mut impl Read, dst: &mut impl Write, expected: u64)
         rem -= n as u64;
     }
     Ok(())
-}
-
-/// Replace the top-level `"config":{...}` JSON object within a small report prefix buffer
-/// with an exact `serde_json`-serialized replacement config, preserving every other byte.
-fn replace_config_object_in_prefix(prefix: &[u8], replacement_config: &[u8]) -> Option<Vec<u8>> {
-    let cfg_needle = b"\"config\":";
-    let key_pos = prefix
-        .windows(cfg_needle.len())
-        .position(|w| w == cfg_needle)?;
-    let mut i = key_pos + cfg_needle.len();
-    while i < prefix.len() && prefix[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= prefix.len() || prefix[i] != b'{' {
-        return None;
-    }
-    let val_start = i;
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    while i < prefix.len() {
-        let b = prefix[i];
-        i += 1;
-        if in_str {
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                in_str = false;
-            }
-        } else {
-            match b {
-                b'"' => in_str = true,
-                b'{' => depth += 1,
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        let val_end = i;
-                        let mut out = Vec::with_capacity(
-                            prefix.len() - (val_end - val_start) + replacement_config.len(),
-                        );
-                        out.extend_from_slice(&prefix[..val_start]);
-                        out.extend_from_slice(replacement_config);
-                        out.extend_from_slice(&prefix[val_end..]);
-                        return Some(out);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    None
 }
 
 impl FullOutcomeSpill {
@@ -279,20 +220,12 @@ impl FullOutcomeSpill {
         file: File,
         start: u64,
         len: u64,
-        patched_config_json: Option<Vec<u8>>,
         exposure_law_digests: &[String],
         policy_kind: &BTreeMap<String, String>,
     ) {
         self.record_header_if_first(&name, exposure_law_digests, policy_kind);
-        self.files.insert(
-            name,
-            SpillEntry::CheckpointSlice {
-                file,
-                start,
-                len,
-                patched_config_json,
-            },
-        );
+        self.files
+            .insert(name, SpillEntry::CheckpointSlice { file, start, len });
     }
 
     fn spill(&mut self, name: String, report: &MultiWaveRunReport) -> Result<()> {
@@ -356,33 +289,10 @@ impl FullOutcomeSpill {
                     let expected = src.metadata().map_err(io_err)?.len();
                     copy_exact_buffered(&mut src, writer, expected).map_err(io_err)?;
                 }
-                SpillEntry::CheckpointSlice {
-                    file,
-                    start,
-                    len,
-                    patched_config_json,
-                } => {
+                SpillEntry::CheckpointSlice { file, start, len } => {
                     let mut src = file.try_clone().map_err(io_err)?;
                     src.seek(SeekFrom::Start(*start)).map_err(io_err)?;
-                    if let Some(new_cfg) = patched_config_json {
-                        let head_len = (*len).min(128 * 1024) as usize;
-                        let mut head = vec![0u8; head_len];
-                        src.read_exact(&mut head).map_err(io_err)?;
-                        let patched =
-                            replace_config_object_in_prefix(&head, new_cfg).ok_or_else(|| {
-                                EngineError::Checkpoint {
-                                component: name.clone(),
-                                cause:
-                                    "could not replace config object in streamed checkpoint header"
-                                        .into(),
-                            }
-                            })?;
-                        writer.write_all(&patched).map_err(io_err)?;
-                        copy_exact_buffered(&mut src, writer, *len - head_len as u64)
-                            .map_err(io_err)?;
-                    } else {
-                        copy_exact_buffered(&mut src, writer, *len).map_err(io_err)?;
-                    }
+                    copy_exact_buffered(&mut src, writer, *len).map_err(io_err)?;
                 }
             }
         }
@@ -1559,16 +1469,6 @@ impl MultiWaveBatchRunInput {
             let mut digest = String::new();
             let mut timings = base.record_timings.then(BatchTimings::default);
             let mut resumed_names = BTreeSet::new();
-            let requested_threads: HashMap<&str, (usize, bool)> = runnable_outcomes
-                .iter()
-                .zip(&runnable_configs)
-                .map(|(spec, cfg)| {
-                    (
-                        spec.name.as_str(),
-                        (cfg.fitting.max_threads, cfg.fitting.record_timings),
-                    )
-                })
-                .collect();
             if let Some(store) = &checkpoints {
                 sp.hold_checkpoint_lock(store.lock_handle());
                 for file in &store.existing_files {
@@ -1599,40 +1499,22 @@ impl MultiWaveBatchRunInput {
                             &meta.shared_laws_digest,
                         )?;
                         if current == Some(&meta.binding) {
-                            // Untimed reports always serialise `config.max_threads` canonically as 1
-                            // (omitted) via `serialize_config_without_untimed_threads`, so the stored
-                            // report slice is already byte-identical across any `--threads` change.
-                            let patched_cfg = if let Some(&(req_t, rec_t)) =
-                                requested_threads.get(name.as_str())
-                            {
-                                if rec_t && meta.config.fitting.max_threads != req_t {
-                                    let mut cfg = meta.config.clone();
-                                    cfg.fitting.max_threads = req_t;
-                                    Some(serde_json::to_vec(&cfg).map_err(|e| {
-                                        EngineError::Checkpoint {
-                                            component: file.clone(),
-                                            cause: e.to_string(),
-                                        }
-                                    })?)
-                                } else {
-                                    None
-                                }
-                            } else {
-                                None
-                            };
+                            // Stream the verified checkpoint slice directly in O(1) memory,
+                            // matching the non-spill resume paths (untimed runs already serialise
+                            // `max_threads` canonically as omitted 1; timed runs retain the
+                            // checkpoint's recorded fitting thread provenance).
                             sp.register_checkpoint_slice(
                                 name.clone(),
                                 meta.file,
                                 meta.report_start,
                                 meta.report_len,
-                                patched_cfg,
                                 &meta.exposure_law_digests,
                                 &meta.policy_kind,
                             );
                             resumed_names.insert(name.clone());
                         }
                     } else {
-                        let mut saved = store
+                        let saved = store
                             .load::<SavedOutcome<MultiWaveRunReport>>(file)?
                             .ok_or_else(|| EngineError::Checkpoint {
                                 component: file.clone(),
@@ -1664,11 +1546,6 @@ impl MultiWaveBatchRunInput {
                             &saved.shared_laws_digest,
                         )?;
                         if current == Some(&saved.binding) {
-                            if let Some(&(req_t, rec_t)) = requested_threads.get(name.as_str()) {
-                                if !rec_t {
-                                    saved.report.config.fitting.max_threads = req_t;
-                                }
-                            }
                             sp.spill(name.clone(), &saved.report)?;
                             resumed_names.insert(name.clone());
                         }
@@ -1862,7 +1739,6 @@ impl MultiWaveBatchRunInput {
                         slice.file,
                         slice.report_start,
                         slice.report_len,
-                        None,
                         &report.exposure_law_digests,
                         &report.policy_kind,
                     );
@@ -2318,7 +2194,6 @@ impl MultiWaveBatchRunInput {
                                             slice.file,
                                             slice.report_start,
                                             slice.report_len,
-                                            None,
                                             &report.exposure_law_digests,
                                             &report.policy_kind,
                                         );

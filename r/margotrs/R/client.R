@@ -801,29 +801,42 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
   TRUE
 }
 
+.margot_rs_acquire_recovery_guard <- function(recover_lock, this_host) {
+  # Atomic POSIX hard-link publication ensures the guard file already contains
+  # complete owner metadata the instant it appears, and refusing to auto-reclaim
+  # an existing guard prevents two simultaneous recoverers from racing on rollback.
+  tmp <- tempfile(".margot-recover-", tmpdir = dirname(recover_lock))
+  on.exit(unlink(tmp, expand = FALSE), add = TRUE)
+  jsonlite::write_json(
+    list(pid = Sys.getpid(), host = this_host, started_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")),
+    tmp, auto_unbox = TRUE
+  )
+  isTRUE(suppressWarnings(file.link(tmp, recover_lock)))
+}
+
 .margot_rs_try_recover_stale_lock <- function(lock, out_dir) {
+  this_host <- as.character(Sys.info()[["nodename"]])
+  recover_lock <- paste0(lock, ".recovering")
+  if (!.margot_rs_acquire_recovery_guard(recover_lock, this_host)) return(FALSE)
+  on.exit(unlink(recover_lock, expand = FALSE), add = TRUE)
+
+  # Re-read lock ownership strictly AFTER acquiring exclusive recovery guard while keeping
+  # `lock` itself in place throughout rollback so no concurrent writer or recoverer can enter.
+  if (!dir.exists(lock)) return(FALSE)
   owner_path <- file.path(lock, "owner.json")
   if (!file.exists(owner_path)) return(FALSE)
   owner <- tryCatch(jsonlite::read_json(owner_path, simplifyVector = FALSE), error = function(e) NULL)
   if (is.null(owner) || is.null(owner$pid) || is.null(owner$host)) return(FALSE)
-  this_host <- as.character(Sys.info()[["nodename"]])
   if (!identical(as.character(owner$host), this_host)) return(FALSE)
   if (.margot_rs_pid_alive(as.numeric(owner$pid))) return(FALSE)
   if (.margot_rs_worker_alive_for_dir(lock, out_dir)) return(FALSE)
 
-  # Atomically claim the stale lock directory before modifying any backups or outputs
-  # so two concurrent recoverers can never race and unlink a freshly acquired lock.
-  claim <- paste0(lock, ".recover-", Sys.getpid(), "-", sprintf("%08x", sample.int(2000000000L, 1L)))
-  if (!isTRUE(suppressWarnings(file.rename(lock, claim)))) return(FALSE)
-
-  claimed_owner <- tryCatch(jsonlite::read_json(file.path(claim, "owner.json"), simplifyVector = FALSE),
-                            error = function(e) owner)
-  stage <- as.character(if (is.null(claimed_owner$stage)) "publishing" else claimed_owner$stage)
-  prev_input <- file.path(claim, "previous-input")
-  prev_report <- file.path(claim, "previous-report")
+  stage <- if (is.null(owner$stage)) "legacy" else as.character(owner$stage)
+  prev_input <- file.path(lock, "previous-input")
+  prev_report <- file.path(lock, "previous-report")
   input_path <- file.path(out_dir, "input.json")
   report_path <- file.path(out_dir, "report.json")
-  retired_map <- claimed_owner$retired_tables
+  retired_map <- owner$retired_tables
 
   if (identical(stage, "committed")) {
     # All outputs (input.json, report.json, and tables/*.csv) were already published;
@@ -835,8 +848,9 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
         }
       }
     }
-  } else if (identical(stage, "preparing") || identical(stage, "running")) {
-    # Outputs in out_dir were not yet replaced; restore finalized backups only if missing.
+  } else if (identical(stage, "preparing") || identical(stage, "running") || identical(stage, "legacy")) {
+    # Outputs in out_dir were not replaced (or legacy backups may have been truncated mid-copy);
+    # restore backups only when the target file is missing so intact committed files are never overwritten.
     if (file.exists(prev_input) && !file.exists(input_path)) {
       if (!isTRUE(suppressWarnings(file.rename(prev_input, input_path)))) return(FALSE)
     }
@@ -844,10 +858,10 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
       if (!isTRUE(suppressWarnings(file.rename(prev_report, report_path)))) return(FALSE)
     }
   } else {
-    # stage == "publishing" (or legacy lock without stage): roll back any partially published
-    # files and restore finalized backups + retired CSVs consistently.
-    had_input <- if (!is.null(claimed_owner$had_input)) isTRUE(claimed_owner$had_input) else file.exists(prev_input)
-    had_report <- if (!is.null(claimed_owner$had_report)) isTRUE(claimed_owner$had_report) else file.exists(prev_report)
+    # stage == "publishing": restore finalized backups and retired CSVs without ever deleting
+    # an existing CSV whose retirement rename had not yet occurred.
+    had_input <- isTRUE(owner$had_input)
+    had_report <- isTRUE(owner$had_report)
     if (had_input) {
       if (file.exists(prev_input) && !isTRUE(suppressWarnings(file.rename(prev_input, input_path)))) return(FALSE)
     } else if (file.exists(input_path)) {
@@ -858,26 +872,31 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
     } else if (file.exists(report_path)) {
       if (unlink(report_path, expand = FALSE) != 0L) return(FALSE)
     }
-    if (!is.null(claimed_owner$tables_dir) && dir.exists(claimed_owner$tables_dir)) {
-      all_csvs <- .margot_rs_table_paths(
-        claimed_owner$tables_dir,
-        union(.margot_rs_table_names, .margot_rs_positivity_table_names)
-      )
-      for (p in all_csvs) {
-        if (file.exists(p)) unlink(p, expand = FALSE)
-      }
-    }
+    retired_dests <- character()
     if (is.list(retired_map) && length(retired_map)) {
       for (entry in retired_map) {
+        if (!is.null(entry$dest)) retired_dests <- c(retired_dests, as.character(entry$dest))
         if (!is.null(entry$retired) && !is.null(entry$dest) && file.exists(entry$retired)) {
           if (!isTRUE(suppressWarnings(file.rename(entry$retired, entry$dest)))) return(FALSE)
         }
       }
     }
+    if (!is.null(owner$tables_dir) && dir.exists(owner$tables_dir)) {
+      all_csvs <- .margot_rs_table_paths(
+        owner$tables_dir,
+        union(.margot_rs_table_names, .margot_rs_positivity_table_names)
+      )
+      # Only remove newly created CSVs that were NOT part of the prior committed table set.
+      for (p in all_csvs) {
+        if (!p %in% retired_dests && file.exists(p)) {
+          if (unlink(p, expand = FALSE) != 0L || file.exists(p)) return(FALSE)
+        }
+      }
+    }
   }
-  if (unlink(claim, recursive = TRUE, expand = FALSE) != 0L) return(FALSE)
+  if (unlink(lock, recursive = TRUE, expand = FALSE) != 0L) return(FALSE)
   message("recovered stale margot-rs client lock (stage=", stage, ") from dead PID ",
-          claimed_owner$pid, " in ", out_dir)
+          owner$pid, " in ", out_dir)
   TRUE
 }
 

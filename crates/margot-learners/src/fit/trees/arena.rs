@@ -303,55 +303,6 @@ impl HistogramBinner {
         r: &FitRequest<'_>,
         hist: &mut Vec<Totals>,
     ) -> Result<(), Failure> {
-        #[cfg(target_arch = "aarch64")]
-        const ROW_MAJOR_SCALAR_LIMIT: usize = 96 * 1024;
-        #[cfg(not(target_arch = "aarch64"))]
-        const ROW_MAJOR_SCALAR_LIMIT: usize = 32 * 1024;
-
-        let total_bins = *self.offsets.last().unwrap();
-        hist.clear();
-        hist.resize(total_bins, Totals::default());
-        if self.non_constant.is_empty() {
-            return Ok(());
-        }
-        // When the full histogram fits in L1d, scan row-major codes so each row touches
-        // one cache line instead of p separate column cache lines.
-        if total_bins * size_of::<Totals>() <= ROW_MAJOR_SCALAR_LIMIT {
-            let p = self.p;
-            let offsets = &self.offsets;
-            let row_codes = &self.row_codes;
-            if !self.has_constant {
-                for block in rows.chunks(256) {
-                    r.active()?;
-                    for &i in block {
-                        let t = terms[i];
-                        let row = &row_codes[i * p..(i + 1) * p];
-                        for (feature, &code) in row.iter().enumerate() {
-                            let cell = &mut hist[offsets[feature] + usize::from(code)];
-                            cell.g += t.g;
-                            cell.h += t.h;
-                            cell.count += t.count;
-                        }
-                    }
-                }
-            } else {
-                for block in rows.chunks(256) {
-                    r.active()?;
-                    for &i in block {
-                        let t = terms[i];
-                        let row = &row_codes[i * p..(i + 1) * p];
-                        for &feature in &self.non_constant {
-                            let cell = &mut hist[offsets[feature] + usize::from(row[feature])];
-                            cell.g += t.g;
-                            cell.h += t.h;
-                            cell.count += t.count;
-                        }
-                    }
-                }
-            }
-            return Ok(());
-        }
-        // For very wide designs, gather into a caller-supplied or chunk-sized buffer (no large stack arrays).
         self.histogram_with_scratch(rows, terms, r, hist, &mut Vec::new())
     }
 
@@ -596,18 +547,10 @@ impl FlatTree {
         Ok(*leaf_value)
     }
 
-    /// Validate all node child and feature indices once, then accumulate `scale * tree(x)` across
-    /// a contiguous row-major block of `len` rows using 4-row interleaved traversal to hide
-    /// pointer-chasing load latency. Output is bit-for-bit identical to calling `predict` per row.
-    pub(super) fn predict_block_add(
-        &self,
-        data: &[f64],
-        p: usize,
-        dst: &mut [f64],
-        scale: f64,
-    ) -> Result<(), Failure> {
+    /// Validate all node child and feature indices once before scoring blocks.
+    pub(super) fn validate_scalar(&self, p: usize) -> Result<(), Failure> {
         let nodes = &self.nodes;
-        if nodes.is_empty() || data.len() < dst.len().saturating_mul(p) {
+        if nodes.is_empty() {
             return Err(Failure::NumericalFailure);
         }
         for node in nodes {
@@ -620,18 +563,32 @@ impl FlatTree {
                     right,
                     ..
                 } => {
-                    if (feature as usize) >= p
-                        || (left as usize) >= nodes.len()
-                        || (right as usize) >= nodes.len()
-                    {
-                        return Err(if (feature as usize) >= p {
-                            Failure::InvalidDesign
-                        } else {
-                            Failure::NumericalFailure
-                        });
+                    if (feature as usize) >= p {
+                        return Err(Failure::InvalidDesign);
+                    }
+                    if (left as usize) >= nodes.len() || (right as usize) >= nodes.len() {
+                        return Err(Failure::NumericalFailure);
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Accumulate `scale * tree(x)` across a contiguous row-major block of `dst.len()` rows using
+    /// 4-row interleaved traversal to hide pointer-chasing load latency. Callers must validate
+    /// the tree with `validate_scalar(p)` once before the block loop. Output is bit-for-bit
+    /// identical to calling `predict` per row.
+    pub(super) fn predict_block_add(
+        &self,
+        data: &[f64],
+        p: usize,
+        dst: &mut [f64],
+        scale: f64,
+    ) -> Result<(), Failure> {
+        let nodes = &self.nodes;
+        if nodes.is_empty() || data.len() < dst.len().saturating_mul(p) {
+            return Err(Failure::NumericalFailure);
         }
         let n = dst.len();
         let mut i = 0usize;
@@ -1500,62 +1457,33 @@ impl TreeBuilder<'_> {
             return Ok(None);
         }
 
-        let p = self.bins.p;
-        let row_codes = &self.bins.row_codes;
-
         if let Some(classes) = self.classes {
             small_totals.clear();
             small_totals.resize(total_bins, Totals::default());
             small_classes.clear();
             small_classes.resize(total_bins * k, ClassCell::default());
-            #[cfg(target_arch = "aarch64")]
-            const MTRY_CAT_ROW_LIMIT: usize = 64 * 1024;
-            #[cfg(not(target_arch = "aarch64"))]
-            const MTRY_CAT_ROW_LIMIT: usize = 24 * 1024;
-            let hist_bytes = total_bins * (size_of::<Totals>() + k * size_of::<ClassCell>());
-            if !row_codes.is_empty() && hist_bytes <= MTRY_CAT_ROW_LIMIT && p <= 256 {
-                for block in rows.chunks(256) {
-                    self.request.active()?;
-                    for &i in block {
-                        let t = self.terms[i];
-                        let label = classes.labels[i];
-                        let rc = &row_codes[i * p..(i + 1) * p];
-                        for &(feature, offset, _) in sampled.iter() {
-                            let bin = offset + usize::from(rc[feature]);
-                            let total = &mut small_totals[bin];
-                            total.h += t.h;
-                            total.count += t.count;
-                            let cell = &mut small_classes[bin * k + label];
-                            cell.mass += t.h;
-                            cell.count += t.count;
-                        }
-                    }
+            let tile = rows.len().min(256);
+            if self.scratch.block_hlc.len() < tile {
+                self.scratch.block_hlc.resize(tile, (0.0, 0, 0));
+            }
+            let block_hlc = &mut self.scratch.block_hlc;
+            for block in rows.chunks(256) {
+                self.request.active()?;
+                for (slot, &i) in block_hlc[..block.len()].iter_mut().zip(block) {
+                    let t = self.terms[i];
+                    *slot = (t.h, classes.labels[i], t.count);
                 }
-            } else {
-                let tile = rows.len().min(256);
-                if self.scratch.block_hlc.len() < tile {
-                    self.scratch.block_hlc.resize(tile, (0.0, 0, 0));
-                }
-                let block_hlc = &mut self.scratch.block_hlc;
-                for block in rows.chunks(256) {
-                    self.request.active()?;
-                    for (slot, &i) in block_hlc[..block.len()].iter_mut().zip(block) {
-                        let t = self.terms[i];
-                        *slot = (t.h, classes.labels[i], t.count);
-                    }
-                    for &(feature, offset, n_bins) in sampled.iter() {
-                        let totals = &mut small_totals[offset..offset + n_bins];
-                        let cells = &mut small_classes[offset * k..(offset + n_bins) * k];
-                        let codes = self.bins.column(feature);
-                        for (&i, &(h, label, count)) in block.iter().zip(&block_hlc[..block.len()])
-                        {
-                            let bin = usize::from(codes[i]);
-                            totals[bin].h += h;
-                            totals[bin].count += count;
-                            let cell = &mut cells[bin * k + label];
-                            cell.mass += h;
-                            cell.count += count;
-                        }
+                for &(feature, offset, n_bins) in sampled.iter() {
+                    let totals = &mut small_totals[offset..offset + n_bins];
+                    let cells = &mut small_classes[offset * k..(offset + n_bins) * k];
+                    let codes = self.bins.column(feature);
+                    for (&i, &(h, label, count)) in block.iter().zip(&block_hlc[..block.len()]) {
+                        let bin = usize::from(codes[i]);
+                        totals[bin].h += h;
+                        totals[bin].count += count;
+                        let cell = &mut cells[bin * k + label];
+                        cell.mass += h;
+                        cell.count += count;
                     }
                 }
             }
@@ -1709,79 +1637,56 @@ impl TreeBuilder<'_> {
             return Ok(best);
         }
 
-        // Compact scalar mtry path: single sequential row-major pass when L1d-resident.
+        // Compact scalar mtry path: column-tiled accumulation with specialised 2-bin fast path.
         small_totals.clear();
         small_totals.resize(total_bins, Totals::default());
-        #[cfg(target_arch = "aarch64")]
-        const MTRY_SCALAR_ROW_LIMIT: usize = 64 * 1024;
-        #[cfg(not(target_arch = "aarch64"))]
-        const MTRY_SCALAR_ROW_LIMIT: usize = 24 * 1024;
-        if !row_codes.is_empty()
-            && total_bins * size_of::<Totals>() <= MTRY_SCALAR_ROW_LIMIT
-            && p <= 256
-        {
-            for block in rows.chunks(256) {
-                self.request.active()?;
-                for &i in block {
-                    let t = self.terms[i];
-                    let rc = &row_codes[i * p..(i + 1) * p];
-                    for &(feature, offset, _) in sampled.iter() {
-                        let slot = &mut small_totals[offset + usize::from(rc[feature])];
+        let tile = rows.len().min(256);
+        if self.scratch.block_terms.len() < tile {
+            self.scratch.block_terms.resize(tile, Totals::default());
+        }
+        let block_terms = &mut self.scratch.block_terms;
+        for block in rows.chunks(256) {
+            self.request.active()?;
+            for (slot, &i) in block_terms[..block.len()].iter_mut().zip(block) {
+                *slot = self.terms[i];
+            }
+            for &(feature, offset, n_bins) in sampled.iter() {
+                let codes = self.bins.column(feature);
+                let totals = &mut small_totals[offset..offset + n_bins];
+                if n_bins == 2 {
+                    let mut l_g = totals[0].g;
+                    let mut l_h = totals[0].h;
+                    let mut l_c = totals[0].count;
+                    let mut r_g = totals[1].g;
+                    let mut r_h = totals[1].h;
+                    let mut r_c = totals[1].count;
+                    for (&i, t) in block.iter().zip(&block_terms[..block.len()]) {
+                        if codes[i] == 0 {
+                            l_g += t.g;
+                            l_h += t.h;
+                            l_c += t.count;
+                        } else {
+                            r_g += t.g;
+                            r_h += t.h;
+                            r_c += t.count;
+                        }
+                    }
+                    totals[0] = Totals {
+                        g: l_g,
+                        h: l_h,
+                        count: l_c,
+                    };
+                    totals[1] = Totals {
+                        g: r_g,
+                        h: r_h,
+                        count: r_c,
+                    };
+                } else {
+                    for (&i, t) in block.iter().zip(&block_terms[..block.len()]) {
+                        let slot = &mut totals[usize::from(codes[i])];
                         slot.g += t.g;
                         slot.h += t.h;
                         slot.count += t.count;
-                    }
-                }
-            }
-        } else {
-            let tile = rows.len().min(256);
-            if self.scratch.block_terms.len() < tile {
-                self.scratch.block_terms.resize(tile, Totals::default());
-            }
-            let block_terms = &mut self.scratch.block_terms;
-            for block in rows.chunks(256) {
-                self.request.active()?;
-                for (slot, &i) in block_terms[..block.len()].iter_mut().zip(block) {
-                    *slot = self.terms[i];
-                }
-                for &(feature, offset, n_bins) in sampled.iter() {
-                    let codes = self.bins.column(feature);
-                    let totals = &mut small_totals[offset..offset + n_bins];
-                    if n_bins == 2 {
-                        let mut l_g = totals[0].g;
-                        let mut l_h = totals[0].h;
-                        let mut l_c = totals[0].count;
-                        let mut r_g = totals[1].g;
-                        let mut r_h = totals[1].h;
-                        let mut r_c = totals[1].count;
-                        for (&i, t) in block.iter().zip(&block_terms[..block.len()]) {
-                            if codes[i] == 0 {
-                                l_g += t.g;
-                                l_h += t.h;
-                                l_c += t.count;
-                            } else {
-                                r_g += t.g;
-                                r_h += t.h;
-                                r_c += t.count;
-                            }
-                        }
-                        totals[0] = Totals {
-                            g: l_g,
-                            h: l_h,
-                            count: l_c,
-                        };
-                        totals[1] = Totals {
-                            g: r_g,
-                            h: r_h,
-                            count: r_c,
-                        };
-                    } else {
-                        for (&i, t) in block.iter().zip(&block_terms[..block.len()]) {
-                            let slot = &mut totals[usize::from(codes[i])];
-                            slot.g += t.g;
-                            slot.h += t.h;
-                            slot.count += t.count;
-                        }
                     }
                 }
             }

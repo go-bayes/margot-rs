@@ -1434,22 +1434,30 @@ test_lmtp_workflow_and_adapters <- function(root) {
   )), !dir.exists(file.path(lock_prep, ".margot-client.lock")),
       identical(readLines(file.path(lock_prep, "report.json")), "intact-original-report"))
 
-  # (ii) Kill during stage="publishing" rolls back partial report/input/new CSVs AND restores retired CSVs.
+  # (ii) Kill during stage="publishing" after PARTIAL CSV retirement (1 of 2 CSVs moved):
+  #      restores retired CSV 1, PRESERVES untouched CSV 2, and removes newly written extra CSVs.
   lock_pub <- file.path(root, "stale_lock_publishing")
   dir.create(file.path(lock_pub, ".margot-client.lock"), recursive = TRUE)
   dir.create(file.path(lock_pub, "tables"), recursive = TRUE)
   writeLines("new-partial-report", file.path(lock_pub, "report.json"))
   writeLines("new-partial-input", file.path(lock_pub, "input.json"))
   writeLines("new-partial-csv", file.path(lock_pub, "tables", "estimates.csv"))
+  writeLines("untouched-support-csv", file.path(lock_pub, "tables", "support.csv"))
+  writeLines("extra-new-policy-csv", file.path(lock_pub, "tables", "policies.csv"))
   retired_est <- file.path(lock_pub, "tables", ".estimates.csv-retired")
+  retired_sup <- file.path(lock_pub, "tables", ".support.csv-retired")
   writeLines("prior-estimates-csv", retired_est)
+  # Note: retired_sup intentionally does NOT exist (simulates crash after moving estimates.csv but before moving support.csv)
   writeLines("prior-report", file.path(lock_pub, ".margot-client.lock", "previous-report"))
   writeLines("prior-input", file.path(lock_pub, ".margot-client.lock", "previous-input"))
   jsonlite::write_json(
     list(pid = 999999L, host = this_host, started_at = "2026-01-01T00:00:00Z",
          stage = "publishing", had_input = TRUE, had_report = TRUE,
          tables_dir = file.path(lock_pub, "tables"),
-         retired_tables = list(list(dest = file.path(lock_pub, "tables", "estimates.csv"), retired = retired_est))),
+         retired_tables = list(
+           list(dest = file.path(lock_pub, "tables", "estimates.csv"), retired = retired_est),
+           list(dest = file.path(lock_pub, "tables", "support.csv"), retired = retired_sup)
+         )),
     file.path(lock_pub, ".margot-client.lock", "owner.json"), auto_unbox = TRUE
   )
   stopifnot(isTRUE(suppressMessages(
@@ -1458,7 +1466,69 @@ test_lmtp_workflow_and_adapters <- function(root) {
       identical(readLines(file.path(lock_pub, "report.json")), "prior-report"),
       identical(readLines(file.path(lock_pub, "input.json")), "prior-input"),
       identical(readLines(file.path(lock_pub, "tables", "estimates.csv")), "prior-estimates-csv"),
+      identical(readLines(file.path(lock_pub, "tables", "support.csv")), "untouched-support-csv"),
+      !file.exists(file.path(lock_pub, "tables", "policies.csv")),
       !file.exists(retired_est))
+
+  # (ii-b) Legacy journal without stage MUST preserve intact report.json even if a truncated previous-report exists.
+  lock_leg <- file.path(root, "stale_lock_legacy")
+  dir.create(file.path(lock_leg, ".margot-client.lock"), recursive = TRUE)
+  writeLines("intact-legacy-report", file.path(lock_leg, "report.json"))
+  writeLines("truncated-backup", file.path(lock_leg, ".margot-client.lock", "previous-report"))
+  jsonlite::write_json(
+    list(pid = 999999L, host = this_host, started_at = "2026-01-01T00:00:00Z"),
+    file.path(lock_leg, ".margot-client.lock", "owner.json"), auto_unbox = TRUE
+  )
+  stopifnot(isTRUE(suppressMessages(
+    margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_leg, ".margot-client.lock"), lock_leg)
+  )), identical(readLines(file.path(lock_leg, "report.json")), "intact-legacy-report"))
+
+  # (ii-c) Existing recovery guard file blocks any competing recoverer strictly until cleared.
+  lock_guard <- file.path(root, "stale_lock_guard")
+  dir.create(file.path(lock_guard, ".margot-client.lock"), recursive = TRUE)
+  jsonlite::write_json(
+    list(pid = 999999L, host = this_host, started_at = "2026-01-01T00:00:00Z", stage = "running"),
+    file.path(lock_guard, ".margot-client.lock", "owner.json"), auto_unbox = TRUE
+  )
+  guard_file <- file.path(lock_guard, ".margot-client.lock.recovering")
+  jsonlite::write_json(list(pid = 999998L, host = this_host), guard_file, auto_unbox = TRUE)
+  stopifnot(!isTRUE(margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_guard, ".margot-client.lock"), lock_guard)),
+            dir.exists(file.path(lock_guard, ".margot-client.lock")),
+            file.exists(guard_file))
+  unlink(guard_file, expand = FALSE)
+  stopifnot(isTRUE(suppressMessages(
+    margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_guard, ".margot-client.lock"), lock_guard)
+  )), !dir.exists(file.path(lock_guard, ".margot-client.lock")),
+      !file.exists(guard_file))
+
+  # Binding-trim interval_status & warning propagate through margot_rs_contrast() & margot_rs_as_margot_lmtp().
+  fit_bt <- fit
+  fit_bt$shifts$shift_up$outcomes$y_cont$interval_status <- "approximate_binding_trim"
+  fit_bt$shifts$shift_up$outcomes$y_cont$trim_binding_warning <- TRUE
+  bt_warns <- character()
+  bt_ctr <- withCallingHandlers(
+    margot_rs_contrast(fit_bt, outcome = "y_cont", shift_x = "shift_up"),
+    warning = function(w) { bt_warns <<- c(bt_warns, conditionMessage(w)); invokeRestart("muffleWarning") }
+  )
+  stopifnot(identical(bt_ctr$estimates$interval_status, "approximate_binding_trim"),
+            any(grepl("approximate_binding_trim", bt_warns, fixed = TRUE)))
+  bt_ml <- suppressWarnings(margot_rs_as_margot_lmtp(fit_bt))
+  stopifnot(identical(bt_ml$combined_tables$combined_outcomes_shift_up_vs_null["y_cont", "interval_status"],
+                      "approximate_binding_trim"))
+
+  # Legacy participant_d-only report survives > 64 MiB disk-backed projection (threshold = 1L).
+  leg_eif_path <- file.path(root, "legacy_participant_d.json")
+  leg_rep <- fit_full_mem$shifts$up$outcomes$y_cont
+  leg_rep$natural$unit_d <- NULL; leg_rep$shift$unit_d <- NULL; leg_rep$contrast$unit_d <- NULL
+  leg_rep$sampling_unit <- "participant"
+  leg_rep$natural$participant_d <- list(p1 = -0.1, p2 = 0.1)
+  leg_rep$shift$participant_d <- list(p1 = 0.2, p2 = -0.2)
+  margotrs:::.margot_rs_json(leg_rep, leg_eif_path)
+  old_t2 <- options(margot_rs.disk_backed_full_threshold_bytes = 1L)
+  leg_loaded <- margotrs:::.margot_rs_read_report(leg_eif_path, bin = bin)
+  options(old_t2)
+  stopifnot(length(leg_loaded$natural$participant_d) == 2L,
+            length(leg_loaded$shift$participant_d) == 2L)
 
   # (iii) Kill during stage="committed" MUST preserve committed new files (never roll back!).
   lock_comm <- file.path(root, "stale_lock_committed")

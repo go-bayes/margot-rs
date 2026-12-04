@@ -321,6 +321,9 @@ impl TreeModel {
                     }
                     let inv_count = model.trees.len() as f64;
                     let p = features.names().len();
+                    for tree in &model.trees {
+                        tree.validate_scalar(p)?;
+                    }
                     let mut sums = [0.0_f64; BLOCK];
                     for start in (0..n).step_by(BLOCK) {
                         let len = (n - start).min(BLOCK);
@@ -345,6 +348,9 @@ impl TreeModel {
                     logistic,
                 } => {
                     let p = features.names().len();
+                    for tree in &model.trees {
+                        tree.validate_scalar(p)?;
+                    }
                     let scale = rate.increment(1.0);
                     let mut scores = [0.0_f64; BLOCK];
                     for start in (0..n).step_by(BLOCK) {
@@ -381,8 +387,11 @@ impl TreeModel {
                     {
                         return Err(Failure::NumericalFailure);
                     }
+                    let p = features.names().len();
+                    for tree in &model.trees {
+                        tree.validate_scalar(p)?;
+                    }
                     if logistic {
-                        let p = features.names().len();
                         let mut prob_sum = [0.0_f64; BLOCK];
                         let mut logits = [0.0_f64; BLOCK];
                         for start in (0..n).step_by(BLOCK) {
@@ -405,7 +414,6 @@ impl TreeModel {
                             }
                         }
                     } else {
-                        let p = features.names().len();
                         let mut sums = [0.0_f64; BLOCK];
                         for start in (0..n).step_by(BLOCK) {
                             let len = (n - start).min(BLOCK);

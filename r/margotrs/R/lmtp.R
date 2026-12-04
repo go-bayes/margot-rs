@@ -786,6 +786,11 @@ margot_rs_as_lmtp <- function(x, arm = c("shift", "natural"), outcome = NULL, sh
       independent_units = fit$independent_units,
       trim = fit$config$trim,
       regularisation_status = fit$regularisation_status,
+      interval_status = fit$interval_status,
+      trim_binding_warning = isTRUE(fit$trim_binding_warning) ||
+        (is.numeric(fit$max_fraction_positive_above_cap) &&
+           is.finite(fit$max_fraction_positive_above_cap) &&
+           fit$max_fraction_positive_above_cap > 0.01),
       eif_representation = extracted$representation,
       degraded_exposure_laws_count = length(fit$degraded_exposure_laws),
       degraded_nuisance_laws_count = length(fit$degraded_nuisance_laws),
@@ -844,6 +849,8 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
         fold_digest = meta$fold_digest,
         sampling_unit = meta$sampling_unit,
         trim = meta$trim,
+        interval_status = meta$interval_status,
+        trim_binding_warning = isTRUE(meta$trim_binding_warning),
         contrast_point = meta$contrast_point,
         contrast_se = meta$contrast_se,
         rr_unavailable = meta$risk_ratio_unavailable_reasons,
@@ -864,6 +871,11 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
       fold_digest = picked$fit$fold_digest,
       sampling_unit = picked$fit$sampling_unit,
       trim = picked$fit$config$trim,
+      interval_status = picked$fit$interval_status,
+      trim_binding_warning = isTRUE(picked$fit$trim_binding_warning) ||
+        (is.numeric(picked$fit$max_fraction_positive_above_cap) &&
+           is.finite(picked$fit$max_fraction_positive_above_cap) &&
+           picked$fit$max_fraction_positive_above_cap > 0.01),
       contrast_point = if (!is.null(picked$fit$contrast)) picked$fit$contrast$point else NULL,
       contrast_se = if (!is.null(picked$fit$contrast)) picked$fit$contrast$standard_error else NULL,
       rr_unavailable = if (!is.null(picked$fit$risk_ratio)) as.character(unlist(picked$fit$risk_ratio$interval_unavailable_reasons)) else character(0),
@@ -897,6 +909,17 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
      (!is.null(a$fit) && !is.null(b$fit) && identical(a$fit, b$fit)) ||
      (!is.null(a$fit_signature) && identical(a$fit_signature, b$fit_signature)))
 
+  con_interval_status <- if (identical(a$interval_status, "approximate_binding_trim") ||
+                             identical(b$interval_status, "approximate_binding_trim") ||
+                             isTRUE(a$trim_binding_warning) || isTRUE(b$trim_binding_warning)) {
+    "approximate_binding_trim"
+  } else {
+    "nominal"
+  }
+  if (identical(con_interval_status, "approximate_binding_trim")) {
+    warning("contrast involves a fit with binding trim (> 1% of positive weights capped); plug-in EIF intervals hold the empirical cap fixed, may under-cover, and are labelled 'approximate_binding_trim'", call. = FALSE)
+  }
+
   if (type == "additive") {
     if (original_arm_pair && !is.null(a$contrast_point) && !is.null(a$contrast_se) &&
         is.finite(as.numeric(a$contrast_point)) && is.finite(as.numeric(a$contrast_se))) {
@@ -925,6 +948,7 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
       conf.low = lo,
       conf.high = hi,
       p.value = pval,
+      interval_status = con_interval_status,
       stringsAsFactors = FALSE
     )
   } else {
@@ -962,6 +986,7 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
       conf.low = lo,
       conf.high = hi,
       p.value = pval,
+      interval_status = con_interval_status,
       stringsAsFactors = FALSE
     )
   }
@@ -1014,8 +1039,12 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
 
   make_tab_row <- function(cobj, row_name) {
     est <- cobj$estimates
-    df <- data.frame(est$estimate, est$std.error, est$conf.low, est$conf.high, check.names = FALSE)
-    colnames(df) <- c(col_label, "standard_error", "2.5 %", "97.5 %")
+    df <- data.frame(
+      est$estimate, est$std.error, est$conf.low, est$conf.high,
+      as.character(.margot_rs_or(est$interval_status, "nominal")),
+      check.names = FALSE, stringsAsFactors = FALSE
+    )
+    colnames(df) <- c(col_label, "standard_error", "2.5 %", "97.5 %", "interval_status")
     rownames(df) <- row_name
     df
   }

@@ -238,8 +238,17 @@ impl LeastSquares {
         let mut beta = vec![0.0; self.p];
         let mut passive = vec![false; self.p];
         if simplex {
-            beta[0] = 1.0;
-            passive[0] = true;
+            let mut best_j = 0;
+            let mut best_diag = self.gram[0];
+            for j in 1..self.p {
+                let diag = self.gram[j * self.p + j];
+                if diag < best_diag {
+                    best_diag = diag;
+                    best_j = j;
+                }
+            }
+            beta[best_j] = 1.0;
+            passive[best_j] = true;
         }
         let mut ineligible = vec![false; self.p];
         let mut iterations = 0;
@@ -274,10 +283,11 @@ impl LeastSquares {
             let sum: f64 = beta.iter().sum();
             let entering = (0..self.p)
                 .filter(|&j| {
+                    let threshold = TOL * scales[j].max(multiplier.abs());
                     !passive[j]
                         && !ineligible[j]
                         && reduced[j] < 0.0
-                        && (sum == 0.0 || violation[j] > TOL * (1.0 + scales[j]))
+                        && (sum == 0.0 || violation[j] > threshold)
                 })
                 .min_by(|&j, &l| reduced[j].total_cmp(&reduced[l]));
             let Some(t) = entering else {
@@ -307,7 +317,7 @@ impl LeastSquares {
                             best_j = j;
                         }
                     }
-                    if sol_obj > best_obj + 1e-12 * (1.0 + best_obj.abs()) {
+                    if sol_obj > best_obj + 1e-12 * best_obj.abs() {
                         beta.fill(0.0);
                         beta[best_j] = 1.0;
                         weights = beta.clone();

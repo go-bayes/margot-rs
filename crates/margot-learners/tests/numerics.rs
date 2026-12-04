@@ -1426,4 +1426,41 @@ fn simplex_and_nnls_are_scale_equivariant_and_order_independent_across_units() {
             close(*a, *b, 1e-10);
         }
     }
+
+    // Pathological outlier candidate (1e7 residual) must not mask an exact candidate over a constant
+    // candidate in either candidate order.
+    let y_out = [-1.0_f64, 1.0_f64];
+    let const_first = [0.0, -1.0, 1e7, 0.0, 1.0, -1e7];
+    let exact_first = [-1.0, 0.0, 1e7, 1.0, 0.0, -1e7];
+    let c_const = SimplexCombiner
+        .fit_dense(&const_first, 3, &y_out, &w2)
+        .unwrap();
+    let c_exact = SimplexCombiner
+        .fit_dense(&exact_first, 3, &y_out, &w2)
+        .unwrap();
+    assert!(!c_const.combiner_fallback);
+    assert!(!c_exact.combiner_fallback);
+    close(c_const.weights[0], 0.0, 1e-12);
+    close(c_const.weights[1], 1.0, 1e-12);
+    close(c_const.weights[2], 0.0, 1e-12);
+    close(c_exact.weights[0], 1.0, 1e-12);
+    close(c_exact.weights[1], 0.0, 1e-12);
+    close(c_exact.weights[2], 0.0, 1e-12);
+
+    // Normalised NNLS must likewise pick the exact candidate [0, 1] over an extreme [1e7, 1e7]
+    // outlier in both candidate orders.
+    let y_nnls = [0.0_f64, 1.0_f64];
+    let nnls_exact_first = [0.0, 1e7, 1.0, 1e7];
+    let nnls_outlier_first = [1e7, 0.0, 1e7, 1.0];
+    let n1 = NormalisedNnlsCombiner
+        .fit_dense(&nnls_exact_first, 2, &y_nnls, &w2)
+        .unwrap();
+    let n2 = NormalisedNnlsCombiner
+        .fit_dense(&nnls_outlier_first, 2, &y_nnls, &w2)
+        .unwrap();
+    assert!(!n1.combiner_fallback && !n2.combiner_fallback);
+    close(n1.weights[0], 1.0, 1e-12);
+    close(n1.weights[1], 0.0, 1e-12);
+    close(n2.weights[0], 0.0, 1e-12);
+    close(n2.weights[1], 1.0, 1e-12);
 }

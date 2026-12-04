@@ -2331,7 +2331,7 @@ pub(crate) fn run_on_folds(
     Ok((report, batch_digest))
 }
 
-fn collect_outer_fold_results<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
+pub(crate) fn collect_outer_fold_results<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
     let mut outputs = Vec::with_capacity(results.len());
     let mut first_cancelled: Option<EngineError> = None;
     for result in results {

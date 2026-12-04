@@ -2536,26 +2536,7 @@ impl MultiWaveRunConfig {
         {
             results.swap_remove(idx)?;
         }
-        let mut fold_outputs = Vec::with_capacity(outer_folds);
-        let mut first_cancelled: Option<EngineError> = None;
-        for result in results {
-            match result {
-                Ok(out) => {
-                    if first_cancelled.is_none() {
-                        fold_outputs.push(out);
-                    }
-                }
-                Err(EngineError::Cancelled) => {
-                    if first_cancelled.is_none() {
-                        first_cancelled = Some(EngineError::Cancelled);
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-        }
-        if let Some(err) = first_cancelled {
-            return Err(err);
-        }
+        let fold_outputs = crate::pipeline::collect_outer_fold_results(results)?;
         let fitted = Instant::now();
         let (mut report, digest, seconds) = self.finalize_folds(
             cohort,

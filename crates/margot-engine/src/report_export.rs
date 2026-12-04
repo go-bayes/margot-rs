@@ -871,8 +871,8 @@ fn filter_field_action(container: FilterContainer, key: &str, include_eif: bool)
             _ => FilterAction::Copy,
         },
         FilterContainer::EstimateObj => match key {
-            "augmented_outcome" | "participant_d" => FilterAction::Skip,
-            "unit_d" | "unit_u" if !include_eif => FilterAction::Skip,
+            "augmented_outcome" => FilterAction::Skip,
+            "participant_d" | "unit_d" | "unit_u" if !include_eif => FilterAction::Skip,
             _ => FilterAction::Copy,
         },
     }
@@ -957,125 +957,8 @@ fn read_json_string_raw<R: BufRead>(r: &mut R, out: &mut Vec<u8>) -> io::Result<
     }
 }
 
-fn skip_string<R: BufRead>(r: &mut R) -> io::Result<()> {
-    r.consume(1); // opening '"'
-    let mut esc = false;
-    loop {
-        let buf = r.fill_buf()?;
-        if buf.is_empty() {
-            return Err(json_eof("unexpected EOF inside JSON string"));
-        }
-        let mut i = 0;
-        let len = buf.len();
-        while i < len {
-            let b = buf[i];
-            i += 1;
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
-                r.consume(i);
-                return Ok(());
-            }
-        }
-        r.consume(len);
-    }
-}
-
-fn skip_compound<R: BufRead>(r: &mut R, open: u8) -> io::Result<()> {
-    r.consume(1);
-    let mut stack: Vec<u8> = Vec::with_capacity(16);
-    stack.push(if open == b'{' { b'}' } else { b']' });
-    let mut in_str = false;
-    let mut esc = false;
-    loop {
-        let buf = r.fill_buf()?;
-        if buf.is_empty() {
-            return Err(json_eof("unexpected EOF inside JSON compound value"));
-        }
-        let mut i = 0;
-        let len = buf.len();
-        while i < len {
-            if in_str {
-                while i < len {
-                    let b = buf[i];
-                    i += 1;
-                    if esc {
-                        esc = false;
-                    } else if b == b'\\' {
-                        esc = true;
-                    } else if b == b'"' {
-                        in_str = false;
-                        break;
-                    }
-                }
-            } else {
-                while i < len {
-                    let b = buf[i];
-                    i += 1;
-                    if b == b'"' {
-                        in_str = true;
-                        break;
-                    } else if b == b'{' {
-                        stack.push(b'}');
-                    } else if b == b'[' {
-                        stack.push(b']');
-                    } else if b == b'}' || b == b']' {
-                        if stack.pop() != Some(b) {
-                            return Err(json_invalid("mismatched JSON delimiter"));
-                        }
-                        if stack.is_empty() {
-                            r.consume(i);
-                            return Ok(());
-                        }
-                    }
-                }
-            }
-        }
-        r.consume(len);
-    }
-}
-
-fn skip_primitive<R: BufRead>(r: &mut R) -> io::Result<()> {
-    let mut consumed_any = false;
-    loop {
-        let buf = r.fill_buf()?;
-        if buf.is_empty() {
-            return if consumed_any {
-                Ok(())
-            } else {
-                Err(json_eof("unexpected EOF inside JSON primitive"))
-            };
-        }
-        let mut i = 0;
-        let len = buf.len();
-        while i < len && !matches!(buf[i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
-            i += 1;
-        }
-        if i > 0 {
-            consumed_any = true;
-            r.consume(i);
-        }
-        if i < len {
-            return if consumed_any {
-                Ok(())
-            } else {
-                Err(json_invalid("empty JSON value"))
-            };
-        }
-    }
-}
-
 fn skip_value<R: BufRead>(r: &mut R) -> io::Result<()> {
-    skip_ws(r)?;
-    match peek_byte(r)? {
-        Some(b'"') => skip_string(r),
-        Some(open @ (b'{' | b'[')) => skip_compound(r, open),
-        Some(b't' | b'f' | b'n' | b'-' | b'0'..=b'9') => skip_primitive(r),
-        Some(_) => Err(json_invalid("invalid start of JSON value")),
-        None => Err(json_eof("unexpected EOF before JSON value")),
-    }
+    copy_value(r, &mut io::sink())
 }
 
 fn copy_string<R: BufRead, W: Write>(r: &mut R, w: &mut W) -> io::Result<()> {
@@ -1358,13 +1241,9 @@ fn filter_report_json<R: BufRead, W: Write>(
     Ok(())
 }
 
-/// Stream a bounded EIF-compatible projection of a report JSON directly to `out` in O(1) memory,
-/// stripping multi-GB Full-detail audit payloads while preserving named `natural`/`shift`/`contrast`
-/// estimates, unit influence curves (`unit_d`/`unit_u`), `config`, digests, and diagnostics.
-pub fn write_eif_projection_from_reader<R: io::Read + io::Seek, W: io::Write>(
-    mut reader: R,
-    out: &mut W,
-) -> io::Result<()> {
+fn read_prefix_and_sniff<R: io::Read + io::Seek>(
+    reader: &mut R,
+) -> io::Result<Option<SniffedKind>> {
     let mut prefix = [0u8; 16 * 1024];
     let mut filled = 0usize;
     while filled < prefix.len() {
@@ -1375,7 +1254,41 @@ pub fn write_eif_projection_from_reader<R: io::Read + io::Seek, W: io::Write>(
         filled += n;
     }
     reader.rewind()?;
-    let sniffed = sniff_report_header(&prefix[..filled]);
+    Ok(sniff_report_header(&prefix[..filled]))
+}
+
+impl PlanView {
+    fn into_summary(self, version: u32) -> Value {
+        let legacy = serde_json::from_value::<Trim>(self.canonical_request["study"].clone()).ok();
+        let trim = self.trim.or_else(|| legacy.map(Trim::value));
+        let status = self
+            .regularisation_status
+            .or_else(|| legacy.map(Trim::status));
+        json!({
+            "report_type": "plan",
+            "schema_version": version,
+            "status": self.status,
+            "request_digest": self.request_digest,
+            "trim": trim,
+            "regularisation_status": status,
+            "regularisation_note": self.regularisation_note.as_deref().or_else(|| self.regularisation_status.and_then(RegularisationStatus::note)),
+            "axes": self.axes,
+            "inference": self.inference,
+            "task_counts": self.graph.map(|g| g.ledger),
+            "memory_envelope": self.resources,
+            "diagnostics": self.diagnostics,
+        })
+    }
+}
+
+/// Stream a bounded EIF-compatible projection of a report JSON directly to `out` in O(1) memory,
+/// stripping multi-GB Full-detail audit payloads while preserving named `natural`/`shift`/`contrast`
+/// estimates, unit influence curves (`unit_d`/`unit_u`), `config`, digests, and diagnostics.
+pub fn write_eif_projection_from_reader<R: io::Read + io::Seek, W: io::Write>(
+    mut reader: R,
+    out: &mut W,
+) -> io::Result<()> {
+    let sniffed = read_prefix_and_sniff(&mut reader)?;
     if let Some(kind) = sniffed {
         match kind {
             SniffedKind::Positivity(1)
@@ -1422,17 +1335,7 @@ pub fn write_eif_projection_from_reader<R: io::Read + io::Seek, W: io::Write>(
 }
 
 pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<Summary> {
-    let mut prefix = [0u8; 16 * 1024];
-    let mut filled = 0usize;
-    while filled < prefix.len() {
-        let n = reader.read(&mut prefix[filled..])?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
-    reader.rewind()?;
-    let sniffed = sniff_report_header(&prefix[..filled]);
+    let sniffed = read_prefix_and_sniff(&mut reader)?;
     if let Some(SniffedKind::Plan(version)) = sniffed {
         if !matches!(version, margot_core::SCHEMA_VERSION | 2) {
             return Err(io::Error::other(
@@ -1440,23 +1343,7 @@ pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<
             ));
         }
         let p: PlanView = serde_json::from_reader(&mut reader)?;
-        let legacy = serde_json::from_value::<Trim>(p.canonical_request["study"].clone()).ok();
-        let trim = p.trim.or_else(|| legacy.map(Trim::value));
-        let status = p.regularisation_status.or_else(|| legacy.map(Trim::status));
-        return Ok(Summary(json!({
-            "report_type": "plan",
-            "schema_version": version,
-            "status": p.status,
-            "request_digest": p.request_digest,
-            "trim": trim,
-            "regularisation_status": status,
-            "regularisation_note": p.regularisation_note.as_deref().or_else(|| p.regularisation_status.and_then(RegularisationStatus::note)),
-            "axes": p.axes,
-            "inference": p.inference,
-            "task_counts": p.graph.map(|g| g.ledger),
-            "memory_envelope": p.resources,
-            "diagnostics": p.diagnostics,
-        })));
+        return Ok(Summary(p.into_summary(version)));
     }
     let mut filtered = Vec::with_capacity(256 * 1024);
     {
@@ -1495,23 +1382,7 @@ pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<
         }
         SniffedKind::Plan(version) if matches!(version, margot_core::SCHEMA_VERSION | 2) => {
             let p: PlanView = serde_json::from_slice(&filtered)?;
-            let legacy = serde_json::from_value::<Trim>(p.canonical_request["study"].clone()).ok();
-            let trim = p.trim.or_else(|| legacy.map(Trim::value));
-            let status = p.regularisation_status.or_else(|| legacy.map(Trim::status));
-            Ok(json!({
-                "report_type": "plan",
-                "schema_version": version,
-                "status": p.status,
-                "request_digest": p.request_digest,
-                "trim": trim,
-                "regularisation_status": status,
-                "regularisation_note": p.regularisation_note.as_deref().or_else(|| p.regularisation_status.and_then(RegularisationStatus::note)),
-                "axes": p.axes,
-                "inference": p.inference,
-                "task_counts": p.graph.map(|g| g.ledger),
-                "memory_envelope": p.resources,
-                "diagnostics": p.diagnostics,
-            }))
+            Ok(p.into_summary(version))
         }
         SniffedKind::Batch(RUN_SCHEMA) => {
             serde_json::from_slice::<BatchView<Timings>>(&filtered)?.summary(RUN_SCHEMA)
@@ -2872,8 +2743,8 @@ mod tests {
             assert_eq!(o["config"]["trim"], 0.95);
             assert_eq!(o["contrast"]["unit_d"]["p1"], 0.1);
             assert_eq!(o["contrast"]["unit_u"]["p1"], 0.6);
+            assert_eq!(o["contrast"]["participant_d"]["p1"], 0.1);
             assert!(o["contrast"].get("augmented_outcome").is_none());
-            assert!(o["contrast"].get("participant_d").is_none());
             assert!(o.get("cross_fitted_laws").is_none());
             assert!(o.get("outer_membership").is_none());
             assert!(o.get("training_factors").is_none());

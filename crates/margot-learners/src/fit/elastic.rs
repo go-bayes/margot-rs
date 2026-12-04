@@ -93,6 +93,8 @@ pub(super) fn solve(
     let p = r.features.names.len();
     let n = r.features.rows();
     let y_mean = inner(&w.values, r.response);
+    let mut anchors = vec![0.0; p];
+    let mut delta_means = vec![0.0; p];
     let mut means = vec![0.0; p];
     let mut scales = vec![1.0; p];
     let mut squares = vec![0.0; p];
@@ -107,37 +109,60 @@ pub(super) fn solve(
     let first = w.values.iter().position(|w| *w > 0.0).unwrap();
     for j in 0..p {
         r.active()?;
-        // Centre first at an observed value to preserve constant columns exactly.
+        // Centre first at an observed value to preserve constant columns and 53-bit precision.
         let anchor = r.features.row(first)[j];
-        means[j] = anchor
-            + (0..n)
-                .filter(|&i| w.values[i] > 0.0)
-                .map(|i| w.values[i] * (r.features.row(i)[j] - anchor))
-                .sum::<f64>();
+        let delta_mean = (0..n)
+            .filter(|&i| w.values[i] > 0.0)
+            .map(|i| w.values[i] * (r.features.row(i)[j] - anchor))
+            .sum::<f64>();
+        anchors[j] = anchor;
+        delta_means[j] = delta_mean;
+        means[j] = anchor + delta_mean;
         let mut col: Vec<_> = (0..n)
             .map(|i| {
                 if w.values[i] > 0.0 {
-                    r.features.row(i)[j] - means[j]
+                    (r.features.row(i)[j] - anchor) - delta_mean
                 } else {
                     0.0
                 }
             })
             .collect();
-        let variance: f64 = col.iter().zip(&w.values).map(|(x, w)| (w * x) * x).sum();
-        finite(&[variance])?;
-        if standardize && variance > 0.0 {
-            scales[j] = variance.sqrt();
-            for v in &mut col {
-                *v /= scales[j];
+        let max_abs = col.iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+        let variance = if max_abs > 0.0 {
+            let scaled_sq: f64 = col
+                .iter()
+                .zip(&w.values)
+                .map(|(&x, &wi)| {
+                    let z = x / max_abs;
+                    (wi * z) * z
+                })
+                .sum();
+            let scale = max_abs * scaled_sq.sqrt();
+            finite(&[scale])?;
+            if standardize {
+                scales[j] = scale;
+                for v in &mut col {
+                    *v /= scale;
+                }
+                1.0
+            } else {
+                let v = scale * scale;
+                finite(&[v])?;
+                v
             }
-        }
-        squares[j] = if standardize && variance > 0.0 {
-            1.0
         } else {
-            variance
+            if standardize {
+                scales[j] = 0.0;
+            }
+            0.0
         };
+        squares[j] = variance;
         if let Some(start) = start {
-            beta[j] = start[j + 1] * scales[j];
+            beta[j] = if scales[j] > 0.0 {
+                start[j + 1] * scales[j]
+            } else {
+                0.0
+            };
             for (e, x) in residual.iter_mut().zip(&col) {
                 *e -= beta[j] * x;
             }
@@ -233,13 +258,31 @@ pub(super) fn solve(
                     .sum::<f64>()
                 + l1 * beta.iter().map(|x| x.abs()).sum::<f64>()
                 + 0.5 * l2 * inner(&beta, &beta);
+            let standardized = if standardize {
+                let mut scaled_coef = Vec::with_capacity(p + 1);
+                scaled_coef.push(intercept);
+                scaled_coef.extend_from_slice(&beta);
+                let stdz = FeatureStandardizer::from_anchored_moments(
+                    anchors.clone(),
+                    delta_means.clone(),
+                    scales.clone(),
+                )?;
+                Some(stdz.into_prediction(scaled_coef))
+            } else {
+                None
+            };
             for (b, s) in beta.iter_mut().zip(scales) {
-                *b /= s;
+                if s > 0.0 {
+                    *b /= s;
+                } else {
+                    *b = 0.0;
+                }
             }
             let mut coefficients = vec![intercept - inner(&means, &beta)];
             coefficients.extend(beta);
             return Ok(Solution {
                 coefficients,
+                standardized,
                 iterations: iter,
                 gradient: absolute,
                 relative_gradient: relative,

@@ -439,7 +439,7 @@ fn quantiles_exclude_zero_weight_rows_and_prediction_uses_raw_thresholds() {
         );
         let diag = a.diagnostics.trees.as_ref().unwrap();
         assert_eq!(diag.thresholds_per_feature, [1, 0]);
-        assert_eq!(diag.binned_bytes, 12);
+        assert_eq!(diag.binned_bytes, 24);
         // Median threshold is 1, and x <= 1 follows the same branch as the training minimum.
         let p = predict(&a, &matrix(2, vec![-1e5, 0., 1., 4., 1.001, 0., 1e5, 4.]));
         assert_eq!(p[0], p[1]);
@@ -708,7 +708,7 @@ fn all_byte_bins_are_addressable_and_constant_columns_have_no_cuts() {
     assert_eq!(predict(&model, &x), y);
     let diag = model.diagnostics.trees.unwrap();
     assert_eq!(diag.thresholds_per_feature, [255, 0, 0, 0]);
-    assert_eq!(diag.binned_bytes, 1024);
+    assert_eq!(diag.binned_bytes, 2048);
     let diag = WeightedForestLearner {
         config: ForestConfig {
             n_trees: 1,

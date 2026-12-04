@@ -125,6 +125,7 @@ margot_rs_lmtp <- function(
   report_detail = c("eif", "compact", "full"),
   continue_on_outcome_error = FALSE,
   fail_on_degraded_exposure_law = FALSE,
+  fail_on_degraded_nuisance_law = FALSE,
   overwrite = FALSE,
   allow_in_repo = FALSE,
   bin = margot_rs_locate_bin()
@@ -173,6 +174,7 @@ margot_rs_lmtp <- function(
   report_detail <- match.arg(report_detail)
   .margot_rs_flag(continue_on_outcome_error, "continue_on_outcome_error")
   .margot_rs_flag(fail_on_degraded_exposure_law, "fail_on_degraded_exposure_law")
+  .margot_rs_flag(fail_on_degraded_nuisance_law, "fail_on_degraded_nuisance_law")
   .margot_rs_flag(overwrite, "overwrite")
   .margot_rs_flag(allow_in_repo, "allow_in_repo")
   if (!is.character(exposures) || length(exposures) < 2L || anyNA(exposures) || !all(exposures %in% names(data))) {
@@ -430,6 +432,7 @@ margot_rs_lmtp <- function(
     record_timings = TRUE,
     skip_identity_exposure_laws = TRUE,
     fail_on_degraded_exposure_law = fail_on_degraded_exposure_law,
+    fail_on_degraded_nuisance_law = fail_on_degraded_nuisance_law,
     exposure = exp_lib,
     observation = obs_lib,
     terminal = shared_terminal,
@@ -532,9 +535,15 @@ margot_rs_lmtp <- function(
   }
 
   degraded_rows <- .margot_rs_collect_degraded(fitted)
+  degraded_nuisance_rows <- .margot_rs_collect_degraded(fitted, field = "degraded_nuisance_laws")
   if (nrow(degraded_rows) > 0L) {
     warning("margot-rs LMTP workflow completed with ", nrow(degraded_rows),
             " degraded exposure law record(s); EIF adapters refuse degraded fits unless allow_degraded = TRUE",
+            call. = FALSE)
+  }
+  if (nrow(degraded_nuisance_rows) > 0L) {
+    warning("margot-rs LMTP workflow completed with ", nrow(degraded_nuisance_rows),
+            " degraded nuisance law record(s); EIF adapters refuse degraded fits unless allow_degraded = TRUE",
             call. = FALSE)
   }
   res <- structure(
@@ -543,6 +552,7 @@ margot_rs_lmtp <- function(
       estimates = NULL,
       failed_outcomes = failed_rows,
       degraded_exposure_laws = degraded_rows,
+      degraded_nuisance_laws = degraded_nuisance_rows,
       meta = list(
         engine_version = fitted[[1L]]$engine_version,
         waves = waves,
@@ -636,6 +646,12 @@ print.margot_rs_lmtp_result <- function(x, ...) {
     stop("refusing EIF extraction from fit with degraded exposure law(s): ",
          paste(unique(tasks), collapse = ", "),
          " (set allow_degraded = TRUE to override or fail_on_degraded_exposure_law = TRUE at fit time)")
+  }
+  if (length(fit$degraded_nuisance_laws) > 0L && !allow_degraded) {
+    tasks <- vapply(fit$degraded_nuisance_laws, function(d) as.character(d$task), character(1L))
+    stop("refusing EIF extraction from fit with degraded nuisance law(s): ",
+         paste(unique(tasks), collapse = ", "),
+         " (set allow_degraded = TRUE to override or fail_on_degraded_nuisance_law = TRUE at fit time)")
   }
   if (length(fit$interval_unavailable_reasons) > 0L) {
     stop("cannot extract EIF when causal intervals are unavailable: ",
@@ -977,6 +993,7 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
   individual_tables <- setNames(vector("list", length(outcomes)), outcomes)
   col_label <- if (contrast_scale == "additive") "E[Y(1)]-E[Y(0)]" else "E[Y(1)]/E[Y(0)]"
   combined_tables <- list()
+  unavailable_rows <- list()
 
   put_unique <- function(container, key, value, label) {
     if (key %in% names(container)) {
@@ -1021,7 +1038,12 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
         tryCatch(
           margot_rs_contrast(batch, type = contrast_scale, outcome = y, shift_x = s, allow_degraded = allow_degraded),
           margot_rs_rr_unavailable = function(e) {
-            warning("skipping unavailable ratio contrast for ", s, " / ", y, ": ", conditionMessage(e), call. = FALSE)
+            msg <- conditionMessage(e)
+            unavailable_rows[[length(unavailable_rows) + 1L]] <<- data.frame(
+              outcome = y, contrast = paste0(s, "_vs_null"), scale = contrast_scale,
+              reason = msg, stringsAsFactors = FALSE
+            )
+            warning("skipping unavailable ratio contrast for ", s, " / ", y, ": ", msg, call. = FALSE)
             NULL
           }
         )
@@ -1054,7 +1076,12 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
                 allow_degraded = allow_degraded
               ),
               margot_rs_rr_unavailable = function(e) {
-                warning("skipping unavailable pairwise ratio contrast for ", s1, " vs ", s2, " / ", y, ": ", conditionMessage(e), call. = FALSE)
+                msg <- conditionMessage(e)
+                unavailable_rows[[length(unavailable_rows) + 1L]] <<- data.frame(
+                  outcome = y, contrast = paste0(s1, "_vs_", s2), scale = contrast_scale,
+                  reason = msg, stringsAsFactors = FALSE
+                )
+                warning("skipping unavailable pairwise ratio contrast for ", s1, " vs ", s2, " / ", y, ": ", msg, call. = FALSE)
                 NULL
               }
             )
@@ -1133,11 +1160,20 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
     }
   }
 
-  list(
-    models = if (has_ife) models else NULL,
-    contrasts = contrasts,
-    individual_tables = individual_tables,
-    combined_tables = combined_tables
+  unavailable_df <- if (length(unavailable_rows)) {
+    do.call(rbind, unavailable_rows)
+  } else {
+    data.frame(outcome = character(), contrast = character(), scale = character(),
+               reason = character(), stringsAsFactors = FALSE)
+  }
+  structure(
+    list(
+      models = if (has_ife) models else NULL,
+      contrasts = contrasts,
+      individual_tables = individual_tables,
+      combined_tables = combined_tables
+    ),
+    unavailable_contrasts = unavailable_df
   )
 }
 
@@ -1182,7 +1218,7 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
   do.call(rbind, rows)
 }
 
-.margot_rs_effects_from_tables <- function(est, shift_name, degraded_counts) {
+.margot_rs_effects_from_tables <- function(est, shift_name, degraded_counts, degraded_nuisance_counts = integer(0)) {
   if (!"outcome" %in% names(est)) est$outcome <- "outcome"
   # Join log_standard_error from log_risk_ratio / log_mean_ratio onto ratio rows.
   log_rows <- est[est$estimand %in% c("log_risk_ratio", "log_mean_ratio"), , drop = FALSE]
@@ -1208,6 +1244,9 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
   deg_n <- vapply(keep$outcome, function(y) {
     if (y %in% names(degraded_counts)) degraded_counts[[y]] else 0L
   }, integer(1L))
+  deg_nuis_n <- vapply(keep$outcome, function(y) {
+    if (y %in% names(degraded_nuisance_counts)) degraded_nuisance_counts[[y]] else 0L
+  }, integer(1L))
   data.frame(
     shift = rep(shift_name, nrow(keep)),
     outcome = as.character(keep$outcome),
@@ -1223,6 +1262,7 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
     trim = if ("trim" %in% names(keep)) as.numeric(keep$trim) else NA_real_,
     regularisation_status = if ("regularisation_status" %in% names(keep)) as.character(keep$regularisation_status) else NA_character_,
     degraded_exposure_laws = deg_n,
+    degraded_nuisance_laws = deg_nuis_n,
     stringsAsFactors = FALSE,
     row.names = NULL
   )
@@ -1244,7 +1284,9 @@ margot_rs_effects <- function(x, estimand = NULL, allow_partial = FALSE) {
       batch <- x$shifts[[s]]
       deg <- setNames(vapply(names(batch$outcomes), function(y) length(batch$outcomes[[y]]$degraded_exposure_laws), integer(1L)),
                       names(batch$outcomes))
-      .margot_rs_effects_from_tables(.margot_rs_object_tables(batch)$estimates, s, deg)
+      deg_n <- setNames(vapply(names(batch$outcomes), function(y) length(batch$outcomes[[y]]$degraded_nuisance_laws), integer(1L)),
+                        names(batch$outcomes))
+      .margot_rs_effects_from_tables(.margot_rs_object_tables(batch)$estimates, s, deg, deg_n)
     })
     out <- do.call(rbind, parts)
   } else if (inherits(x, "margot_rs_batch_result")) {
@@ -1253,13 +1295,17 @@ margot_rs_effects <- function(x, estimand = NULL, allow_partial = FALSE) {
     }
     deg <- setNames(vapply(names(x$outcomes), function(y) length(x$outcomes[[y]]$degraded_exposure_laws), integer(1L)),
                     names(x$outcomes))
-    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg)
+    deg_n <- setNames(vapply(names(x$outcomes), function(y) length(x$outcomes[[y]]$degraded_nuisance_laws), integer(1L)),
+                      names(x$outcomes))
+    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg, deg_n)
   } else if (inherits(x, "margot_rs_result")) {
     deg <- c(outcome = length(x$degraded_exposure_laws))
-    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg)
+    deg_n <- c(outcome = length(x$degraded_nuisance_laws))
+    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg, deg_n)
   } else if (is.character(x) && length(x) == 1L && dir.exists(x)) {
     report_path <- file.path(x, "report.json")
     deg <- integer(0)
+    deg_n <- integer(0)
     if (file_test("-f", report_path)) {
       rep <- .margot_rs_read(report_path)
       if ((identical(rep$status, "partial") || length(rep$failed_outcomes) > 0L) && !allow_partial) {
@@ -1268,11 +1314,14 @@ margot_rs_effects <- function(x, estimand = NULL, allow_partial = FALSE) {
       if (!is.null(rep$outcomes)) {
         deg <- setNames(vapply(names(rep$outcomes), function(y) length(rep$outcomes[[y]]$degraded_exposure_laws), integer(1L)),
                         names(rep$outcomes))
+        deg_n <- setNames(vapply(names(rep$outcomes), function(y) length(rep$outcomes[[y]]$degraded_nuisance_laws), integer(1L)),
+                          names(rep$outcomes))
       } else {
         deg <- c(outcome = length(rep$degraded_exposure_laws))
+        deg_n <- c(outcome = length(rep$degraded_nuisance_laws))
       }
     }
-    out <- .margot_rs_effects_from_tables(margot_rs_read_tables(x)$estimates, "shift", deg)
+    out <- .margot_rs_effects_from_tables(margot_rs_read_tables(x)$estimates, "shift", deg, deg_n)
   } else {
     stop("expected a margot_rs_result, margot_rs_batch_result, margot_rs_lmtp_result, or output directory")
   }
@@ -1372,7 +1421,12 @@ margot_rs_diagnostics <- function(x) {
       trim = as.numeric(.margot_rs_or(.margot_rs_or(obj$trim, first_outcome$config$trim), NA_real_)),
       regularisation_status = as.character(.margot_rs_or(.margot_rs_or(obj$regularisation_status, first_outcome$regularisation_status), NA_character_)),
       nesting_mode = as.character(.margot_rs_or(first_outcome$nesting_mode, NA_character_)),
+      requested_nesting_depth = as.integer(.margot_rs_or(first_outcome$requested_nesting_depth, NA_integer_)),
       effective_nesting_depth = as.integer(.margot_rs_or(first_outcome$effective_nesting_depth, NA_integer_)),
+      chain_bound = as.integer(.margot_rs_or(first_outcome$chain_bound, NA_integer_)),
+      min_exposure_prob = as.numeric(.margot_rs_or(first_outcome$min_exposure_prob, NA_real_)),
+      min_observation_prob = as.numeric(.margot_rs_or(first_outcome$min_observation_prob, NA_real_)),
+      nuisance_audit_performed = isTRUE(first_outcome$nuisance_audit_performed),
       completed_outcomes = if (inherits(obj, "margot_rs_batch_result")) length(obj$outcomes) else 1L,
       failed_outcomes = if (inherits(obj, "margot_rs_batch_result")) length(obj$failed_outcomes) else 0L,
       stringsAsFactors = FALSE

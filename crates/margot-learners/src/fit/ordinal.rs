@@ -207,8 +207,10 @@ pub(super) fn solve(
     })?;
     let cuts = cutpoints(&solution.coefficients, m)?;
     solution.coefficients[..m].copy_from_slice(&cuts);
-    if let Some(s) = &stdz {
+    if let Some(s) = stdz {
+        let scaled = solution.coefficients.clone();
         s.unscale_ordinal(&mut solution.coefficients, m);
+        solution.standardized = Some(s.into_prediction(scaled));
     }
     Ok(solution)
 }

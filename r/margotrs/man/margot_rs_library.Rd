@@ -18,7 +18,7 @@ margot_rs_library(preset = c("linear", "trees_4fam", "five_fam_xbart",
 \item{xbart_burn_in}{Non-negative integer number of XBART sweeps to discard before retaining draws.}
 \item{xbart_prior_beta}{Non-negative depth-penalty exponent for the XBART tree split prior (default \code{1.25}).}
 \item{xbart_leaf_prior_scale}{Positive ensemble prior variance for XBART leaves. When \code{NULL} (default), resolves to \code{0.50} for \code{"continuous"} (standardised response scale) and \code{2.0} for \code{"binary"} (unscaled logit scale).}
-\item{glm_penalty}{Non-negative ridge regularisation penalty on the normalised loss for the GLM candidate (default \code{1e-4}).}
+\item{glm_penalty}{Positive ridge regularisation penalty on the normalised loss for the GLM candidate (default \code{1e-4}). Exposure and observation presets also include a \code{1e-2} standardised safeguard candidate when \code{glm_penalty < 1e-2}.}
 \item{glm_standardize}{Logical flag indicating whether to centre and scale predictors before applying the GLM ridge penalty (default \code{TRUE}, returning coefficients on the raw predictor scale).}
 }
 \details{Ridge, logistic and proportional-odds regression start with a light standardised-slope penalty of \code{1e-4} on the mean-normalised loss, a tolerance of \code{1e-12} and up to 150 iterations. To select the regularisation penalty by cross-validation within each training fold, supply a custom candidate list with a \code{penalty_grid} specifying \code{folds} and \code{penalties}.

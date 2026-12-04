@@ -75,13 +75,17 @@ impl DesignMatrix {
     }
 }
 
+fn default_standardize() -> bool {
+    true
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Controls {
     pub penalty: f64,
     pub tolerance: f64,
     pub max_iterations: usize,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default = "default_standardize")]
     pub standardize: bool,
 }
 impl Default for Controls {
@@ -90,7 +94,7 @@ impl Default for Controls {
             penalty: 1e-4,
             tolerance: 1e-12,
             max_iterations: 150,
-            standardize: false,
+            standardize: true,
         }
     }
 }
@@ -331,6 +335,7 @@ pub struct FittedModel {
     kind: ResponseKind,
     names: Vec<String>,
     coefficients: Vec<f64>,
+    standardized: Option<fit::StandardizedPrediction>,
     pub diagnostics: FitDiagnostics,
 }
 impl FittedModel {
@@ -412,23 +417,37 @@ impl FittedModel {
         }
         let mut buf = Vec::with_capacity(width.max(2));
         let mut scratch = Vec::with_capacity(width.max(2));
+        let mut scaled_x = vec![
+            0.0;
+            if self.standardized.is_some() {
+                self.names.len()
+            } else {
+                0
+            }
+        ];
         for i in 0..req.features.rows() {
-            let x = req.features.row(i);
+            let raw_x = req.features.row(i);
+            let (coef, x): (&[f64], &[f64]) = if let Some(stdz) = &self.standardized {
+                stdz.scale_row(raw_x, &mut scaled_x);
+                (stdz.coefficients(), &scaled_x)
+            } else {
+                (&self.coefficients, raw_x)
+            };
             let slice: &[f64] = match &self.form {
                 ModelForm::Trees(_) => unreachable!(),
                 ModelForm::Constant => &self.coefficients,
                 ModelForm::Linear => {
                     buf.clear();
-                    buf.push(dot(&self.coefficients, x));
+                    buf.push(dot(coef, x));
                     &buf
                 }
                 ModelForm::Ordinal(cuts) => {
-                    buf = fit::ordinal_probabilities(&self.coefficients, *cuts, x)?;
+                    buf = fit::ordinal_probabilities(coef, *cuts, x)?;
                     &buf
                 }
                 ModelForm::Softmax => {
                     scratch.clear();
-                    for beta in self.coefficients.chunks_exact(x.len() + 1) {
+                    for beta in coef.chunks_exact(x.len() + 1) {
                         scratch.push(dot(beta, x));
                     }
                     scratch.push(0.0);

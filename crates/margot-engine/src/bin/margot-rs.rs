@@ -4,11 +4,13 @@ use margot_core::{
     encoding::canonical, schema::MAX_INPUT_BYTES, validate_request_str, OverallStatus, PlanReport,
 };
 use margot_engine::{
-    report_export, BatchRunInput, EngineError, MultiWaveBatchRunInput, MultiWaveRunInput,
-    PipelineOptions, PositivityInput, ReportDetail, RunConfig, RunInput,
+    prune_law_store, report_export, BatchOutcomeFailure, BatchRunInput, EngineError,
+    MultiWaveBatchRunInput, MultiWaveRunInput, PipelineOptions, PositivityInput, ReportDetail,
+    RunConfig, RunInput,
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     env,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, Write},
@@ -18,8 +20,9 @@ use std::{
 
 const HELP: &str = "margot-rs plan REQUEST.json|- [--out FILE] [--overwrite]
 margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
-margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--continue-on-outcome-error] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
+margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--continue-on-outcome-error] [--preflight-failures-json FILE] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
 margot-rs positivity INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
+margot-rs prune-law-store DIR [--dry-run] [--out FILE] [--overwrite]
 margot-rs inspect REPORT.json|- [--format text|json]
 margot-rs export REPORT.json|- --out-dir DIR [--overwrite]
 margot-rs --version | -V";
@@ -29,7 +32,9 @@ struct Options {
     out: Option<PathBuf>,
     checkpoint_dir: Option<PathBuf>,
     law_store_dir: Option<PathBuf>,
+    preflight_failures_json: Option<PathBuf>,
     continue_on_outcome_error: bool,
+    dry_run: bool,
     threads: Option<usize>,
     report_detail: Option<ReportDetail>,
     format: Option<String>,
@@ -51,14 +56,15 @@ impl Options {
                     .ok_or_else(|| invalid(format!("expected a value for {flag}")))
             };
             match (command, flag.as_str()) {
-                ("plan" | "run" | "run-batch" | "positivity", "--out") if opts.out.is_none() => {
+                ("plan" | "run" | "run-batch" | "positivity" | "prune-law-store", "--out")
+                    if opts.out.is_none() =>
+                {
                     opts.out = Some(value()?.into())
                 }
-                ("plan" | "run" | "run-batch" | "positivity" | "export", "--overwrite")
-                    if !opts.overwrite =>
-                {
-                    opts.overwrite = true
-                }
+                (
+                    "plan" | "run" | "run-batch" | "positivity" | "export" | "prune-law-store",
+                    "--overwrite",
+                ) if !opts.overwrite => opts.overwrite = true,
                 ("run" | "run-batch" | "positivity", "--checkpoint-dir")
                     if opts.checkpoint_dir.is_none() =>
                 {
@@ -71,6 +77,14 @@ impl Options {
                 }
                 ("run-batch", "--continue-on-outcome-error") if !opts.continue_on_outcome_error => {
                     opts.continue_on_outcome_error = true;
+                }
+                ("run-batch", "--preflight-failures-json")
+                    if opts.preflight_failures_json.is_none() =>
+                {
+                    opts.preflight_failures_json = Some(value()?.into());
+                }
+                ("prune-law-store", "--dry-run") if !opts.dry_run => {
+                    opts.dry_run = true;
                 }
                 ("run" | "run-batch" | "positivity", "--threads") if opts.threads.is_none() => {
                     opts.threads = Some(
@@ -200,7 +214,7 @@ fn execute() -> Result<ExitCode, EngineError> {
     }
     if !matches!(
         command.as_str(),
-        "plan" | "run" | "run-batch" | "positivity" | "inspect" | "export"
+        "plan" | "run" | "run-batch" | "positivity" | "prune-law-store" | "inspect" | "export"
     ) {
         return Err(invalid(HELP));
     }
@@ -224,6 +238,10 @@ fn execute() -> Result<ExitCode, EngineError> {
                 return Ok(ExitCode::from(2));
             }
         }
+        "prune-law-store" => {
+            let report = prune_law_store(&PathBuf::from(&path), opts.dry_run)?;
+            opts.emit(&report)?;
+        }
         "positivity" => {
             let mut input: PositivityInput =
                 serde_json::from_reader(reader(&path).map_err(invalid)?).map_err(invalid)?;
@@ -237,6 +255,7 @@ fn execute() -> Result<ExitCode, EngineError> {
                 checkpoint_dir: opts.checkpoint_dir.clone(),
                 law_store_dir: opts.law_store_dir.clone(),
                 continue_on_outcome_error: false,
+                preflight_failures: BTreeMap::new(),
             })?)?;
         }
         "run" | "run-batch" => {
@@ -249,10 +268,18 @@ fn execute() -> Result<ExitCode, EngineError> {
                 .map_err(invalid)?
                 .schema_version;
             input.rewind().map_err(invalid)?;
+            let preflight_failures: BTreeMap<String, BatchOutcomeFailure> =
+                if let Some(pf_path) = &opts.preflight_failures_json {
+                    let bytes = fs::read(pf_path).map_err(invalid)?;
+                    serde_json::from_slice(&bytes).map_err(invalid)?
+                } else {
+                    BTreeMap::new()
+                };
             let options = PipelineOptions {
                 checkpoint_dir: opts.checkpoint_dir.clone(),
                 law_store_dir: opts.law_store_dir.clone(),
                 continue_on_outcome_error: opts.continue_on_outcome_error,
+                preflight_failures,
             };
             match (command.as_str(), version) {
                 ("run", 1) => {

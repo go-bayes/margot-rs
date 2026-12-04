@@ -335,6 +335,9 @@ fn benchmark(input: Input, args: Args) -> Result<Value, Value> {
     if let Some(penalty) = args.penalty {
         controls.penalty = penalty;
     }
+    if let Some(stdz) = args.standardize.or(input.standardize) {
+        controls.standardize = stdz;
+    }
     let folds: BTreeSet<_> = input.folds.iter().copied().collect();
     if folds.len() < 2 {
         return Err(json!("at least two realised folds required"));

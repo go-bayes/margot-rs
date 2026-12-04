@@ -573,12 +573,13 @@ fn fit(
             }
         },
         thresholds_per_feature: binner.cuts.iter().map(Vec::len).collect(),
-        binned_bytes: n * p,
+        binned_bytes: binner.binned_bytes(),
         total_nodes: fitted.nodes,
     };
     Ok(FittedModel {
         form: ModelForm::Trees(fitted.model),
         coefficients: Vec::new(),
+        standardized: None,
         names: r.features.names.clone(),
         kind: r.response_kind.clone(),
         diagnostics: FitDiagnostics {
@@ -935,6 +936,28 @@ mod tests {
                 ..Default::default()
             },
         };
+        let g_real = WeightedHistGbmLearner {
+            config: HistGbmConfig {
+                n_rounds: 8,
+                max_depth: 3,
+                ..Default::default()
+            },
+        };
+        let xb_real = WeightedXbartLearner {
+            config: XbartConfig {
+                n_trees: 5,
+                burn_in: 2,
+                n_sweeps: 4,
+                ..Default::default()
+            },
+        };
+        let f_bin = WeightedForestLearner {
+            config: ForestConfig {
+                n_trees: 8,
+                max_depth: 6,
+                ..Default::default()
+            },
+        };
         let f_cat = WeightedForestLearner {
             config: ForestConfig {
                 n_trees: 8,
@@ -951,7 +974,10 @@ mod tests {
         };
         let learners: Vec<(&dyn crate::Learner, &ResponseKind, &[f64])> = vec![
             (&f_real, &ResponseKind::Real, &y_real),
+            (&f_bin, &ResponseKind::Binary, &y_bin),
+            (&g_real, &ResponseKind::Real, &y_real),
             (&g_bin, &ResponseKind::Binary, &y_bin),
+            (&xb_real, &ResponseKind::Real, &y_real),
             (&xb_bin, &ResponseKind::Binary, &y_bin),
             (&f_cat, &cat, &y_cat),
             (&g_cat, &cat, &y_cat),
@@ -976,7 +1002,10 @@ mod tests {
                 tree_model
                     .predict_into(x.row(i), &mut scratch, &mut row_out)
                     .unwrap();
-                assert_eq!(batch_row, &row_out, "row {i} mismatch");
+                assert_eq!(batch_row.len(), row_out.len(), "row {i} width mismatch");
+                for (a, b) in batch_row.iter().zip(&row_out) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "row {i} bit mismatch");
+                }
             }
         }
     }

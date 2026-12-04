@@ -421,6 +421,7 @@ fn fit_fold(
                 task: &task,
                 spec,
                 partition_digest: &partition_digest,
+                context_digest: None,
                 views: [
                     store
                         .is_some()
@@ -439,6 +440,7 @@ fn fit_fold(
                         detail: config.report_detail,
                         threads,
                         budget: None,
+                        cancel: None,
                     },
                     &mut |p, _, score| {
                         Ok(Views {

@@ -2,8 +2,10 @@
 use crate::checkpoint::{
     check_batch_dir_relation, BatchCheckpoints, LawCohort, LawRecovery, LawStore, OutcomeBinding,
 };
-use crate::ensemble::{Candidate, ThreadBudget};
-use crate::multi_wave::{MultiWavePlan, OuterFoldOutput};
+use crate::ensemble::{Candidate, LearningRecord, ThreadBudget};
+use crate::multi_wave::{
+    intern_learning_libraries_refs, InternedCompactLearningRefs, MultiWavePlan, OuterFoldOutput,
+};
 use crate::pipeline::{
     outer_assignment, run_on_folds, validate_outcome, FoldSharedCache, SharedLawCache,
     TerminalObsCache, RUN_SCHEMA,
@@ -23,9 +25,12 @@ use margot_data::{MultiWaveCohort, MultiWaveCohortColumns, MultiWaveCovariate};
 use serde::{Deserialize, Serialize};
 use std::{
     any::Any,
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex,
+    },
     thread,
     time::Instant,
 };
@@ -50,11 +55,39 @@ fn run_maybe_isolated<T>(
     }
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(res) => res,
-        Err(payload) => Err(EngineError::Invalid(format!(
-            "worker panicked during {context}: {}",
-            panic_payload_message(payload)
-        ))),
+        Err(payload) => Err(EngineError::Panic {
+            context: context.to_owned(),
+            message: panic_payload_message(payload),
+        }),
     }
+}
+
+fn outcome_failure_stage(cause: &EngineError) -> String {
+    match cause {
+        EngineError::Panic { .. } => "panic".into(),
+        _ => "fit".into(),
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug)]
+enum TestFault {
+    WorkerFoldPanic { outcome: String, fold: u16 },
+    SharedLawPanic,
+    CoordinatorPanicOnReady,
+    OutOfOrderFatal { outcome: String, fold: u16 },
+}
+
+#[cfg(test)]
+static TEST_FAULTS: Mutex<Vec<TestFault>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn take_test_fault(pred: impl Fn(&TestFault) -> bool) -> Option<TestFault> {
+    let mut guard = TEST_FAULTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let pos = guard.iter().position(pred)?;
+    Some(guard.remove(pos))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -654,7 +687,7 @@ pub struct BatchOutcomeFailure {
     pub error: String,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 pub struct MultiWaveBatchRunReport {
     pub schema_version: u32,
     pub status: &'static str,
@@ -667,9 +700,150 @@ pub struct MultiWaveBatchRunReport {
     pub exposure_law_digests: Vec<String>,
     pub policy_kind: BTreeMap<String, String>,
     pub outcomes: BTreeMap<String, MultiWaveRunReport>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub failed_outcomes: BTreeMap<String, BatchOutcomeFailure>,
     pub batch_timings: Option<BatchTimings>,
+}
+
+fn is_batch_shared_task(task: &str, waves: usize) -> bool {
+    let terminal_q = if waves == 2 {
+        format!("q{waves}")
+    } else {
+        format!("q/{waves}")
+    };
+    if task.ends_with(&terminal_q) {
+        return false;
+    }
+    let parts: Vec<&str> = task.split('/').collect();
+    if waves == 2 {
+        let last = *parts.last().unwrap_or(&"");
+        (last.starts_with('g') || last.starts_with('q'))
+            && last.len() > 1
+            && last[1..].bytes().all(|b| b.is_ascii_digit())
+    } else if parts.len() >= 2 {
+        let role = parts[parts.len() - 2];
+        let idx = parts[parts.len() - 1];
+        (role == "g" || role == "q") && !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    }
+}
+
+impl Serialize for MultiWaveBatchRunReport {
+    fn serialize<S: serde::Serializer>(&self, out: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+
+        let deduplicate = self.outcomes.len() >= 2
+            && self
+                .outcomes
+                .values()
+                .all(|r| !r.config.fitting.report_detail.keeps_audit());
+
+        let (shared_records, omitted_tasks): (Vec<&LearningRecord>, HashSet<String>) =
+            if deduplicate {
+                let first = self.outcomes.values().next().unwrap();
+                let mut candidates: Vec<(&LearningRecord, String)> = Vec::new();
+                let mut seen = HashSet::new();
+                for rec in &first.learning {
+                    if is_batch_shared_task(&rec.task, self.waves) && seen.insert(rec.task.clone())
+                    {
+                        candidates.push((rec, ordered_digest(rec)));
+                    }
+                }
+                let mut unanimous = Vec::new();
+                let mut omitted = HashSet::new();
+                for (rec, dig) in candidates {
+                    let all_match = self.outcomes.values().skip(1).all(|report| {
+                        report
+                            .learning
+                            .iter()
+                            .find(|other| other.task == rec.task)
+                            .is_some_and(|other| ordered_digest(other) == dig)
+                    });
+                    if all_match {
+                        omitted.insert(rec.task.clone());
+                        unanimous.push(rec);
+                    }
+                }
+                (unanimous, omitted)
+            } else {
+                (Vec::new(), HashSet::new())
+            };
+
+        struct OutcomeRef<'a> {
+            report: &'a MultiWaveRunReport,
+            omitted: Option<&'a HashSet<String>>,
+        }
+        impl Serialize for OutcomeRef<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                out: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                self.report
+                    .serialize_with_omitted_learning(self.omitted, out)
+            }
+        }
+        struct OutcomesMap<'a> {
+            outcomes: &'a BTreeMap<String, MultiWaveRunReport>,
+            omitted: Option<&'a HashSet<String>>,
+        }
+        impl Serialize for OutcomesMap<'_> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                out: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
+                let mut map = out.serialize_map(Some(self.outcomes.len()))?;
+                for (name, report) in self.outcomes {
+                    map.serialize_entry(
+                        name,
+                        &OutcomeRef {
+                            report,
+                            omitted: self.omitted,
+                        },
+                    )?;
+                }
+                map.end()
+            }
+        }
+
+        let mut map = out.serialize_map(None)?;
+        map.serialize_entry("schema_version", &self.schema_version)?;
+        if !shared_records.is_empty() {
+            map.serialize_entry("report_format_version", &2u32)?;
+        }
+        map.serialize_entry("status", self.status)?;
+        map.serialize_entry("engine_version", &self.engine_version)?;
+        map.serialize_entry("trim", &self.trim)?;
+        map.serialize_entry("regularisation_status", &self.regularisation_status)?;
+        map.serialize_entry("regularisation_note", &self.regularisation_note)?;
+        map.serialize_entry("waves", &self.waves)?;
+        map.serialize_entry("shared_laws_digest", &self.shared_laws_digest)?;
+        map.serialize_entry("exposure_law_digests", &self.exposure_law_digests)?;
+        map.serialize_entry("policy_kind", &self.policy_kind)?;
+        if !shared_records.is_empty() {
+            let (libraries, ids) = intern_learning_libraries_refs(&shared_records);
+            map.serialize_entry("shared_learning_libraries", &libraries)?;
+            map.serialize_entry(
+                "shared_learning",
+                &InternedCompactLearningRefs {
+                    records: &shared_records,
+                    library_ids: &ids,
+                },
+            )?;
+        }
+        let omitted_ref = (!omitted_tasks.is_empty()).then_some(&omitted_tasks);
+        map.serialize_entry(
+            "outcomes",
+            &OutcomesMap {
+                outcomes: &self.outcomes,
+                omitted: omitted_ref,
+            },
+        )?;
+        if !self.failed_outcomes.is_empty() {
+            map.serialize_entry("failed_outcomes", &self.failed_outcomes)?;
+        }
+        map.serialize_entry("batch_timings", &self.batch_timings)?;
+        map.end()
+    }
 }
 
 impl MultiWaveBatchSharedCohort {
@@ -764,6 +938,19 @@ impl MultiWaveBatchRunInput {
         let mut names = BTreeSet::new();
         for spec in &self.outcomes {
             validate_name(&spec.name, &mut names)?;
+        }
+        for (name, failure) in &options.preflight_failures {
+            if !options.continue_on_outcome_error {
+                return Err(EngineError::Invalid(
+                    "--preflight-failures-json requires --continue-on-outcome-error".into(),
+                ));
+            }
+            if name.is_empty() || !names.insert(name.as_str()) {
+                return Err(EngineError::Invalid(format!(
+                    "preflight failure outcome {name:?} is empty or collides with a batch outcome"
+                )));
+            }
+            failed_outcomes.insert(name.clone(), failure.clone());
         }
         drop(names);
         for spec in self.outcomes {
@@ -945,6 +1132,9 @@ impl MultiWaveBatchRunInput {
                     | EngineError::SharedLaw(_)
             )
         };
+        let is_non_isolated_panic = |cause: &EngineError| {
+            !options.continue_on_outcome_error && matches!(cause, EngineError::Panic { .. })
+        };
 
         let shared_exposure_digest = first.exposure_content_digest();
         // Run either the single remaining outcome (or all outcomes when single-threaded), or
@@ -989,31 +1179,31 @@ impl MultiWaveBatchRunInput {
                 }
             };
             let run_result = outcome_result.and_then(|(cohort, assignment)| {
-                run_maybe_isolated(options.continue_on_outcome_error, &spec.name, || {
-                    config.run_on_folds(
-                        cohort,
-                        &plan,
-                        assignment,
-                        &caches,
-                        Some(&terminal_obs_cache),
-                        law_store.as_ref(),
-                        Some(&shared_exposure_digest),
-                        started,
-                    )
-                })
+                config.run_on_folds(
+                    cohort,
+                    &plan,
+                    assignment,
+                    &caches,
+                    Some(&terminal_obs_cache),
+                    law_store.as_ref(),
+                    Some(&shared_exposure_digest),
+                    options.continue_on_outcome_error,
+                    None,
+                    started,
+                )
             });
             let (report, digest, seconds) = match run_result {
                 Ok(done) => done,
                 Err(cause) => {
                     progress.drain_fold_shared_timings(&caches);
-                    if is_fatal(&cause) {
+                    if is_fatal(&cause) || is_non_isolated_panic(&cause) {
                         return Err(cause);
                     }
                     if options.continue_on_outcome_error {
                         failed_outcomes.insert(
                             spec.name,
                             BatchOutcomeFailure {
-                                stage: "fit".into(),
+                                stage: outcome_failure_stage(&cause),
                                 error: cause.to_string(),
                             },
                         );
@@ -1051,11 +1241,13 @@ impl MultiWaveBatchRunInput {
             }
             struct WorkerGuard<'a> {
                 sync: &'a (Mutex<SchedState>, Condvar),
+                cancel: &'a AtomicBool,
                 armed: bool,
             }
             impl Drop for WorkerGuard<'_> {
                 fn drop(&mut self) {
                     if self.armed {
+                        self.cancel.store(true, Ordering::Release);
                         let mut st = self
                             .sync
                             .0
@@ -1069,9 +1261,11 @@ impl MultiWaveBatchRunInput {
             }
             struct CoordinatorGuard<'a> {
                 sync: &'a (Mutex<SchedState>, Condvar),
+                cancel: &'a AtomicBool,
             }
             impl Drop for CoordinatorGuard<'_> {
                 fn drop(&mut self) {
+                    self.cancel.store(true, Ordering::Release);
                     let mut st = self
                         .sync
                         .0
@@ -1102,8 +1296,16 @@ impl MultiWaveBatchRunInput {
             let window = (max_threads.div_ceil(outer_folds) + 1)
                 .clamp(2, 8)
                 .min(total_rem);
+            // Compact/EIF reports are already checkpointed and small, so allow a larger
+            // uncommitted buffer so one slow outcome never idles the rest of the pool.
+            let uncommitted_cap = if base.report_detail.keeps_audit() {
+                window
+            } else {
+                window.max(16)
+            };
             let worker_count = max_threads.min(window.saturating_mul(outer_folds)).max(1);
             let tail_budget = Arc::new(ThreadBudget::new(max_threads.saturating_sub(worker_count)));
+            let cancel = Arc::new(AtomicBool::new(false));
             let sync = (
                 Mutex::new(SchedState {
                     slots: vec![None; total_rem],
@@ -1122,7 +1324,10 @@ impl MultiWaveBatchRunInput {
 
             let mut abort_err: Option<EngineError> = None;
             thread::scope(|scope| {
-                let _coord_guard = CoordinatorGuard { sync: &sync };
+                let _coord_guard = CoordinatorGuard {
+                    sync: &sync,
+                    cancel: &cancel,
+                };
                 let mut handles = Vec::with_capacity(worker_count);
                 for _ in 0..worker_count {
                     handles.push(
@@ -1130,6 +1335,7 @@ impl MultiWaveBatchRunInput {
                             .spawn_scoped(scope, || {
                                 let mut guard = WorkerGuard {
                                     sync: &sync,
+                                    cancel: &cancel,
                                     armed: true,
                                 };
                                 loop {
@@ -1160,6 +1366,52 @@ impl MultiWaveBatchRunInput {
                                     };
                                     let context = format!("{} fold {f}", active.name);
                                     let res = run_maybe_isolated(isolate_panics, &context, || {
+                                        #[cfg(test)]
+                                        {
+                                            if let Some(TestFault::WorkerFoldPanic { .. }) =
+                                                take_test_fault(|fault| {
+                                                    matches!(
+                                                        fault,
+                                                        TestFault::WorkerFoldPanic {
+                                                            outcome,
+                                                            fold
+                                                        } if outcome == &active.name && *fold == f
+                                                    )
+                                                })
+                                            {
+                                                panic!("injected worker fold panic");
+                                            }
+                                            if let Some(TestFault::SharedLawPanic) =
+                                                take_test_fault(|fault| {
+                                                    matches!(fault, TestFault::SharedLawPanic)
+                                                })
+                                            {
+                                                return Err(EngineError::SharedLaw(Box::new(
+                                                    EngineError::Panic {
+                                                        context: format!("outer/{f}/g/1"),
+                                                        message: "injected shared law panic"
+                                                            .to_owned(),
+                                                    },
+                                                )));
+                                            }
+                                            if let Some(TestFault::OutOfOrderFatal { .. }) =
+                                                take_test_fault(|fault| {
+                                                    matches!(
+                                                        fault,
+                                                        TestFault::OutOfOrderFatal {
+                                                            outcome,
+                                                            fold
+                                                        } if outcome == &active.name && *fold == f
+                                                    )
+                                                })
+                                            {
+                                                return Err(EngineError::Checkpoint {
+                                                    component: format!("{} fold {f}", active.name),
+                                                    cause: "injected fatal checkpoint error"
+                                                        .to_owned(),
+                                                });
+                                            }
+                                        }
                                         folds
                                             .for_cohort(&active.cohort)
                                             .map_err(EngineError::from)
@@ -1177,6 +1429,7 @@ impl MultiWaveBatchRunInput {
                                                         .zip(active.law_cohort.as_ref()),
                                                     1,
                                                     Some(Arc::clone(&tail_budget)),
+                                                    Some(Arc::clone(&cancel)),
                                                 )
                                             })
                                     });
@@ -1187,6 +1440,7 @@ impl MultiWaveBatchRunInput {
                                     st.active_workers -= 1;
                                     if let Err(ref err) = res {
                                         if is_fatal(err) {
+                                            cancel.store(true, Ordering::Release);
                                             st.aborted = true;
                                         }
                                     }
@@ -1306,7 +1560,7 @@ impl MultiWaveBatchRunInput {
                                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                                 (st.aborted, st.slots.iter().filter(|s| s.is_some()).count())
                             };
-                            if aborted || active_count + uncommitted >= window {
+                            if aborted || active_count >= window || uncommitted >= uncommitted_cap {
                                 break;
                             }
                             let idx = *next_to_admit;
@@ -1355,7 +1609,7 @@ impl MultiWaveBatchRunInput {
                                     failed_outcomes.insert(
                                         name,
                                         BatchOutcomeFailure {
-                                            stage: "fit".into(),
+                                            stage: outcome_failure_stage(&cause),
                                             error: cause.to_string(),
                                         },
                                     );
@@ -1452,6 +1706,12 @@ impl MultiWaveBatchRunInput {
                         break 'schedule;
                     };
 
+                    #[cfg(test)]
+                    if take_test_fault(|f| matches!(f, TestFault::CoordinatorPanicOnReady))
+                        .is_some()
+                    {
+                        panic!("injected coordinator panic");
+                    }
                     let fitted_at = Instant::now();
                     let mut results: Vec<Result<OuterFoldOutput>> = raw_folds
                         .into_iter()
@@ -1463,6 +1723,7 @@ impl MultiWaveBatchRunInput {
                     {
                         let fatal = results.swap_remove(pos).err().unwrap();
                         abort_err = Some(fatal);
+                        cancel.store(true, Ordering::Release);
                         let mut st = sync
                             .0
                             .lock()
@@ -1617,5 +1878,179 @@ impl MultiWaveBatchRunInput {
             failed_outcomes,
             batch_timings: progress.timings,
         })
+    }
+}
+
+#[cfg(test)]
+mod fault_tests {
+    use super::*;
+
+    fn synthetic_multi_outcome_batch(n_outcomes: usize, threads: usize) -> MultiWaveBatchRunInput {
+        let base: crate::RunInput = serde_json::from_str(include_str!(
+            "../../../fixtures/lmtp-two-wave-synthetic.json"
+        ))
+        .unwrap();
+        let mut config = base.config.clone();
+        config.max_threads = threads;
+        config.outer_folds = 2;
+        config.inner_folds = 2;
+        config.record_timings = false;
+        config.report_detail = ReportDetail::Eif;
+        let y_miss = base.cohort.original_missingness["Y"].clone();
+        let shared = MultiWaveBatchSharedCohort {
+            participant_id: base.cohort.participant_id,
+            cluster_id: base.cohort.cluster_id,
+            baseline_population_weight: base.cohort.baseline_population_weight,
+            exposure_domain: base.cohort.exposure_domain,
+            exposure: base.cohort.exposure.into_iter().collect(),
+            covariates: base
+                .cohort
+                .covariates
+                .into_iter()
+                .map(|(k, v)| {
+                    (
+                        k,
+                        MultiWaveCovariate {
+                            available_occasion: match v.available {
+                                margot_data::Stage::First => 1,
+                                margot_data::Stage::Second => 2,
+                            },
+                            values: v.values,
+                        },
+                    )
+                })
+                .collect(),
+            history_map: base.cohort.history_map.into_iter().collect(),
+            weight_dependencies: base.cohort.weight_dependencies,
+            observation_masks: vec![
+                base.cohort.observation_masks[0].clone(),
+                base.cohort.observation_masks[1].clone(),
+            ],
+            observation_reason: vec![base.cohort.observation_reason[0].clone()],
+            original_missingness: base
+                .cohort
+                .original_missingness
+                .into_iter()
+                .filter(|(k, _)| k != "Y")
+                .collect(),
+        };
+        let outcomes = (0..n_outcomes)
+            .map(|idx| MultiWaveBatchOutcomeSpec {
+                name: format!("y_{idx}"),
+                outcome_kind: OutcomeKind::Continuous,
+                request_risk_ratio: Some(false),
+                final_mask: base.cohort.observation_masks[2].clone(),
+                final_observation_reason: base.cohort.observation_reason[1].clone(),
+                outcome: base
+                    .cohort
+                    .outcome
+                    .iter()
+                    .map(|v| v.map(|x| x + idx as f64 * 0.1))
+                    .collect(),
+                outcome_original_missingness: y_miss.clone(),
+                terminal: None,
+                stage_one: None,
+                observation_final: None,
+            })
+            .collect();
+        MultiWaveBatchRunInput {
+            schema_version: 2,
+            shared,
+            natural: MultiWavePolicyImages::Shared(vec![0, 1]),
+            shift: MultiWavePolicyImages::Shared(vec![1, 1]),
+            config: MultiWaveRunConfig {
+                nesting_depth_limit: Some(1),
+                fitting: config,
+            },
+            outcomes,
+        }
+    }
+
+    fn set_faults(faults: Vec<TestFault>) {
+        let mut guard = TEST_FAULTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = faults;
+    }
+
+    #[test]
+    fn scheduler_fault_injection_matrix() {
+        let isolated = PipelineOptions {
+            continue_on_outcome_error: true,
+            ..Default::default()
+        };
+
+        // 1. Worker fold panic under continue_on_outcome_error = true isolates y_1 with stage = "panic".
+        for threads in [4usize, 8usize] {
+            set_faults(vec![TestFault::WorkerFoldPanic {
+                outcome: "y_1".into(),
+                fold: 0,
+            }]);
+            let report = synthetic_multi_outcome_batch(4, threads)
+                .run_with_options(&isolated)
+                .unwrap();
+            assert_eq!(report.status, "partial");
+            assert_eq!(report.failed_outcomes["y_1"].stage, "panic");
+            assert!(report.outcomes.contains_key("y_0"));
+            assert!(report.outcomes.contains_key("y_2"));
+            assert!(report.outcomes.contains_key("y_3"));
+        }
+
+        // 2. Shared-law panic is ALWAYS fatal (SharedLaw), even with continue_on_outcome_error = true.
+        for threads in [4usize, 8usize] {
+            set_faults(vec![TestFault::SharedLawPanic]);
+            let err = synthetic_multi_outcome_batch(4, threads)
+                .run_with_options(&isolated)
+                .unwrap_err();
+            assert!(
+                matches!(err, EngineError::SharedLaw(_)),
+                "expected SharedLaw at {threads} threads, got {err:?}"
+            );
+        }
+
+        // 3. Coordinator unwind triggers CoordinatorGuard so workers exit cleanly with zero deadlock.
+        set_faults(vec![TestFault::CoordinatorPanicOnReady]);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = synthetic_multi_outcome_batch(4, 4).run_with_options(&isolated);
+        }));
+        assert!(panicked.is_err());
+
+        // 4. Out-of-order fatal Checkpoint error on outcome > next_to_commit stops the batch
+        //    instead of reporting a silently truncated partial batch.
+        for threads in [4usize, 8usize] {
+            set_faults(vec![TestFault::OutOfOrderFatal {
+                outcome: "y_2".into(),
+                fold: 1,
+            }]);
+            let err = synthetic_multi_outcome_batch(4, threads)
+                .run_with_options(&isolated)
+                .unwrap_err();
+            assert!(
+                matches!(err, EngineError::Checkpoint { .. }),
+                "expected fatal Checkpoint at {threads} threads, got {err:?}"
+            );
+        }
+
+        // 5. Mixed endpoint fold panic + fatal Checkpoint error: fatal Checkpoint ALWAYS wins.
+        for threads in [4usize, 8usize] {
+            set_faults(vec![
+                TestFault::WorkerFoldPanic {
+                    outcome: "y_1".into(),
+                    fold: 0,
+                },
+                TestFault::OutOfOrderFatal {
+                    outcome: "y_1".into(),
+                    fold: 1,
+                },
+            ]);
+            let err = synthetic_multi_outcome_batch(4, threads)
+                .run_with_options(&isolated)
+                .unwrap_err();
+            assert!(
+                matches!(err, EngineError::Checkpoint { .. }),
+                "fatal Checkpoint must beat endpoint panic at {threads} threads, got {err:?}"
+            );
+        }
+        set_faults(Vec::new());
     }
 }

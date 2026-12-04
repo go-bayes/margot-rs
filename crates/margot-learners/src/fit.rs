@@ -146,6 +146,7 @@ fn admit_workspace(
 
 struct Solution {
     coefficients: Vec<f64>,
+    standardized: Option<StandardizedPrediction>,
     iterations: usize,
     loss: f64,
     gradient: f64,
@@ -313,12 +314,16 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
         _ => Classification::new(&r, &weights, &classes, p, k, d)?.solve(limited_memory)?,
     };
     finite(&solution.coefficients)?;
+    if let Some(stdz) = &solution.standardized {
+        finite(&stdz.coefficients)?;
+    }
     finite(&[solution.loss, solution.gradient, solution.relative_gradient])?;
     Ok(FittedModel {
         form,
         kind: r.response_kind.clone(),
         names: r.features.names.clone(),
         coefficients: solution.coefficients,
+        standardized: solution.standardized,
         diagnostics: FitDiagnostics {
             task_identity: r.task_identity.into(),
             request_source: r.request_source,
@@ -387,6 +392,7 @@ fn mean(r: &FitRequest<'_>, w: &Weights, c: &Classes) -> Result<Solution, Failur
     };
     Ok(Solution {
         coefficients,
+        standardized: None,
         loss,
         iterations: 0,
         gradient: 0.0,
@@ -400,58 +406,126 @@ fn predictor(x: &[f64], j: usize) -> f64 {
         x[j - 1]
     }
 }
+#[derive(Clone, Debug)]
 pub(super) struct FeatureStandardizer {
-    means: Vec<f64>,
+    anchors: Vec<f64>,
+    delta_means: Vec<f64>,
+    scales: Vec<f64>,
     inv_scales: Vec<f64>,
 }
 
+#[derive(Debug)]
+pub(crate) struct StandardizedPrediction {
+    standardizer: FeatureStandardizer,
+    coefficients: Vec<f64>,
+}
+
+impl StandardizedPrediction {
+    pub(crate) fn scale_row(&self, raw: &[f64], out: &mut [f64]) {
+        self.standardizer.scale_row(raw, out);
+    }
+
+    pub(crate) fn coefficients(&self) -> &[f64] {
+        &self.coefficients
+    }
+}
+
 impl FeatureStandardizer {
-    pub(super) fn from_request(r: &FitRequest<'_>, w: &Weights) -> Result<Option<Self>, Failure> {
-        if !r.controls.standardize {
-            return Ok(None);
-        }
-        let (means, squares) = column_moments(r, w)?;
-        finite(&means)?;
-        finite(&squares)?;
-        let inv_scales = squares
-            .into_iter()
-            .map(|v| {
-                let s = v.sqrt();
+    pub(super) fn from_anchored_moments(
+        anchors: Vec<f64>,
+        delta_means: Vec<f64>,
+        scales: Vec<f64>,
+    ) -> Result<Self, Failure> {
+        finite(&anchors)?;
+        finite(&delta_means)?;
+        finite(&scales)?;
+        let inv_scales = scales
+            .iter()
+            .map(|&s| {
                 if s > 0.0 {
-                    s.recip()
+                    let inv = s.recip();
+                    if inv.is_finite() {
+                        inv
+                    } else {
+                        0.0
+                    }
                 } else {
                     0.0
                 }
             })
             .collect();
-        Ok(Some(Self { means, inv_scales }))
+        Ok(Self {
+            anchors,
+            delta_means,
+            scales,
+            inv_scales,
+        })
+    }
+
+    pub(super) fn from_request(r: &FitRequest<'_>, w: &Weights) -> Result<Option<Self>, Failure> {
+        if !r.controls.standardize {
+            return Ok(None);
+        }
+        let (anchors, delta_means, scales) = column_anchored_moments(r, w)?;
+        Ok(Some(Self::from_anchored_moments(
+            anchors,
+            delta_means,
+            scales,
+        )?))
+    }
+
+    pub(super) fn into_prediction(self, scaled_coefficients: Vec<f64>) -> StandardizedPrediction {
+        StandardizedPrediction {
+            standardizer: self,
+            coefficients: scaled_coefficients,
+        }
     }
 
     pub(super) fn scale_row(&self, raw: &[f64], out: &mut [f64]) {
-        for (((dst, &x), &m), &inv) in out
+        for (((((dst, &x), &a), &dm), &s), &inv) in out
             .iter_mut()
             .zip(raw)
-            .zip(&self.means)
+            .zip(&self.anchors)
+            .zip(&self.delta_means)
+            .zip(&self.scales)
             .zip(&self.inv_scales)
         {
-            *dst = (x - m) * inv;
+            let centered = (x - a) - dm;
+            *dst = if inv > 0.0 {
+                centered * inv
+            } else if s > 0.0 {
+                centered / s
+            } else {
+                0.0
+            };
         }
     }
 
     pub(super) fn scaled_squares(&self) -> Vec<f64> {
-        self.inv_scales
+        self.scales
             .iter()
-            .map(|&inv| if inv > 0.0 { 1.0 } else { 0.0 })
+            .map(|&s| if s > 0.0 { 1.0 } else { 0.0 })
             .collect()
     }
 
     pub(super) fn unscale_linear_blocks(&self, beta: &mut [f64], p: usize) {
         for block in beta.chunks_exact_mut(p) {
             let mut shift = 0.0;
-            for ((slope, &m), &inv) in block[1..].iter_mut().zip(&self.means).zip(&self.inv_scales)
+            for ((((slope, &a), &dm), &s), &inv) in block[1..]
+                .iter_mut()
+                .zip(&self.anchors)
+                .zip(&self.delta_means)
+                .zip(&self.scales)
+                .zip(&self.inv_scales)
             {
-                *slope *= inv;
-                shift += m * *slope;
+                if inv > 0.0 {
+                    *slope *= inv;
+                } else if s > 0.0 {
+                    *slope /= s;
+                } else {
+                    *slope = 0.0;
+                }
+                shift += (a + dm) * *slope;
             }
             block[0] -= shift;
         }
@@ -459,9 +533,21 @@ impl FeatureStandardizer {
 
     pub(super) fn unscale_ordinal(&self, theta: &mut [f64], m: usize) {
         let mut shift = 0.0;
-        for ((slope, &mean), &inv) in theta[m..].iter_mut().zip(&self.means).zip(&self.inv_scales) {
-            *slope *= inv;
-            shift += mean * *slope;
+        for ((((slope, &a), &dm), &s), &inv) in theta[m..]
+            .iter_mut()
+            .zip(&self.anchors)
+            .zip(&self.delta_means)
+            .zip(&self.scales)
+            .zip(&self.inv_scales)
+        {
+            if inv > 0.0 {
+                *slope *= inv;
+            } else if s > 0.0 {
+                *slope /= s;
+            } else {
+                *slope = 0.0;
+            }
+            shift += (a + dm) * *slope;
         }
         for cut in &mut theta[..m] {
             *cut += shift;
@@ -536,11 +622,14 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
     if relative_gradient > r.controls.tolerance {
         return Err(Failure::DidNotConverge);
     }
-    if let Some(s) = &stdz {
+    let standardized = stdz.map(|s| {
+        let scaled_beta = beta.clone();
         s.unscale_linear_blocks(&mut beta, p);
-    }
+        s.into_prediction(scaled_beta)
+    });
     Ok(Solution {
         coefficients: beta,
+        standardized,
         iterations: 1,
         loss,
         gradient: norm(&g),
@@ -715,8 +804,10 @@ impl<'a> Classification<'a> {
             None
         };
         let mut solution = minimise(self.r, beta, lbfgs, false, |b, h| self.evaluate(b, h))?;
-        if let Some(s) = &self.stdz {
+        if let Some(s) = self.stdz.clone() {
+            let scaled_beta = solution.coefficients.clone();
             s.unscale_linear_blocks(&mut solution.coefficients, self.p);
+            solution.standardized = Some(s.into_prediction(scaled_beta));
         }
         Ok(solution)
     }
@@ -760,6 +851,7 @@ fn minimise(
         if state.relative_gradient <= request.controls.tolerance {
             return Ok(Solution {
                 coefficients: beta,
+                standardized: None,
                 iterations: iteration,
                 loss: state.loss,
                 gradient: norm(&state.gradient),
@@ -826,38 +918,86 @@ struct Lbfgs {
     gamma: f64,
 }
 
-fn column_moments(r: &FitRequest<'_>, weights: &Weights) -> Result<(Vec<f64>, Vec<f64>), Failure> {
+type AnchoredMoments = (Vec<f64>, Vec<f64>, Vec<f64>);
+
+fn column_anchored_moments(
+    r: &FitRequest<'_>,
+    weights: &Weights,
+) -> Result<AnchoredMoments, Failure> {
     let total = weights.values.iter().sum::<f64>();
-    // Accumulating deviations preserves an exactly constant column at any weight scale.
-    let anchor = r.features.row(
-        weights
-            .values
-            .iter()
-            .position(|&w| w > 0.0)
-            .expect("validated weights"),
-    );
-    let mut means = vec![0.0; anchor.len()];
+    // Storing (anchor, delta_mean) preserves full 53-bit centring precision even under 1e16+ offsets.
+    let anchors = r
+        .features
+        .row(
+            weights
+                .values
+                .iter()
+                .position(|&w| w > 0.0)
+                .expect("validated weights"),
+        )
+        .to_vec();
+    let p = anchors.len();
+    let mut delta_means = vec![0.0; p];
     for (i, &w) in weights.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
         if i.is_multiple_of(256) {
             r.active()?;
         }
-        for ((mean, &x), &base) in means.iter_mut().zip(r.features.row(i)).zip(anchor) {
-            *mean += w * (x - base);
+        for ((dm, &x), &base) in delta_means.iter_mut().zip(r.features.row(i)).zip(&anchors) {
+            *dm += w * (x - base);
         }
     }
-    for (mean, &base) in means.iter_mut().zip(anchor) {
-        *mean = base + *mean / total;
+    for dm in &mut delta_means {
+        *dm /= total;
     }
-    let mut squares = vec![0.0; means.len()];
+    // Max-abs prescaling prevents underflow/overflow across the full IEEE-754 exponent range.
+    let mut max_abs = vec![0.0_f64; p];
+    for (i, _) in weights.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+        if i.is_multiple_of(256) {
+            r.active()?;
+        }
+        for (((m, &base), &dm), &raw) in max_abs
+            .iter_mut()
+            .zip(&anchors)
+            .zip(&delta_means)
+            .zip(r.features.row(i))
+        {
+            *m = m.max(((raw - base) - dm).abs());
+        }
+    }
+    let mut scaled_sq = vec![0.0_f64; p];
     for (i, &w) in weights.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
         if i.is_multiple_of(256) {
             r.active()?;
         }
-        for ((s, &mean), &raw) in squares.iter_mut().zip(&means).zip(r.features.row(i)) {
-            let x = raw - mean;
-            *s += (w * x) * x;
+        for ((((s, &base), &dm), &m), &raw) in scaled_sq
+            .iter_mut()
+            .zip(&anchors)
+            .zip(&delta_means)
+            .zip(&max_abs)
+            .zip(r.features.row(i))
+        {
+            if m > 0.0 {
+                let z = ((raw - base) - dm) / m;
+                *s += (w * z) * z;
+            }
         }
     }
+    let scales = max_abs
+        .into_iter()
+        .zip(scaled_sq)
+        .map(|(m, s)| if m > 0.0 { m * s.sqrt() } else { 0.0 })
+        .collect();
+    Ok((anchors, delta_means, scales))
+}
+
+fn column_moments(r: &FitRequest<'_>, weights: &Weights) -> Result<(Vec<f64>, Vec<f64>), Failure> {
+    let (anchors, delta_means, scales) = column_anchored_moments(r, weights)?;
+    let means = anchors
+        .into_iter()
+        .zip(delta_means)
+        .map(|(a, dm)| a + dm)
+        .collect();
+    let squares = scales.into_iter().map(|s| s * s).collect();
     Ok((means, squares))
 }
 
@@ -1007,6 +1147,7 @@ mod tests {
         let r = FitRequest::unchecked_for_benchmark("comparison", &kind, &x, &labels, &w)
             .with_controls(Controls {
                 penalty: 0.1,
+                standardize: false,
                 ..Controls::default()
             })
             .with_workspace_bytes(8 * (d * (2 * HISTORY + 18) + p + 3 * n + 16 * k));

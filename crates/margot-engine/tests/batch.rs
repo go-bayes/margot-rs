@@ -787,6 +787,7 @@ fn law_store_dir_reuses_laws_across_distinct_shifts_and_guards_lock_paths() {
         checkpoint_dir: Some(cp_a.0.clone()),
         law_store_dir: Some(law_dir.0.clone()),
         continue_on_outcome_error: false,
+        ..Default::default()
     };
     let report_a = batch_a.clone().run_with_options(&opts_a).unwrap();
     assert_eq!(report_a.status, "completed");
@@ -810,6 +811,7 @@ fn law_store_dir_reuses_laws_across_distinct_shifts_and_guards_lock_paths() {
         checkpoint_dir: Some(cp_b.0.clone()),
         law_store_dir: Some(law_dir.0.clone()),
         continue_on_outcome_error: false,
+        ..Default::default()
     };
     let report_b = batch_b.clone().run_with_options(&opts_b).unwrap();
     let recovery = report_b
@@ -822,6 +824,7 @@ fn law_store_dir_reuses_laws_across_distinct_shifts_and_guards_lock_paths() {
     assert!(recovery.recovered_shared_laws > 0);
     assert!(recovery.recovered_terminal_observation_laws > 0);
     assert!(recovery.recovered_terminal_outcome_laws > 0);
+    assert!(recovery.recovered_natural_stage_one_laws > 0);
     assert_eq!(report_b.batch_timings.as_ref().unwrap().shared_fit_count, 0);
 
     // Cold run of shift B without law store must match point estimates and unit_d identically.
@@ -844,6 +847,7 @@ fn law_store_dir_reuses_laws_across_distinct_shifts_and_guards_lock_paths() {
         checkpoint_dir: Some(same_dir.0.clone()),
         law_store_dir: Some(same_dir.0.clone()),
         continue_on_outcome_error: false,
+        ..Default::default()
     };
     assert_eq!(
         batch_a.clone().run_with_options(&opts_same).unwrap().status,
@@ -855,6 +859,7 @@ fn law_store_dir_reuses_laws_across_distinct_shifts_and_guards_lock_paths() {
         checkpoint_dir: Some(same_dir.0.clone()),
         law_store_dir: Some(same_dir.0.join("nested")),
         continue_on_outcome_error: false,
+        ..Default::default()
     };
     assert!(matches!(
         batch_a.clone().run_with_options(&nested),
@@ -864,6 +869,7 @@ fn law_store_dir_reuses_laws_across_distinct_shifts_and_guards_lock_paths() {
         checkpoint_dir: Some(same_dir.0.join("nonexistent/../cp_sub")),
         law_store_dir: Some(same_dir.0.join("cp_sub/child")),
         continue_on_outcome_error: false,
+        ..Default::default()
     };
     assert!(matches!(
         batch_a.run_with_options(&nested_dotdot),
@@ -896,6 +902,7 @@ fn batch_isolation_recovers_partial_outcomes_and_keeps_shared_errors_fatal() {
         checkpoint_dir: Some(cp.0.clone()),
         law_store_dir: None,
         continue_on_outcome_error: true,
+        ..Default::default()
     };
     let partial = batch.run_with_options(&opts).unwrap();
     assert_eq!(partial.status, "partial");
@@ -949,6 +956,7 @@ fn batch_isolation_recovers_partial_outcomes_and_keeps_shared_errors_fatal() {
             checkpoint_dir: None,
             law_store_dir: None,
             continue_on_outcome_error: true,
+            ..Default::default()
         }),
         Err(EngineError::SharedLaw(_))
     ));
@@ -1048,6 +1056,7 @@ fn concurrent_batch_partial_isolation_matches_serial_order() {
         checkpoint_dir: None,
         law_store_dir: None,
         continue_on_outcome_error: true,
+        ..Default::default()
     };
     let mut serial = base.clone();
     serial.config.fitting.max_threads = 1;
@@ -1113,6 +1122,7 @@ fn post_preflight_worker_fold_failure_and_eif_parity_and_nuisance_degradation() 
         checkpoint_dir: None,
         law_store_dir: None,
         continue_on_outcome_error: true,
+        ..Default::default()
     };
     let mut serial = base.clone();
     serial.config.fitting.max_threads = 1;

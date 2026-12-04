@@ -2,7 +2,7 @@
 //! Cluster-disjoint learning and paired, two-occasion SDR on an immutable cohort.
 pub mod batch;
 mod checkpoint;
-pub use checkpoint::LawRecovery;
+pub use checkpoint::{prune_law_store, LawRecovery, PruneReport};
 pub mod ensemble;
 pub mod multi_wave;
 pub use multi_wave::*;
@@ -32,6 +32,14 @@ pub enum EngineError {
         component: String,
         cause: String,
     },
+    Panic {
+        context: String,
+        message: String,
+    },
+    DegradedNuisanceLaw {
+        tasks: Vec<String>,
+    },
+    Cancelled,
     AllCandidatesFailed {
         task: String,
         candidates: Vec<ensemble::CandidateRecord>,
@@ -53,6 +61,13 @@ impl std::fmt::Display for EngineError {
                 "incompatible checkpoint: expected {expected}, found {found}"
             ),
             Self::Checkpoint { component, cause } => write!(f, "checkpoint {component}: {cause}"),
+            Self::Panic { context, message } => write!(f, "panic during {context}: {message}"),
+            Self::DegradedNuisanceLaw { tasks } => write!(
+                f,
+                "degraded nuisance law(s) collapsed to mean-only fallback: {}",
+                tasks.join(", ")
+            ),
+            Self::Cancelled => write!(f, "Cancelled"),
             Self::Invalid(cause) => write!(f, "Invalid: {cause}"),
             Self::AllCandidatesFailed { task, candidates } => {
                 let cause = candidates

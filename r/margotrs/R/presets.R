@@ -34,8 +34,8 @@ margot_rs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart
   if (any(unused)) stop("unused tuning arguments for ", preset, ": ", paste(names(unused)[unused], collapse = ", "))
 
   if (!is.numeric(glm_penalty) || length(glm_penalty) != 1L || !is.null(dim(glm_penalty)) ||
-      !is.finite(glm_penalty) || glm_penalty < 0) {
-    stop("glm_penalty must be a single finite non-negative number")
+      !is.finite(glm_penalty) || glm_penalty <= 0) {
+    stop("glm_penalty must be a single finite positive number")
   }
   if (!is.logical(glm_standardize) || length(glm_standardize) != 1L || !is.null(dim(glm_standardize)) ||
       is.na(glm_standardize)) {
@@ -44,6 +44,16 @@ margot_rs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart
   controls <- list(penalty = as.numeric(glm_penalty), tolerance = 1e-12,
                    max_iterations = 150L, standardize = isTRUE(glm_standardize))
   candidates <- list(list(algorithm = "mean"), list(algorithm = regression, controls = controls))
+  # Exposure and observation laws feed directly into inverse-probability weights; add a
+  # stronger 1e-2 standardised ridge safeguard alongside light regularisation to prevent
+  # quasi-separation blowups while keeping cross-validated accuracy intact.
+  is_propensity <- preset %in% c("exposure_linear", "exposure_nonlinear",
+                                 "observation_linear", "observation_nonlinear")
+  if (is_propensity && glm_penalty < 1e-2) {
+    safeguard <- list(penalty = 1e-2, tolerance = 1e-12,
+                      max_iterations = 150L, standardize = isTRUE(glm_standardize))
+    candidates[[length(candidates) + 1L]] <- list(algorithm = regression, controls = safeguard)
+  }
   if (linear) return(candidates)
 
   .margot_rs_count(n_trees, "n_trees", 1L)

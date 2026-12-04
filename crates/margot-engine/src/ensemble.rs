@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -279,16 +279,28 @@ fn degraded_laws_matching(
     degraded
 }
 
+/// Classify exposure laws explicitly by task role (`.../g1` for 2-wave, `.../g/1` for 3+-wave)
+/// rather than response type so non-exposure categorical models are never misclassified.
+pub(crate) fn is_exposure_task(task: &str) -> bool {
+    let mut parts = task.rsplit('/');
+    let Some(last) = parts.next() else {
+        return false;
+    };
+    if last.starts_with('g') && last.len() > 1 && last[1..].bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        return parts.next() == Some("g");
+    }
+    false
+}
+
 pub(crate) fn degraded_exposure_laws(learning: &[LearningRecord]) -> Vec<DegradedExposureLaw> {
-    degraded_laws_matching(learning, |record| {
-        matches!(record.response_kind, ResponseKind::Categorical(_))
-    })
+    degraded_laws_matching(learning, |record| is_exposure_task(&record.task))
 }
 
 pub(crate) fn degraded_nuisance_laws(learning: &[LearningRecord]) -> Vec<DegradedExposureLaw> {
-    degraded_laws_matching(learning, |record| {
-        !matches!(record.response_kind, ResponseKind::Categorical(_))
-    })
+    degraded_laws_matching(learning, |record| !is_exposure_task(&record.task))
 }
 pub(crate) fn validation_metric<'de, D: serde::Deserializer<'de>>(
     de: D,
@@ -456,6 +468,7 @@ pub fn fit_ensemble(
             detail: ReportDetail::Full,
             threads: 1,
             budget: None,
+            cancel: None,
         },
     )
 }
@@ -469,19 +482,39 @@ pub(crate) struct ThreadBudget {
 
 pub(crate) struct ThreadPermit<'a> {
     budget: &'a ThreadBudget,
-    extra: usize,
+    extra: AtomicUsize,
 }
 
 impl ThreadPermit<'_> {
     pub(crate) fn extra(&self) -> usize {
-        self.extra
+        self.extra.load(Ordering::Acquire)
+    }
+
+    /// Return one borrowed helper token to the shared pool as soon as a helper finishes.
+    pub(crate) fn release_one(&self) {
+        let mut cur = self.extra.load(Ordering::Acquire);
+        while cur > 0 {
+            match self.extra.compare_exchange_weak(
+                cur,
+                cur - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.budget.extra.fetch_add(1, Ordering::Release);
+                    return;
+                }
+                Err(next) => cur = next,
+            }
+        }
     }
 }
 
 impl Drop for ThreadPermit<'_> {
     fn drop(&mut self) {
-        if self.extra > 0 {
-            self.budget.extra.fetch_add(self.extra, Ordering::Release);
+        let remaining = self.extra.swap(0, Ordering::AcqRel);
+        if remaining > 0 {
+            self.budget.extra.fetch_add(remaining, Ordering::Release);
         }
     }
 }
@@ -503,7 +536,7 @@ impl ThreadBudget {
         if max_extra == 0 {
             return ThreadPermit {
                 budget: self,
-                extra: 0,
+                extra: AtomicUsize::new(0),
             };
         }
         let mut cur = self.extra.load(Ordering::Acquire);
@@ -512,7 +545,7 @@ impl ThreadBudget {
             if take == 0 {
                 return ThreadPermit {
                     budget: self,
-                    extra: 0,
+                    extra: AtomicUsize::new(0),
                 };
             }
             match self.extra.compare_exchange_weak(
@@ -524,7 +557,7 @@ impl ThreadBudget {
                 Ok(_) => {
                     return ThreadPermit {
                         budget: self,
-                        extra: take,
+                        extra: AtomicUsize::new(take),
                     };
                 }
                 Err(next) => cur = next,
@@ -538,6 +571,7 @@ pub(crate) struct FitOptions {
     pub detail: ReportDetail,
     pub threads: usize,
     pub budget: Option<Arc<ThreadBudget>>,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 pub(crate) fn fit_ensemble_budgeted(
@@ -561,6 +595,7 @@ pub(crate) fn fit_fixed_target(
     spec: EnsembleSpec<'_>,
     task: &str,
     detail: ReportDetail,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(Ensemble, LearningRecord)> {
     let [candidate] = spec.library else {
         return Err(DataError("expected one fixed target learner").into());
@@ -571,14 +606,20 @@ pub(crate) fn fit_fixed_target(
     let matrix = DesignMatrix::from_view(view.predictors())?;
     let id = format!("{task}/candidate/0");
     let keep_audit = detail.keeps_audit();
-    let request = FitRequest::from_training(&id, spec.kind, &matrix, view)?
+    let mut request = FitRequest::from_training(&id, spec.kind, &matrix, view)?
         .with_controls(candidate.controls)
         .with_random_stream(seed(&(spec.root_seed, &id)))
         .with_training_diagnostics(keep_audit);
-    let model = candidate
-        .algorithm
-        .fit(request, None)
-        .map_err(|e| EngineError::Invalid(format!("{}: {}", e.task_identity, e.failure)))?;
+    if let Some(flag) = cancel {
+        request = request.with_cancellation(flag);
+    }
+    let model = candidate.algorithm.fit(request, None).map_err(|e| {
+        if e.failure == Failure::Cancelled {
+            EngineError::Cancelled
+        } else {
+            EngineError::Invalid(format!("{}: {}", e.task_identity, e.failure))
+        }
+    })?;
     let mut out = CandidateRecord {
         weight: 1.0,
         ..Default::default()
@@ -676,6 +717,8 @@ fn is_fatal_control_error(err: &EngineError) -> bool {
         EngineError::Checkpoint { .. }
             | EngineError::IncompatibleCheckpoint { .. }
             | EngineError::SharedLaw(_)
+            | EngineError::Panic { .. }
+            | EngineError::Cancelled
     )
 }
 struct CandidateFit<'s> {
@@ -719,10 +762,13 @@ impl CandidateFit<'_> {
                 let x = DesignMatrix::from_view(views.train.predictors())?;
                 let fit_id = format!("{identity}/penalty/{fold}");
                 let keep_audit = self.detail.keeps_audit();
-                let r = FitRequest::from_training(&fit_id, kind, &x, &views.train)?
+                let mut r = FitRequest::from_training(&fit_id, kind, &x, &views.train)?
                     .with_controls(controls)
                     .with_random_stream(seed(&(self.spec.root_seed, &fit_id)))
                     .with_training_diagnostics(keep_audit);
+                if let Some(flag) = split.cancel {
+                    r = r.with_cancellation(flag);
+                }
                 let training_digest = if keep_audit {
                     training_digest(r)
                 } else {
@@ -765,6 +811,9 @@ impl CandidateFit<'_> {
                             *sum = f64::INFINITY;
                             fold_failures[index] = Some(e.failure.to_string());
                             continue;
+                        }
+                        Err(e) if e.failure == Failure::Cancelled => {
+                            return Err(EngineError::Cancelled);
                         }
                         Err(e) => {
                             return Err(EngineError::Invalid(format!(
@@ -889,6 +938,66 @@ pub(crate) fn map_ordered_with_tail_budget<J: Send, T: Send>(
     })
 }
 
+/// Like `map_ordered`, but acquires extra helper threads from `budget` and returns each
+/// helper's token as soon as that helper drains the queue instead of waiting for siblings.
+pub(crate) fn map_ordered_budgeted<J: Send, T: Send>(
+    jobs: Vec<J>,
+    base_threads: usize,
+    budget: Option<&ThreadBudget>,
+    run: impl Fn(J) -> T + Sync,
+) -> Result<Vec<T>> {
+    let needed = jobs.len().saturating_sub(base_threads);
+    let permit = budget.map(|b| b.acquire_up_to(needed));
+    let extra = permit.as_ref().map_or(0, ThreadPermit::extra);
+    let workers = (base_threads + extra).min(jobs.len());
+    if workers <= 1 {
+        return Ok(jobs.into_iter().map(run).collect());
+    }
+    let queue = Mutex::new(jobs.into_iter().enumerate().rev());
+    let run_loop = |release_on_exit: bool| {
+        let mut results = Vec::new();
+        loop {
+            let job = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next();
+            let Some((i, job)) = job else { break };
+            results.push((i, run(job)));
+        }
+        if release_on_exit {
+            if let Some(p) = &permit {
+                p.release_one();
+            }
+        }
+        results
+    };
+    let helper_count = workers - 1;
+    let borrowed_helpers = extra.min(helper_count);
+    let run_ref = &run_loop;
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(helper_count);
+        for helper_idx in 0..helper_count {
+            let release_on_exit = helper_idx < borrowed_helpers;
+            handles.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, move || run_ref(release_on_exit))
+                    .map_err(|e| {
+                        EngineError::Invalid(format!("could not start fit worker: {e}"))
+                    })?,
+            );
+        }
+        let mut results = run_loop(false);
+        for handle in handles {
+            match handle.join() {
+                Ok(batch) => results.extend(batch),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        results.sort_unstable_by_key(|(i, _)| *i);
+        Ok(results.into_iter().map(|(_, result)| result).collect())
+    })
+}
+
 // Each worker takes another independent fit as soon as it finishes. The calling
 // thread is one worker, including when the caller is itself an outer-fold worker.
 pub(crate) fn map_ordered<J: Send, T: Send>(
@@ -961,10 +1070,12 @@ struct TrainingSplit<'s, 'a, C: CohortIdentity> {
     matrix: &'s OnceLock<std::result::Result<DesignMatrix, Failure>>,
     spec: EnsembleSpec<'s>,
     detail: ReportDetail,
+    cancel: Option<&'s AtomicBool>,
     inputs: OnceLock<std::result::Result<FitInputs<'s>, Failure>>,
 }
 
 impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         part: &'s Partition<'a, C>,
         train: &'s TrainingView<'a, C::Occasion>,
@@ -973,6 +1084,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
         detail: ReportDetail,
         task: &'s str,
         context: &'s str,
+        cancel: Option<&'s AtomicBool>,
     ) -> Self {
         Self {
             part,
@@ -982,6 +1094,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
             matrix,
             spec,
             detail,
+            cancel,
             inputs: OnceLock::new(),
         }
     }
@@ -997,8 +1110,12 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
                     .map_err(Clone::clone)?;
 
                 let keep_audit = self.detail.keeps_audit();
-                let request = FitRequest::from_training(self.task, self.spec.kind, x, self.train)?
-                    .with_training_diagnostics(keep_audit);
+                let mut request =
+                    FitRequest::from_training(self.task, self.spec.kind, x, self.train)?
+                        .with_training_diagnostics(keep_audit);
+                if let Some(flag) = self.cancel {
+                    request = request.with_cancellation(flag);
+                }
                 let counts: Vec<_> = self
                     .spec
                     .library
@@ -1040,12 +1157,10 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
             };
             prepared.push((*candidate, &mut **out, identity, controls));
         }
-        let needed = prepared.len().saturating_sub(threads);
-        let permit = budget.map(|b| b.acquire_up_to(needed));
-        let effective_threads = threads + permit.as_ref().map_or(0, ThreadPermit::extra);
-        map_ordered(
+        map_ordered_budgeted(
             prepared,
-            effective_threads,
+            threads,
+            budget,
             |(candidate, out, identity, controls)| {
                 controls.and_then(|controls| {
                     let inputs = self.inputs()?;
@@ -1056,7 +1171,11 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
                         .with_random_stream(seed(&(candidate.spec.root_seed, &identity)));
                     let algorithm = candidate.candidate.algorithm;
                     let model = algorithm.fit(r, inputs.bins(algorithm)).map_err(|e| {
-                        EngineError::Invalid(format!("{}: {}", e.task_identity, e.failure))
+                        if e.failure == Failure::Cancelled {
+                            EngineError::Cancelled
+                        } else {
+                            EngineError::Invalid(format!("{}: {}", e.task_identity, e.failure))
+                        }
                     })?;
                     finish(model, &inputs.digest, out)
                 })
@@ -1187,7 +1306,9 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         detail,
         threads,
         budget,
+        cancel,
     } = options;
+    let cancel_ref = cancel.as_deref();
     let splits = assign_nested_folds(part, spec.inner_folds, spec.root_seed, split_context)?;
     let candidates: Vec<_> = spec
         .library
@@ -1254,6 +1375,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                 detail,
                 &label,
                 &child_context,
+                cancel_ref,
             );
             let mut jobs: Vec<_> = candidates
                 .iter()
@@ -1376,7 +1498,16 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
     let (mut eligible, mut combination) = select(&mut records)?;
     let train = prepare(part, split_context, false)?.train;
     let matrix = OnceLock::new();
-    let training = TrainingSplit::new(part, &train, &matrix, spec, detail, task, split_context);
+    let training = TrainingSplit::new(
+        part,
+        &train,
+        &matrix,
+        spec,
+        detail,
+        task,
+        split_context,
+        cancel_ref,
+    );
     let keep_audit = detail.keeps_audit();
     loop {
         let mut all_zero_fallback_reason = None;
@@ -1579,6 +1710,7 @@ mod tests {
             controls: Controls {
                 penalty,
                 max_iterations: 1,
+                standardize: false,
                 ..Default::default()
             },
             penalty_grid: None,
@@ -1618,6 +1750,7 @@ mod tests {
                     detail: ReportDetail::Full,
                     threads,
                     budget: None,
+                    cancel: None,
                 },
                 &mut |p, _, inner| {
                     Ok(Views {

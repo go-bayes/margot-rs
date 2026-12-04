@@ -674,22 +674,23 @@ fn batch_checkpoints_require_matching_report_detail_in_both_directions() {
                 detail,
             ];
             w.run(&args, &bytes, 0);
-            let snapshot = || -> std::collections::BTreeMap<_, _> {
-                fs::read_dir(w.0.join(detail))
-                    .unwrap()
-                    .map(|e| e.unwrap().path())
-                    .flat_map(|path| {
+            let snapshot = || -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+                fn collect_files(
+                    dir: &std::path::Path,
+                    out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>,
+                ) {
+                    for entry in fs::read_dir(dir).unwrap() {
+                        let path = entry.unwrap().path();
                         if path.is_dir() {
-                            fs::read_dir(path)
-                                .unwrap()
-                                .map(|e| e.unwrap().path())
-                                .collect()
+                            collect_files(&path, out);
                         } else {
-                            vec![path]
+                            out.insert(path.clone(), fs::read(path).unwrap());
                         }
-                    })
-                    .map(|path| (path.clone(), fs::read(path).unwrap()))
-                    .collect()
+                    }
+                }
+                let mut out = std::collections::BTreeMap::new();
+                collect_files(&w.0.join(detail), &mut out);
+                out
             };
             let original = snapshot();
             args[5] = other;
@@ -814,8 +815,37 @@ fn inspect_and_export_resumed_batches_project_every_outcome_in_order() {
                 continue;
             }
             let mut combined = Vec::new();
+            let shared_learning = batch.get("shared_learning").and_then(Value::as_array);
+            let shared_libs = batch
+                .get("shared_learning_libraries")
+                .and_then(Value::as_array);
             for (name, report) in batch["outcomes"].as_object().unwrap() {
-                let single = serde_json::to_vec(report).unwrap();
+                let mut standalone = report.clone();
+                if table == "learning" {
+                    if let (Some(shared), Some(libs)) = (shared_learning, shared_libs) {
+                        // Hydrate batch-hoisted shared_learning back onto the single-outcome copy.
+                        let mut merged_libs = libs.clone();
+                        let offset = merged_libs.len();
+                        if let Some(local_libs) = standalone
+                            .get("learning_libraries")
+                            .and_then(Value::as_array)
+                        {
+                            merged_libs.extend(local_libs.iter().cloned());
+                        }
+                        let mut merged_learning = shared.clone();
+                        if let Some(local) = standalone.get("learning").and_then(Value::as_array) {
+                            for mut item in local.iter().cloned() {
+                                if let Some(id) = item.get("library_id").and_then(Value::as_u64) {
+                                    item["library_id"] = json!(id as usize + offset);
+                                }
+                                merged_learning.push(item);
+                            }
+                        }
+                        standalone["learning_libraries"] = Value::Array(merged_libs);
+                        standalone["learning"] = Value::Array(merged_learning);
+                    }
+                }
+                let single = serde_json::to_vec(&standalone).unwrap();
                 let dir = format!("{name}-{table}");
                 w.run(&["export", "-", "--out-dir", &dir], &single, 0);
                 let reference = String::from_utf8(w.read(format!("{dir}/{table}.csv"))).unwrap();
@@ -1083,7 +1113,7 @@ fn checkpoint_run(w: &Work, command: &str, dir: &str, input: &Value) -> Vec<u8> 
 }
 
 fn checkpoint_laws(w: &Work, dir: &str) -> Vec<PathBuf> {
-    let mut paths: Vec<_> = fs::read_dir(w.0.join(dir).join("laws"))
+    let mut paths: Vec<_> = fs::read_dir(w.0.join(dir).join("laws").join("v3"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .filter(|path| path.extension().is_some_and(|ext| ext == "bin"))
@@ -1862,4 +1892,94 @@ fn cli_eif_law_store_and_partial_batch_exit_code_three() {
         .stdout,
     );
     assert_eq!(err_ls["status"], json!("failed"));
+}
+
+#[test]
+fn cli_prune_law_store_preflight_merge_and_degraded_nuisance_gate() {
+    let w = Work::new();
+    let (mut batch, _) = common::batch::three_wave();
+    batch.config.fitting.report_detail = margot_engine::ReportDetail::Eif;
+    let law_dir = w.0.join("store");
+    let pf_path = w.0.join("preflight.json");
+    fs::write(
+        &pf_path,
+        serde_json::to_vec(&json!({
+            "missing_outcome": {"stage": "preflight", "error": "zero observed outcome rows"}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out_path = w.0.join("merged.json");
+    let bytes = serde_json::to_vec(&batch).unwrap();
+    w.run(
+        &[
+            "run-batch",
+            "-",
+            "--law-store-dir",
+            law_dir.to_str().unwrap(),
+            "--continue-on-outcome-error",
+            "--preflight-failures-json",
+            pf_path.to_str().unwrap(),
+            "--out",
+            out_path.to_str().unwrap(),
+        ],
+        &bytes,
+        3,
+    );
+    let merged = json(&fs::read(&out_path).unwrap());
+    assert_eq!(merged["status"], json!("partial"));
+    assert_eq!(
+        merged["failed_outcomes"]["missing_outcome"]["stage"],
+        json!("preflight")
+    );
+    assert_eq!(merged["report_format_version"], json!(2));
+    assert!(!merged["shared_learning"].as_array().unwrap().is_empty());
+
+    // Plant legacy schema-2 JSON law files alongside laws/v3/ and verify dry-run + prune.
+    let legacy_file = law_dir.join("laws").join("law_legacy_v2.json");
+    fs::write(&legacy_file, b"{\"legacy\":true}").unwrap();
+    let dry = json(
+        &w.run(
+            &["prune-law-store", law_dir.to_str().unwrap(), "--dry-run"],
+            &[],
+            0,
+        )
+        .stdout,
+    );
+    assert_eq!(dry["dry_run"], json!(true));
+    assert_eq!(dry["legacy_files_found"], json!(1));
+    assert_eq!(dry["files_removed"], json!(0));
+    assert!(legacy_file.exists());
+    let live = json(
+        &w.run(&["prune-law-store", law_dir.to_str().unwrap()], &[], 0)
+            .stdout,
+    );
+    assert_eq!(live["files_removed"], json!(1));
+    assert!(!legacy_file.exists());
+    assert!(!checkpoint_laws(&w, "store").is_empty());
+
+    // fail_on_degraded_nuisance_law blocks a nuisance law that degrades to mean-only.
+    let mut degraded = batch.clone();
+    degraded.config.fitting.fail_on_degraded_nuisance_law = true;
+    degraded.outcomes[0].terminal = Some(
+        serde_json::from_value(json!([
+            {"algorithm": "mean"},
+            {"algorithm": "logistic", "controls": {"penalty": 1e-4, "tolerance": 1e-12, "max_iterations": 0, "standardize": true}}
+        ]))
+        .unwrap(),
+    );
+    let err = json(
+        &w.run(
+            &["run-batch", "-"],
+            &serde_json::to_vec(&degraded).unwrap(),
+            2,
+        )
+        .stdout,
+    );
+    assert_eq!(err["status"], json!("failed"));
+    assert!(
+        err["error"]["BatchOutcome"]["cause"]["DegradedNuisanceLaw"]["tasks"]
+            .as_array()
+            .is_some_and(|t| !t.is_empty())
+    );
 }

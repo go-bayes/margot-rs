@@ -20,6 +20,7 @@ use margot_sdr::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
+    panic::{catch_unwind, AssertUnwindSafe},
     path::PathBuf,
     sync::{Arc, Mutex, RwLock},
     time::Instant,
@@ -32,6 +33,7 @@ pub struct PipelineOptions {
     pub checkpoint_dir: Option<PathBuf>,
     pub law_store_dir: Option<PathBuf>,
     pub continue_on_outcome_error: bool,
+    pub preflight_failures: BTreeMap<String, crate::BatchOutcomeFailure>,
 }
 
 pub(crate) const INFERENCE_CONVENTION: &str = "D = w*(phi-point)/mean(w). U sums w*(phi-point) within independent units. Paired covariance uses the finite-unit correction. Eligible intervals use the two-sided 95% normal critical value. Weight-estimation uncertainty is omitted.";
@@ -89,6 +91,8 @@ pub struct PipelineConfig {
     pub skip_identity_exposure_laws: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fail_on_degraded_exposure_law: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fail_on_degraded_nuisance_law: bool,
     pub inner_folds: u16,
     pub root_seed: u64,
     pub exposure: Vec<Candidate>,
@@ -564,7 +568,29 @@ impl FoldSharedCache {
                 .inflight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            map.entry(key).or_default().clone()
+            map.entry(key.clone()).or_default().clone()
+        };
+        struct InflightCleanup<'a, K: Eq + std::hash::Hash> {
+            map: &'a Mutex<HashMap<K, Arc<Mutex<()>>>>,
+            key: K,
+        }
+        impl<K: Eq + std::hash::Hash> Drop for InflightCleanup<'_, K> {
+            fn drop(&mut self) {
+                let mut map = self
+                    .map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map
+                    .get(&self.key)
+                    .is_some_and(|lock| Arc::strong_count(lock) == 2)
+                {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        let _cleanup = InflightCleanup {
+            map: &self.inflight,
+            key,
         };
         let _single_flight = key_lock
             .lock()
@@ -578,7 +604,22 @@ impl FoldSharedCache {
         )? {
             return Ok((hit, false));
         }
-        let result = fit();
+        let result = match catch_unwind(AssertUnwindSafe(fit)) {
+            Ok(res) => res,
+            Err(payload) => {
+                let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "non-string panic payload".to_owned()
+                };
+                return Err(EngineError::SharedLaw(Box::new(EngineError::Panic {
+                    context: task.to_owned(),
+                    message,
+                })));
+            }
+        };
         match result {
             Ok((fitted, recovered, elapsed)) => {
                 let mut guard = self
@@ -687,13 +728,50 @@ impl TerminalObsCache {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.entry(key.clone()).or_default().clone()
         };
+        struct ObsInflightCleanup<'a> {
+            map: &'a Mutex<HashMap<TerminalObsKey, Arc<Mutex<()>>>>,
+            key: TerminalObsKey,
+        }
+        impl Drop for ObsInflightCleanup<'_> {
+            fn drop(&mut self) {
+                let mut map = self
+                    .map
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if map
+                    .get(&self.key)
+                    .is_some_and(|lock| Arc::strong_count(lock) == 2)
+                {
+                    map.remove(&self.key);
+                }
+            }
+        }
+        let _cleanup = ObsInflightCleanup {
+            map: &self.inflight,
+            key: key.clone(),
+        };
         let _single_flight = key_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(hit) = self.lookup(&key, report_detail) {
             return Ok((hit, false));
         }
-        let (fitted, recovered) = fit()?;
+        let (fitted, recovered) = match catch_unwind(AssertUnwindSafe(fit)) {
+            Ok(res) => res?,
+            Err(payload) => {
+                let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "non-string panic payload".to_owned()
+                };
+                return Err(EngineError::Panic {
+                    context: task.to_owned(),
+                    message,
+                });
+            }
+        };
         let mut guard = self
             .entries
             .write()
@@ -841,6 +919,7 @@ impl Runner<'_> {
             detail: self.config.report_detail,
             threads: self.threads,
             budget: None,
+            cancel: None,
         }
     }
 

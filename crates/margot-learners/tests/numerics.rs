@@ -176,6 +176,7 @@ fn fit(
     let r = FitRequest::unchecked_for_benchmark("test/fold/train", kind, x, y, w).with_controls(
         Controls {
             penalty: 0.25,
+            standardize: false,
             ..Controls::default()
         },
     );
@@ -1017,4 +1018,83 @@ fn standardised_glm_solvers_are_affine_invariant_and_stable_at_light_penalty() {
         .unwrap();
     assert!(sep_fit.coefficients().iter().all(|v| v.is_finite()));
     assert_eq!(sep_fit.coefficients()[3], 0.0);
+}
+
+#[test]
+fn standardised_solvers_preserve_precision_under_extreme_shifts_and_scales() {
+    let default_controls = Controls::default();
+    assert_eq!(default_controls.penalty, 1e-4);
+    assert!(default_controls.standardize);
+
+    // Exact reproduction of extreme mean offset (1e16 + x, even integers are exact at ULP(1e16)=2)
+    // and extreme scale (1e-200 * x, 1e200 * x) where raw unscaling would otherwise suffer
+    // catastrophic cancellation or variance underflow.
+    let xs = [-4.0_f64, -2.0, 0.0, 2.0, 4.0, -2.0, 2.0, 4.0, -4.0];
+    let y_real = [-3.75_f64, -1.75, 0.25, 2.25, 4.25, -1.25, 1.75, 3.75, -4.25];
+    let y_bin = [0.0_f64, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 0.0];
+    let y_cat = [0.0_f64, 0.0, 1.0, 2.0, 2.0, 1.0, 1.0, 2.0, 0.0];
+    let w = [1.0, 1.5, 1.0, 0.8, 1.2, 1.0, 1.0, 0.9, 1.1];
+    let cat_kind = ResponseKind::Categorical(vec![0, 1, 2]);
+    let ids: Vec<String> = (0..xs.len()).map(|i| i.to_string()).collect();
+
+    let x_base = DesignMatrix::new(ids.clone(), vec!["x".into()], xs.to_vec()).unwrap();
+    // 1e16 + x shifts the predictor to 16 digits of offset while preserving exact differences on [-2, 2].
+    let x_offset = DesignMatrix::new(
+        ids.clone(),
+        vec!["x".into()],
+        xs.iter().map(|&v| 1e16_f64 + v).collect(),
+    )
+    .unwrap();
+    let x_tiny = DesignMatrix::new(
+        ids.clone(),
+        vec!["x".into()],
+        xs.iter().map(|&v| 1e-200_f64 * v).collect(),
+    )
+    .unwrap();
+    let x_huge = DesignMatrix::new(
+        ids,
+        vec!["x".into()],
+        xs.iter().map(|&v| 1e200_f64 * v).collect(),
+    )
+    .unwrap();
+
+    let elastic = WeightedElasticNetLearner {
+        alpha: 0.5,
+        standardize: true,
+    };
+    let cases: [(&dyn Learner, &ResponseKind, &[f64]); 5] = [
+        (&WeightedRidgeLearner, &ResponseKind::Real, &y_real),
+        (&elastic, &ResponseKind::Real, &y_real),
+        (&WeightedLogisticRidgeLearner, &ResponseKind::Binary, &y_bin),
+        (&WeightedMultinomialRidgeLearner, &cat_kind, &y_cat),
+        (&WeightedProportionalOddsLearner, &cat_kind, &y_cat),
+    ];
+
+    for (learner, kind, y) in cases {
+        let base_model = learner
+            .fit(
+                FitRequest::unchecked_for_benchmark("base", kind, &x_base, y, &w)
+                    .with_controls(default_controls),
+            )
+            .unwrap();
+        let base_pred = values(&base_model, &x_base);
+        for (label, x_alt) in [
+            ("offset_1e16", &x_offset),
+            ("tiny_1e-200", &x_tiny),
+            ("huge_1e200", &x_huge),
+        ] {
+            let alt_model = learner
+                .fit(
+                    FitRequest::unchecked_for_benchmark(label, kind, x_alt, y, &w)
+                        .with_controls(default_controls),
+                )
+                .unwrap();
+            let alt_pred = values(&alt_model, x_alt);
+            for (a, b) in base_pred.iter().zip(&alt_pred) {
+                for (&va, &vb) in a.iter().zip(b) {
+                    close(va, vb, 1e-10);
+                }
+            }
+        }
+    }
 }

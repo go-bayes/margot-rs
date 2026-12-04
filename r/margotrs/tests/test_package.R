@@ -10,10 +10,13 @@ expect_error <- function(expr, text) {
 test_presets <- function(root) {
   path <- file.path(root, "preset.json")
   controls <- '{"penalty":0.0001,"tolerance":1e-12,"max_iterations":150,"standardize":true}'
-  regression_json <- function(name) sprintf('{"algorithm":"%s","controls":%s}', name, controls)
+  safeguard <- '{"penalty":0.01,"tolerance":1e-12,"max_iterations":150,"standardize":true}'
+  regression_json <- function(name, ctrl = controls) sprintf('{"algorithm":"%s","controls":%s}', name, ctrl)
   golden <- c(mean = '{"algorithm":"mean"}',
               ridge = regression_json("ridge"), logistic = regression_json("logistic"),
+              logistic_safeguard = regression_json("logistic", safeguard),
               proportional_odds = regression_json("proportional_odds"),
+              proportional_odds_safeguard = regression_json("proportional_odds", safeguard),
               forest = '{"algorithm":{"forest":{"n_trees":80,"mtry":null,"min_node_size":5,"max_depth":12,"max_bins":64,"sample_fraction":1}}}',
               hist_gbm = '{"algorithm":{"hist_gbm":{"n_rounds":80,"learning_rate":0.05,"max_depth":4,"max_bins":64,"l2_leaf":0.01,"min_child_weight":0.001,"min_split_gain":0}}}',
               xbart_continuous = '{"algorithm":{"xbart":{"n_trees":25,"burn_in":6,"n_sweeps":12,"max_depth":5,"max_bins":64,"min_node_size":5,"prior_alpha":0.95,"prior_beta":1.25,"leaf_prior_scale":0.5}}}',
@@ -32,8 +35,9 @@ test_presets <- function(root) {
     check_wire(margot_rs_library("five_fam_xbart", kind), families)
   }
   for (role in c("exposure", "observation")) {
-    families <- c("mean", if (role == "exposure") "proportional_odds" else "logistic", "forest", "hist_gbm")
-    check_wire(margot_rs_library(paste0(role, "_linear")), families[1:2])
+    reg <- if (role == "exposure") "proportional_odds" else "logistic"
+    families <- c("mean", reg, paste0(reg, "_safeguard"), "forest", "hist_gbm")
+    check_wire(margot_rs_library(paste0(role, "_linear")), families[1:3])
     check_wire(margot_rs_library(paste0(role, "_nonlinear")), families)
   }
   check_wire(margot_rs_library(outcome_kind = "continuous"), c("mean", "ridge"))
@@ -84,7 +88,7 @@ test_presets <- function(root) {
   custom_glm <- margot_rs_library("linear", "continuous", glm_penalty = 0.01, glm_standardize = FALSE)
   stopifnot(identical(custom_glm[[2L]]$controls$penalty, 0.01),
             identical(custom_glm[[2L]]$controls$standardize, FALSE))
-  for (bad in list(-1, Inf, NaN, NA_real_, "0.01", c(0.1, 0.2), matrix(0.1))) {
+  for (bad in list(0, -1, Inf, NaN, NA_real_, "0.01", c(0.1, 0.2), matrix(0.1))) {
     expect_error(margot_rs_library("linear", "continuous", glm_penalty = bad), "glm_penalty")
   }
   for (bad in list(NA, 1, "true", c(TRUE, FALSE), matrix(TRUE))) {
@@ -747,7 +751,7 @@ test_positivity <- function(root) {
             identical(run$exposure_law_digests, two$exposure_law_digests),
             run$timings$recovered_shared_laws == 6L,
             "Recovered laws: 6 shared, 0 terminal observation, 0 terminal outcome" %in% capture.output(print(run)),
-            length(list.files(file.path(checkpoint, "laws"), pattern = "^law_")) > 6L)
+            length(list.files(file.path(checkpoint, "laws", "v3"), pattern = "^law_")) > 6L)
   writeLines("policy_name", positivity_only[["policies"]])
   stopifnot(identical(margot_rs_read_tables(out_dir), margot_rs_read_tables(run)))
 
@@ -1322,8 +1326,21 @@ test_lmtp_workflow_and_adapters <- function(root) {
     }
   )
   stopifnot(length(rr_warn) >= 1L,
-            identical(rownames(mc_rr$combined_tables$combined_outcomes_shift_up_vs_null), "y_bin"))
+            identical(rownames(mc_rr$combined_tables$combined_outcomes_shift_up_vs_null), "y_bin"),
+            is.data.frame(attr(mc_rr, "unavailable_contrasts")),
+            nrow(attr(mc_rr, "unavailable_contrasts")) >= 1L,
+            "y_cont" %in% attr(mc_rr, "unavailable_contrasts")$outcome)
   expect_error(margot_rs_as_margot_lmtp(fit_rr_mix, contrast_scale = "rr", allow_partial = FALSE), "strictly positive")
+
+  # EIF adapters also fail closed on degraded nuisance laws unless allow_degraded = TRUE.
+  fit_deg_nuis <- fit
+  fit_deg_nuis$shifts$shift_up$outcomes$y_cont$degraded_nuisance_laws <- list(list(task = "outer/0/q/3"))
+  expect_error(margot_rs_as_lmtp(fit_deg_nuis, outcome = "y_cont", shift = "shift_up"), "degraded nuisance law")
+  stopifnot(is.list(margot_rs_as_lmtp(fit_deg_nuis, outcome = "y_cont", shift = "shift_up", allow_degraded = TRUE)))
+  diag_sum <- margot_rs_diagnostics(fit)$summary
+  stopifnot(all(c("requested_nesting_depth", "chain_bound", "min_exposure_prob",
+                  "min_observation_prob", "nuisance_audit_performed") %in% names(diag_sum)),
+            all(isTRUE(diag_sum$nuisance_audit_performed[[1L]])))
 }
 
 test_package <- function() {

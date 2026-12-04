@@ -19,7 +19,8 @@ margot_rs_lmtp(data, id, exposures, outcomes, outcome_kinds,
   seed, threads = NULL, out_dir, checkpoint_dir = NULL,
   law_store_dir = NULL, report_detail = c("eif", "compact", "full"),
   continue_on_outcome_error = FALSE, fail_on_degraded_exposure_law = FALSE,
-  overwrite = FALSE, allow_in_repo = FALSE, bin = margot_rs_locate_bin())
+  fail_on_degraded_nuisance_law = FALSE, overwrite = FALSE,
+  allow_in_repo = FALSE, bin = margot_rs_locate_bin())
 
 \method{print}{margot_rs_lmtp_result}(x, ...)
 }
@@ -53,6 +54,7 @@ margot_rs_lmtp(data, id, exposures, outcomes, outcome_kinds,
 \item{report_detail}{Detail level: \code{"eif"} (default), \code{"compact"}, or \code{"full"}.}
 \item{continue_on_outcome_error}{Logical. Isolate endpoint-local validation, budget and fitting errors (recording them in \code{failed_outcomes} with \code{status = "partial"}) while keeping shared cohort, shared-law, degraded-exposure and checkpoint errors fatal.}
 \item{fail_on_degraded_exposure_law}{Logical. Fail at fit time if an unskipped exposure law collapses to marginal mean after candidate failures. When \code{FALSE}, degraded exposure laws emit a warning and EIF adapters still fail closed unless \code{allow_degraded = TRUE}.}
+\item{fail_on_degraded_nuisance_law}{Logical. Fail at fit time if any observation or outcome nuisance law collapses to marginal mean after candidate failures. When \code{FALSE}, degraded nuisance laws emit a warning and EIF adapters still fail closed unless \code{allow_degraded = TRUE}.}
 \item{overwrite, allow_in_repo, bin}{Output replacement flag, repository-directory override and executable path.}
 \item{x}{A \code{margot_rs_lmtp_result} object.}
 \item{...}{Unused additional arguments.}

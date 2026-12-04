@@ -53,7 +53,11 @@ struct RunView<T> {
     schema_version: u32,
     occasions: Option<usize>,
     nesting_mode: Option<String>,
+    #[serde(default)]
+    requested_nesting_depth: Option<usize>,
     effective_nesting_depth: Option<usize>,
+    #[serde(default)]
+    chain_bound: Option<usize>,
     status: String,
     config: OutcomeConfig,
     regularisation_status: Option<RegularisationStatus>,
@@ -80,6 +84,12 @@ struct RunView<T> {
     degraded_exposure_laws: Vec<crate::ensemble::DegradedExposureLaw>,
     #[serde(default)]
     degraded_nuisance_laws: Vec<crate::ensemble::DegradedExposureLaw>,
+    #[serde(default)]
+    nuisance_audit_performed: bool,
+    #[serde(default)]
+    min_exposure_prob: Option<f64>,
+    #[serde(default)]
+    min_observation_prob: Option<f64>,
     timings: Option<T>,
 }
 
@@ -277,6 +287,10 @@ fn learning_rows(
 
 impl<T: Serialize> RunView<T> {
     fn summary(&self) -> io::Result<Value> {
+        self.summary_with_shared(&[])
+    }
+
+    fn summary_with_shared(&self, shared_learning_rows: &[Value]) -> io::Result<Value> {
         let trim = self.config.trim;
         let status = self.regularisation_status.unwrap_or_else(|| trim.status());
         let note = self.regularisation_note.as_deref().or_else(|| {
@@ -406,6 +420,8 @@ impl<T: Serialize> RunView<T> {
                 "occasion count differs from report dimensions",
             ));
         }
+        let mut learning = shared_learning_rows.to_vec();
+        learning.extend(learning_rows(&self.learning, &self.learning_libraries)?);
         let mut summary = json!({
             "report_type": "run",
             "schema_version": self.schema_version,
@@ -422,18 +438,27 @@ impl<T: Serialize> RunView<T> {
             "risk_ratio": self.risk_ratio,
             "risk_ratio_absence_reason": ratio_absence,
             "support": support,
-            "learning": learning_rows(&self.learning, &self.learning_libraries)?,
+            "learning": learning,
             "degraded_exposure_laws": self.degraded_exposure_laws,
             "degraded_nuisance_laws": self.degraded_nuisance_laws,
+            "nuisance_audit_performed": self.nuisance_audit_performed,
+            "min_exposure_prob": self.min_exposure_prob,
+            "min_observation_prob": self.min_observation_prob,
             "timings": self.timings,
         });
         if self.schema_version == 2 {
             summary["occasions"] = json!(waves);
             summary["nesting_mode"] = json!(self.nesting_mode);
+            if let Some(req) = self.requested_nesting_depth {
+                summary["requested_nesting_depth"] = json!(req);
+            }
             let depth = self.effective_nesting_depth.ok_or_else(|| {
                 io::Error::other("schema-v2 run report requires effective_nesting_depth")
             })?;
             summary["effective_nesting_depth"] = json!(depth);
+            if let Some(bound) = self.chain_bound {
+                summary["chain_bound"] = json!(bound);
+            }
         }
         Ok(summary)
     }
@@ -449,6 +474,10 @@ struct BatchView<T> {
     waves: Option<usize>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    shared_learning_libraries: Vec<Vec<crate::ensemble::Candidate>>,
+    #[serde(default)]
+    shared_learning: Vec<Learning>,
     outcomes: BTreeMap<String, RunView<T>>,
     #[serde(default)]
     failed_outcomes: BTreeMap<String, crate::BatchOutcomeFailure>,
@@ -479,6 +508,7 @@ impl<T: Serialize> BatchView<T> {
             self.regularisation_status
                 .and_then(RegularisationStatus::note)
         });
+        let shared_rows = learning_rows(&self.shared_learning, &self.shared_learning_libraries)?;
         let mut outcomes = BTreeMap::new();
         for (name, run) in self.outcomes {
             if run.schema_version != version || (version == 2 && run.occasions != Some(waves)) {
@@ -486,7 +516,7 @@ impl<T: Serialize> BatchView<T> {
                     "inconsistent report dimensions for {name:?}"
                 )));
             }
-            outcomes.insert(name, run.summary()?);
+            outcomes.insert(name, run.summary_with_shared(&shared_rows)?);
         }
         let batch_status = match self.status.as_deref() {
             Some("partial") => "partial",

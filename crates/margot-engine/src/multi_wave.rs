@@ -4,14 +4,14 @@ use crate::checkpoint::{
 };
 use crate::ensemble::{
     degraded_exposure_laws, degraded_nuisance_laws, fallback_reason, fit_fixed_target, fit_with,
-    map_ordered, map_ordered_with_tail_budget, penalty_losses, validation_metric, Candidate,
-    CandidateRecord, Combiner, DegradedExposureLaw, Ensemble, EnsembleCombination, EnsembleSpec,
-    FailedPenalty, FitOptions, FitRecord, LearningRecord, PenaltySelection, ThreadBudget,
-    ThreadPermit, Views,
+    map_ordered_budgeted, map_ordered_with_tail_budget, penalty_losses, validation_metric,
+    Candidate, CandidateRecord, Combiner, DegradedExposureLaw, Ensemble, EnsembleCombination,
+    EnsembleSpec, FailedPenalty, FitOptions, FitRecord, LearningRecord, PenaltySelection,
+    ThreadBudget, Views,
 };
 use crate::pipeline::{
     ensemble_spec, predict, thread_budget, validate_outcome, FoldSharedCache, LawFit,
-    TerminalObsCache,
+    LawPredictions, TerminalObsCache,
 };
 use crate::{EngineError, Estimate, PipelineConfig, PipelineOptions, ReportDetail, Result};
 use margot_core::{
@@ -26,7 +26,15 @@ use margot_sdr::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
-use std::{collections::BTreeMap, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, HashSet},
+    panic::{catch_unwind, AssertUnwindSafe},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
+};
 
 const ARMS: [&str; 2] = ["natural", "shift"];
 const SIDES: [Side; 2] = [Side::Training, Side::Validation];
@@ -130,7 +138,11 @@ pub struct MultiWaveRunReport {
     pub engine_version: ReportLabel,
     pub occasions: usize,
     pub nesting_mode: ReportLabel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_nesting_depth: Option<usize>,
     pub effective_nesting_depth: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_bound: Option<usize>,
     pub recursion: ReportLabel,
     pub config: MultiWaveRunConfig,
     pub regularisation_status: RegularisationStatus,
@@ -156,6 +168,12 @@ pub struct MultiWaveRunReport {
     pub degraded_exposure_laws: Vec<DegradedExposureLaw>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_nuisance_laws: Vec<DegradedExposureLaw>,
+    #[serde(default)]
+    pub nuisance_audit_performed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_exposure_prob: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_observation_prob: Option<f64>,
     pub natural: Estimate,
     pub shift: Estimate,
     pub contrast: Estimate,
@@ -176,7 +194,11 @@ struct ReportWire {
     occasions: usize,
     #[serde(deserialize_with = "crate::checkpoint::report_label")]
     nesting_mode: ReportLabel,
+    #[serde(default)]
+    requested_nesting_depth: Option<usize>,
     effective_nesting_depth: usize,
+    #[serde(default)]
+    chain_bound: Option<usize>,
     #[serde(deserialize_with = "crate::checkpoint::report_label")]
     recursion: ReportLabel,
     config: MultiWaveRunConfig,
@@ -210,6 +232,12 @@ struct ReportWire {
     degraded_exposure_laws: Vec<DegradedExposureLaw>,
     #[serde(default)]
     degraded_nuisance_laws: Vec<DegradedExposureLaw>,
+    #[serde(default)]
+    nuisance_audit_performed: bool,
+    #[serde(default)]
+    min_exposure_prob: Option<f64>,
+    #[serde(default)]
+    min_observation_prob: Option<f64>,
     natural: Box<RawValue>,
     shift: Box<RawValue>,
     contrast: Box<RawValue>,
@@ -264,7 +292,9 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
             engine_version: wire.engine_version,
             occasions: wire.occasions,
             nesting_mode: wire.nesting_mode,
+            requested_nesting_depth: wire.requested_nesting_depth,
             effective_nesting_depth: wire.effective_nesting_depth,
+            chain_bound: wire.chain_bound,
             recursion: wire.recursion,
             config: wire.config,
             regularisation_status: wire.regularisation_status,
@@ -292,6 +322,9 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
                 .collect::<serde_json::Result<_>>()?,
             degraded_exposure_laws: wire.degraded_exposure_laws,
             degraded_nuisance_laws: wire.degraded_nuisance_laws,
+            nuisance_audit_performed: wire.nuisance_audit_performed,
+            min_exposure_prob: wire.min_exposure_prob,
+            min_observation_prob: wire.min_observation_prob,
             natural,
             shift,
             contrast,
@@ -440,8 +473,12 @@ impl<'a> From<&'a Estimate> for CompactEstimate<'a> {
     }
 }
 
-impl Serialize for MultiWaveRunReport {
-    fn serialize<S: serde::Serializer>(&self, out: S) -> std::result::Result<S::Ok, S::Error> {
+impl MultiWaveRunReport {
+    pub(crate) fn serialize_with_omitted_learning<S: serde::Serializer>(
+        &self,
+        omitted_tasks: Option<&HashSet<String>>,
+        out: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
 
         #[derive(Serialize)]
@@ -461,7 +498,13 @@ impl Serialize for MultiWaveRunReport {
         row.serialize_entry("engine_version", self.engine_version)?;
         row.serialize_entry("occasions", &self.occasions)?;
         row.serialize_entry("nesting_mode", self.nesting_mode)?;
+        if let Some(requested) = self.requested_nesting_depth {
+            row.serialize_entry("requested_nesting_depth", &requested)?;
+        }
         row.serialize_entry("effective_nesting_depth", &self.effective_nesting_depth)?;
+        if let Some(bound) = self.chain_bound {
+            row.serialize_entry("chain_bound", &bound)?;
+        }
         row.serialize_entry("recursion", self.recursion)?;
         row.serialize_entry("config", &ConfigView(&self.config))?;
         row.serialize_entry("regularisation_status", &self.regularisation_status)?;
@@ -479,12 +522,20 @@ impl Serialize for MultiWaveRunReport {
             row.serialize_entry("cross_fitted_laws", &self.cross_fitted_laws)?;
             row.serialize_entry("learning", &self.learning)?;
         } else {
-            let (libraries, ids) = intern_learning_libraries(&self.learning);
+            let filtered: Vec<&LearningRecord> = match omitted_tasks {
+                Some(omitted) => self
+                    .learning
+                    .iter()
+                    .filter(|r| !omitted.contains(&r.task))
+                    .collect(),
+                None => self.learning.iter().collect(),
+            };
+            let (libraries, ids) = intern_learning_libraries_refs(&filtered);
             row.serialize_entry("learning_libraries", &libraries)?;
             row.serialize_entry(
                 "learning",
-                &InternedCompactLearning {
-                    records: &self.learning,
+                &InternedCompactLearningRefs {
+                    records: &filtered,
                     library_ids: &ids,
                 },
             )?;
@@ -509,6 +560,15 @@ impl Serialize for MultiWaveRunReport {
         if !self.degraded_nuisance_laws.is_empty() {
             row.serialize_entry("degraded_nuisance_laws", &self.degraded_nuisance_laws)?;
         }
+        if self.nuisance_audit_performed {
+            row.serialize_entry("nuisance_audit_performed", &self.nuisance_audit_performed)?;
+        }
+        if let Some(p) = self.min_exposure_prob {
+            row.serialize_entry("min_exposure_prob", &p)?;
+        }
+        if let Some(p) = self.min_observation_prob {
+            row.serialize_entry("min_observation_prob", &p)?;
+        }
         for (key, est) in [
             ("natural", &self.natural),
             ("shift", &self.shift),
@@ -531,16 +591,22 @@ impl Serialize for MultiWaveRunReport {
     }
 }
 
+impl Serialize for MultiWaveRunReport {
+    fn serialize<S: serde::Serializer>(&self, out: S) -> std::result::Result<S::Ok, S::Error> {
+        self.serialize_with_omitted_learning(None, out)
+    }
+}
+
 pub(crate) struct CompactLearning<'a>(pub(crate) &'a [LearningRecord]);
 pub(crate) struct CompactLearningRecordView<'a>(pub(crate) &'a LearningRecord);
 
-struct InternedCompactLearning<'a> {
-    records: &'a [LearningRecord],
-    library_ids: &'a [usize],
+pub(crate) struct InternedCompactLearningRefs<'a> {
+    pub(crate) records: &'a [&'a LearningRecord],
+    pub(crate) library_ids: &'a [usize],
 }
 
-fn intern_learning_libraries<'a>(
-    records: &'a [LearningRecord],
+pub(crate) fn intern_learning_libraries_refs<'a>(
+    records: &[&'a LearningRecord],
 ) -> (Vec<&'a [Candidate]>, Vec<usize>) {
     let mut index = std::collections::HashMap::<String, usize>::new();
     let mut palette: Vec<&'a [Candidate]> = Vec::new();
@@ -571,7 +637,7 @@ struct InternedCompactLearningView<'a> {
     validation_metric: ReportLabel,
 }
 
-impl Serialize for InternedCompactLearning<'_> {
+impl Serialize for InternedCompactLearningRefs<'_> {
     fn serialize<S: serde::Serializer>(&self, out: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeSeq;
         let mut seq = out.serialize_seq(Some(self.records.len()))?;
@@ -931,6 +997,7 @@ impl Runner<'_> {
                     task,
                     spec,
                     partition_digest: &partition_digest,
+                    context_digest: None,
                     views: [
                         predict_training
                             .then(|| part.predict_on(Side::Training, role))
@@ -945,7 +1012,10 @@ impl Runner<'_> {
                 };
                 let spec_digest = ordered_digest(&spec);
                 let wrap_shared = |err: EngineError| match err {
-                    EngineError::Checkpoint { .. } | EngineError::SharedLaw(_) => err,
+                    EngineError::Checkpoint { .. }
+                    | EngineError::IncompatibleCheckpoint { .. }
+                    | EngineError::SharedLaw(_)
+                    | EngineError::Cancelled => err,
                     other if shared => EngineError::SharedLaw(Box::new(other)),
                     other => other,
                 };
@@ -1098,8 +1168,7 @@ impl TargetPlan {
 
 /// Bound target-chain invocations, including distinct tuning folds during
 /// candidate scoring and the final refit. Different penalties share each split.
-fn check_chain_budget(config: &PipelineConfig, depth: usize) -> Result<()> {
-    const LIMIT: usize = 1024;
+fn planned_chain_count(config: &PipelineConfig, depth: usize) -> usize {
     let inner = usize::from(config.inner_folds);
     let penalty: usize = config
         .stage_one
@@ -1109,20 +1178,25 @@ fn check_chain_budget(config: &PipelineConfig, depth: usize) -> Result<()> {
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .sum();
-    // Even at depth one, each candidate's penalty fold fits its own depth-zero suffix.
     let mut previous = 1usize;
     let mut count = 1usize; // the outer partition
     for _ in 0..depth {
         let next = 1usize
             .saturating_add((inner + penalty).saturating_mul(count))
             .saturating_add(inner.saturating_mul(penalty).saturating_mul(previous));
-        if next > LIMIT {
-            return Err(EngineError::Invalid(format!(
-                "planned target chains exceed {LIMIT} per outer fold at nesting depth {depth}"
-            )));
-        }
         previous = count;
         count = next;
+    }
+    count
+}
+
+fn check_chain_budget(config: &PipelineConfig, depth: usize) -> Result<()> {
+    const LIMIT: usize = 1024;
+    let count = planned_chain_count(config, depth);
+    if count > LIMIT {
+        return Err(EngineError::Invalid(format!(
+            "planned target chains exceed {LIMIT} per outer fold at nesting depth {depth}"
+        )));
     }
     Ok(())
 }
@@ -1281,15 +1355,55 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn fit_earlier(
+    #[allow(clippy::too_many_arguments)]
+    fn fit_earlier_arm(
+        &self,
+        part: &MultiWavePartition<'_>,
+        path: &str,
+        plan: TargetPlan,
+        t: usize,
+        a: usize,
+        name: &str,
+        train: &ArmTargets,
+        children: &BTreeMap<String, SplitTargets>,
+        options: FitOptions,
+    ) -> Result<(Ensemble, LearningRecord)> {
+        let config = self.config;
+        let role = Role::Outcome(t);
+        let spec = ensemble_spec(config, &ResponseKind::Real, &config.stage_one);
+        if plan.fixed_tail(config) {
+            fit_fixed_target(
+                &part.training(role, Some(&train[a]))?,
+                spec,
+                name,
+                options.detail,
+                options.cancel.as_deref(),
+            )
+        } else {
+            fit_with(part, spec, path, name, options, &mut |p, key, score| {
+                if !score {
+                    return task_views(p, t, a, train, None);
+                }
+                if plan.depth == 0 {
+                    return task_views(p, t, a, train, Some(train));
+                }
+                let pair = &children[key][t + 1];
+                task_views(p, t, a, &pair[0], Some(&pair[1]))
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn fit_earlier_with_cache(
         &mut self,
         part: &MultiWavePartition<'_>,
         path: &str,
         plan: TargetPlan,
         t: usize,
+        include_training: bool,
         train: &ArmTargets,
         children: &mut BTreeMap<String, SplitTargets>,
-    ) -> Result<Vec<(Ensemble, LearningRecord)>> {
+    ) -> Result<(Option<Arc<[LawPredictions; 2]>>, Vec<Ensemble>)> {
         let config = self.config;
         let waves = self.skip.len();
         let role = Role::Outcome(t);
@@ -1302,51 +1416,116 @@ impl Runner<'_> {
             }
         });
         let options = self.options.clone();
-        let fits = if plan.fixed_tail(config) {
-            let permit = options
-                .budget
-                .as_deref()
-                .map(|b| b.acquire_up_to(2usize.saturating_sub(options.threads)));
-            let threads = options.threads + permit.as_ref().map_or(0, ThreadPermit::extra);
-            map_ordered(vec![0, 1], threads, |a| {
-                fit_fixed_target(
-                    &part.training(role, Some(&train[a]))?,
-                    spec,
-                    &names[a],
-                    options.detail,
-                )
-            })?
+        let untuned = plan.fixed_tail(config)
+            || plan.depth == 0
+            || config.stage_one.iter().all(|c| c.penalty_grid.is_none());
+
+        if let Some((store, cohort)) = self.law_store.filter(|_| untuned) {
+            let partition_digest =
+                ordered_digest(&SIDES.map(|s| ordered_sequence(part.row_ids(s))));
+            let child_natural: Vec<_> = if plan.depth > 0 {
+                (0..config.inner_folds)
+                    .map(|f| {
+                        let key = format!("{path}/inner/{f}");
+                        let pair = &children[&key][t + 1];
+                        (
+                            f,
+                            ordered_sequence(
+                                pair[0][0].iter().map(|(id, v)| (id.as_str(), v.to_bits())),
+                            ),
+                            ordered_sequence(
+                                pair[1][0].iter().map(|(id, v)| (id.as_str(), v.to_bits())),
+                            ),
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let context_digest = ordered_digest(&(
+                plan.depth,
+                plan.fixed_tail(config),
+                ordered_sequence(train[0].iter().map(|(id, v)| (id.as_str(), v.to_bits()))),
+                child_natural,
+            ));
+            let nat_request = LawRequest {
+                role,
+                task: &names[0],
+                spec,
+                partition_digest: &partition_digest,
+                context_digest: Some(&context_digest),
+                views: [
+                    include_training
+                        .then(|| part.predict_on(Side::Training, role))
+                        .transpose()?,
+                    Some(part.predict_on(Side::Validation, role)?),
+                ],
+            };
+            if let Some(saved) = store.try_load(cohort, &nat_request, options.detail)? {
+                self.law_recovery.record(role, waves);
+                self.learning.push((*saved.record).clone());
+                let (shift_model, shift_rec) = self
+                    .fit_earlier_arm(part, path, plan, t, 1, &names[1], train, children, options)?;
+                self.learning.push(shift_rec);
+                return Ok((Some(saved.predictions), vec![shift_model]));
+            }
+            let fits = map_ordered_budgeted(
+                vec![0usize, 1usize],
+                options.threads.min(2),
+                options.budget.as_deref(),
+                |a| {
+                    let arm_threads = thread_budget(options.threads, options.threads.min(2), a);
+                    self.fit_earlier_arm(
+                        part,
+                        path,
+                        plan,
+                        t,
+                        a,
+                        &names[a],
+                        train,
+                        children,
+                        FitOptions {
+                            threads: arm_threads,
+                            ..options.clone()
+                        },
+                    )
+                },
+            )?
             .into_iter()
-            .collect::<Result<Vec<_>>>()?
-        } else if plan.depth == 0 || config.stage_one.iter().all(|c| c.penalty_grid.is_none()) {
-            let permit = options
-                .budget
-                .as_deref()
-                .map(|b| b.acquire_up_to(2usize.saturating_sub(options.threads)));
-            let available = options.threads + permit.as_ref().map_or(0, ThreadPermit::extra);
-            let threads = available.min(2);
-            map_ordered(vec![0, 1], threads, |a| {
-                fit_with(
-                    part,
-                    spec,
-                    path,
-                    &names[a],
-                    FitOptions {
-                        threads: thread_budget(available, threads, a),
-                        ..options.clone()
-                    },
-                    &mut |p, key, score| {
-                        if !score {
-                            return task_views(p, t, a, train, None);
-                        }
-                        if plan.depth == 0 {
-                            return task_views(p, t, a, train, Some(train));
-                        }
-                        let pair = &children[key][t + 1];
-                        task_views(p, t, a, &pair[0], Some(&pair[1]))
-                    },
-                )
-            })?
+            .collect::<Result<Vec<_>>>()?;
+            let mut iter = fits.into_iter();
+            let (nat_model, nat_rec) = iter.next().expect("natural arm");
+            let (shift_model, shift_rec) = iter.next().expect("shift arm");
+            let nat_fit = nat_request.predict(nat_rec, |view| predict(&nat_model, view, None))?;
+            store.save_fitted(cohort, &nat_request, options.detail, &nat_fit)?;
+            self.learning.push((*nat_fit.record).clone());
+            self.learning.push(shift_rec);
+            return Ok((Some(nat_fit.predictions), vec![shift_model]));
+        }
+
+        let fits = if untuned {
+            map_ordered_budgeted(
+                vec![0usize, 1usize],
+                options.threads.min(2),
+                options.budget.as_deref(),
+                |a| {
+                    let arm_threads = thread_budget(options.threads, options.threads.min(2), a);
+                    self.fit_earlier_arm(
+                        part,
+                        path,
+                        plan,
+                        t,
+                        a,
+                        &names[a],
+                        train,
+                        children,
+                        FitOptions {
+                            threads: arm_threads,
+                            ..options.clone()
+                        },
+                    )
+                },
+            )?
             .into_iter()
             .collect::<Result<Vec<_>>>()?
         } else {
@@ -1387,7 +1566,12 @@ impl Runner<'_> {
             }
             fits
         };
-        Ok(fits)
+        let mut models = Vec::with_capacity(fits.len());
+        for (model, record) in fits {
+            models.push(model);
+            self.learning.push(record);
+        }
+        Ok((None, models))
     }
 
     /// Fit the suffix on one training partition. All scoring responses, including
@@ -1408,6 +1592,7 @@ impl Runner<'_> {
             task,
             spec,
             partition_digest: &partition_digest,
+            context_digest: None,
             views: [
                 include_training
                     .then(|| part.predict_on(Side::Training, role))
@@ -1529,6 +1714,7 @@ impl Runner<'_> {
                 .transpose()?;
             let mut models = Vec::new();
             let mut saved_terminal = None;
+            let mut saved_natural = None;
             let include_training = train_predictions && (!outer || t != start);
             if terminal {
                 let kind = match config.outcome_kind {
@@ -1549,11 +1735,17 @@ impl Runner<'_> {
                 }
             } else {
                 let train = joined.as_ref().unwrap_or(&targets[t + 1][0]);
-                let fits = self.fit_earlier(part, path, plan, t, train, &mut children)?;
-                for (model, record) in fits {
-                    models.push(model);
-                    self.learning.push(record);
-                }
+                let (nat_preds, fitted_models) = self.fit_earlier_with_cache(
+                    part,
+                    path,
+                    plan,
+                    t,
+                    include_training,
+                    train,
+                    &mut children,
+                )?;
+                saved_natural = nat_preds;
+                models = fitted_models;
             }
             for (s, side) in SIDES
                 .into_iter()
@@ -1602,8 +1794,22 @@ impl Runner<'_> {
                                     .collect::<Result<_>>()?,
                             )
                         }
+                    } else if let Some(saved_nat) = saved_natural.as_ref().filter(|_| a == 0) {
+                        let saved = &saved_nat[s];
+                        if saved.values.len() != view.len() {
+                            return Err(DataError(
+                                "natural stage-one predictions differ from the risk set",
+                            )
+                            .into());
+                        }
+                        observed = saved.values.clone();
+                        None
                     } else {
-                        let model = &models[if terminal { 0 } else { a }];
+                        let model = if terminal || (a == 1 && saved_natural.is_some()) {
+                            &models[0]
+                        } else {
+                            &models[a]
+                        };
                         if !terminal || a == 0 {
                             observed = predict(model, &view, None)?;
                         }
@@ -1707,6 +1913,8 @@ impl MultiWaveRunInput {
                 None,
                 store.as_ref(),
                 None,
+                false,
+                None,
                 started,
             )
             .map(|(report, _, _)| report)
@@ -1796,6 +2004,7 @@ impl MultiWaveRunConfig {
         law_store: Option<(&LawStore, &LawCohort)>,
         threads: usize,
         budget: Option<Arc<ThreadBudget>>,
+        cancel: Option<Arc<AtomicBool>>,
     ) -> Result<OuterFoldOutput> {
         let fold_started = Instant::now();
         let waves = cohort.occasions();
@@ -1817,6 +2026,7 @@ impl MultiWaveRunConfig {
                 detail: config.report_detail,
                 threads,
                 budget,
+                cancel,
             },
             learning: Vec::new(),
             thresholds: Vec::new(),
@@ -1998,6 +2208,36 @@ impl MultiWaveRunConfig {
                 ),
             ))));
         }
+        if config.fail_on_degraded_nuisance_law && !degraded_nuisance.is_empty() {
+            let tasks: Vec<_> = degraded_nuisance.iter().map(|d| d.task.clone()).collect();
+            return Err(EngineError::DegradedNuisanceLaw { tasks });
+        }
+        let mut min_exposure_prob: Option<f64> = None;
+        let mut min_observation_prob: Option<f64> = None;
+        for row in &baseline {
+            if let Some(row_laws) = laws.get(row.id) {
+                for (t, opt_law) in row_laws.iter().enumerate() {
+                    let Some(law) = opt_law else { continue };
+                    min_observation_prob = Some(match min_observation_prob {
+                        Some(cur) => cur.min(law.q),
+                        None => law.q,
+                    });
+                    if !law.g.is_empty() {
+                        if let Some(obs_a) = row.exposure[t] {
+                            if let Ok(idx) = plan.policies[0][t].index(obs_a) {
+                                let p = law.g[idx];
+                                min_exposure_prob = Some(match min_exposure_prob {
+                                    Some(cur) => cur.min(p),
+                                    None => p,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let requested_nesting_depth = Some(plan.depth);
+        let chain_bound = Some(planned_chain_count(config, plan.depth));
         let mut resolved_config = self.clone();
         resolved_config.nesting_depth_limit = Some(effective_nesting_depth);
         let measured_seconds =
@@ -2012,7 +2252,9 @@ impl MultiWaveRunConfig {
                 },
                 engine_version: env!("CARGO_PKG_VERSION"),
                 occasions: waves,
+                requested_nesting_depth,
                 effective_nesting_depth,
+                chain_bound,
                 nesting_mode: if effective_nesting_depth == waves - 1 {
                     "full"
                 } else if effective_nesting_depth == 0 {
@@ -2054,6 +2296,9 @@ impl MultiWaveRunConfig {
                 learning,
                 degraded_exposure_laws: degraded,
                 degraded_nuisance_laws: degraded_nuisance,
+                nuisance_audit_performed: true,
+                min_exposure_prob,
+                min_observation_prob,
                 natural: Estimate::from_sdr(result.natural),
                 shift: Estimate::from_sdr(result.shifted),
                 contrast: Estimate::from_sdr(result.contrast),
@@ -2077,6 +2322,8 @@ impl MultiWaveRunConfig {
         terminal_obs_cache: Option<&TerminalObsCache>,
         store: Option<&LawStore>,
         shared_exposure_digest: Option<&str>,
+        isolate_panics: bool,
+        cancel: Option<Arc<AtomicBool>>,
         started: Instant,
     ) -> Result<(MultiWaveRunReport, String, f64)> {
         let config = &self.fitting;
@@ -2096,54 +2343,90 @@ impl MultiWaveRunConfig {
         } else {
             None
         };
+        let local_cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let is_fatal_fold_err = |err: &EngineError| {
+            matches!(
+                err,
+                EngineError::Checkpoint { .. }
+                    | EngineError::IncompatibleCheckpoint { .. }
+                    | EngineError::SharedLaw(_)
+            )
+        };
+        let run_one_fold = |i: usize,
+                            cache: &Option<FoldSharedCache>,
+                            fold_budget: Option<Arc<ThreadBudget>>|
+         -> Result<OuterFoldOutput> {
+            let res = if isolate_panics {
+                match catch_unwind(AssertUnwindSafe(|| {
+                    self.run_outer_fold(
+                        cohort,
+                        plan,
+                        folds,
+                        i as u16,
+                        cache.as_ref(),
+                        terminal_obs_cache,
+                        final_obs_digest.as_deref(),
+                        store.zip(law_cohort.as_ref()),
+                        1,
+                        fold_budget,
+                        Some(Arc::clone(&local_cancel)),
+                    )
+                })) {
+                    Ok(r) => r,
+                    Err(payload) => {
+                        let message = if let Some(s) = payload.downcast_ref::<&str>() {
+                            (*s).to_owned()
+                        } else if let Some(s) = payload.downcast_ref::<String>() {
+                            s.clone()
+                        } else {
+                            "unknown panic payload".to_owned()
+                        };
+                        Err(EngineError::Panic {
+                            context: format!("fold {i}"),
+                            message,
+                        })
+                    }
+                }
+            } else {
+                self.run_outer_fold(
+                    cohort,
+                    plan,
+                    folds,
+                    i as u16,
+                    cache.as_ref(),
+                    terminal_obs_cache,
+                    final_obs_digest.as_deref(),
+                    store.zip(law_cohort.as_ref()),
+                    1,
+                    fold_budget,
+                    Some(Arc::clone(&local_cancel)),
+                )
+            };
+            if let Err(ref err) = res {
+                if is_fatal_fold_err(err) {
+                    local_cancel.store(true, Ordering::Release);
+                }
+            }
+            res
+        };
         let mut results = if let Some(budget) = budget.as_ref() {
             map_ordered_with_tail_budget(
                 caches.iter().enumerate().collect(),
                 workers,
                 budget,
-                |(i, cache)| {
-                    self.run_outer_fold(
-                        cohort,
-                        plan,
-                        folds,
-                        i as u16,
-                        cache.as_ref(),
-                        terminal_obs_cache,
-                        final_obs_digest.as_deref(),
-                        store.zip(law_cohort.as_ref()),
-                        1,
-                        Some(Arc::clone(budget)),
-                    )
-                },
+                |(i, cache)| run_one_fold(i, cache, Some(Arc::clone(budget))),
             )?
         } else {
             caches
                 .iter()
                 .enumerate()
-                .map(|(i, cache)| {
-                    self.run_outer_fold(
-                        cohort,
-                        plan,
-                        folds,
-                        i as u16,
-                        cache.as_ref(),
-                        terminal_obs_cache,
-                        final_obs_digest.as_deref(),
-                        store.zip(law_cohort.as_ref()),
-                        1,
-                        None,
-                    )
-                })
+                .map(|(i, cache)| run_one_fold(i, cache, None))
                 .collect()
         };
-        if let Some(idx) = results.iter().position(|res| {
-            matches!(
-                res,
-                Err(EngineError::Checkpoint { .. }
-                    | EngineError::IncompatibleCheckpoint { .. }
-                    | EngineError::SharedLaw(_))
-            )
-        }) {
+        if let Some(idx) = results
+            .iter()
+            .position(|res| res.as_ref().is_err_and(is_fatal_fold_err))
+        {
             results.swap_remove(idx)?;
         }
         let mut fold_outputs = Vec::with_capacity(outer_folds);

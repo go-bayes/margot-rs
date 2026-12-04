@@ -546,7 +546,7 @@ pub(super) fn fit(
         rows_per_tree: draws,
         resolved_mtry: p,
         thresholds_per_feature: bins.cuts.iter().map(Vec::len).collect(),
-        binned_bytes: n * p,
+        binned_bytes: bins.binned_bytes(),
         total_nodes: trees.iter().map(FlatTree::node_count).sum(),
     };
     Ok(FittedModel {
@@ -555,6 +555,7 @@ pub(super) fn fit(
             trees,
         })),
         coefficients: Vec::new(),
+        standardized: None,
         names: r.features.names().to_vec(),
         kind: r.response_kind.clone(),
         diagnostics: FitDiagnostics {

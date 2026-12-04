@@ -546,182 +546,6 @@ impl FlatTree {
         };
         Ok(*leaf_value)
     }
-
-    /// Validate all node child and feature indices once before scoring blocks.
-    pub(super) fn validate_scalar(&self, p: usize) -> Result<(), Failure> {
-        let nodes = &self.nodes;
-        if nodes.is_empty() {
-            return Err(Failure::NumericalFailure);
-        }
-        for node in nodes {
-            match *node {
-                TreeNode::Leaf { .. } => {}
-                TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
-                TreeNode::Split {
-                    feature,
-                    left,
-                    right,
-                    ..
-                } => {
-                    if (feature as usize) >= p {
-                        return Err(Failure::InvalidDesign);
-                    }
-                    if (left as usize) >= nodes.len() || (right as usize) >= nodes.len() {
-                        return Err(Failure::NumericalFailure);
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Accumulate `scale * tree(x)` across a contiguous row-major block of `dst.len()` rows using
-    /// 4-row interleaved traversal to hide pointer-chasing load latency. Callers must validate
-    /// the tree with `validate_scalar(p)` once before the block loop. Output is bit-for-bit
-    /// identical to calling `predict` per row.
-    pub(super) fn predict_block_add(
-        &self,
-        data: &[f64],
-        p: usize,
-        dst: &mut [f64],
-        scale: f64,
-    ) -> Result<(), Failure> {
-        let nodes = &self.nodes;
-        if nodes.is_empty() || data.len() < dst.len().saturating_mul(p) {
-            return Err(Failure::NumericalFailure);
-        }
-        let n = dst.len();
-        let mut i = 0usize;
-        while i + 4 <= n {
-            let r0 = &data[i * p..(i + 1) * p];
-            let r1 = &data[(i + 1) * p..(i + 2) * p];
-            let r2 = &data[(i + 2) * p..(i + 3) * p];
-            let r3 = &data[(i + 3) * p..(i + 4) * p];
-            let mut a0 = 0usize;
-            let mut a1 = 0usize;
-            let mut a2 = 0usize;
-            let mut a3 = 0usize;
-            let mut v0 = None;
-            let mut v1 = None;
-            let mut v2 = None;
-            let mut v3 = None;
-            while v0.is_none() || v1.is_none() || v2.is_none() || v3.is_none() {
-                if v0.is_none() {
-                    match nodes[a0] {
-                        TreeNode::Leaf { leaf_value } => v0 = Some(leaf_value),
-                        TreeNode::Split {
-                            feature,
-                            threshold,
-                            left,
-                            right,
-                        } => {
-                            a0 = if r0[feature as usize] <= threshold {
-                                left as usize
-                            } else {
-                                right as usize
-                            };
-                        }
-                        TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
-                    }
-                }
-                if v1.is_none() {
-                    match nodes[a1] {
-                        TreeNode::Leaf { leaf_value } => v1 = Some(leaf_value),
-                        TreeNode::Split {
-                            feature,
-                            threshold,
-                            left,
-                            right,
-                        } => {
-                            a1 = if r1[feature as usize] <= threshold {
-                                left as usize
-                            } else {
-                                right as usize
-                            };
-                        }
-                        TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
-                    }
-                }
-                if v2.is_none() {
-                    match nodes[a2] {
-                        TreeNode::Leaf { leaf_value } => v2 = Some(leaf_value),
-                        TreeNode::Split {
-                            feature,
-                            threshold,
-                            left,
-                            right,
-                        } => {
-                            a2 = if r2[feature as usize] <= threshold {
-                                left as usize
-                            } else {
-                                right as usize
-                            };
-                        }
-                        TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
-                    }
-                }
-                if v3.is_none() {
-                    match nodes[a3] {
-                        TreeNode::Leaf { leaf_value } => v3 = Some(leaf_value),
-                        TreeNode::Split {
-                            feature,
-                            threshold,
-                            left,
-                            right,
-                        } => {
-                            a3 = if r3[feature as usize] <= threshold {
-                                left as usize
-                            } else {
-                                right as usize
-                            };
-                        }
-                        TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
-                    }
-                }
-            }
-            if scale == 1.0 {
-                dst[i] += v0.unwrap();
-                dst[i + 1] += v1.unwrap();
-                dst[i + 2] += v2.unwrap();
-                dst[i + 3] += v3.unwrap();
-            } else {
-                dst[i] += scale * v0.unwrap();
-                dst[i + 1] += scale * v1.unwrap();
-                dst[i + 2] += scale * v2.unwrap();
-                dst[i + 3] += scale * v3.unwrap();
-            }
-            i += 4;
-        }
-        while i < n {
-            let row = &data[i * p..(i + 1) * p];
-            let mut at = 0usize;
-            let val = loop {
-                match nodes[at] {
-                    TreeNode::Leaf { leaf_value } => break leaf_value,
-                    TreeNode::Split {
-                        feature,
-                        threshold,
-                        left,
-                        right,
-                    } => {
-                        at = if row[feature as usize] <= threshold {
-                            left as usize
-                        } else {
-                            right as usize
-                        };
-                    }
-                    TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
-                }
-            };
-            if scale == 1.0 {
-                dst[i] += val;
-            } else {
-                dst[i] += scale * val;
-            }
-            i += 1;
-        }
-        Ok(())
-    }
 }
 
 impl ProbabilityTree {
@@ -863,7 +687,7 @@ impl Growth {
             if self.forest {
                 let mtry_bins = self.mtry.min(p).checked_mul(bins)?;
                 charge(&[mtry_bins, size_of::<Totals>()])?; // small_totals
-                if bins > 32 && classes.is_none() {
+                if classes.is_none() {
                     charge(&[256 + 128, size_of::<Totals>()])?; // touched_table + packed_totals + packed_suffix
                 }
             }
@@ -1412,11 +1236,8 @@ impl TreeBuilder<'_> {
     }
 
     /// Build compact L1d-resident histograms only for the mtry sampled features on forest
-    /// nodes. Samples mtry features once in exact RNG order, then accumulates all sampled
-    /// features in a single sequential pass over row-major `row_codes` when the compact
-    /// mtry histogram fits in L1d (1 cache line per row instead of `mtry` random column gathers,
-    /// and zero touched-bin sort overhead on <= 32-bin features), falling back to tiled
-    /// column-major or touched-bin accumulation for high-bin / wide designs.
+    /// nodes, using specialised paths for small nodes (`rows.len() <= 64`, touched-bin scan),
+    /// binary features (`n_bins == 2`), and 256-row tiled accumulation for larger nodes.
     fn split_small_forest(
         &mut self,
         rows: &[usize],
@@ -1438,7 +1259,6 @@ impl TreeBuilder<'_> {
         min_bins.clear();
         max_bins.clear();
         let mut total_bins = 0usize;
-        let mut max_n_bins = 0usize;
         for j in 0..self.growth.mtry.min(features.len()) {
             let other = j + self.rng.index(features.len() - j);
             features.swap(j, other);
@@ -1451,7 +1271,6 @@ impl TreeBuilder<'_> {
             min_bins.push(n_bins);
             max_bins.push(0);
             total_bins += n_bins;
-            max_n_bins = max_n_bins.max(n_bins);
         }
         if sampled.is_empty() {
             return Ok(None);
@@ -1473,26 +1292,29 @@ impl TreeBuilder<'_> {
                     let t = self.terms[i];
                     *slot = (t.h, classes.labels[i], t.count);
                 }
-                for &(feature, offset, n_bins) in sampled.iter() {
+                for (idx, &(feature, offset, n_bins)) in sampled.iter().enumerate() {
                     let totals = &mut small_totals[offset..offset + n_bins];
                     let cells = &mut small_classes[offset * k..(offset + n_bins) * k];
                     let codes = self.bins.column(feature);
+                    let mut lo = min_bins[idx];
+                    let mut hi = max_bins[idx];
                     for (&i, &(h, label, count)) in block.iter().zip(&block_hlc[..block.len()]) {
                         let bin = usize::from(codes[i]);
+                        lo = lo.min(bin);
+                        hi = hi.max(bin);
                         totals[bin].h += h;
                         totals[bin].count += count;
                         let cell = &mut cells[bin * k + label];
                         cell.mass += h;
                         cell.count += count;
                     }
+                    min_bins[idx] = lo;
+                    max_bins[idx] = hi;
                 }
             }
-            for &(feature, offset, n_bins) in sampled.iter() {
-                let totals = &small_totals[offset..offset + n_bins];
-                let Some(lo) = totals.iter().position(|t| t.count > 0) else {
-                    continue;
-                };
-                let hi = totals.iter().rposition(|t| t.count > 0).unwrap();
+            for (idx, &(feature, offset, _)) in sampled.iter().enumerate() {
+                let lo = min_bins[idx];
+                let hi = max_bins[idx];
                 if lo >= hi {
                     continue;
                 }
@@ -1500,7 +1322,7 @@ impl TreeBuilder<'_> {
                     self.growth,
                     gini,
                     suffix,
-                    &totals[lo..=hi],
+                    &small_totals[offset + lo..=offset + hi],
                     &small_classes[(offset + lo) * k..(offset + hi + 1) * k],
                     k,
                     feature,
@@ -1513,9 +1335,9 @@ impl TreeBuilder<'_> {
             return Ok(best);
         }
 
-        // High-bin (> 32) tiny nodes (<= 64 rows): selective touched-bin path avoids scanning
-        // sparse 256-bin arrays.
-        if rows.len() <= 64 && max_n_bins > 32 {
+        // Tiny nodes (<= 64 rows): once-gathered terms + selective touched-bin path avoids
+        // zeroing and scanning sparse per-feature bin arrays.
+        if rows.len() <= 64 {
             if self.scratch.block_terms.len() < rows.len() {
                 self.scratch
                     .block_terms
@@ -1534,9 +1356,12 @@ impl TreeBuilder<'_> {
             if self.scratch.packed_suffix.len() < 64 {
                 self.scratch.packed_suffix.resize(64, Totals::default());
             }
-            let table = &mut self.scratch.touched_table;
-            let packed = &mut self.scratch.packed_totals;
-            let packed_suffix = &mut self.scratch.packed_suffix;
+            let table: &mut [Totals; 256] =
+                (&mut self.scratch.touched_table[..256]).try_into().unwrap();
+            let packed: &mut [Totals; 64] =
+                (&mut self.scratch.packed_totals[..64]).try_into().unwrap();
+            let packed_suffix: &mut [Totals; 64] =
+                (&mut self.scratch.packed_suffix[..64]).try_into().unwrap();
             let mut touched = [0u8; 64];
             for &(feature, _, n_bins) in sampled.iter() {
                 let codes = self.bins.column(feature);

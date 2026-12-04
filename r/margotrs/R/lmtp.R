@@ -1,5 +1,27 @@
 # High-level multi-shift LMTP workflow, lmtp 1.5.4 / margot adapters, contrasts and diagnostics.
 
+.margot_rs_or <- function(a, b) if (is.null(a)) b else a
+
+.margot_rs_is_true_vec <- function(x) !is.na(x) & as.logical(x)
+
+.margot_rs_paths_nest <- function(a, b) {
+  split_norm <- function(p) {
+    parts <- strsplit(gsub("\\\\", "/", p), "/", fixed = TRUE)[[1L]]
+    parts <- parts[nzchar(parts)]
+    if (.Platform$OS.type == "windows" || identical(Sys.info()[["sysname"]], "Darwin")) {
+      parts <- tolower(parts)
+    }
+    parts
+  }
+  pa <- split_norm(a)
+  pb <- split_norm(b)
+  if (identical(pa, pb)) return(FALSE)
+  is_prefix <- function(short, long) {
+    length(short) > 0L && length(short) < length(long) && identical(short, long[seq_along(short)])
+  }
+  is_prefix(pa, pb) || is_prefix(pb, pa)
+}
+
 .margot_rs_validate_shift_names <- function(shifts) {
   if (!is.list(shifts) || !length(shifts)) stop("shifts must be a nonempty named list of policies")
   nms <- names(shifts)
@@ -7,14 +29,26 @@
       any(grepl("\\p{Cc}", enc2utf8(nms), perl = TRUE))) {
     stop("shifts must have nonempty, trimmed names without control characters")
   }
-  if (any(nms %in% c(".", "..", "natural")) || any(startsWith(nms, ".")) ||
+  if (any(tolower(nms) %in% c(".", "..", "natural", "null")) || any(startsWith(nms, ".")) ||
       any(grepl("[/\\\\:]", nms))) {
-    stop("shift names must be safe directory names and cannot be 'natural' or start with '.'")
+    stop("shift names must be safe directory names and cannot be 'natural', 'null' or start with '.'")
   }
   if (anyDuplicated(tolower(nms))) {
     stop("shift names must be unique case-insensitively")
   }
   nms
+}
+
+.margot_rs_allowed_learner_args <- function(preset) {
+  known <- c("n_trees", "n_rounds", "xbart_trees", "xbart_burn_in", "xbart_sweeps",
+             "xbart_prior_beta", "xbart_leaf_prior_scale")
+  if (preset %in% c("linear", "exposure_linear", "observation_linear")) {
+    character(0)
+  } else if (preset == "five_fam_xbart") {
+    known
+  } else {
+    c("n_trees", "n_rounds")
+  }
 }
 
 .margot_rs_role_library <- function(preset, outcome_kind, learner_args) {
@@ -28,13 +62,7 @@
     unknown <- setdiff(names(learner_args), known)
     if (length(unknown)) stop("unknown learner_args: ", paste(unknown, collapse = ", "))
   }
-  allowed <- if (preset %in% c("linear", "exposure_linear", "observation_linear")) {
-    character(0)
-  } else if (preset == "five_fam_xbart") {
-    known
-  } else {
-    c("n_trees", "n_rounds")
-  }
+  allowed <- .margot_rs_allowed_learner_args(preset)
   args <- list(preset = preset)
   if (!is.null(outcome_kind)) args$outcome_kind <- outcome_kind
   keep <- intersect(names(learner_args), allowed)
@@ -135,6 +163,9 @@ margot_rs_lmtp <- function(
     stop("exposures must name at least two columns in data")
   }
   waves <- length(exposures)
+  .margot_rs_count(folds, "folds", 2)
+  .margot_rs_count(inner_folds, "inner_folds", 2)
+  if (!is.null(nesting_depth_limit)) .margot_rs_count(nesting_depth_limit, "nesting_depth_limit", 0, waves - 1L)
   if (is.null(baseline)) baseline <- character(0)
   if (is.null(time_varying)) {
     covariates_by_occasion <- c(list(baseline), rep(list(character(0)), waves - 1L))
@@ -149,13 +180,18 @@ margot_rs_lmtp <- function(
     stop("time_varying must be NULL, a list of length T - 1, or a list of length T")
   }
 
-  # Disambiguate exposure_domain: required whenever any shift uses positional integer vectors.
-  has_positional <- any(vapply(shifts, function(s) !is.list(s) || is.null(s$kind), logical(1L)))
+  # Disambiguate exposure_domain: required unless every shift is a level-based IPSI policy.
+  has_positional <- any(vapply(shifts, function(s) {
+    !is.list(s) || is.null(s$kind) || !identical(s$kind, "risk_ratio_ipsi")
+  }, logical(1L)))
   if (is.null(exposure_domain)) {
     if (has_positional) {
-      stop("supply exposure_domain explicitly when any shift uses positional integer policy maps")
+      stop("supply exposure_domain explicitly unless every shift is a level-based IPSI policy")
     }
     vals <- sort(unique(unlist(lapply(exposures, function(col) data[[col]][!is.na(data[[col]])]), use.names = FALSE)))
+    if (!.margot_rs_integer_levels(vals)) {
+      stop("observed exposure values must be finite whole numbers to infer exposure_domain")
+    }
     exposure_domain <- as.integer(vals)
   }
 
@@ -201,10 +237,11 @@ margot_rs_lmtp <- function(
     }, character(1L)), outcomes)
   } else if (is.character(final_masks) && length(final_masks) == 1L && is.null(names(final_masks))) {
     resolved_final_masks <- setNames(rep(as.character(final_masks), length(outcomes)), outcomes)
-  } else if (is.character(final_masks) && !is.null(names(final_masks)) && all(outcomes %in% names(final_masks))) {
+  } else if (is.character(final_masks) && !is.null(names(final_masks)) && !anyDuplicated(names(final_masks)) &&
+             all(outcomes %in% names(final_masks))) {
     resolved_final_masks <- setNames(as.character(final_masks[outcomes]), outcomes)
   } else {
-    stop("final_masks must be NULL, a single column name, or a named vector covering every outcome")
+    stop("final_masks must be NULL, a single column name, or a uniquely named vector covering every outcome")
   }
 
   # Validate role libraries and request_risk_ratio.
@@ -213,11 +250,11 @@ margot_rs_lmtp <- function(
       .margot_rs_flag(request_risk_ratio, "request_risk_ratio")
       rr_flags <- setNames(rep(request_risk_ratio, length(outcomes)), outcomes)
     } else if (is.logical(request_risk_ratio) && !is.null(names(request_risk_ratio)) &&
-               all(outcomes %in% names(request_risk_ratio))) {
+               !anyDuplicated(names(request_risk_ratio)) && all(outcomes %in% names(request_risk_ratio))) {
       rr_flags <- setNames(as.logical(request_risk_ratio[outcomes]), outcomes)
       for (nm in outcomes) .margot_rs_flag(rr_flags[[nm]], paste0("request_risk_ratio[", nm, "]"))
     } else {
-      stop("request_risk_ratio must be NULL, TRUE/FALSE, or a named logical vector covering outcomes")
+      stop("request_risk_ratio must be NULL, TRUE/FALSE, or a uniquely named logical vector covering outcomes")
     }
   } else {
     rr_flags <- NULL
@@ -228,10 +265,76 @@ margot_rs_lmtp <- function(
   s1_lib <- if (is.null(stage_one_library)) .margot_rs_role_library(preset, "continuous", learner_args) else stage_one_library
   term_cont <- if (is.null(outcome_library)) .margot_rs_role_library(preset, "continuous", learner_args) else outcome_library
   term_bin <- if (is.null(outcome_library)) .margot_rs_role_library(preset, "binary", learner_args) else outcome_library
+  if (length(learner_args)) {
+    active_allowed <- unique(c(
+      if (is.null(exposure_library)) .margot_rs_allowed_learner_args(exposure_preset),
+      if (is.null(observation_library)) .margot_rs_allowed_learner_args(observation_preset),
+      if (is.null(stage_one_library) || is.null(outcome_library)) .margot_rs_allowed_learner_args(preset)
+    ))
+    unused_args <- setdiff(names(learner_args), active_allowed)
+    if (length(unused_args)) {
+      warning("learner_args not used by any active preset: ", paste(unused_args, collapse = ", "), call. = FALSE)
+    }
+  }
 
-  shared_kind <- if (all(kinds == "binary")) "binary" else "continuous"
+  # Validate shared observation masks before endpoint-local preflight checks so shared errors remain fatal.
+  if (!all(shared_masks %in% names(work_data))) {
+    stop("masks must name the shared R2 through RT columns")
+  }
+  shared_obs <- c(list(rep(TRUE, nrow(work_data))), lapply(shared_masks, function(col) {
+    v <- work_data[[col]]
+    if (!(is.logical(v) || is.numeric(v)) || !is.null(dim(v)) || !all(v %in% c(0, 1))) {
+      stop("expected complete 0/1 masks in ", col)
+    }
+    as.logical(v)
+  }))
+  for (t in seq_len(waves - 1L)) {
+    if (any(shared_obs[[t + 1L]] & !shared_obs[[t]])) stop("observation masks must be monotone")
+  }
+  last_shared_mask <- shared_obs[[waves]]
+
+  # Isolate endpoint-local validation failures when continue_on_outcome_error = TRUE.
+  preflight_failed <- list()
+  valid_outcomes <- character()
+  for (y in outcomes) {
+    fm_col <- resolved_final_masks[[y]]
+    err <- tryCatch({
+      yv <- work_data[[y]]
+      if (!is.numeric(yv) || !is.null(dim(yv)) || any(is.infinite(yv) | is.nan(yv))) {
+        stop("expected finite numeric values or NA in ", y)
+      }
+      if (!fm_col %in% names(work_data)) stop("missing final_mask column: ", fm_col)
+      fm_raw <- work_data[[fm_col]]
+      if (!(is.logical(fm_raw) || is.numeric(fm_raw)) || !is.null(dim(fm_raw)) || !all(fm_raw %in% c(0, 1))) {
+        stop("expected complete 0/1 masks in ", fm_col)
+      }
+      fm <- as.logical(fm_raw)
+      if (any(fm & !last_shared_mask)) stop("observation masks must be monotone")
+      if (any(!is.na(yv[!fm]))) stop("outcome present on a row with R", waves + 1L, " = 0")
+      if (anyNA(yv[fm])) stop("missing reached value in Y")
+      if (kinds[[y]] == "binary" && !all(yv[fm] %in% c(0, 1))) {
+        stop("observed binary outcomes must be 0 or 1")
+      }
+      NULL
+    }, error = function(e) conditionMessage(e))
+    if (!is.null(err)) {
+      if (!continue_on_outcome_error) stop(err, call. = FALSE)
+      preflight_failed[[y]] <- list(stage = "validation", error = err)
+    } else {
+      valid_outcomes <- c(valid_outcomes, y)
+    }
+  }
+  if (!length(valid_outcomes)) {
+    summary_msg <- vapply(names(preflight_failed), function(nm) {
+      paste0(nm, ": ", preflight_failed[[nm]]$error)
+    }, character(1L))
+    stop("all batch outcomes failed preflight: ", paste(summary_msg, collapse = "; "), call. = FALSE)
+  }
+
+  valid_kinds <- kinds[valid_outcomes]
+  shared_kind <- if (all(valid_kinds == "binary")) "binary" else "continuous"
   shared_terminal <- if (shared_kind == "binary") term_bin else term_cont
-  outcome_specs <- lapply(outcomes, function(y) {
+  outcome_specs <- lapply(valid_outcomes, function(y) {
     kind <- kinds[[y]]
     spec <- list(name = y, outcome_kind = kind, outcome = y, final_mask = resolved_final_masks[[y]])
     if (!is.null(rr_flags)) spec$request_risk_ratio <- rr_flags[[y]]
@@ -247,14 +350,30 @@ margot_rs_lmtp <- function(
     margot_rs_assert_external_dir(law_store_dir, allow_in_repo)
   }
 
-  # Pre-check per-shift output directories before running shift #1 when overwrite = FALSE.
-  shift_dirs <- setNames(file.path(out_dir, shift_names), shift_names)
-  if (!overwrite) {
+  # Validate distinct canonical per-shift directories, non-nesting checkpoint/law-store paths, and overwrite guards.
+  shift_dirs <- setNames(vapply(shift_names, function(nm) {
+    margot_rs_assert_external_dir(file.path(out_dir, nm), allow_in_repo)
+  }, character(1L)), shift_names)
+  if (anyDuplicated(shift_dirs) || anyDuplicated(tolower(shift_dirs))) {
+    stop("shift output directories must resolve to distinct locations")
+  }
+  if (!is.null(checkpoint_dir)) {
     for (nm in shift_names) {
-      for (f in c("input.json", "report.json")) {
-        p <- file.path(shift_dirs[[nm]], f)
-        if (file.exists(p)) stop("output exists: ", p)
+      cp_shift <- margot_rs_assert_external_dir(file.path(checkpoint_dir, nm), allow_in_repo)
+      if (.margot_rs_paths_nest(cp_shift, resolved_law_store)) {
+        stop("--law-store-dir and --checkpoint-dir must not nest inside each other")
       }
+    }
+  }
+  if (!overwrite) {
+    all_tab_names <- union(.margot_rs_table_names, .margot_rs_positivity_table_names)
+    for (nm in shift_names) {
+      candidates <- c(
+        file.path(shift_dirs[[nm]], c("input.json", "report.json")),
+        .margot_rs_table_paths(file.path(shift_dirs[[nm]], "tables"), all_tab_names)
+      )
+      existing <- candidates[file.exists(candidates)]
+      if (length(existing)) stop("output exists: ", existing[[1L]])
     }
   }
 
@@ -297,13 +416,17 @@ margot_rs_lmtp <- function(
     )
   })
 
-  if (!dir.exists(out_dir)) dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
-  if (!dir.exists(resolved_law_store)) dir.create(resolved_law_store, recursive = TRUE, showWarnings = FALSE)
+  if (!dir.exists(out_dir) && !dir.create(out_dir, recursive = TRUE, showWarnings = FALSE) && !dir.exists(out_dir)) {
+    stop("cannot create output directory: ", out_dir)
+  }
+  if (!dir.exists(resolved_law_store) && !dir.create(resolved_law_store, recursive = TRUE, showWarnings = FALSE) && !dir.exists(resolved_law_store)) {
+    stop("cannot create law store directory: ", resolved_law_store)
+  }
 
   fitted <- setNames(vector("list", length(shift_names)), shift_names)
   for (nm in shift_names) {
     cp_shift <- if (is.null(checkpoint_dir)) NULL else file.path(checkpoint_dir, nm)
-    fitted[[nm]] <- margot_rs_run_batch(
+    batch_res <- margot_rs_run_batch(
       input = prepared[[nm]],
       out_dir = shift_dirs[[nm]],
       threads = threads,
@@ -316,6 +439,16 @@ margot_rs_lmtp <- function(
       law_store_dir = resolved_law_store,
       continue_on_outcome_error = continue_on_outcome_error
     )
+    if (length(preflight_failed)) {
+      existing_failed <- .margot_rs_or(batch_res$failed_outcomes, list())
+      batch_res$failed_outcomes <- c(preflight_failed, existing_failed)
+      batch_res$status <- "partial"
+    }
+    fitted[[nm]] <- batch_res
+  }
+  if (length(preflight_failed)) {
+    warning("margot-rs LMTP workflow skipped endpoint-local preflight failures: ",
+            paste(names(preflight_failed), collapse = ", "), call. = FALSE)
   }
 
   # Verify natural-arm consistency across shifts for outcomes present in multiple shifts.
@@ -354,6 +487,11 @@ margot_rs_lmtp <- function(
   }
 
   degraded_rows <- .margot_rs_collect_degraded(fitted)
+  if (nrow(degraded_rows) > 0L) {
+    warning("margot-rs LMTP workflow completed with ", nrow(degraded_rows),
+            " degraded exposure law record(s); EIF adapters refuse degraded fits unless allow_degraded = TRUE",
+            call. = FALSE)
+  }
   res <- structure(
     list(
       shifts = fitted,
@@ -419,13 +557,13 @@ print.margot_rs_lmtp_result <- function(x, ...) {
   if (inherits(x, "margot_rs_result") ||
       (is.list(x) && !inherits(x, c("margot_rs_batch_result", "margot_rs_lmtp_result")) &&
        !is.null(x$natural) && !is.null(x$shift) && !is.null(x$contrast))) {
-    return(list(fit = x, outcome = outcome %||% "outcome", shift = shift %||% "shift"))
+    return(list(fit = x, outcome = .margot_rs_or(outcome, "outcome"), shift = .margot_rs_or(shift, "shift")))
   }
   if (inherits(x, "margot_rs_batch_result")) {
     if (is.null(outcome) || !is.character(outcome) || length(outcome) != 1L || !outcome %in% names(x$outcomes)) {
       stop("supply a single valid outcome name from: ", paste(names(x$outcomes), collapse = ", "))
     }
-    return(list(fit = x$outcomes[[outcome]], outcome = outcome, shift = shift %||% "shift"))
+    return(list(fit = x$outcomes[[outcome]], outcome = outcome, shift = .margot_rs_or(shift, "shift")))
   }
   if (inherits(x, "margot_rs_lmtp_result")) {
     if (is.null(shift)) {
@@ -445,10 +583,15 @@ print.margot_rs_lmtp_result <- function(x, ...) {
   stop("expected a margot_rs_result, margot_rs_batch_result, or margot_rs_lmtp_result")
 }
 
-`%||%` <- function(a, b) if (is.null(a)) b else a
-
-.margot_rs_extract_unit_eif <- function(fit, arm = c("shift", "natural"), cluster = NULL) {
+.margot_rs_extract_unit_eif <- function(fit, arm = c("shift", "natural"), cluster = NULL, allow_degraded = FALSE) {
   arm <- match.arg(arm)
+  .margot_rs_flag(allow_degraded, "allow_degraded")
+  if (length(fit$degraded_exposure_laws) > 0L && !allow_degraded) {
+    tasks <- vapply(fit$degraded_exposure_laws, function(d) as.character(d$task), character(1L))
+    stop("refusing EIF extraction from fit with degraded exposure law(s): ",
+         paste(unique(tasks), collapse = ", "),
+         " (set allow_degraded = TRUE to override or fail_on_degraded_exposure_law = TRUE at fit time)")
+  }
   if (length(fit$interval_unavailable_reasons) > 0L) {
     stop("cannot extract EIF when causal intervals are unavailable: ",
          paste(unlist(fit$interval_unavailable_reasons), collapse = ", "))
@@ -496,15 +639,20 @@ print.margot_rs_lmtp_result <- function(x, ...) {
 }
 
 margot_rs_as_lmtp <- function(x, arm = c("shift", "natural"), outcome = NULL, shift = NULL,
-                              cluster = NULL, verify_se = TRUE, tol = 1e-10) {
+                              cluster = NULL, verify_se = TRUE, tol = 1e-10,
+                              allow_degraded = FALSE) {
   arm <- match.arg(arm)
   .margot_rs_flag(verify_se, "verify_se")
+  .margot_rs_flag(allow_degraded, "allow_degraded")
+  if (!is.numeric(tol) || length(tol) != 1L || !is.null(dim(tol)) || !is.finite(tol) || tol < 0) {
+    stop("tol must be a single finite non-negative number")
+  }
   if (!requireNamespace("ife", quietly = TRUE)) {
     stop("Package 'ife' is required for margot_rs_as_lmtp(). Install 'ife' (or use margot_rs_contrast() with no external dependencies).")
   }
   picked <- .margot_rs_extract_single_fit(x, outcome = outcome, shift = shift)
   fit <- picked$fit
-  extracted <- .margot_rs_extract_unit_eif(fit, arm = arm, cluster = cluster)
+  extracted <- .margot_rs_extract_unit_eif(fit, arm = arm, cluster = cluster, allow_degraded = allow_degraded)
   if (length(unique(extracted$id)) < 2L) {
     stop("at least two independent units are required for lmtp/ife inference")
   }
@@ -522,7 +670,7 @@ margot_rs_as_lmtp <- function(x, arm = c("shift", "natural"), outcome = NULL, sh
            " vs Rust standard_error = ", format(extracted$se, digits = 12L))
     }
   }
-  outcome_kind <- fit$config$outcome_kind %||% "continuous"
+  outcome_kind <- .margot_rs_or(fit$config$outcome_kind, "continuous")
   outcome_type <- if (identical(outcome_kind, "binary")) "binomial" else "continuous"
   shift_label <- if (arm == "natural") "natural" else as.character(picked$shift)
   structure(
@@ -542,6 +690,7 @@ margot_rs_as_lmtp <- function(x, arm = c("shift", "natural"), outcome = NULL, sh
       outcome = picked$outcome,
       outcome_kind = outcome_kind,
       shift = shift_label,
+      source_shift = as.character(picked$shift),
       cohort_digest = fit$cohort_digest,
       fold_digest = fit$fold_digest,
       sampling_unit = fit$sampling_unit,
@@ -549,7 +698,10 @@ margot_rs_as_lmtp <- function(x, arm = c("shift", "natural"), outcome = NULL, sh
       trim = fit$config$trim,
       regularisation_status = fit$regularisation_status,
       eif_representation = extracted$representation,
-      risk_ratio_unavailable_reasons = if (!is.null(fit$risk_ratio)) unlist(fit$risk_ratio$interval_unavailable_reasons) else character(0)
+      degraded_exposure_laws_count = length(fit$degraded_exposure_laws),
+      contrast_point = if (!is.null(fit$contrast)) fit$contrast$point else NULL,
+      contrast_se = if (!is.null(fit$contrast)) fit$contrast$standard_error else NULL,
+      risk_ratio_unavailable_reasons = if (!is.null(fit$risk_ratio)) as.character(unlist(fit$risk_ratio$interval_unavailable_reasons)) else character(0)
     )
   )
 }
@@ -569,10 +721,11 @@ margot_rs_as_lmtp <- function(x, arm = c("shift", "natural"), outcome = NULL, sh
 margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
                                arm_x = "shift", arm_ref = "natural",
                                outcome = NULL, shift_x = NULL, shift_ref = NULL,
-                               conf_level = 0.95) {
+                               conf_level = 0.95, allow_degraded = FALSE) {
   type <- match.arg(type)
-  if (!is.numeric(conf_level) || length(conf_level) != 1L || !is.finite(conf_level) ||
-      conf_level <= 0 || conf_level >= 1) {
+  .margot_rs_flag(allow_degraded, "allow_degraded")
+  if (!is.numeric(conf_level) || length(conf_level) != 1L || !is.null(dim(conf_level)) ||
+      !is.finite(conf_level) || conf_level <= 0 || conf_level >= 1) {
     stop("conf_level must be a single finite number in (0, 1)")
   }
   z <- stats::qnorm(1 - (1 - conf_level) / 2)
@@ -581,27 +734,42 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
     if (inherits(obj, "lmtp")) {
       meta <- attr(obj, "margot_rs")
       if (is.null(meta)) stop("lmtp object was not created by margot_rs_as_lmtp()")
+      if (isTRUE(meta$degraded_exposure_laws_count > 0L) && !allow_degraded) {
+        stop("refusing contrast on lmtp object with degraded exposure laws (set allow_degraded = TRUE to override)")
+      }
       return(list(
         point = as.numeric(obj$estimate@x),
         eif = as.numeric(obj$estimate@eif),
         id = as.character(obj$estimate@id),
+        arm = meta$arm,
+        outcome = meta$outcome,
+        source_shift = meta$source_shift,
         cohort_digest = meta$cohort_digest,
         fold_digest = meta$fold_digest,
         sampling_unit = meta$sampling_unit,
         trim = meta$trim,
+        contrast_point = meta$contrast_point,
+        contrast_se = meta$contrast_se,
+        rr_unavailable = meta$risk_ratio_unavailable_reasons,
         fit = NULL
       ))
     }
     picked <- .margot_rs_extract_single_fit(obj, outcome = outcome, shift = shift_name)
-    ex <- .margot_rs_extract_unit_eif(picked$fit, arm = arm)
+    ex <- .margot_rs_extract_unit_eif(picked$fit, arm = arm, allow_degraded = allow_degraded)
     list(
       point = ex$point,
       eif = ex$eif,
       id = ex$id,
+      arm = arm,
+      outcome = picked$outcome,
+      source_shift = picked$shift,
       cohort_digest = picked$fit$cohort_digest,
       fold_digest = picked$fit$fold_digest,
       sampling_unit = picked$fit$sampling_unit,
       trim = picked$fit$config$trim,
+      contrast_point = if (!is.null(picked$fit$contrast)) picked$fit$contrast$point else NULL,
+      contrast_se = if (!is.null(picked$fit$contrast)) picked$fit$contrast$standard_error else NULL,
+      rr_unavailable = if (!is.null(picked$fit$risk_ratio)) as.character(unlist(picked$fit$risk_ratio$interval_unavailable_reasons)) else character(0),
       fit = picked$fit
     )
   }
@@ -609,6 +777,9 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
   same_fit_pair <- is.null(ref)
   if (same_fit_pair) {
     if (inherits(x, "lmtp")) stop("supply ref when x is an lmtp object")
+    if (!is.null(shift_ref)) {
+      stop("supply ref (and arm_ref = 'shift' for shift-vs-shift contrasts) when shift_ref is specified")
+    }
     a <- extract_side(x, arm = arm_x, shift_name = shift_x)
     b <- extract_side(x, arm = arm_ref, shift_name = shift_x)
   } else {
@@ -624,12 +795,30 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
     stop("independent unit IDs do not match between x and ref")
   }
 
+  original_arm_pair <- (same_fit_pair && !identical(a$arm, b$arm)) ||
+    (!is.null(a$arm) && !is.null(b$arm) && !identical(a$arm, b$arm) &&
+     identical(a$outcome, b$outcome) && identical(a$source_shift, b$source_shift))
+
   if (type == "additive") {
-    est <- a$point - b$point
-    se <- .margot_rs_se_from_eif(a$eif - b$eif, a$id)
+    if (original_arm_pair && !is.null(a$contrast_point) && !is.null(a$contrast_se) &&
+        is.finite(as.numeric(a$contrast_point)) && is.finite(as.numeric(a$contrast_se))) {
+      sign <- if (identical(a$arm, "shift") && identical(b$arm, "natural")) 1.0 else -1.0
+      est <- sign * as.numeric(a$contrast_point)
+      se <- as.numeric(a$contrast_se)
+    } else {
+      est <- a$point - b$point
+      se <- .margot_rs_se_from_eif(a$eif - b$eif, a$id)
+    }
+    if (!is.finite(est) || !is.finite(se) || se < 0) {
+      stop("non-finite additive contrast estimate or standard error")
+    }
     lo <- est - z * se
     hi <- est + z * se
-    pval <- 2 * stats::pnorm(abs(est) / se, lower.tail = FALSE)
+    pval <- if (se == 0) {
+      if (est == 0) 1.0 else 0.0
+    } else {
+      2 * stats::pnorm(abs(est) / se, lower.tail = FALSE)
+    }
     tab <- data.frame(
       shift = a$point,
       ref = b$point,
@@ -641,6 +830,12 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
       stringsAsFactors = FALSE
     )
   } else {
+    if (original_arm_pair) {
+      rr_reasons <- unique(c(a$rr_unavailable, b$rr_unavailable))
+      if (length(rr_reasons) > 0L) {
+        stop("risk ratio interval unavailable: ", paste(rr_reasons, collapse = ", "))
+      }
+    }
     if (!is.finite(a$point) || !is.finite(b$point) || a$point <= 0 || b$point <= 0) {
       stop("ratio contrast requires strictly positive arm means")
     }
@@ -648,9 +843,19 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
     log_est <- log(a$point) - log(b$point)
     log_eif <- a$eif / a$point - b$eif / b$point
     log_se <- .margot_rs_se_from_eif(log_eif, a$id)
+    if (!is.finite(log_est) || !is.finite(log_se) || log_se < 0) {
+      stop("risk_ratio_interval_out_of_range: non-finite log ratio or standard error")
+    }
     lo <- exp(log_est - z * log_se)
     hi <- exp(log_est + z * log_se)
-    pval <- 2 * stats::pnorm(abs(log_est) / log_se, lower.tail = FALSE)
+    if (!is.finite(est) || est <= 0 || !is.finite(lo) || !is.finite(hi) || lo <= 0 || hi <= 0) {
+      stop("risk_ratio_interval_out_of_range: ratio or confidence interval limits are non-positive or non-finite")
+    }
+    pval <- if (log_se == 0) {
+      if (log_est == 0) 1.0 else 0.0
+    } else {
+      2 * stats::pnorm(abs(log_est) / log_se, lower.tail = FALSE)
+    }
     tab <- data.frame(
       shift = a$point,
       ref = b$point,
@@ -669,10 +874,12 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
 }
 
 margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
-                                     include_pairwise = FALSE, allow_partial = FALSE) {
+                                     include_pairwise = FALSE, allow_partial = FALSE,
+                                     allow_degraded = FALSE) {
   contrast_scale <- match.arg(contrast_scale)
   .margot_rs_flag(include_pairwise, "include_pairwise")
   .margot_rs_flag(allow_partial, "allow_partial")
+  .margot_rs_flag(allow_degraded, "allow_degraded")
   if (inherits(x, "margot_rs_batch_result")) {
     shifts <- list(shift = x)
   } else if (inherits(x, "margot_rs_lmtp_result")) {
@@ -680,11 +887,15 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
   } else {
     stop("expected a margot_rs_lmtp_result or margot_rs_batch_result")
   }
+  shift_names <- names(shifts)
+  if (is.null(shift_names) || any(!nzchar(shift_names)) || anyDuplicated(tolower(shift_names)) ||
+      any(tolower(shift_names) %in% c("natural", "null"))) {
+    stop("shift names must be case-insensitively unique and cannot be 'natural' or 'null'")
+  }
   has_partial <- any(vapply(shifts, function(b) identical(b$status, "partial") || length(b$failed_outcomes) > 0L, logical(1L)))
   if (has_partial && !allow_partial) {
     stop("refusing partial batch without allow_partial = TRUE")
   }
-  shift_names <- names(shifts)
   outcomes <- unique(unlist(lapply(shifts, function(b) names(b$outcomes)), use.names = FALSE))
   has_ife <- requireNamespace("ife", quietly = TRUE)
 
@@ -693,6 +904,14 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
   individual_tables <- setNames(vector("list", length(outcomes)), outcomes)
   col_label <- if (contrast_scale == "additive") "E[Y(1)]-E[Y(0)]" else "E[Y(1)]/E[Y(0)]"
   combined_tables <- list()
+
+  put_unique <- function(container, key, value, label) {
+    if (key %in% names(container)) {
+      stop("duplicate ", label, " key '", key, "' caused by colliding shift names")
+    }
+    container[[key]] <- value
+    container
+  }
 
   make_tab_row <- function(cobj, row_name) {
     est <- cobj$estimates
@@ -710,18 +929,25 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
     for (s in shift_names) {
       batch <- shifts[[s]]
       if (!y %in% names(batch$outcomes)) next
-      fit <- batch$outcomes[[y]]
       if (has_ife) {
         if (!nat_added) {
-          models[[y]][[paste0(y, "_null")]] <- margot_rs_as_lmtp(batch, arm = "natural", outcome = y, shift = "null")
+          models[[y]] <- put_unique(
+            models[[y]], paste0(y, "_null"),
+            margot_rs_as_lmtp(batch, arm = "natural", outcome = y, shift = "null", allow_degraded = allow_degraded),
+            "model"
+          )
           nat_added <- TRUE
         }
-        models[[y]][[paste0(y, "_", s)]] <- margot_rs_as_lmtp(batch, arm = "shift", outcome = y, shift = s)
+        models[[y]] <- put_unique(
+          models[[y]], paste0(y, "_", s),
+          margot_rs_as_lmtp(batch, arm = "shift", outcome = y, shift = s, allow_degraded = allow_degraded),
+          "model"
+        )
       }
-      cobj <- margot_rs_contrast(batch, type = contrast_scale, outcome = y, shift_x = s)
+      cobj <- margot_rs_contrast(batch, type = contrast_scale, outcome = y, shift_x = s, allow_degraded = allow_degraded)
       ckey <- paste0(y, "_", s, "_vs_null")
-      contrasts[[y]][[ckey]] <- cobj
-      individual_tables[[y]][[ckey]] <- make_tab_row(cobj, y)
+      contrasts[[y]] <- put_unique(contrasts[[y]], ckey, cobj, "contrast")
+      individual_tables[[y]] <- put_unique(individual_tables[[y]], ckey, make_tab_row(cobj, y), "individual table")
     }
     if (include_pairwise && length(shift_names) >= 2L) {
       for (i in seq_len(length(shift_names) - 1L)) {
@@ -737,11 +963,12 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
             arm_ref = "shift",
             outcome = y,
             shift_x = s1,
-            shift_ref = s2
+            shift_ref = s2,
+            allow_degraded = allow_degraded
           )
           ckey <- paste0(y, "_", s1, "_vs_", y, "_", s2)
-          contrasts[[y]][[ckey]] <- cobj
-          individual_tables[[y]][[ckey]] <- make_tab_row(cobj, y)
+          contrasts[[y]] <- put_unique(contrasts[[y]], ckey, cobj, "contrast")
+          individual_tables[[y]] <- put_unique(individual_tables[[y]], ckey, make_tab_row(cobj, y), "individual table")
         }
       }
     }
@@ -751,7 +978,10 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
     rows <- lapply(outcomes, function(y) individual_tables[[y]][[paste0(y, "_", s, "_vs_null")]])
     rows <- Filter(Negate(is.null), rows)
     if (length(rows)) {
-      combined_tables[[paste0("combined_outcomes_", s, "_vs_null")]] <- do.call(rbind, rows)
+      combined_tables <- put_unique(
+        combined_tables, paste0("combined_outcomes_", s, "_vs_null"),
+        do.call(rbind, rows), "combined table"
+      )
     }
   }
   if (include_pairwise && length(shift_names) >= 2L) {
@@ -762,7 +992,10 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
         rows <- lapply(outcomes, function(y) individual_tables[[y]][[paste0(y, "_", s1, "_vs_", y, "_", s2)]])
         rows <- Filter(Negate(is.null), rows)
         if (length(rows)) {
-          combined_tables[[paste0("combined_outcomes_", s1, "_vs_", s2)]] <- do.call(rbind, rows)
+          combined_tables <- put_unique(
+            combined_tables, paste0("combined_outcomes_", s1, "_vs_", s2),
+            do.call(rbind, rows), "combined table"
+          )
         }
       }
     }
@@ -863,6 +1096,12 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
   )
 }
 
+.margot_rs_object_tables <- function(obj) {
+  cached <- attr(obj, "margot_rs_tables")
+  if (!is.null(cached)) return(cached)
+  margot_rs_read_tables(obj)
+}
+
 margot_rs_effects <- function(x, estimand = NULL, allow_partial = FALSE) {
   .margot_rs_flag(allow_partial, "allow_partial")
   if (inherits(x, "margot_rs_lmtp_result")) {
@@ -873,7 +1112,7 @@ margot_rs_effects <- function(x, estimand = NULL, allow_partial = FALSE) {
       batch <- x$shifts[[s]]
       deg <- setNames(vapply(names(batch$outcomes), function(y) length(batch$outcomes[[y]]$degraded_exposure_laws), integer(1L)),
                       names(batch$outcomes))
-      .margot_rs_effects_from_tables(margot_rs_read_tables(batch)$estimates, s, deg)
+      .margot_rs_effects_from_tables(.margot_rs_object_tables(batch)$estimates, s, deg)
     })
     out <- do.call(rbind, parts)
   } else if (inherits(x, "margot_rs_batch_result")) {
@@ -882,10 +1121,10 @@ margot_rs_effects <- function(x, estimand = NULL, allow_partial = FALSE) {
     }
     deg <- setNames(vapply(names(x$outcomes), function(y) length(x$outcomes[[y]]$degraded_exposure_laws), integer(1L)),
                     names(x$outcomes))
-    out <- .margot_rs_effects_from_tables(margot_rs_read_tables(x)$estimates, "shift", deg)
+    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg)
   } else if (inherits(x, "margot_rs_result")) {
     deg <- c(outcome = length(x$degraded_exposure_laws))
-    out <- .margot_rs_effects_from_tables(margot_rs_read_tables(x)$estimates, "shift", deg)
+    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg)
   } else if (is.character(x) && length(x) == 1L && dir.exists(x)) {
     report_path <- file.path(x, "report.json")
     deg <- integer(0)
@@ -924,9 +1163,9 @@ margot_rs_diagnostics <- function(x) {
     rep <- if (file_test("-f", report_path)) .margot_rs_read(report_path) else NULL
     obj <- if (!is.null(rep)) {
       cls <- if (!is.null(rep$outcomes)) "margot_rs_batch_result" else "margot_rs_result"
-      structure(c(rep, list(paths = list(tables = .margot_rs_table_paths(if (dir.exists(file.path(x, "tables"))) file.path(x, "tables") else x)))), class = cls)
+      structure(rep, class = cls, margot_rs_tables = tabs)
     } else {
-      structure(list(paths = list(tables = .margot_rs_table_paths(if (dir.exists(file.path(x, "tables"))) file.path(x, "tables") else x))), class = "margot_rs_result")
+      structure(list(), class = "margot_rs_result", margot_rs_tables = tabs)
     }
     shifts <- list(shift = obj)
   } else {
@@ -938,7 +1177,7 @@ margot_rs_diagnostics <- function(x) {
   summary_parts <- list()
   for (s in names(shifts)) {
     obj <- shifts[[s]]
-    tabs <- margot_rs_read_tables(obj)
+    tabs <- .margot_rs_object_tables(obj)
     sup <- tabs$support
     est <- tabs$estimates
     lrn <- tabs$learning
@@ -988,7 +1227,7 @@ margot_rs_diagnostics <- function(x) {
           mean_weight = mean(g$weight, na.rm = TRUE),
           min_weight = min(g$weight, na.rm = TRUE),
           max_weight = max(g$weight, na.rm = TRUE),
-          n_failed = sum(isTRUE_vec(g$failed)),
+          n_failed = sum(.margot_rs_is_true_vec(g$failed)),
           stringsAsFactors = FALSE
         )
       }))
@@ -997,11 +1236,11 @@ margot_rs_diagnostics <- function(x) {
     first_outcome <- if (inherits(obj, "margot_rs_batch_result") && length(obj$outcomes)) obj$outcomes[[1L]] else obj
     summary_parts[[length(summary_parts) + 1L]] <- data.frame(
       shift = s,
-      status = as.character(obj$status %||% "completed"),
-      trim = as.numeric(obj$trim %||% first_outcome$config$trim %||% NA_real_),
-      regularisation_status = as.character(obj$regularisation_status %||% first_outcome$regularisation_status %||% NA_character_),
-      nesting_mode = as.character(first_outcome$nesting_mode %||% NA_character_),
-      effective_nesting_depth = as.integer(first_outcome$effective_nesting_depth %||% NA_integer_),
+      status = as.character(.margot_rs_or(obj$status, "completed")),
+      trim = as.numeric(.margot_rs_or(.margot_rs_or(obj$trim, first_outcome$config$trim), NA_real_)),
+      regularisation_status = as.character(.margot_rs_or(.margot_rs_or(obj$regularisation_status, first_outcome$regularisation_status), NA_character_)),
+      nesting_mode = as.character(.margot_rs_or(first_outcome$nesting_mode, NA_character_)),
+      effective_nesting_depth = as.integer(.margot_rs_or(first_outcome$effective_nesting_depth, NA_integer_)),
       completed_outcomes = if (inherits(obj, "margot_rs_batch_result")) length(obj$outcomes) else 1L,
       failed_outcomes = if (inherits(obj, "margot_rs_batch_result")) length(obj$failed_outcomes) else 0L,
       stringsAsFactors = FALSE
@@ -1025,5 +1264,3 @@ margot_rs_diagnostics <- function(x) {
     degraded = .margot_rs_collect_degraded(shifts)
   )
 }
-
-isTRUE_vec <- function(x) !is.na(x) & as.logical(x)

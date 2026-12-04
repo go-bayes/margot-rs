@@ -790,6 +790,17 @@ fn law_store_dir_reuses_laws_across_distinct_shifts_and_guards_lock_paths() {
     };
     let report_a = batch_a.clone().run_with_options(&opts_a).unwrap();
     assert_eq!(report_a.status, "completed");
+    // Empty law store on cold start must record zero disk recoveries (memory cache hits are not disk reads).
+    let cold_recovery = report_a
+        .batch_timings
+        .as_ref()
+        .unwrap()
+        .law_recovery
+        .as_ref()
+        .unwrap();
+    assert_eq!(cold_recovery.recovered_shared_laws, 0);
+    assert_eq!(cold_recovery.recovered_terminal_observation_laws, 0);
+    assert_eq!(cold_recovery.recovered_terminal_outcome_laws, 0);
 
     // Second shift (all zeros) with Eif detail must reuse Compact laws from the shared law_store_dir.
     let mut batch_b = batch_a.clone();
@@ -839,14 +850,23 @@ fn law_store_dir_reuses_laws_across_distinct_shifts_and_guards_lock_paths() {
         "completed"
     );
 
-    // Nested law_store_dir inside checkpoint_dir is rejected fail-closed.
+    // Nested law_store_dir inside checkpoint_dir is rejected fail-closed (including via `..` traversal).
     let nested = margot_engine::PipelineOptions {
         checkpoint_dir: Some(same_dir.0.clone()),
         law_store_dir: Some(same_dir.0.join("nested")),
         continue_on_outcome_error: false,
     };
     assert!(matches!(
-        batch_a.run_with_options(&nested),
+        batch_a.clone().run_with_options(&nested),
+        Err(EngineError::Invalid(msg)) if msg.contains("must not nest")
+    ));
+    let nested_dotdot = margot_engine::PipelineOptions {
+        checkpoint_dir: Some(same_dir.0.join("nonexistent/../cp_sub")),
+        law_store_dir: Some(same_dir.0.join("cp_sub/child")),
+        continue_on_outcome_error: false,
+    };
+    assert!(matches!(
+        batch_a.run_with_options(&nested_dotdot),
         Err(EngineError::Invalid(msg)) if msg.contains("must not nest")
     ));
 }

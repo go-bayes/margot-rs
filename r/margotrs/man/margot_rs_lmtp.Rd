@@ -33,8 +33,8 @@ margot_rs_lmtp(data, id, exposures, outcomes, outcome_kinds,
 \item{time_varying}{Optional list of length \eqn{T - 1} (covariates for occasions \eqn{2 \dots T}) or length \eqn{T}.}
 \item{censoring}{Optional character vector of shared observation masks of length \eqn{T - 1} (paired with \code{final_masks}) or length \eqn{T} (when \code{final_masks = NULL}). When \code{NULL}, exposures and covariates must be complete.}
 \item{final_masks}{Optional single column name, named vector covering \code{outcomes}, or \code{NULL} (deriving \code{!is.na(data[[y]])} without hiding non-monotone outcomes).}
-\item{shifts}{Nonempty list of policies with safe, case-insensitively unique directory names.}
-\item{exposure_domain}{Distinct integer exposure levels; required when any shift uses positional integer policy maps.}
+\item{shifts}{Nonempty list of policies with safe, case-insensitively unique directory names (excluding \code{"natural"} and \code{"null"}).}
+\item{exposure_domain}{Distinct integer exposure levels; required unless every shift is a level-based IPSI policy (\code{\link{margot_rs_policy_risk_ratio_ipsi}}).}
 \item{weight, weight_mechanism, weight_dependencies, cluster}{Optional baseline weight column, weight mechanism, weight dependencies and cluster identifier column.}
 \item{preset, exposure_preset, observation_preset}{Library preset names passed to \code{\link{margot_rs_library}}.}
 \item{learner_args}{Named list of role-validated tuning overrides forwarded to \code{\link{margot_rs_library}}.}
@@ -51,8 +51,8 @@ margot_rs_lmtp(data, id, exposures, outcomes, outcome_kinds,
 \item{checkpoint_dir}{Optional directory under which per-shift batch checkpoints are stored.}
 \item{law_store_dir}{Optional shared law store directory (defaults to \file{.law_store} inside \code{out_dir}).}
 \item{report_detail}{Detail level: \code{"eif"} (default), \code{"compact"}, or \code{"full"}.}
-\item{continue_on_outcome_error}{Logical. Isolate per-outcome errors while keeping shared-law and checkpoint errors fatal.}
-\item{fail_on_degraded_exposure_law}{Logical. Fail if an unskipped exposure law collapses to marginal mean after candidate failures.}
+\item{continue_on_outcome_error}{Logical. Isolate endpoint-local validation, budget and fitting errors (recording them in \code{failed_outcomes} with \code{status = "partial"}) while keeping shared cohort, shared-law, degraded-exposure and checkpoint errors fatal.}
+\item{fail_on_degraded_exposure_law}{Logical. Fail at fit time if an unskipped exposure law collapses to marginal mean after candidate failures. When \code{FALSE}, degraded exposure laws emit a warning and EIF adapters still fail closed unless \code{allow_degraded = TRUE}.}
 \item{overwrite, allow_in_repo, bin}{Output replacement flag, repository-directory override and executable path.}
 \item{x}{A \code{margot_rs_lmtp_result} object.}
 \item{...}{Unused additional arguments.}

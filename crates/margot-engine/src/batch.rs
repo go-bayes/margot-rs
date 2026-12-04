@@ -1,6 +1,6 @@
 //! Outcome-wide runs on one baseline population and one realised outer partition.
 use crate::checkpoint::{
-    canonical_dir_path, BatchCheckpoints, LawRecovery, LawStore, OutcomeBinding,
+    check_batch_dir_relation, BatchCheckpoints, LawRecovery, LawStore, OutcomeBinding,
 };
 use crate::ensemble::Candidate;
 use crate::multi_wave::MultiWavePlan;
@@ -788,24 +788,11 @@ impl MultiWaveBatchRunInput {
             )));
         }
         let folds = first.assign_folds(base.outer_folds, base.root_seed)?;
-        let same_law_store = match (
+        let mut same_law_store = match (
             options.checkpoint_dir.as_deref(),
             options.law_store_dir.as_deref(),
         ) {
-            (Some(cp), Some(ls)) => {
-                let cp_canon = canonical_dir_path(cp)?;
-                let ls_canon = canonical_dir_path(ls)?;
-                if cp_canon == ls_canon {
-                    true
-                } else if cp_canon.starts_with(&ls_canon) || ls_canon.starts_with(&cp_canon) {
-                    return Err(EngineError::Invalid(
-                        "--law-store-dir and --checkpoint-dir must not nest inside each other"
-                            .into(),
-                    ));
-                } else {
-                    false
-                }
-            }
+            (Some(cp), Some(ls)) => check_batch_dir_relation(cp, ls)?,
             _ => false,
         };
         let checkpoints = checkpoint
@@ -826,13 +813,19 @@ impl MultiWaveBatchRunInput {
                 )
             })
             .transpose()?;
+        if let (Some(cp), Some(ls)) = (
+            options.checkpoint_dir.as_deref(),
+            options.law_store_dir.as_deref(),
+        ) {
+            // Re-check after checkpoint creation to resolve case-insensitive filesystem aliases.
+            same_law_store = check_batch_dir_relation(cp, ls)?;
+        }
         let law_store = match (options.law_store_dir.as_deref(), checkpoints.as_ref()) {
             (Some(_), Some(cp)) if same_law_store => Some(cp.law_store()?),
             (Some(ls), _) => Some(LawStore::open(ls)?),
             (None, Some(cp)) => Some(cp.law_store()?),
             (None, None) => None,
         };
-        let mut law_recovery = LawRecovery::default();
         let mut progress = BatchProgress::<MultiWaveRunReport>::restore(
             checkpoints,
             base.record_timings,
@@ -916,13 +909,6 @@ impl MultiWaveBatchRunInput {
                     });
                 }
             };
-            if let Some(recovered) = report
-                .timings
-                .as_ref()
-                .and_then(|t| t.law_recovery.as_ref())
-            {
-                law_recovery.accumulate(recovered);
-            }
             progress.complete(spec.name, report, digest, seconds, &mut caches)?;
         }
         if progress.outcomes.is_empty() {
@@ -936,7 +922,7 @@ impl MultiWaveBatchRunInput {
             )));
         }
         if let Some(timing) = &mut progress.timings {
-            timing.law_recovery = law_store.as_ref().map(|_| law_recovery);
+            timing.law_recovery = law_store.as_ref().map(LawStore::recovery_snapshot);
         }
         let status = if failed_outcomes.is_empty() {
             "completed"

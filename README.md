@@ -104,13 +104,13 @@ work=$(mktemp -d)
 | Subcommand | Role | Main options |
 |---|---|---|
 | `plan` | Validates a two-occasion metadata request (schema v1 or v2), reporting nested fit counts, memory bounds and missing evidence. | `--out FILE`, `--overwrite` |
-| `run` | Fits an individual outcome (schema v1 or v2) and writes the JSON report. | `--threads N`, `--report-detail full\|compact\|eif`, `--checkpoint-dir DIR`, `--law-store-dir DIR`, `--out FILE`, `--overwrite` |
-| `run-batch` | Fits multiple outcomes on a shared cohort (schema v1 or v2). | `--threads N`, `--report-detail full\|compact\|eif`, `--checkpoint-dir DIR`, `--law-store-dir DIR`, `--continue-on-outcome-error`, `--out FILE`, `--overwrite` |
-| `positivity` | Assesses support for exposure policies across 1 to 64 occasions in an outcome-free cohort. | `--checkpoint-dir DIR`, `--law-store-dir DIR`, `--threads N`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
+| `run` | Fits an individual outcome (schema v1 or v2) and writes the JSON report. | `--threads N`, `--report-detail full\|compact\|eif` (`eif` is schema v2 only), `--checkpoint-dir DIR`, `--law-store-dir DIR` (schema v2 only; must match `--checkpoint-dir` if both are supplied), `--out FILE`, `--overwrite` |
+| `run-batch` | Fits multiple outcomes on a shared cohort (schema v1 or v2). | `--threads N`, `--report-detail full\|compact\|eif` (`eif` is schema v2 only), `--checkpoint-dir DIR`, `--law-store-dir DIR` (schema v2 only; distinct from or equal to `--checkpoint-dir`, never nested), `--continue-on-outcome-error` (schema v2 only; exits `3` on partial completion), `--out FILE`, `--overwrite` |
+| `positivity` | Assesses support for exposure policies across 1 to 64 occasions in an outcome-free cohort. | `--checkpoint-dir DIR`, `--law-store-dir DIR` (must match `--checkpoint-dir` if both are supplied), `--threads N`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
 | `inspect` | Prints a readable summary or structured JSON from a plan, run, batch or positivity report. | `--format text\|json` |
 | `export` | Writes aggregate CSV tables from a run, batch or positivity report. | `--out-dir DIR` (required), `--overwrite` |
 
-All six subcommands accept `-` for standard input. By default, `plan`, `run`, `run-batch` and `positivity` write JSON to standard output. Pass `--out FILE` to save to disk. Invalid requests and runtime failures exit with code `2` and emit structured JSON describing the error.
+All six subcommands accept `-` for standard input. By default, `plan`, `run`, `run-batch` and `positivity` write JSON to standard output. Pass `--out FILE` to save to disk. Invalid requests and runtime failures exit with code `2` and emit structured JSON describing the error. A schema-v2 `run-batch` with `--continue-on-outcome-error` that completes at least one outcome and isolates one or more endpoint-local failures writes a valid partial report (`status = "partial"`), exits with code `3`, and exports the same four CSV tables for its completed outcomes via `margot-rs export`.
 
 ## Multi-wave estimation (2 to 64 occasions)
 
@@ -177,7 +177,7 @@ Running `margot-rs export` (or `margot_rs_run(..., export_csv = TRUE)`) writes f
 | `learning.csv` | Candidate weights, validation losses, failure reasons and skipped-law indicators by fold and role. |
 | `timings.csv` | Recorded durations in seconds and recovered component names (header only for untimed runs). |
 
-Batch tables prepend an `outcome` column sorted by name. In batch exports, `timings.csv` adds `__batch__` summary rows for shared-law duration, shared fit counts and recovered outcomes. Confidence intervals account for the covariance between both arms on the same cohort and require an untrimmed analysis, a known rule for baseline weights and at least two independent units (plus positive arm estimates for log ratios).
+Batch tables prepend an `outcome` column sorted by name. In batch exports, `timings.csv` adds `__batch__` summary rows for shared-law duration, shared fit counts and recovered outcomes. Confidence intervals account for the covariance between both arms on the same cohort and require a known rule for baseline weights (when weighted) and at least two independent units (plus positive arm estimates for log ratios); trimmed runs report approximate plug-in Wald intervals holding fitted nuisances and empirical cap thresholds fixed.
 
 ## Architecture and verification
 

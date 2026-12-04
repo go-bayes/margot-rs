@@ -1607,8 +1607,9 @@ fn indexed_batch_separates_terminal_outcome_laws_for_the_same_mask() {
     let [shared, terminal_q, terminal_m] = law_task_counts(first);
     assert!(shared > 10 && terminal_q > 2 && terminal_m > 2);
     assert_eq!(recovered(&first["timings"]), [0; 3]);
-    assert_eq!(recovered(&second["timings"]), [shared, terminal_q, 0]);
-    assert_eq!(recovered(&fitted["batch_timings"]), [shared, terminal_q, 0]);
+    // Shared laws are reused from in-memory SharedLawCache (0 disk reads); matching terminal_q is recovered from disk.
+    assert_eq!(recovered(&second["timings"]), [0, terminal_q, 0]);
+    assert_eq!(recovered(&fitted["batch_timings"]), [0, terminal_q, 0]);
     assert!(
         (second["natural"]["point"].as_f64().unwrap()
             - first["natural"]["point"].as_f64().unwrap()
@@ -1618,7 +1619,7 @@ fn indexed_batch_separates_terminal_outcome_laws_for_the_same_mask() {
     );
 
     let text = String::from_utf8(w.run(&["inspect", "-"], &report, 0).stdout).unwrap();
-    assert!(text.contains(&format!("Recovered shared laws: {shared}.")));
+    assert!(text.contains("Recovered shared laws: 0."));
     assert!(text.contains(&format!(
         "Recovered terminal observation laws: {terminal_q}."
     )));
@@ -1650,8 +1651,8 @@ fn indexed_batch_recovers_shared_laws_for_unfinished_outcomes() {
     let second = &cold["outcomes"]["binary_rr"];
     let shared = law_task_counts(second)[0];
     assert_eq!(recovered(&first["timings"]), [10, 0, 0]);
-    assert_eq!(recovered(&second["timings"]), [shared, 0, 0]);
-    assert_eq!(recovered(&cold["batch_timings"]), [10 + shared, 0, 0]);
+    assert_eq!(recovered(&second["timings"]), [0, 0, 0]);
+    assert_eq!(recovered(&cold["batch_timings"]), [10, 0, 0]);
     assert_eq!(cold["batch_timings"]["shared_fit_count"], shared - 10);
     assert!(w
         .0

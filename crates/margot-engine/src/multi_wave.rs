@@ -231,6 +231,11 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
         let shift = estimate(wire.shift)?;
         let contrast = estimate(wire.contrast)?;
         if detail == ReportDetail::Eif {
+            if !contrast.unit_d.is_empty() {
+                return Err(serde::de::Error::custom(
+                    "eif report contrast must not contain unit_d",
+                ));
+            }
             if wire.interval_unavailable_reasons.is_empty() {
                 if natural.unit_d.is_empty() || shift.unit_d.is_empty() {
                     return Err(serde::de::Error::custom(
@@ -724,9 +729,6 @@ impl Runner<'_> {
                         &spec_digest,
                         self.options.detail,
                     )? {
-                        if self.law_store.is_some() {
-                            self.law_recovery.record(role, waves);
-                        }
                         hit
                     } else if let Some((store, cohort)) = self.law_store {
                         let (fit, recovered) = store
@@ -788,10 +790,10 @@ impl Runner<'_> {
                                 g.row_digest != ids || g.values.len() != view.len() * domain.len()
                             })
                         {
-                            return Err(DataError(
-                                "law predictions differ from the partition risk set",
-                            )
-                            .into());
+                            return Err(wrap_shared(
+                                DataError("law predictions differ from the partition risk set")
+                                    .into(),
+                            ));
                         }
                         for (i, id) in view.row_ids().enumerate() {
                             let g = g
@@ -1513,7 +1515,7 @@ impl MultiWaveRunConfig {
         let mut effective_nesting_depth = 0;
         for (group_index, group) in caches.chunks_mut(workers).enumerate() {
             let group_len = group.len();
-            let results = map_ordered(
+            let mut results = map_ordered(
                 group.iter_mut().enumerate().collect(),
                 group_len,
                 |(i, cache)| {
@@ -1556,6 +1558,16 @@ impl MultiWaveRunConfig {
                     ))
                 },
             )?;
+            if let Some(idx) = results.iter().position(|res| {
+                matches!(
+                    res,
+                    Err(EngineError::Checkpoint { .. }
+                        | EngineError::IncompatibleCheckpoint { .. }
+                        | EngineError::SharedLaw(_))
+                )
+            }) {
+                results.swap_remove(idx)?;
+            }
             for result in results {
                 let (mut fit, records, thresholds, built, recovered, elapsed) = result?;
                 law_recovery.accumulate(&recovered);

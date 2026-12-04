@@ -897,7 +897,11 @@ margot_rs_read_tables <- function(result) {
   result <- c(report, list(paths = list(input = input_path, report = report_path, tables = if (export_csv) tables else character())))
   class <- switch(command, "run-batch" = "margot_rs_batch_result",
                   positivity = "margot_rs_positivity_result", "margot_rs_result")
-  structure(result, class = class)
+  res <- structure(result, class = class)
+  if (export_csv && all(file_test("-f", tables))) {
+    attr(res, "margot_rs_tables") <- margot_rs_read_tables(res)
+  }
+  res
 }
 
 .margot_rs_print_regularisation <- function(x) {

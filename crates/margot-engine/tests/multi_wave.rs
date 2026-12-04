@@ -1100,4 +1100,9 @@ fn eif_report_detail_emits_unit_d_only_when_intervals_eligible_and_roundtrips_cl
     let mut forged = serde_json::to_value(&po_report).unwrap();
     forged["natural"]["unit_d"] = json!({"c0": 0.1});
     assert!(serde_json::from_value::<MultiWaveRunReport>(forged).is_err());
+
+    // Eligible Eif report also rejects forged contrast.unit_d.
+    let mut forged_contrast = serde_json::to_value(&eif).unwrap();
+    forged_contrast["contrast"]["unit_d"] = json!({"c0": 0.1});
+    assert!(serde_json::from_value::<MultiWaveRunReport>(forged_contrast).is_err());
 }

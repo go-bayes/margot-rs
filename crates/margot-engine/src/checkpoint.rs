@@ -23,7 +23,7 @@ use std::{
 mod laws;
 pub use laws::LawRecovery;
 pub(crate) use laws::{
-    canonical_dir_path, resolve_single_law_store_dir, LawCohort, LawRequest, LawStore,
+    check_batch_dir_relation, resolve_single_law_store_dir, LawCohort, LawRequest, LawStore,
 };
 
 // Public report labels are static strings. Recover only labels emitted by the engine.

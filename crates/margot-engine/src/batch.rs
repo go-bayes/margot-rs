@@ -1,11 +1,12 @@
 //! Outcome-wide runs on one baseline population and one realised outer partition.
 use crate::checkpoint::{
-    check_batch_dir_relation, BatchCheckpoints, LawRecovery, LawStore, OutcomeBinding,
+    check_batch_dir_relation, BatchCheckpoints, LawCohort, LawRecovery, LawStore, OutcomeBinding,
 };
 use crate::ensemble::Candidate;
-use crate::multi_wave::MultiWavePlan;
+use crate::multi_wave::{MultiWavePlan, OuterFoldOutput};
 use crate::pipeline::{
-    outer_assignment, run_on_folds, validate_outcome, SharedLawCache, RUN_SCHEMA,
+    outer_assignment, run_on_folds, validate_outcome, FoldSharedCache, SharedLawCache,
+    TerminalObsCache, RUN_SCHEMA,
 };
 use crate::{
     EngineError, PipelineOptions, PolicyImages, ReportDetail, Result, RunConfig, RunReport,
@@ -21,7 +22,9 @@ use margot_data::{
 use margot_data::{MultiWaveCohort, MultiWaveCohortColumns, MultiWaveCovariate};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{Arc, Condvar, Mutex},
+    thread,
     time::Instant,
 };
 
@@ -483,6 +486,50 @@ impl<R: serde::de::DeserializeOwned + Serialize> BatchProgress<R> {
         shared
     }
 
+    fn drain_fold_shared_timings(&mut self, caches: &[Option<FoldSharedCache>]) -> f64 {
+        let mut shared = 0.0;
+        let mut count = 0usize;
+        for cache in caches.iter().flatten() {
+            let (attempts, secs) = cache.drain_timings();
+            count += attempts;
+            shared += secs;
+        }
+        if let Some(t) = &mut self.timings {
+            t.shared_laws_seconds += shared;
+            t.shared_fit_count = count;
+        }
+        shared
+    }
+
+    fn complete_fold_caches(
+        &mut self,
+        name: String,
+        report: R,
+        digest: String,
+        seconds: f64,
+        caches: &[Option<FoldSharedCache>],
+    ) -> Result<()> {
+        Self::check_digest(&mut self.digest, &name, &digest)?;
+        if let Some(store) = &self.checkpoints {
+            let file = OutcomeBinding::filename(&name);
+            store.save(
+                &file,
+                &SavedOutcome {
+                    binding: store.requested[&file].clone(),
+                    shared_laws_digest: digest,
+                    report: &report,
+                },
+            )?;
+        }
+        let shared = self.drain_fold_shared_timings(caches);
+        if let Some(t) = &mut self.timings {
+            t.per_outcome_seconds
+                .insert(name.clone(), (seconds - shared).max(0.0));
+        }
+        self.outcomes.insert(name, report);
+        Ok(())
+    }
+
     fn complete(
         &mut self,
         name: String,
@@ -831,10 +878,11 @@ impl MultiWaveBatchRunInput {
             base.record_timings,
             |report| report.config.batch_checkpoint_config(),
         )?;
-        let mut caches: Vec<_> = (0..base.outer_folds)
-            .map(|_| Some(SharedLawCache::default()))
+        let caches: Vec<_> = (0..base.outer_folds)
+            .map(|_| Some(FoldSharedCache::default()))
             .collect();
-        let mut working = None::<MultiWaveCohort>;
+        let terminal_obs_cache = TerminalObsCache::default();
+        let mut pending = VecDeque::new();
         for (spec, config) in runnable_outcomes.into_iter().zip(runnable_configs) {
             if let Some(saved) = progress.outcomes.get_mut(&spec.name) {
                 if !config.fitting.record_timings {
@@ -842,6 +890,31 @@ impl MultiWaveBatchRunInput {
                 }
                 continue;
             }
+            pending.push_back((spec, config));
+        }
+
+        let is_fatal = |cause: &EngineError| {
+            matches!(
+                cause,
+                EngineError::Checkpoint { .. }
+                    | EngineError::IncompatibleCheckpoint { .. }
+                    | EngineError::SharedLaw(_)
+            )
+        };
+
+        // Run either the single remaining outcome (or all outcomes when single-threaded), or
+        // warm the shared-law and terminal-observation caches on the first remaining outcome
+        // before streaming the rest through a bounded (outcome, outer_fold) work-stealing pool.
+        let run_serial_count = if pending.len() <= 1 || base.max_threads <= 1 {
+            pending.len()
+        } else {
+            1
+        };
+        let mut working = None::<MultiWaveCohort>;
+        for _ in 0..run_serial_count {
+            let Some((spec, config)) = pending.pop_front() else {
+                break;
+            };
             let started = Instant::now();
             let rebound;
             let is_anchor = spec.name == anchor_name;
@@ -875,7 +948,8 @@ impl MultiWaveBatchRunInput {
                     cohort,
                     &plan,
                     assignment,
-                    &mut caches,
+                    &caches,
+                    Some(&terminal_obs_cache),
                     law_store.as_ref(),
                     started,
                 )
@@ -883,14 +957,8 @@ impl MultiWaveBatchRunInput {
             let (report, digest, seconds) = match run_result {
                 Ok(done) => done,
                 Err(cause) => {
-                    progress.drain_shared_timings(&mut caches);
-                    let fatal = matches!(
-                        cause,
-                        EngineError::Checkpoint { .. }
-                            | EngineError::IncompatibleCheckpoint { .. }
-                            | EngineError::SharedLaw(_)
-                    );
-                    if fatal {
+                    progress.drain_fold_shared_timings(&caches);
+                    if is_fatal(&cause) {
                         return Err(cause);
                     }
                     if options.continue_on_outcome_error {
@@ -909,7 +977,440 @@ impl MultiWaveBatchRunInput {
                     });
                 }
             };
-            progress.complete(spec.name, report, digest, seconds, &mut caches)?;
+            progress.complete_fold_caches(spec.name, report, digest, seconds, &caches)?;
+        }
+        drop(working);
+
+        if !pending.is_empty() {
+            struct ActiveOutcome {
+                name: String,
+                cohort: MultiWaveCohort,
+                config: MultiWaveRunConfig,
+                law_cohort: Option<LawCohort>,
+                final_obs_digest: String,
+                started: Instant,
+            }
+            struct SchedState {
+                slots: Vec<Option<Arc<ActiveOutcome>>>,
+                job_queue: VecDeque<(usize, u16)>,
+                fold_results: Vec<Vec<Option<Result<OuterFoldOutput>>>>,
+                folds_left: Vec<usize>,
+                ready_outcomes: VecDeque<usize>,
+                active_workers: usize,
+                aborted: bool,
+                worker_panicked: bool,
+            }
+            struct WorkerGuard<'a> {
+                sync: &'a (Mutex<SchedState>, Condvar),
+                armed: bool,
+            }
+            impl Drop for WorkerGuard<'_> {
+                fn drop(&mut self) {
+                    if self.armed {
+                        let mut st = self
+                            .sync
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        st.aborted = true;
+                        st.worker_panicked = true;
+                        self.sync.1.notify_all();
+                    }
+                }
+            }
+            enum OutcomeDone {
+                Completed {
+                    name: String,
+                    report: Box<MultiWaveRunReport>,
+                    digest: String,
+                    seconds: f64,
+                },
+                Failed {
+                    name: String,
+                    cause: EngineError,
+                },
+            }
+
+            let outer_folds = usize::from(base.outer_folds);
+            let max_threads = base.max_threads;
+            let mut remaining: Vec<Option<(MultiWaveBatchOutcomeSpec, MultiWaveRunConfig)>> =
+                pending.into_iter().map(Some).collect();
+            let total_rem = remaining.len();
+            let window = (max_threads.div_ceil(outer_folds) + 1)
+                .max(2)
+                .min(total_rem)
+                .min(4);
+            let sync = (
+                Mutex::new(SchedState {
+                    slots: vec![None; total_rem],
+                    job_queue: VecDeque::new(),
+                    fold_results: (0..total_rem).map(|_| Vec::new()).collect(),
+                    folds_left: vec![0; total_rem],
+                    ready_outcomes: VecDeque::new(),
+                    active_workers: 0,
+                    aborted: false,
+                    worker_panicked: false,
+                }),
+                Condvar::new(),
+            );
+            let mut finished: Vec<Option<OutcomeDone>> = (0..total_rem).map(|_| None).collect();
+
+            let mut abort_err: Option<EngineError> = None;
+            thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(max_threads);
+                for _ in 0..max_threads {
+                    handles.push(
+                        thread::Builder::new()
+                            .spawn_scoped(scope, || {
+                                let mut guard = WorkerGuard {
+                                    sync: &sync,
+                                    armed: true,
+                                };
+                                loop {
+                                    let (idx, f, active) = {
+                                        let mut st = sync
+                                            .0
+                                            .lock()
+                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        while !st.aborted && st.job_queue.is_empty() {
+                                            st = sync
+                                                .1
+                                                .wait(st)
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        }
+                                        if st.aborted {
+                                            break;
+                                        }
+                                        let (idx, f) = st.job_queue.pop_front().unwrap();
+                                        let active = st.slots[idx]
+                                            .as_ref()
+                                            .expect("active outcome slot")
+                                            .clone();
+                                        st.active_workers += 1;
+                                        (idx, f, active)
+                                    };
+                                    let res = folds
+                                        .for_cohort(&active.cohort)
+                                        .map_err(EngineError::from)
+                                        .and_then(|rebound| {
+                                            active.config.run_outer_fold(
+                                                &active.cohort,
+                                                &plan,
+                                                &rebound,
+                                                f,
+                                                caches[usize::from(f)].as_ref(),
+                                                Some(&terminal_obs_cache),
+                                                Some(&active.final_obs_digest),
+                                                law_store.as_ref().zip(active.law_cohort.as_ref()),
+                                                1,
+                                            )
+                                        });
+                                    let mut st = sync
+                                        .0
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                    st.active_workers -= 1;
+                                    if let Err(ref err) = res {
+                                        if is_fatal(err) {
+                                            st.aborted = true;
+                                        }
+                                    }
+                                    st.fold_results[idx][usize::from(f)] = Some(res);
+                                    st.folds_left[idx] -= 1;
+                                    if st.folds_left[idx] == 0 {
+                                        st.ready_outcomes.push_back(idx);
+                                    }
+                                    sync.1.notify_all();
+                                }
+                                guard.armed = false;
+                            })
+                            .map_err(|e| {
+                                EngineError::Invalid(format!("could not start batch worker: {e}"))
+                            }),
+                    );
+                }
+
+                // If spawning a worker failed, stop all started workers before returning.
+                let mut spawn_err = None;
+                let mut live_handles = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    match handle {
+                        Ok(h) => live_handles.push(h),
+                        Err(e) => {
+                            if spawn_err.is_none() {
+                                spawn_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = spawn_err {
+                    let mut st = sync
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.aborted = true;
+                    sync.1.notify_all();
+                    drop(st);
+                    for handle in live_handles {
+                        let _ = handle.join();
+                    }
+                    abort_err = Some(err);
+                    return;
+                }
+
+                let admit = |idx: usize,
+                             remaining: &mut [Option<(
+                    MultiWaveBatchOutcomeSpec,
+                    MultiWaveRunConfig,
+                )>],
+                             finished: &mut [Option<OutcomeDone>]| {
+                    let (spec, config) = remaining[idx].take().expect("unadmitted outcome");
+                    let started = Instant::now();
+                    match first.clone().with_terminal(
+                        spec.final_mask,
+                        spec.final_observation_reason,
+                        spec.outcome,
+                        spec.outcome_original_missingness,
+                    ) {
+                        Ok(cohort) => {
+                            let law_cohort = law_store.as_ref().map(|_| {
+                                LawCohort::estimation(&cohort, config.fitting.outcome_kind)
+                            });
+                            let final_obs_digest = cohort.final_observation_digest();
+                            let active = Arc::new(ActiveOutcome {
+                                name: spec.name,
+                                cohort,
+                                config,
+                                law_cohort,
+                                final_obs_digest,
+                                started,
+                            });
+                            let mut st = sync
+                                .0
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            st.slots[idx] = Some(active);
+                            st.fold_results[idx] = (0..outer_folds).map(|_| None).collect();
+                            st.folds_left[idx] = outer_folds;
+                            for f in 0..base.outer_folds {
+                                st.job_queue.push_back((idx, f));
+                            }
+                            sync.1.notify_all();
+                        }
+                        Err(e) => {
+                            finished[idx] = Some(OutcomeDone::Failed {
+                                name: spec.name,
+                                cause: EngineError::from(e),
+                            });
+                        }
+                    }
+                };
+
+                let refill_window =
+                    |next_to_admit: &mut usize,
+                     remaining: &mut [Option<(
+                        MultiWaveBatchOutcomeSpec,
+                        MultiWaveRunConfig,
+                    )>],
+                     finished: &mut [Option<OutcomeDone>]| {
+                        while *next_to_admit < total_rem {
+                            let (aborted, active_count) = {
+                                let st = sync
+                                    .0
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                (st.aborted, st.slots.iter().filter(|s| s.is_some()).count())
+                            };
+                            if aborted || active_count >= window {
+                                break;
+                            }
+                            let idx = *next_to_admit;
+                            *next_to_admit += 1;
+                            admit(idx, remaining, finished);
+                        }
+                    };
+
+                let mut next_to_admit = 0usize;
+                let mut next_to_commit = 0usize;
+                refill_window(&mut next_to_admit, &mut remaining, &mut finished);
+
+                'schedule: while next_to_commit < total_rem {
+                    // Commit any contiguous prefix ready in deterministic original outcome order.
+                    while next_to_commit < total_rem && finished[next_to_commit].is_some() {
+                        match finished[next_to_commit].take().unwrap() {
+                            OutcomeDone::Completed {
+                                name,
+                                report,
+                                digest,
+                                seconds,
+                            } => {
+                                if let Err(err) = progress
+                                    .complete_fold_caches(name, *report, digest, seconds, &caches)
+                                {
+                                    abort_err = Some(err);
+                                    break 'schedule;
+                                }
+                            }
+                            OutcomeDone::Failed { name, cause } => {
+                                progress.drain_fold_shared_timings(&caches);
+                                if is_fatal(&cause) {
+                                    abort_err = Some(cause);
+                                    break 'schedule;
+                                }
+                                if options.continue_on_outcome_error {
+                                    failed_outcomes.insert(
+                                        name,
+                                        BatchOutcomeFailure {
+                                            stage: "fit".into(),
+                                            error: cause.to_string(),
+                                        },
+                                    );
+                                } else {
+                                    abort_err = Some(EngineError::BatchOutcome {
+                                        name,
+                                        cause: Box::new(cause),
+                                    });
+                                    break 'schedule;
+                                }
+                            }
+                        }
+                        next_to_commit += 1;
+                        refill_window(&mut next_to_admit, &mut remaining, &mut finished);
+                    }
+                    if next_to_commit >= total_rem {
+                        break;
+                    }
+
+                    let popped = {
+                        let mut st = sync
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        while st.ready_outcomes.is_empty()
+                            && !st.worker_panicked
+                            && !(st.aborted && st.active_workers == 0)
+                        {
+                            st = sync
+                                .1
+                                .wait(st)
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        if st.worker_panicked {
+                            break 'schedule;
+                        }
+                        if let Some(idx) = st.ready_outcomes.pop_front() {
+                            let active = st.slots[idx].take().expect("ready slot");
+                            let raw_folds = std::mem::take(&mut st.fold_results[idx]);
+                            Some((idx, active, raw_folds))
+                        } else {
+                            // Aborted by a fatal error before all folds of that outcome completed.
+                            None
+                        }
+                    };
+
+                    let Some((idx, active, raw_folds)) = popped else {
+                        // Locate the fatal error recorded in any in-flight outcome.
+                        let mut st = sync
+                            .0
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for slot_folds in &mut st.fold_results {
+                            for res in slot_folds.iter_mut().flatten() {
+                                if let Err(err) = res {
+                                    if is_fatal(err) {
+                                        let taken = std::mem::replace(
+                                            res,
+                                            Err(EngineError::Invalid(String::new())),
+                                        );
+                                        abort_err = taken.err();
+                                        break;
+                                    }
+                                }
+                            }
+                            if abort_err.is_some() {
+                                break;
+                            }
+                        }
+                        break 'schedule;
+                    };
+
+                    let fitted_at = Instant::now();
+                    let mut results: Vec<Result<OuterFoldOutput>> = raw_folds
+                        .into_iter()
+                        .map(|opt| opt.expect("completed fold"))
+                        .collect();
+                    let outcome_done = if let Some(pos) = results
+                        .iter()
+                        .position(|r| r.as_ref().is_err_and(&is_fatal))
+                    {
+                        OutcomeDone::Failed {
+                            name: active.name.clone(),
+                            cause: results.swap_remove(pos).err().unwrap(),
+                        }
+                    } else {
+                        match results.into_iter().collect::<Result<Vec<_>>>() {
+                            Ok(fold_outputs) => match folds
+                                .for_cohort(&active.cohort)
+                                .map_err(EngineError::from)
+                                .and_then(|rebound| {
+                                    let law_cohort = law_store.as_ref().map(|_| {
+                                        LawCohort::estimation(
+                                            &active.cohort,
+                                            active.config.fitting.outcome_kind,
+                                        )
+                                    });
+                                    active.config.finalize_folds(
+                                        &active.cohort,
+                                        &plan,
+                                        &rebound,
+                                        fold_outputs,
+                                        true,
+                                        law_cohort,
+                                        law_store.is_some(),
+                                        active.started,
+                                        fitted_at,
+                                    )
+                                }) {
+                                Ok((report, digest, seconds)) => OutcomeDone::Completed {
+                                    name: active.name.clone(),
+                                    report: Box::new(report),
+                                    digest,
+                                    seconds,
+                                },
+                                Err(cause) => OutcomeDone::Failed {
+                                    name: active.name.clone(),
+                                    cause,
+                                },
+                            },
+                            Err(cause) => OutcomeDone::Failed {
+                                name: active.name.clone(),
+                                cause,
+                            },
+                        }
+                    };
+                    drop(active);
+                    finished[idx] = Some(outcome_done);
+                    refill_window(&mut next_to_admit, &mut remaining, &mut finished);
+                }
+
+                {
+                    let mut st = sync
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    st.aborted = true;
+                    sync.1.notify_all();
+                }
+                for handle in live_handles {
+                    if let Err(payload) = handle.join() {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+            });
+            if let Some(err) = abort_err {
+                progress.drain_fold_shared_timings(&caches);
+                return Err(err);
+            }
         }
         if progress.outcomes.is_empty() {
             let summary: Vec<_> = failed_outcomes

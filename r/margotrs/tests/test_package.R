@@ -1268,6 +1268,53 @@ test_lmtp_workflow_and_adapters <- function(root) {
   eff_before <- margot_rs_effects(fit)
   writeLines("corrupted,header", fit$shifts$shift_up$paths$tables[["estimates"]])
   stopifnot(identical(margot_rs_effects(fit), eff_before))
+
+  # Plain shift vectors and tagged margot_rs_policy_map() enforce identical unseen-destination positivity checks.
+  d_unseen <- d
+  d_unseen$a1[] <- 0L
+  d_unseen$a2[] <- 0L
+  d_unseen$a3[] <- 0L
+  expect_error(
+    margot_rs_lmtp(
+      data = d_unseen, id = "pid", exposures = c("a1", "a2", "a3"), outcomes = "y_cont",
+      outcome_kinds = "continuous", baseline = "l0", time_varying = list("l1", "l2"),
+      censoring = c("r2", "r3", "r4"), shifts = list(up = c(1L, 1L)), exposure_domain = 0:1,
+      weight = "wt", weight_mechanism = "known_baseline_rule", weight_dependencies = character(0),
+      cluster = "cl", preset = "linear", exposure_preset = "exposure_linear",
+      observation_preset = "observation_linear", folds = 2L, inner_folds = 2L,
+      seed = 77L, out_dir = file.path(root, "unseen_plain"), bin = bin
+    ),
+    "zero fitted mass at policy-demanded destination"
+  )
+  expect_error(
+    margot_rs_lmtp(
+      data = d_unseen, id = "pid", exposures = c("a1", "a2", "a3"), outcomes = "y_cont",
+      outcome_kinds = "continuous", baseline = "l0", time_varying = list("l1", "l2"),
+      censoring = c("r2", "r3", "r4"), shifts = list(up = margot_rs_policy_map(c(1L, 1L))),
+      exposure_domain = 0:1, weight = "wt", weight_mechanism = "known_baseline_rule",
+      weight_dependencies = character(0), cluster = "cl", preset = "linear",
+      exposure_preset = "exposure_linear", observation_preset = "observation_linear",
+      folds = 2L, inner_folds = 2L, seed = 77L, out_dir = file.path(root, "unseen_tagged"), bin = bin
+    ),
+    "zero fitted mass at policy-demanded destination"
+  )
+  # Plain deterministic shift vector normalises to tagged deterministic_map in margot_rs_lmtp().
+  stopifnot(identical(fit$shifts$shift_up$outcomes$y_cont$policy_kind$shift, "deterministic_map"))
+
+  # margot_rs_as_margot_lmtp(contrast_scale = "rr", allow_partial = TRUE) skips outcomes with unavailable RR.
+  fit_rr_mix <- fit
+  fit_rr_mix$shifts$shift_up$outcomes$y_cont$natural$point <- -1.0
+  rr_warn <- character()
+  mc_rr <- withCallingHandlers(
+    margot_rs_as_margot_lmtp(fit_rr_mix, contrast_scale = "rr", allow_partial = TRUE),
+    warning = function(w) {
+      rr_warn <<- c(rr_warn, conditionMessage(w))
+      invokeRestart("muffleWarning")
+    }
+  )
+  stopifnot(length(rr_warn) >= 1L,
+            identical(rownames(mc_rr$combined_tables$combined_outcomes_shift_up_vs_null), "y_bin"))
+  expect_error(margot_rs_as_margot_lmtp(fit_rr_mix, contrast_scale = "rr", allow_partial = FALSE), "strictly positive")
 }
 
 test_package <- function() {

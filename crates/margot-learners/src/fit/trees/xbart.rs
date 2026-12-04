@@ -2,7 +2,7 @@
 //! one on the standardised scale. Binary predictions average the retained probabilities.
 #![forbid(unsafe_code)]
 use super::{
-    arena::{FlatTree, Growth, HistogramBinner, SplitMix64, Totals},
+    arena::{subtract_totals_per_feature, FlatTree, Growth, HistogramBinner, SplitMix64, Totals},
     link, training_rows, Aggregation, BinnedFeatures, TreeDiagnostics, TreeEnsemble, TreeSettings,
 };
 use crate::{
@@ -119,7 +119,8 @@ struct Cut {
 
 #[derive(Default)]
 struct Scratch {
-    histogram: Vec<Totals>,
+    histograms: Vec<Vec<Totals>>,
+    recount_features: Vec<usize>,
     cuts: Vec<Cut>,
     suffix: Vec<Totals>,
 }
@@ -135,21 +136,17 @@ struct Sampler<'a> {
 }
 
 impl Sampler<'_> {
-    fn choose(
+    fn choose_from_hist(
         &mut self,
-        rows: &[usize],
+        row_count: usize,
+        hist: &[Totals],
         total: Totals,
         depth: usize,
     ) -> Result<Option<Cut>, Failure> {
-        if depth == self.config.max_depth || rows.len() / 2 < self.config.min_node_size {
+        if depth == self.config.max_depth || row_count / 2 < self.config.min_node_size {
             return Ok(None);
         }
-        let Scratch {
-            histogram: hist,
-            cuts,
-            suffix,
-        } = &mut *self.scratch;
-        self.bins.histogram(rows, self.terms, self.request, hist)?;
+        let Scratch { cuts, suffix, .. } = &mut *self.scratch;
         cuts.clear();
         for (feature, offsets) in self.bins.offsets.windows(2).enumerate() {
             let bins = &hist[offsets[0]..offsets[1]];
@@ -209,39 +206,158 @@ impl Sampler<'_> {
         Ok(Some(cuts.swap_remove(index)))
     }
 
+    fn draw_leaf(
+        &mut self,
+        tree: &mut FlatTree,
+        rows: &[usize],
+        total: Totals,
+        fitted: &mut [f64],
+    ) -> Result<usize, Failure> {
+        let value = self.gaussian.draw(total, self.rng);
+        finite(&[value])?;
+        for &i in rows {
+            fitted[i] = value;
+        }
+        Ok(tree.push_leaf(value))
+    }
+
+    fn sum_rows(&self, rows: &[usize]) -> Totals {
+        let mut total = Totals::default();
+        for &i in rows {
+            total.add(self.terms[i]);
+        }
+        total
+    }
+
     fn grow(
         &mut self,
         tree: &mut FlatTree,
         rows: &mut [usize],
         fitted: &mut [f64],
+    ) -> Result<usize, Failure> {
+        let total = self.sum_rows(rows);
+        if self.config.max_depth == 0 || rows.len() / 2 < self.config.min_node_size {
+            return self.draw_leaf(tree, rows, total, fitted);
+        }
+        let mut hist = self.scratch.histograms.pop().unwrap_or_default();
+        self.bins
+            .histogram(rows, self.terms, self.request, &mut hist)?;
+        let node = self.grow_with_hist(tree, rows, &mut hist, total, fitted, 0, total.h)?;
+        self.scratch.histograms.push(hist);
+        Ok(node)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn grow_with_hist(
+        &mut self,
+        tree: &mut FlatTree,
+        rows: &mut [usize],
+        hist: &mut Vec<Totals>,
+        total: Totals,
+        fitted: &mut [f64],
         depth: usize,
+        root_mass: f64,
     ) -> Result<usize, Failure> {
         self.request.active()?;
-        let mut total = Totals::default();
-        for &i in rows.iter() {
-            total.add(self.terms[i]);
-        }
-        if let Some(cut) = self.choose(rows, total, depth)? {
-            let node = tree.push_leaf(0.0);
-            let (left, right) = self.bins.partition(rows, cut.feature, cut.bin);
-            let l = self.grow(tree, left, fitted, depth + 1)?;
-            let r = self.grow(tree, right, fitted, depth + 1)?;
-            tree.set_split(
-                node,
-                cut.feature,
-                self.bins.cuts[cut.feature][cut.bin],
-                l,
-                r,
+        let Some(cut) = self.choose_from_hist(rows.len(), hist, total, depth)? else {
+            return self.draw_leaf(tree, rows, total, fitted);
+        };
+        let node = tree.push_leaf(0.0);
+        let (left, right) = self.bins.partition(rows, cut.feature, cut.bin);
+        let threshold = self.bins.cuts[cut.feature][cut.bin];
+        let left_can_split =
+            depth + 1 < self.config.max_depth && left.len() / 2 >= self.config.min_node_size;
+        let right_can_split =
+            depth + 1 < self.config.max_depth && right.len() / 2 >= self.config.min_node_size;
+        let (l, r) = if !left_can_split && !right_can_split {
+            let left_total = self.sum_rows(left);
+            let right_total = self.sum_rows(right);
+            let l = self.draw_leaf(tree, left, left_total, fitted)?;
+            let r = self.draw_leaf(tree, right, right_total, fitted)?;
+            (l, r)
+        } else if left.len() <= right.len() {
+            let mut small_hist = self.scratch.histograms.pop().unwrap_or_default();
+            self.bins
+                .histogram(left, self.terms, self.request, &mut small_hist)?;
+            subtract_totals_per_feature(
+                hist,
+                &small_hist,
+                &self.bins.offsets,
+                root_mass,
+                &mut self.scratch.recount_features,
             );
-            Ok(node)
-        } else {
-            let value = self.gaussian.draw(total, self.rng);
-            finite(&[value])?;
-            for &i in rows.iter() {
-                fitted[i] = value;
+            if !self.scratch.recount_features.is_empty() {
+                let recount = std::mem::take(&mut self.scratch.recount_features);
+                self.bins
+                    .histogram_features(right, &recount, self.terms, self.request, hist)?;
+                self.scratch.recount_features = recount;
             }
-            Ok(tree.push_leaf(value))
-        }
+            let left_total = self.sum_rows(left);
+            let right_total = self.sum_rows(right);
+            // Always recurse left before right so RNG draws remain identical.
+            let l = if left_can_split {
+                self.grow_with_hist(
+                    tree,
+                    left,
+                    &mut small_hist,
+                    left_total,
+                    fitted,
+                    depth + 1,
+                    root_mass,
+                )?
+            } else {
+                self.draw_leaf(tree, left, left_total, fitted)?
+            };
+            self.scratch.histograms.push(small_hist);
+            let r = if right_can_split {
+                self.grow_with_hist(tree, right, hist, right_total, fitted, depth + 1, root_mass)?
+            } else {
+                self.draw_leaf(tree, right, right_total, fitted)?
+            };
+            (l, r)
+        } else {
+            let mut small_hist = self.scratch.histograms.pop().unwrap_or_default();
+            self.bins
+                .histogram(right, self.terms, self.request, &mut small_hist)?;
+            subtract_totals_per_feature(
+                hist,
+                &small_hist,
+                &self.bins.offsets,
+                root_mass,
+                &mut self.scratch.recount_features,
+            );
+            if !self.scratch.recount_features.is_empty() {
+                let recount = std::mem::take(&mut self.scratch.recount_features);
+                self.bins
+                    .histogram_features(left, &recount, self.terms, self.request, hist)?;
+                self.scratch.recount_features = recount;
+            }
+            let left_total = self.sum_rows(left);
+            let right_total = self.sum_rows(right);
+            // Always recurse left before right so RNG draws remain identical.
+            let l = if left_can_split {
+                self.grow_with_hist(tree, left, hist, left_total, fitted, depth + 1, root_mass)?
+            } else {
+                self.draw_leaf(tree, left, left_total, fitted)?
+            };
+            let r = if right_can_split {
+                self.grow_with_hist(
+                    tree,
+                    right,
+                    &mut small_hist,
+                    right_total,
+                    fitted,
+                    depth + 1,
+                    root_mass,
+                )?
+            } else {
+                self.draw_leaf(tree, right, right_total, fitted)?
+            };
+            self.scratch.histograms.push(small_hist);
+            (l, r)
+        };
+        tree.set_split(node, cut.feature, threshold, l, r)?;
+        Ok(node)
     }
 }
 
@@ -307,8 +423,13 @@ pub(super) fn fit(
     };
     finite(&[centre, scale])?;
     let mut trees = Vec::with_capacity(retained);
+    let compute_diag = r.compute_training_diagnostics();
     // Binary fits accumulate the log sum of the observed class probabilities.
-    let mut posterior_sum = vec![if binary { f64::NEG_INFINITY } else { 0.0 }; n];
+    let mut posterior_sum = if compute_diag {
+        vec![if binary { f64::NEG_INFINITY } else { 0.0 }; n]
+    } else {
+        Vec::new()
+    };
     let mut iterations = 0;
     if scale > 0.0 {
         let sweeps = c.burn_in + c.n_sweeps;
@@ -362,7 +483,7 @@ pub(super) fn fit(
                     },
                     rng: &mut rng,
                 }
-                .grow(&mut tree, &mut rows, fitted, 0)?;
+                .grow(&mut tree, &mut rows, fitted)?;
                 for &i in &positive {
                     score[i] += fitted[i];
                 }
@@ -379,7 +500,7 @@ pub(super) fn fit(
                 // Three prior observations at variance one on the standardised scale.
                 variance = ((3.0 + effective_n * rss) / (3.0 + effective_n)).max(1e-4);
             }
-            if sweep >= c.burn_in {
+            if compute_diag && sweep >= c.burn_in {
                 for &i in &positive {
                     if binary {
                         let log_p = -link::log_loss(score[i], r.response[i]);
@@ -403,17 +524,19 @@ pub(super) fn fit(
     };
     let mut loss = 0.0;
     let mut gradient = 0.0_f64;
-    for &i in &positive {
-        let (row_loss, error) = if binary {
-            let log_p = (posterior_sum[i] - (c.n_sweeps as f64).ln()).min(0.0);
-            (-log_p, log_p.exp_m1())
-        } else {
-            let prediction = centre + scale * (posterior_sum[i] / c.n_sweeps as f64);
-            let error = prediction - r.response[i];
-            (0.5 * error * error, error)
-        };
-        loss += w[i] * row_loss;
-        gradient = gradient.max((w[i] * error).abs());
+    if compute_diag {
+        for &i in &positive {
+            let (row_loss, error) = if binary {
+                let log_p = (posterior_sum[i] - (c.n_sweeps as f64).ln()).min(0.0);
+                (-log_p, log_p.exp_m1())
+            } else {
+                let prediction = centre + scale * (posterior_sum[i] / c.n_sweeps as f64);
+                let error = prediction - r.response[i];
+                (0.5 * error * error, error)
+            };
+            loss += w[i] * row_loss;
+            gradient = gradient.max((w[i] * error).abs());
+        }
     }
     finite(&[loss, gradient])?;
     let diagnostics = TreeDiagnostics {

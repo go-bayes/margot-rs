@@ -18,12 +18,13 @@ use margot_learners::ResponseKind;
 use serde::{Deserialize, Serialize};
 use serde_json::{value::RawValue, Value};
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     io::{ErrorKind, Read},
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
 };
 
@@ -65,6 +66,7 @@ pub(crate) struct LawStore {
     dir: PathBuf,
     _lock: Arc<fs::File>,
     disk_recoveries: LawRecoveryCounters,
+    inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 pub(crate) struct LawCohort {
@@ -221,7 +223,7 @@ impl LawRequest<'_, '_> {
             }
         }
         Ok(LawFit {
-            record,
+            record: Arc::new(record),
             predictions: Arc::new(predictions),
         })
     }
@@ -386,6 +388,7 @@ impl LawStore {
             dir,
             _lock: lock,
             disk_recoveries: LawRecoveryCounters::default(),
+            inflight: Mutex::new(HashMap::new()),
         })
     }
 
@@ -402,6 +405,16 @@ impl LawStore {
     ) -> Result<(LawFit, bool)> {
         let target_detail = detail.law_detail();
         let (key, width) = request.identity(cohort)?;
+        let key_lock = {
+            let mut guard = self
+                .inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.entry(key.clone()).or_default().clone()
+        };
+        let _single_flight = key_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let name = format!("law_{key}.json");
         let path = self.dir.join(&name);
         if let Some(bytes) = read_file(&path, &name)? {
@@ -415,7 +428,7 @@ impl LawStore {
             let saved: LawPayload =
                 serde_json::from_str(stored.payload.get()).map_err(|e| failure(&name, e))?;
             let mut saved = LawFit {
-                record: saved.record,
+                record: Arc::new(saved.record),
                 predictions: Arc::new(saved.predictions),
             };
             request.verify(&name, width, &saved)?;

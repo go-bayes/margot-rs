@@ -272,10 +272,19 @@ pub(crate) enum TreeModel {
 }
 
 impl TreeModel {
-    pub(crate) fn predict(&self, x: &[f64]) -> Result<Vec<f64>, Failure> {
+    pub(crate) fn predict_into(
+        &self,
+        x: &[f64],
+        scratch: &mut Vec<f64>,
+        out: &mut Vec<f64>,
+    ) -> Result<(), Failure> {
         match self {
-            Self::Scalar(model) => Ok(vec![model.predict(x)?]),
-            Self::Categorical(model) => model.predict(x),
+            Self::Scalar(model) => {
+                out.clear();
+                out.push(model.predict(x)?);
+                Ok(())
+            }
+            Self::Categorical(model) => model.predict_into(x, scratch, out),
         }
     }
 }
@@ -530,7 +539,12 @@ impl TreeTraining<'_> {
         } else {
             Aggregation::Average
         };
-        let mut scores = vec![aggregation.initial(); n];
+        let need_scores = !growth.forest || r.compute_training_diagnostics();
+        let mut scores = if need_scores {
+            vec![aggregation.initial(); n]
+        } else {
+            Vec::new()
+        };
         let mut terms = vec![Totals::default(); n];
         let mut trees = Vec::with_capacity(count);
         let mut tree = FlatTree::with_capacity(growth.max_nodes(draws));
@@ -576,47 +590,53 @@ impl TreeTraining<'_> {
                 rng: &mut rng,
                 request: r,
             };
-            let increment_score = |i: usize, increment: f64| {
-                scores[i] += increment;
-                if scores[i].is_finite() {
-                    Ok(())
-                } else {
-                    Err(Failure::NumericalFailure)
-                }
-            };
-            builder.build_scored(
-                &mut rows,
-                &mut tree,
-                positive,
-                |v| aggregation.increment(v),
-                increment_score,
-            )?;
+            if need_scores {
+                let increment_score = |i: usize, increment: f64| {
+                    scores[i] += increment;
+                    if scores[i].is_finite() {
+                        Ok(())
+                    } else {
+                        Err(Failure::NumericalFailure)
+                    }
+                };
+                builder.build_scored(
+                    &mut rows,
+                    &mut tree,
+                    positive,
+                    |v| aggregation.increment(v),
+                    increment_score,
+                )?;
+            } else {
+                builder.build(&mut rows, &mut tree, |_, _| Ok(()))?;
+            }
             trees.push(tree.retain_nodes(t + 1 == count));
         }
         let logistic = binary && !growth.forest;
         let mut loss = 0.0;
         let mut gradient = 0.0_f64;
-        for &i in positive {
-            let w = weights.values[i];
-            let y = r.response[i];
-            let residual = if logistic {
-                let (p, q) = link::probabilities(scores[i]);
-                if y == 1.0 {
-                    -q
+        if need_scores {
+            for &i in positive {
+                let w = weights.values[i];
+                let y = r.response[i];
+                let residual = if logistic {
+                    let (p, q) = link::probabilities(scores[i]);
+                    if y == 1.0 {
+                        -q
+                    } else {
+                        p
+                    }
+                } else if growth.forest {
+                    scores[i] / count as f64 - y
                 } else {
-                    p
-                }
-            } else if growth.forest {
-                scores[i] / count as f64 - y
-            } else {
-                scores[i] - y
-            };
-            loss += if logistic {
-                w * link::log_loss(scores[i], y)
-            } else {
-                0.5 * w * residual * residual
-            };
-            gradient = gradient.max((w * residual).abs());
+                    scores[i] - y
+                };
+                loss += if logistic {
+                    w * link::log_loss(scores[i], y)
+                } else {
+                    0.5 * w * residual * residual
+                };
+                gradient = gradient.max((w * residual).abs());
+            }
         }
 
         Ok(Trained {

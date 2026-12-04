@@ -376,6 +376,8 @@ fn compact_preserves_scientific_results_and_learning_for_both_outcomes() {
                     y.validation_loss.map(f64::to_bits)
                 );
                 x.validation_predictions.clear();
+                x.fits.clear();
+                assert!(y.fits.is_empty());
                 for selection in &mut x.tuning {
                     selection.fold_membership.clear();
                 }

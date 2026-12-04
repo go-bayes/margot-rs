@@ -109,6 +109,7 @@ pub struct FitRequest<'a> {
     /// Budget for the solver's numeric workspace, excluding caller-owned input.
     workspace_bytes: usize,
     cancel: Option<&'a AtomicBool>,
+    compute_training_diagnostics: bool,
 }
 impl<'a> FitRequest<'a> {
     /// Construct a numeric fixture or benchmark request from caller-selected rows.
@@ -130,6 +131,7 @@ impl<'a> FitRequest<'a> {
             random_stream: 0,
             workspace_bytes: 256 * 1024 * 1024,
             cancel: None,
+            compute_training_diagnostics: true,
         }
     }
     /// Bind responses and weights to an exact materialisation of this training view.
@@ -195,6 +197,14 @@ impl<'a> FitRequest<'a> {
     pub fn with_cancellation(mut self, cancellation: &'a AtomicBool) -> Self {
         self.cancel = Some(cancellation);
         self
+    }
+    /// Skip training-row diagnostic rescoring when the caller omits fit audit records.
+    pub fn with_training_diagnostics(mut self, enabled: bool) -> Self {
+        self.compute_training_diagnostics = enabled;
+        self
+    }
+    pub fn compute_training_diagnostics(&self) -> bool {
+        self.compute_training_diagnostics
     }
     pub fn task_identity(&self) -> &'a str {
         self.task_identity
@@ -358,49 +368,72 @@ impl FittedModel {
         req: PredictRequest<'_>,
         mut emit: impl FnMut(&str, Vec<f64>) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
+        self.predict_slices(req, |id, row| emit(id, row.to_vec()))
+    }
+    /// Emit one validated row slice at a time without per-row heap allocations.
+    pub fn predict_slices(
+        &self,
+        req: PredictRequest<'_>,
+        mut emit: impl FnMut(&str, &[f64]) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
         if req.features.names() != self.names {
             return Err(Failure::FeatureSchemaMismatch);
         }
+        let width = match &self.kind {
+            ResponseKind::Categorical(domain) => domain.len(),
+            ResponseKind::Real | ResponseKind::Binary => 1,
+        };
+        let mut buf = Vec::with_capacity(width.max(2));
+        let mut scratch = Vec::with_capacity(width.max(2));
         for i in 0..req.features.rows() {
             let x = req.features.row(i);
-            let result = match self.form {
-                ModelForm::Trees(ref trees) => trees.predict(x)?,
-                ModelForm::Constant => self.coefficients.clone(),
-                ModelForm::Linear => vec![dot(&self.coefficients, x)],
+            let slice: &[f64] = match &self.form {
+                ModelForm::Trees(trees) => {
+                    trees.predict_into(x, &mut scratch, &mut buf)?;
+                    &buf
+                }
+                ModelForm::Constant => &self.coefficients,
+                ModelForm::Linear => {
+                    buf.clear();
+                    buf.push(dot(&self.coefficients, x));
+                    &buf
+                }
                 ModelForm::Ordinal(cuts) => {
-                    fit::ordinal_probabilities(&self.coefficients, cuts, x)?
+                    buf = fit::ordinal_probabilities(&self.coefficients, *cuts, x)?;
+                    &buf
                 }
                 ModelForm::Softmax => {
-                    let mut logits: Vec<_> = self
-                        .coefficients
-                        .chunks_exact(x.len() + 1)
-                        .map(|beta| dot(beta, x))
-                        .collect();
-                    logits.push(0.0);
-                    softmax(&mut logits, 0)?;
+                    scratch.clear();
+                    for beta in self.coefficients.chunks_exact(x.len() + 1) {
+                        scratch.push(dot(beta, x));
+                    }
+                    scratch.push(0.0);
+                    softmax(&mut scratch, 0)?;
                     if self.kind == ResponseKind::Binary {
-                        vec![logits[0]]
+                        buf.clear();
+                        buf.push(scratch[0]);
+                        &buf
                     } else {
-                        logits
+                        &scratch
                     }
                 }
             };
             match &self.kind {
-                ResponseKind::Real if !result[0].is_finite() => {
+                ResponseKind::Real if !slice[0].is_finite() => {
                     return Err(Failure::NumericalFailure)
                 }
-                ResponseKind::Binary if !(0.0..=1.0).contains(&result[0]) => {
+                ResponseKind::Binary if !(0.0..=1.0).contains(&slice[0]) => {
                     return Err(Failure::InvalidProbability)
                 }
                 ResponseKind::Categorical(domain) => {
-                    if result.len() != domain.len() {
+                    if slice.len() != domain.len() {
                         return Err(Failure::InvalidProbability);
                     }
-                    check_probabilities(&result).map_err(|_| Failure::InvalidProbability)?;
+                    check_probabilities(slice).map_err(|_| Failure::InvalidProbability)?;
                 }
                 _ => {}
             }
-            emit(&req.features.ids[i], result)?;
+            emit(&req.features.ids[i], slice)?;
         }
         Ok(())
     }

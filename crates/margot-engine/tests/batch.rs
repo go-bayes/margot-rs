@@ -953,3 +953,108 @@ fn batch_isolation_recovers_partial_outcomes_and_keeps_shared_errors_fatal() {
         Err(EngineError::SharedLaw(_))
     ));
 }
+
+#[test]
+fn concurrent_fold_batch_scheduler_is_bit_exact_across_thread_counts() {
+    let (mut base, _) = fixture::three_wave();
+    base.config.fitting.record_timings = false;
+    base.config.fitting.report_detail = margot_engine::ReportDetail::Eif;
+    base.config.fitting.outer_folds = 3;
+    base.config.fitting.inner_folds = 2;
+    base.config.fitting.terminal = serde_json::from_value(json!([
+        {"algorithm": "mean"},
+        {"algorithm": {"forest": {"n_trees": 6, "max_depth": 4, "min_node_size": 2, "max_bins": 16}}},
+        {"algorithm": {"hist_gbm": {"n_rounds": 6, "max_depth": 3, "max_bins": 16}}},
+        {"algorithm": {"xbart": {"n_trees": 4, "burn_in": 2, "n_sweeps": 3, "max_depth": 3, "max_bins": 16, "min_node_size": 2}}}
+    ]))
+    .unwrap();
+    base.config.fitting.stage_one = serde_json::from_value(json!([
+        {"algorithm": "mean"},
+        {"algorithm": {"hist_gbm": {"n_rounds": 5, "max_depth": 3, "max_bins": 16}}}
+    ]))
+    .unwrap();
+    // Expand to 5 outcomes sharing and varying final observation masks.
+    let y0 = base.outcomes[0].clone();
+    let y1 = base.outcomes[1].clone();
+    for k in 0..3 {
+        let mut extra = if k % 2 == 0 { y0.clone() } else { y1.clone() };
+        extra.name = format!("extra_{k}");
+        if k == 0 {
+            for val in extra.outcome.iter_mut().flatten() {
+                *val += 0.25;
+            }
+        }
+        base.outcomes.push(extra);
+    }
+
+    let run_threads = |threads: usize| {
+        let mut input = base.clone();
+        input.config.fitting.max_threads = threads;
+        let report = input.run().unwrap();
+        serde_json::to_vec(&report).unwrap()
+    };
+    let reference = run_threads(1);
+    let ref_text = std::str::from_utf8(&reference).unwrap();
+    assert!(
+        !ref_text.contains("\"fits\""),
+        "eif batch report must omit bulky learning fits"
+    );
+    for threads in [2, 4, 8] {
+        assert_eq!(
+            run_threads(threads),
+            reference,
+            "multi-outcome batch report differed at max_threads = {threads}"
+        );
+    }
+
+    // Verify full detail still retains FitRecord entries and matches across thread counts.
+    let mut full_in = base.clone();
+    full_in.config.fitting.report_detail = margot_engine::ReportDetail::Full;
+    full_in.config.fitting.max_threads = 1;
+    let full_1 = serde_json::to_vec(&full_in.clone().run().unwrap()).unwrap();
+    assert!(std::str::from_utf8(&full_1).unwrap().contains("\"fits\""));
+    full_in.config.fitting.max_threads = 4;
+    let full_4 = serde_json::to_vec(&full_in.run().unwrap()).unwrap();
+    assert_eq!(full_1, full_4);
+}
+
+#[test]
+fn concurrent_batch_partial_isolation_matches_serial_order() {
+    let (mut base, _) = fixture::three_wave();
+    base.config.fitting.record_timings = false;
+    base.config.fitting.report_detail = margot_engine::ReportDetail::Eif;
+    let mut bad = base.outcomes[0].clone();
+    bad.name = "failing_mid".into();
+    bad.final_mask.fill(false);
+    bad.final_observation_reason = base.shared.observation_masks[1]
+        .iter()
+        .map(|&reached| {
+            if reached {
+                margot_data::ObservationReason::Unknown
+            } else {
+                margot_data::ObservationReason::NotReached
+            }
+        })
+        .collect();
+    bad.outcome.fill(None);
+    bad.outcome_original_missingness
+        .fill(margot_engine::MissingnessStatus::Unknown);
+    let mut tail = base.outcomes[1].clone();
+    tail.name = "tail_ok".into();
+    base.outcomes.insert(1, bad);
+    base.outcomes.push(tail);
+
+    let opts = margot_engine::PipelineOptions {
+        checkpoint_dir: None,
+        law_store_dir: None,
+        continue_on_outcome_error: true,
+    };
+    let mut serial = base.clone();
+    serial.config.fitting.max_threads = 1;
+    let serial_bytes = serde_json::to_vec(&serial.run_with_options(&opts).unwrap()).unwrap();
+
+    let mut parallel = base.clone();
+    parallel.config.fitting.max_threads = 4;
+    let parallel_bytes = serde_json::to_vec(&parallel.run_with_options(&opts).unwrap()).unwrap();
+    assert_eq!(serial_bytes, parallel_bytes);
+}

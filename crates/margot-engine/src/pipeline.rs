@@ -18,7 +18,12 @@ use margot_sdr::{
     estimate_paired_with_contributions, ArmPredictions, Participant, Specification, StepFactor,
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::PathBuf,
+    sync::{Arc, Mutex, RwLock},
+    time::Instant,
+};
 
 pub(crate) const RUN_SCHEMA: u32 = 1;
 
@@ -464,14 +469,16 @@ pub(crate) struct LawPredictions {
 #[derive(Clone)]
 pub(crate) struct LawFit {
     pub(crate) predictions: Arc<[LawPredictions; 2]>,
-    pub(crate) record: LearningRecord,
+    pub(crate) record: Arc<LearningRecord>,
 }
 
 impl LawFit {
     pub(crate) fn project_compact(&mut self) {
-        self.record.inner_membership.clear();
-        for candidate in &mut self.record.candidates {
+        let record = Arc::make_mut(&mut self.record);
+        record.inner_membership.clear();
+        for candidate in &mut record.candidates {
             candidate.validation_predictions.clear();
+            candidate.fits.clear();
             for penalty in &mut candidate.tuning {
                 penalty.fold_membership.clear();
             }
@@ -479,7 +486,7 @@ impl LawFit {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct SharedLawKey {
     task: String,
     include_training: bool,
@@ -493,6 +500,215 @@ pub(crate) struct SharedLawCache {
     fits: BTreeMap<SharedLawKey, CachedLawFit>,
     pub(crate) fit_attempts: usize,
     pub(crate) fit_seconds: f64,
+}
+
+#[derive(Default)]
+pub(crate) struct FoldSharedCache {
+    cache: RwLock<SharedLawCache>,
+    inflight: Mutex<HashMap<SharedLawKey, Arc<Mutex<()>>>>,
+}
+
+impl FoldSharedCache {
+    pub(crate) fn lookup(
+        &self,
+        task: &str,
+        include_training: bool,
+        partition_digest: &str,
+        spec_digest: &str,
+        report_detail: ReportDetail,
+    ) -> Result<Option<LawFit>> {
+        let guard = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.lookup(
+            task,
+            include_training,
+            partition_digest,
+            spec_digest,
+            report_detail,
+        )
+    }
+
+    /// Look up or fit a shared law with per-key single-flight deduplication across concurrent outcomes.
+    /// `fit` returns `(LawFit, recovered_from_disk, fit_seconds_when_fitted)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_or_fit(
+        &self,
+        task: &str,
+        include_training: bool,
+        partition_digest: &str,
+        spec_digest: String,
+        report_detail: ReportDetail,
+        fit: impl FnOnce() -> Result<(LawFit, bool, Option<f64>)>,
+    ) -> Result<(LawFit, bool)> {
+        if let Some(hit) = self.lookup(
+            task,
+            include_training,
+            partition_digest,
+            &spec_digest,
+            report_detail,
+        )? {
+            return Ok((hit, false));
+        }
+        let key = SharedLawKey {
+            task: task.to_owned(),
+            include_training,
+            partition_digest: partition_digest.to_owned(),
+            spec_digest: spec_digest.clone(),
+        };
+        let key_lock = {
+            let mut map = self
+                .inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.entry(key).or_default().clone()
+        };
+        let _single_flight = key_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = self.lookup(
+            task,
+            include_training,
+            partition_digest,
+            &spec_digest,
+            report_detail,
+        )? {
+            return Ok((hit, false));
+        }
+        let result = fit();
+        match result {
+            Ok((fitted, recovered, elapsed)) => {
+                let mut guard = self
+                    .cache
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(seconds) = elapsed {
+                    guard.fit_attempts += 1;
+                    guard.fit_seconds += seconds;
+                }
+                guard.insert(
+                    task,
+                    include_training,
+                    partition_digest,
+                    spec_digest,
+                    report_detail,
+                    fitted.clone(),
+                );
+                Ok((fitted, recovered))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(crate) fn record_failed_attempt(&self, seconds: f64) {
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.fit_attempts += 1;
+        guard.fit_seconds += seconds;
+    }
+
+    pub(crate) fn drain_timings(&self) -> (usize, f64) {
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let seconds = std::mem::take(&mut guard.fit_seconds);
+        (guard.fit_attempts, seconds)
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TerminalObsKey {
+    final_observation_digest: String,
+    task: String,
+    include_training: bool,
+    partition_digest: String,
+    spec_digest: String,
+}
+
+/// Bounded in-RAM cache for terminal observation (`q_T`) laws shared by outcomes with the
+/// same final observation mask within a batch.
+#[derive(Default)]
+pub(crate) struct TerminalObsCache {
+    entries: RwLock<HashMap<TerminalObsKey, CachedLawFit>>,
+    inflight: Mutex<HashMap<TerminalObsKey, Arc<Mutex<()>>>>,
+}
+
+impl TerminalObsCache {
+    const MAX_ENTRIES: usize = 256;
+
+    fn lookup(&self, key: &TerminalObsKey, report_detail: ReportDetail) -> Option<LawFit> {
+        let guard = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let saved = guard.get(key)?;
+        let target_detail = report_detail.law_detail();
+        if saved.report_detail.keeps_audit() || !target_detail.keeps_audit() {
+            let mut fit = saved.fit.clone();
+            if saved.report_detail.keeps_audit() && !target_detail.keeps_audit() {
+                fit.project_compact();
+            }
+            return Some(fit);
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_or_fit(
+        &self,
+        final_observation_digest: &str,
+        task: &str,
+        include_training: bool,
+        partition_digest: &str,
+        spec_digest: String,
+        report_detail: ReportDetail,
+        fit: impl FnOnce() -> Result<(LawFit, bool)>,
+    ) -> Result<(LawFit, bool)> {
+        let key = TerminalObsKey {
+            final_observation_digest: final_observation_digest.to_owned(),
+            task: task.to_owned(),
+            include_training,
+            partition_digest: partition_digest.to_owned(),
+            spec_digest,
+        };
+        if let Some(hit) = self.lookup(&key, report_detail) {
+            return Ok((hit, false));
+        }
+        let key_lock = {
+            let mut map = self
+                .inflight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            map.entry(key.clone()).or_default().clone()
+        };
+        let _single_flight = key_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(hit) = self.lookup(&key, report_detail) {
+            return Ok((hit, false));
+        }
+        let (fitted, recovered) = fit()?;
+        let mut guard = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < Self::MAX_ENTRIES || guard.contains_key(&key) {
+            guard.insert(
+                key,
+                CachedLawFit {
+                    include_training,
+                    partition_digest: partition_digest.to_owned(),
+                    report_detail: report_detail.law_detail(),
+                    fit: fitted.clone(),
+                },
+            );
+        }
+        Ok((fitted, recovered))
+    }
 }
 
 struct CachedLawFit {
@@ -570,6 +786,7 @@ impl SharedLawCache {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn get_or_fit(
         &mut self,
         task: &str,
@@ -672,7 +889,7 @@ impl Runner<'_> {
             }
             Ok(LawFit {
                 predictions: Arc::new(predictions),
-                record,
+                record: Arc::new(record),
             })
         };
         if let Some(cache) = cache {
@@ -725,18 +942,19 @@ impl Runner<'_> {
                     include_training,
                     partition_digest.as_deref(),
                 )?;
-                self.learning.push(fit.record);
+                self.learning.push((*fit.record).clone());
                 Some(fit.predictions)
             };
-            let mut q = self.fit_law(
+            let q = self.fit_law(
                 part,
                 Role::Observation(stage),
                 &format!("{context}/q{}", t + 1),
                 include_training,
                 partition_digest.as_deref(),
             )?;
-            q.record.skipped_identity_exposure_law = self.skip_exposure[t].then_some(exposure_task);
-            self.learning.push(q.record);
+            let mut q_record = (*q.record).clone();
+            q_record.skipped_identity_exposure_law = self.skip_exposure[t].then_some(exposure_task);
+            self.learning.push(q_record);
             for (s, side) in sides.clone() {
                 let baseline = part.baseline_rows(side);
                 if baseline.len() != laws[s].len() {

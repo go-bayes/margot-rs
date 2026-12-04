@@ -1607,9 +1607,9 @@ fn indexed_batch_separates_terminal_outcome_laws_for_the_same_mask() {
     let [shared, terminal_q, terminal_m] = law_task_counts(first);
     assert!(shared > 10 && terminal_q > 2 && terminal_m > 2);
     assert_eq!(recovered(&first["timings"]), [0; 3]);
-    // Shared laws are reused from in-memory SharedLawCache (0 disk reads); matching terminal_q is recovered from disk.
-    assert_eq!(recovered(&second["timings"]), [0, terminal_q, 0]);
-    assert_eq!(recovered(&fitted["batch_timings"]), [0, terminal_q, 0]);
+    // Both shared laws and matching terminal_q are served from in-memory batch caches (0 disk reads on cold start).
+    assert_eq!(recovered(&second["timings"]), [0, 0, 0]);
+    assert_eq!(recovered(&fitted["batch_timings"]), [0, 0, 0]);
     assert!(
         (second["natural"]["point"].as_f64().unwrap()
             - first["natural"]["point"].as_f64().unwrap()
@@ -1620,10 +1620,27 @@ fn indexed_batch_separates_terminal_outcome_laws_for_the_same_mask() {
 
     let text = String::from_utf8(w.run(&["inspect", "-"], &report, 0).stdout).unwrap();
     assert!(text.contains("Recovered shared laws: 0."));
-    assert!(text.contains(&format!(
-        "Recovered terminal observation laws: {terminal_q}."
-    )));
+    assert!(text.contains("Recovered terminal observation laws: 0."));
     assert!(text.contains("Recovered terminal outcome laws: 0."));
+
+    // A second run against the same law store recovers shared, terminal_q (once from disk, then RAM) and separate terminal_m laws.
+    let mut shifted_policy = batch.clone();
+    shifted_policy["shift"] = json!([0, 0]);
+    let warm_report = w.run(
+        &[
+            "run-batch",
+            "-",
+            "--law-store-dir",
+            w.0.join("same-mask").to_str().unwrap(),
+        ],
+        &serde_json::to_vec(&shifted_policy).unwrap(),
+        0,
+    );
+    let warm = json(&warm_report.stdout);
+    assert_eq!(
+        recovered(&warm["batch_timings"]),
+        [shared, terminal_q, 2 * terminal_m]
+    );
 
     let fresh = w.run(&["run-batch", "-"], &serde_json::to_vec(&batch).unwrap(), 0);
     let fresh = json(&fresh.stdout);

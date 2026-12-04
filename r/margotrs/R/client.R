@@ -176,6 +176,9 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, ex
   required <- c("name", "outcome_kind", "outcome", "final_mask")
   fields <- c(required, "request_risk_ratio", "terminal", "stage_one", "observation_final",
               "outcome_original_missingness", "final_observation_reason")
+  shared_role_cols <- unique(c(exposures, masks, covariates))
+  valid_reasons <- c("observed", "not_reached", "lost", "item_missing", "administrative", "unknown")
+  valid_miss <- c("recorded", "unknown", "after_dropout", "item_missing", "administrative")
   for (i in seq_along(outcomes)) {
     spec <- outcomes[[i]]
     if (!is.list(spec) || anyDuplicated(names(spec)) || !all(required %in% names(spec)) ||
@@ -188,51 +191,112 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, ex
     outcome_names[[i]] <- name
     if (anyDuplicated(outcome_names[seq_len(i)])) stop("batch outcome names must be unique")
     if (!is.null(spec$request_risk_ratio)) .margot_rs_flag(spec$request_risk_ratio, "request_risk_ratio")
-    reasons <- observation_reason
-    if (!is.null(reasons) || !is.null(spec$final_observation_reason)) {
-      all_masks <- c(list(rep(TRUE, nrow(data))), lapply(c(masks, spec$final_mask), function(col) data[[col]]))
-      defaults <- lapply(seq_len(waves), function(t) .margot_rs_reasons(all_masks[[t]], all_masks[[t + 1L]]))
-      reasons <- c(if (is.null(reasons)) head(defaults, -1L) else reasons,
-                   list(if (is.null(spec$final_observation_reason)) defaults[[waves]] else spec$final_observation_reason))
-    }
-    missingness <- original_missingness
-    if (!is.null(missingness) || !is.null(spec$outcome_original_missingness)) {
-      from_column <- function(col) ifelse(is.na(data[[col]]), "unknown", "recorded")
-      if (is.null(missingness)) missingness <- lapply(source_columns, from_column)
-      missingness$Y <- if (is.null(spec$outcome_original_missingness)) from_column(spec$outcome) else spec$outcome_original_missingness
-    }
-    local_config <- config
-    local_config$outcome_kind <- spec$outcome_kind
-    if (!is.null(spec$terminal)) local_config$terminal <- spec$terminal
-    run <- margot_rs_prepare_multi_wave_input(
-      data = data, id = id, weight = weight, exposures = exposures, covariates_by_occasion = covariates_by_occasion,
-      outcome = spec$outcome, cluster = cluster, masks = c(masks, spec$final_mask), exposure_domain = exposure_domain,
-      natural = natural, shift = shift, outcome_kind = spec$outcome_kind, config = local_config,
-      weight_dependencies = weight_dependencies, original_missingness = missingness, observation_reason = reasons
-    )
-    cohort <- run$cohort
-    endpoint <- list(name = name, outcome_kind = run$config$outcome_kind, outcome = cohort$outcome,
-                     final_mask = cohort$observation_masks[[waves + 1L]], final_observation_reason = cohort$observation_reason[[waves]],
-                     outcome_original_missingness = cohort$original_missingness$Y)
-    endpoint$request_risk_ratio <- spec$request_risk_ratio
-    if (!is.null(spec$terminal)) {
-      endpoint$terminal <- run$config$terminal
-    } else if (is.null(shared_kind)) {
-      shared_kind <- run$config$outcome_kind
-    }
-    for (role in c("stage_one", "observation_final")) {
-      if (!is.null(spec[[role]])) endpoint[[role]] <- .margot_rs_check_library(spec[[role]], role, spec$outcome_kind)
-    }
-    endpoints[[i]] <- endpoint
-    cohort$outcome <- NULL
-    cohort$original_missingness$Y <- NULL
-    cohort$observation_masks <- head(cohort$observation_masks, -1L)
-    cohort$observation_reason <- head(cohort$observation_reason, -1L)
     if (i == 1L) {
+      reasons <- observation_reason
+      if (!is.null(reasons) || !is.null(spec$final_observation_reason)) {
+        all_masks <- c(list(rep(TRUE, nrow(data))), lapply(c(masks, spec$final_mask), function(col) data[[col]]))
+        defaults <- lapply(seq_len(waves), function(t) .margot_rs_reasons(all_masks[[t]], all_masks[[t + 1L]]))
+        reasons <- c(if (is.null(reasons)) head(defaults, -1L) else reasons,
+                     list(if (is.null(spec$final_observation_reason)) defaults[[waves]] else spec$final_observation_reason))
+      }
+      missingness <- original_missingness
+      if (!is.null(missingness) || !is.null(spec$outcome_original_missingness)) {
+        from_column <- function(col) ifelse(is.na(data[[col]]), "unknown", "recorded")
+        if (is.null(missingness)) missingness <- lapply(source_columns, from_column)
+        missingness$Y <- if (is.null(spec$outcome_original_missingness)) from_column(spec$outcome) else spec$outcome_original_missingness
+      }
+      local_config <- config
+      local_config$outcome_kind <- spec$outcome_kind
+      if (!is.null(spec$terminal)) local_config$terminal <- spec$terminal
+      run <- margot_rs_prepare_multi_wave_input(
+        data = data, id = id, weight = weight, exposures = exposures, covariates_by_occasion = covariates_by_occasion,
+        outcome = spec$outcome, cluster = cluster, masks = c(masks, spec$final_mask), exposure_domain = exposure_domain,
+        natural = natural, shift = shift, outcome_kind = spec$outcome_kind, config = local_config,
+        weight_dependencies = weight_dependencies, original_missingness = missingness, observation_reason = reasons
+      )
+      cohort <- run$cohort
+      endpoint <- list(name = name, outcome_kind = run$config$outcome_kind, outcome = cohort$outcome,
+                       final_mask = cohort$observation_masks[[waves + 1L]], final_observation_reason = cohort$observation_reason[[waves]],
+                       outcome_original_missingness = cohort$original_missingness$Y)
+      endpoint$request_risk_ratio <- spec$request_risk_ratio
+      if (!is.null(spec$terminal)) {
+        endpoint$terminal <- run$config$terminal
+      } else if (is.null(shared_kind)) {
+        shared_kind <- run$config$outcome_kind
+      }
+      for (role in c("stage_one", "observation_final")) {
+        if (!is.null(spec[[role]])) endpoint[[role]] <- .margot_rs_check_library(spec[[role]], role, spec$outcome_kind)
+      }
+      endpoints[[i]] <- endpoint
+      cohort$outcome <- NULL
+      cohort$original_missingness$Y <- NULL
+      cohort$observation_masks <- head(cohort$observation_masks, -1L)
+      cohort$observation_reason <- head(cohort$observation_reason, -1L)
       batch <- run[c("schema_version", "natural", "shift", "config")]
       batch$shared <- cohort
-    } else if (!identical(cohort, batch$shared)) {
-      stop("shared cohort columns differ for outcome ", name)
+      last_shared_mask <- as.logical(cohort$observation_masks[[waves]])
+    } else {
+      # Shared cohort columns are already validated; validate only endpoint-specific columns.
+      if (!is.character(spec$outcome) || length(spec$outcome) != 1L || is.na(spec$outcome) ||
+          !nzchar(spec$outcome) || !spec$outcome %in% names(data)) {
+        stop("invalid column names for outcome")
+      }
+      if (!is.character(spec$final_mask) || length(spec$final_mask) != 1L || is.na(spec$final_mask) ||
+          !nzchar(spec$final_mask) || !spec$final_mask %in% names(data)) {
+        stop("invalid column names for masks")
+      }
+      if (spec$outcome %in% shared_role_cols || spec$final_mask %in% shared_role_cols ||
+          identical(spec$outcome, spec$final_mask)) {
+        stop("duplicate roles or reserved covariate names")
+      }
+      fm_raw <- data[[spec$final_mask]]
+      if (!(is.logical(fm_raw) || is.numeric(fm_raw)) || !is.null(dim(fm_raw)) || !all(fm_raw %in% c(0, 1))) {
+        stop("expected complete 0/1 masks in ", spec$final_mask)
+      }
+      fm <- as.logical(fm_raw)
+      if (any(fm & !last_shared_mask)) stop("observation masks must be monotone")
+      y <- data[[spec$outcome]]
+      if (!is.numeric(y) || !is.null(dim(y)) || any(is.infinite(y) | is.nan(y))) {
+        stop("expected finite numeric values or NA in ", spec$outcome)
+      }
+      if (any(!is.na(y[!fm]))) stop("outcome present on a row with R", waves + 1L, " = 0")
+      if (anyNA(y[fm])) stop("missing reached value in Y")
+      if (spec$outcome_kind == "binary" && !all(y[fm] %in% c(0, 1))) {
+        stop("observed binary outcomes must be 0 or 1")
+      }
+      final_reason <- if (is.null(spec$final_observation_reason)) {
+        .margot_rs_reasons(last_shared_mask, fm)
+      } else {
+        spec$final_observation_reason
+      }
+      if (!is.character(final_reason) || length(final_reason) != nrow(data) || !all(final_reason %in% valid_reasons) ||
+          any((final_reason == "not_reached") != !last_shared_mask) ||
+          any((final_reason == "observed") != fm)) {
+        stop("invalid observation_reason at occasion ", waves)
+      }
+      y_miss <- if (is.null(spec$outcome_original_missingness)) {
+        ifelse(is.na(y), "unknown", "recorded")
+      } else {
+        spec$outcome_original_missingness
+      }
+      if (!is.character(y_miss) || length(y_miss) != nrow(data) || !all(y_miss %in% valid_miss) ||
+          any(y_miss[fm] != "recorded")) {
+        stop("invalid original_missingness for Y")
+      }
+      endpoint <- list(name = name, outcome_kind = spec$outcome_kind, outcome = I(y),
+                       final_mask = I(fm), final_observation_reason = I(final_reason),
+                       outcome_original_missingness = I(y_miss))
+      endpoint$request_risk_ratio <- spec$request_risk_ratio
+      if (!is.null(spec$terminal)) {
+        endpoint$terminal <- .margot_rs_check_library(spec$terminal, "terminal", spec$outcome_kind)
+      } else {
+        .margot_rs_check_library(config$terminal, "terminal", spec$outcome_kind)
+        if (is.null(shared_kind)) shared_kind <- spec$outcome_kind
+      }
+      for (role in c("stage_one", "observation_final")) {
+        if (!is.null(spec[[role]])) endpoint[[role]] <- .margot_rs_check_library(spec[[role]], role, spec$outcome_kind)
+      }
+      endpoints[[i]] <- endpoint
     }
   }
   if (!is.null(shared_kind)) batch$config$outcome_kind <- shared_kind
@@ -793,91 +857,131 @@ margot_rs_read_tables <- function(result) {
 
 .margot_rs_patch_batch_report_json <- function(path, preflight_failed, existing_failed) {
   raw_bytes <- readBin(path, what = "raw", n = file.info(path)$size)
-  txt <- rawToChar(raw_bytes)
-  Encoding(txt) <- "UTF-8"
-  chars <- strsplit(txt, "", fixed = TRUE)[[1L]]
-  n <- length(chars)
-  # Locate top-level object key/value spans without re-serialising other report fields.
+  n <- length(raw_bytes)
+  b_ws <- as.raw(c(0x20L, 0x09L, 0x0dL, 0x0aL))
+  b_quote <- as.raw(0x22L)
+  b_bs <- as.raw(0x5cL)
+  b_lbrace <- as.raw(0x7bL)
+  b_rbrace <- as.raw(0x7dL)
+  b_lbrack <- as.raw(0x5bL)
+  b_rbrack <- as.raw(0x5dL)
+  b_colon <- as.raw(0x3aL)
+  b_comma <- as.raw(0x2cL)
+  # Locate top-level object key/value byte spans without splitting into single-character strings.
+  tok_pos <- which(
+    raw_bytes == b_quote | raw_bytes == b_lbrace | raw_bytes == b_rbrace |
+      raw_bytes == b_lbrack | raw_bytes == b_rbrack
+  )
+  n_tok <- length(tok_pos)
+  is_escaped <- function(pos) {
+    k <- pos - 1L
+    cnt <- 0L
+    while (k >= 1L && raw_bytes[[k]] == b_bs) {
+      cnt <- cnt + 1L
+      k <- k - 1L
+    }
+    (cnt %% 2L) == 1L
+  }
   skip_ws <- function(i) {
-    while (i <= n && chars[[i]] %in% c(" ", "\t", "\r", "\n")) i <- i + 1L
+    while (i <= n && raw_bytes[[i]] %in% b_ws) i <- i + 1L
     i
   }
-  scan_string <- function(i) {
-    i <- i + 1L
-    while (i <= n) {
-      ch <- chars[[i]]
-      if (ch == "\\") {
-        i <- i + 2L
-      } else if (ch == "\"") {
-        return(i)
+  next_tok_idx <- function(pos) {
+    lo <- 1L
+    hi <- n_tok
+    ans <- n_tok + 1L
+    while (lo <= hi) {
+      mid <- (lo + hi) %/% 2L
+      if (tok_pos[[mid]] >= pos) {
+        ans <- mid
+        hi <- mid - 1L
       } else {
-        i <- i + 1L
+        lo <- mid + 1L
       }
+    }
+    ans
+  }
+  scan_string <- function(start_pos) {
+    idx <- next_tok_idx(start_pos + 1L)
+    while (idx <= n_tok) {
+      p <- tok_pos[[idx]]
+      if (raw_bytes[[p]] == b_quote && !is_escaped(p)) return(p)
+      idx <- idx + 1L
     }
     stop("unterminated JSON string in staged batch report")
   }
   scan_value <- function(i) {
     i <- skip_ws(i)
-    ch <- chars[[i]]
-    if (ch == "\"") return(scan_string(i))
-    if (ch %in% c("{", "[")) {
+    if (i > n) stop("unexpected end of staged batch report")
+    b <- raw_bytes[[i]]
+    if (b == b_quote) return(scan_string(i))
+    if (b == b_lbrace || b == b_lbrack) {
       depth <- 0L
-      while (i <= n) {
-        c2 <- chars[[i]]
-        if (c2 == "\"") {
-          i <- scan_string(i) + 1L
-          next
-        }
-        if (c2 %in% c("{", "[")) depth <- depth + 1L
-        if (c2 %in% c("}", "]")) {
+      idx <- next_tok_idx(i)
+      in_str <- FALSE
+      while (idx <= n_tok) {
+        p <- tok_pos[[idx]]
+        tb <- raw_bytes[[p]]
+        if (in_str) {
+          if (tb == b_quote && !is_escaped(p)) in_str <- FALSE
+        } else if (tb == b_quote) {
+          in_str <- TRUE
+        } else if (tb == b_lbrace || tb == b_lbrack) {
+          depth <- depth + 1L
+        } else if (tb == b_rbrace || tb == b_rbrack) {
           depth <- depth - 1L
-          if (depth == 0L) return(i)
+          if (depth == 0L) return(p)
         }
-        i <- i + 1L
+        idx <- idx + 1L
       }
       stop("unterminated JSON container in staged batch report")
     }
-    while (i <= n && !(chars[[i]] %in% c(",", "}", "]", " ", "\t", "\r", "\n"))) i <- i + 1L
+    while (i <= n && !(raw_bytes[[i]] %in% c(b_comma, b_rbrace, b_rbrack, b_ws))) i <- i + 1L
     i - 1L
   }
   i <- skip_ws(1L)
-  if (i > n || chars[[i]] != "{") stop("expected JSON object in staged batch report")
+  if (i > n || raw_bytes[[i]] != b_lbrace) stop("expected JSON object in staged batch report")
   i <- skip_ws(i + 1L)
   entries <- list()
-  while (i <= n && chars[[i]] != "}") {
+  while (i <= n && raw_bytes[[i]] != b_rbrace) {
+    if (raw_bytes[[i]] != b_quote) stop("expected string key in staged batch report")
     k_start <- i
     k_end <- scan_string(k_start)
-    key <- jsonlite::fromJSON(paste0(chars[k_start:k_end], collapse = ""))
+    k_txt <- rawToChar(raw_bytes[k_start:k_end])
+    Encoding(k_txt) <- "UTF-8"
+    key <- jsonlite::fromJSON(k_txt)
     i <- skip_ws(k_end + 1L)
-    if (i > n || chars[[i]] != ":") stop("expected ':' in staged batch report")
+    if (i > n || raw_bytes[[i]] != b_colon) stop("expected ':' in staged batch report")
     v_start <- skip_ws(i + 1L)
     v_end <- scan_value(v_start)
     entries[[key]] <- list(k_start = k_start, v_start = v_start, v_end = v_end)
     i <- skip_ws(v_end + 1L)
-    if (i <= n && chars[[i]] == ",") i <- skip_ws(i + 1L)
+    if (i <= n && raw_bytes[[i]] == b_comma) i <- skip_ws(i + 1L)
   }
   if (is.null(entries$status)) stop("missing status field in staged batch report")
   merged_failed <- c(preflight_failed, if (is.null(existing_failed)) list() else existing_failed)
-  failed_json <- as.character(jsonlite::toJSON(merged_failed, auto_unbox = TRUE))
-  # Build replacement edits sorted from right to left so earlier indices remain valid.
-  edits <- list(list(start = entries$status$v_start, end = entries$status$v_end, text = "\"partial\""))
+  failed_json <- enc2utf8(as.character(jsonlite::toJSON(merged_failed, auto_unbox = TRUE)))
+  edits <- list(list(start = entries$status$v_start, end = entries$status$v_end, bytes = charToRaw("\"partial\"")))
   if (!is.null(entries$failed_outcomes)) {
-    edits[[2L]] <- list(start = entries$failed_outcomes$v_start, end = entries$failed_outcomes$v_end, text = failed_json)
+    edits[[2L]] <- list(start = entries$failed_outcomes$v_start, end = entries$failed_outcomes$v_end, bytes = charToRaw(failed_json))
   } else {
     insert_pos <- entries$status$v_end
-    edits[[2L]] <- list(start = insert_pos + 1L, end = insert_pos, text = paste0(",\"failed_outcomes\":", failed_json))
+    edits[[2L]] <- list(start = insert_pos + 1L, end = insert_pos, bytes = charToRaw(paste0(",\"failed_outcomes\":", failed_json)))
   }
-  ord <- order(vapply(edits, `[[`, integer(1L), "start"), decreasing = TRUE)
-  out_txt <- txt
+  ord <- order(vapply(edits, `[[`, integer(1L), "start"))
+  pieces <- list()
+  cursor <- 1L
   for (idx in ord) {
     ed <- edits[[idx]]
-    prefix <- if (ed$start > 1L) substr(out_txt, 1L, ed$start - 1L) else ""
-    suffix <- if (ed$end < nchar(out_txt)) substr(out_txt, ed$end + 1L, nchar(out_txt)) else ""
-    out_txt <- paste0(prefix, ed$text, suffix)
+    if (ed$start > cursor) pieces[[length(pieces) + 1L]] <- raw_bytes[cursor:(ed$start - 1L)]
+    pieces[[length(pieces) + 1L]] <- ed$bytes
+    cursor <- ed$end + 1L
   }
+  if (cursor <= n) pieces[[length(pieces) + 1L]] <- raw_bytes[cursor:n]
+  out_bytes <- do.call(c, pieces)
   con <- file(path, open = "wb")
   on.exit(close(con), add = TRUE)
-  writeBin(charToRaw(enc2utf8(out_txt)), con)
+  writeBin(out_bytes, con)
   invisible(merged_failed)
 }
 

@@ -105,6 +105,16 @@ pub(crate) fn participant_map<'de, T: Deserialize<'de>, D: serde::Deserializer<'
         Ok(BTreeMap::new())
     }
 }
+pub(crate) fn fit_records<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Vec<T>, D::Error> {
+    if READ_DETAIL.get().is_full() {
+        Vec::deserialize(de)
+    } else {
+        serde::de::IgnoredAny::deserialize(de)?;
+        Ok(Vec::new())
+    }
+}
 
 pub(crate) struct Checkpoints {
     dir: PathBuf,

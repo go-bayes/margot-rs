@@ -76,8 +76,8 @@ impl<'a> BinnedFeatures<'a> {
         let bytes = resolutions
             .clone()
             .try_fold(scratch, |sum, k| {
-                let column = n.checked_add(
-                    (k - 1) * size_of::<f64>() + size_of::<Vec<f64>>() + size_of::<usize>(),
+                let column = (2usize).checked_mul(n)?.checked_add(
+                    (k - 1) * size_of::<f64>() + size_of::<Vec<f64>>() + 2 * size_of::<usize>(),
                 )?;
                 sum.checked_add(p.checked_mul(column)?)?
                     .checked_add(size_of::<usize>() + size_of::<HistogramBinner>())
@@ -126,7 +126,11 @@ pub(super) struct HistogramBinner {
     pub(super) cuts: Vec<Vec<f64>>,
     pub(super) offsets: Vec<usize>,
     codes: Vec<u8>,
+    row_codes: Vec<u8>,
+    non_constant: Vec<usize>,
+    smallest_feature: Option<usize>,
     n: usize,
+    p: usize,
     max_bins: usize,
     has_constant: bool,
 }
@@ -161,7 +165,11 @@ impl HistogramBinner {
                     cuts: Vec::with_capacity(p),
                     offsets,
                     codes: vec![0; n * p],
+                    row_codes: vec![0; n * p],
+                    non_constant: Vec::with_capacity(p),
+                    smallest_feature: None,
                     n,
+                    p,
                     max_bins,
                     has_constant: false,
                 }
@@ -178,10 +186,20 @@ impl HistogramBinner {
                 if thresholds.is_empty() {
                     layout.has_constant = true;
                 } else {
+                    layout.non_constant.push(j);
+                    let n_bins = thresholds.len() + 1;
+                    let update_smallest = layout
+                        .smallest_feature
+                        .is_none_or(|prev| n_bins < layout.cuts[prev].len() + 1);
+                    if update_smallest {
+                        layout.smallest_feature = Some(j);
+                    }
                     let column = &mut layout.codes[j * n..(j + 1) * n];
                     for &i in positive {
                         let value = r.features.row(i)[j];
-                        column[i] = thresholds.partition_point(|&cut| cut < value) as u8;
+                        let code = thresholds.partition_point(|&cut| cut < value) as u8;
+                        column[i] = code;
+                        layout.row_codes[i * p + j] = code;
                     }
                 }
                 layout
@@ -250,33 +268,100 @@ impl HistogramBinner {
         r: &FitRequest<'_>,
         hist: &mut Vec<Totals>,
     ) -> Result<(), Failure> {
+        let total_bins = *self.offsets.last().unwrap();
         hist.clear();
-        hist.resize(*self.offsets.last().unwrap(), Totals::default());
-        // Constant columns have the same single bin. Preserve its contribution to the
-        // sibling cancellation check, which can trigger a recount of *all* columns.
-        if self.has_constant {
-            let mut constant = Totals::default();
-            for &i in rows {
-                constant.add(terms[i]);
+        hist.resize(total_bins, Totals::default());
+        if self.non_constant.is_empty() {
+            return Ok(());
+        }
+        // When the full histogram fits in L1d, scan row-major codes so each row touches
+        // one cache line instead of p separate column cache lines.
+        if total_bins * size_of::<Totals>() <= 96 * 1024 {
+            let p = self.p;
+            let offsets = &self.offsets;
+            let row_codes = &self.row_codes;
+            if !self.has_constant {
+                for block in rows.chunks(256) {
+                    r.active()?;
+                    for &i in block {
+                        let t = terms[i];
+                        let row = &row_codes[i * p..(i + 1) * p];
+                        for (feature, &code) in row.iter().enumerate() {
+                            let cell = &mut hist[offsets[feature] + usize::from(code)];
+                            cell.g += t.g;
+                            cell.h += t.h;
+                            cell.count += 1;
+                        }
+                    }
+                }
+            } else {
+                for block in rows.chunks(256) {
+                    r.active()?;
+                    for &i in block {
+                        let t = terms[i];
+                        let row = &row_codes[i * p..(i + 1) * p];
+                        for &feature in &self.non_constant {
+                            let cell = &mut hist[offsets[feature] + usize::from(row[feature])];
+                            cell.g += t.g;
+                            cell.h += t.h;
+                            cell.count += 1;
+                        }
+                    }
+                }
             }
-            for (feature, cuts) in self.cuts.iter().enumerate() {
-                if cuts.is_empty() {
-                    hist[self.offsets[feature]] = constant;
+            return Ok(());
+        }
+        // For very wide designs, pack block terms once in L1d and accumulate column by column.
+        let mut block_gh = [(0.0_f64, 0.0_f64); 256];
+        for block in rows.chunks(256) {
+            r.active()?;
+            for (slot, &i) in block_gh[..block.len()].iter_mut().zip(block) {
+                let t = terms[i];
+                *slot = (t.g, t.h);
+            }
+            for &feature in &self.non_constant {
+                let cells = &mut hist[self.offsets[feature]..self.offsets[feature + 1]];
+                let codes = self.column(feature);
+                for (&i, &(g, h)) in block.iter().zip(&block_gh[..block.len()]) {
+                    let cell = &mut cells[usize::from(codes[i])];
+                    cell.g += g;
+                    cell.h += h;
+                    cell.count += 1;
                 }
             }
         }
-        // Revisit the same block of row terms across features while it is in cache.
-        // Each bin still receives rows in their original order, including bootstrap repeats.
+        Ok(())
+    }
+
+    pub(super) fn histogram_features(
+        &self,
+        rows: &[usize],
+        features: &[usize],
+        terms: &[Totals],
+        r: &FitRequest<'_>,
+        hist: &mut [Totals],
+    ) -> Result<(), Failure> {
+        for &feature in features {
+            hist[self.offsets[feature]..self.offsets[feature + 1]].fill(Totals::default());
+        }
+        let mut block_gh = [(0.0_f64, 0.0_f64); 256];
         for block in rows.chunks(256) {
             r.active()?;
-            for (feature, offsets) in self.offsets.windows(2).enumerate() {
-                let cells = &mut hist[offsets[0]..offsets[1]];
-                if cells.len() == 1 {
+            for (slot, &i) in block_gh[..block.len()].iter_mut().zip(block) {
+                let t = terms[i];
+                *slot = (t.g, t.h);
+            }
+            for &feature in features {
+                let cells = &mut hist[self.offsets[feature]..self.offsets[feature + 1]];
+                if cells.len() <= 1 {
                     continue;
                 }
                 let codes = self.column(feature);
-                for &i in block {
-                    cells[usize::from(codes[i])].add(terms[i]);
+                for (&i, &(g, h)) in block.iter().zip(&block_gh[..block.len()]) {
+                    let cell = &mut cells[usize::from(codes[i])];
+                    cell.g += g;
+                    cell.h += h;
+                    cell.count += 1;
                 }
             }
         }
@@ -290,13 +375,13 @@ enum TreeNode {
         leaf_value: f64,
     },
     ProbabilityLeaf {
-        offset: usize,
+        offset: u32,
     },
     Split {
-        feature: usize,
+        feature: u32,
         threshold: f64,
-        left: usize,
-        right: usize,
+        left: u32,
+        right: u32,
     },
 }
 
@@ -335,13 +420,14 @@ impl<P: Default + AsRef<[f64]>> FlatTree<P> {
         threshold: f64,
         left: usize,
         right: usize,
-    ) {
+    ) -> Result<(), Failure> {
         self.nodes[node] = TreeNode::Split {
-            feature,
+            feature: u32::try_from(feature).map_err(|_| Failure::WorkspaceExceeded)?,
             threshold,
-            left,
-            right,
+            left: u32::try_from(left).map_err(|_| Failure::WorkspaceExceeded)?,
+            right: u32::try_from(right).map_err(|_| Failure::WorkspaceExceeded)?,
         };
+        Ok(())
     }
 
     pub(super) fn node_count(&self) -> usize {
@@ -360,8 +446,12 @@ impl<P: Default + AsRef<[f64]>> FlatTree<P> {
                     left,
                     right,
                 } => {
-                    let value = x.get(feature).ok_or(Failure::InvalidDesign)?;
-                    at = if *value <= threshold { left } else { right };
+                    let value = x.get(feature as usize).ok_or(Failure::InvalidDesign)?;
+                    at = if *value <= threshold {
+                        left as usize
+                    } else {
+                        right as usize
+                    };
                 }
             }
         }
@@ -399,6 +489,7 @@ impl ProbabilityTree {
         let TreeNode::ProbabilityLeaf { offset } = *self.leaf(x)? else {
             return Err(Failure::NumericalFailure);
         };
+        let offset = offset as usize;
         self.leaf_probs
             .get(offset..)
             .and_then(|tail| tail.get(..k))
@@ -504,9 +595,9 @@ impl Growth {
             Some(())
         };
         let bound = (|| {
-            charge(&[n, p])?; // column codes
+            charge(&[2, n, p])?; // column-major and row-major codes
             charge(&[p, bins - 1, size_of::<f64>()])?; // thresholds
-            charge(&[p, size_of::<Vec<f64>>() + 4 * size_of::<usize>()])?; // offsets, feature order and diagnostics
+            charge(&[p, size_of::<Vec<f64>>() + 6 * size_of::<usize>()])?; // offsets, feature order, recount and diagnostics
             charge(&[n, size_of::<Totals>() + size_of::<[u64; 8]>()])?; // weights, labels, indices, sort scratch and margins
             charge(&[self.depth + 1, p, bins, size_of::<Totals>()])?;
             charge(&[bins, size_of::<Totals>()])?; // suffix scan
@@ -534,7 +625,7 @@ impl Growth {
     }
 }
 
-// Return true when cancellation requires a direct count of the remaining rows.
+// Return true when cancellation requires a direct count of this feature's rows.
 fn subtract_histogram(parent: &mut [Totals], small: &[Totals], root_mass: f64) -> bool {
     let mut recount = false;
     for (bin, sub) in parent.iter_mut().zip(small) {
@@ -549,6 +640,25 @@ fn subtract_histogram(parent: &mut [Totals], small: &[Totals], root_mass: f64) -
         }
     }
     recount
+}
+
+pub(super) fn subtract_totals_per_feature(
+    parent: &mut [Totals],
+    small: &[Totals],
+    offsets: &[usize],
+    root_mass: f64,
+    recount: &mut Vec<usize>,
+) {
+    recount.clear();
+    for (feature, window) in offsets.windows(2).enumerate() {
+        let (start, end) = (window[0], window[1]);
+        if end - start <= 1 {
+            continue;
+        }
+        if subtract_histogram(&mut parent[start..end], &small[start..end], root_mass) {
+            recount.push(feature);
+        }
+    }
 }
 
 struct Split {
@@ -572,20 +682,45 @@ struct ClassCell {
 }
 
 impl Histogram {
-    /// Subtract the directly counted child. A tiny nonempty remainder can retain
-    /// rounding error from the root even when its immediate parent is small.
-    fn subtract(&mut self, child: &Self, root_mass: f64) -> bool {
-        let mut recount = subtract_histogram(&mut self.totals, &child.totals, root_mass);
-        for (cell, sub) in self.classes.iter_mut().zip(&child.classes) {
-            cell.count -= sub.count;
-            if cell.count == 0 {
-                cell.mass = 0.0;
-            } else if sub.count > 0 {
-                cell.mass -= sub.mass;
-                recount |= cell.mass < 1e-8 * root_mass;
+    /// Subtract the directly counted child feature by feature. Only features with a
+    /// cancelled nonempty bin are returned for direct recount.
+    fn subtract_per_feature(
+        &mut self,
+        child: &Self,
+        offsets: &[usize],
+        k: usize,
+        root_mass: f64,
+        recount: &mut Vec<usize>,
+    ) {
+        recount.clear();
+        for (feature, window) in offsets.windows(2).enumerate() {
+            let (start, end) = (window[0], window[1]);
+            if end - start <= 1 {
+                continue;
+            }
+            let mut needs_recount = subtract_histogram(
+                &mut self.totals[start..end],
+                &child.totals[start..end],
+                root_mass,
+            );
+            if k > 0 {
+                for (cell, sub) in self.classes[start * k..end * k]
+                    .iter_mut()
+                    .zip(&child.classes[start * k..end * k])
+                {
+                    cell.count -= sub.count;
+                    if cell.count == 0 {
+                        cell.mass = 0.0;
+                    } else if sub.count > 0 {
+                        cell.mass -= sub.mass;
+                        needs_recount |= cell.mass < 1e-8 * root_mass;
+                    }
+                }
+            }
+            if needs_recount {
+                recount.push(feature);
             }
         }
-        recount
     }
 }
 
@@ -640,6 +775,7 @@ pub(super) struct TreeScratch {
     histograms: Vec<Histogram>,
     gini: GiniScan,
     features: Vec<usize>,
+    recount_features: Vec<usize>,
     suffix: Vec<Totals>,
 }
 
@@ -684,7 +820,9 @@ impl TreeBuilder<'_> {
                 probs[classes.labels[i]] += terms[i].h;
             }
             super::link::normalise(probs)?;
-            tree.nodes[node] = TreeNode::ProbabilityLeaf { offset };
+            tree.nodes[node] = TreeNode::ProbabilityLeaf {
+                offset: u32::try_from(offset).map_err(|_| Failure::WorkspaceExceeded)?,
+            };
             Ok(())
         })?;
         Ok(tree)
@@ -702,17 +840,102 @@ impl TreeBuilder<'_> {
         hist.totals.resize(bins, Totals::default());
         hist.classes.clear();
         hist.classes.resize(bins * k, ClassCell::default());
+        if self.bins.non_constant.is_empty() {
+            return Ok(());
+        }
+        let hist_bytes = bins * size_of::<Totals>() + bins * k * size_of::<ClassCell>();
+        if hist_bytes <= 112 * 1024 {
+            let p = self.bins.p;
+            let offsets = &self.bins.offsets;
+            let row_codes = &self.bins.row_codes;
+            for block in rows.chunks(256) {
+                self.request.active()?;
+                for &i in block {
+                    let t = self.terms[i];
+                    let label = classes.labels[i];
+                    let row = &row_codes[i * p..(i + 1) * p];
+                    for &feature in &self.bins.non_constant {
+                        let bin = offsets[feature] + usize::from(row[feature]);
+                        let total = &mut hist.totals[bin];
+                        total.g += t.g;
+                        total.h += t.h;
+                        total.count += 1;
+                        let cell = &mut hist.classes[bin * k + label];
+                        cell.mass += t.h;
+                        cell.count += 1;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let mut block_hl = [(0.0_f64, 0usize); 256];
         for block in rows.chunks(256) {
             self.request.active()?;
-            for (feature, offsets) in self.bins.offsets.windows(2).enumerate() {
-                let totals = &mut hist.totals[offsets[0]..offsets[1]];
-                let cells = &mut hist.classes[offsets[0] * k..offsets[1] * k];
+            for (slot, &i) in block_hl[..block.len()].iter_mut().zip(block) {
+                *slot = (self.terms[i].h, classes.labels[i]);
+            }
+            for &feature in &self.bins.non_constant {
+                let start = self.bins.offsets[feature];
+                let end = self.bins.offsets[feature + 1];
+                let totals = &mut hist.totals[start..end];
+                let cells = &mut hist.classes[start * k..end * k];
                 let codes = self.bins.column(feature);
-                for &i in block {
+                for (&i, &(h, label)) in block.iter().zip(&block_hl[..block.len()]) {
                     let bin = usize::from(codes[i]);
-                    totals[bin].add(self.terms[i]);
-                    let cell = &mut cells[bin * k + classes.labels[i]];
-                    cell.mass += self.terms[i].h;
+                    totals[bin].h += h;
+                    totals[bin].count += 1;
+                    let cell = &mut cells[bin * k + label];
+                    cell.mass += h;
+                    cell.count += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn histogram_features(
+        &self,
+        rows: &[usize],
+        features: &[usize],
+        hist: &mut Histogram,
+    ) -> Result<(), Failure> {
+        let Some(classes) = self.classes else {
+            return self.bins.histogram_features(
+                rows,
+                features,
+                self.terms,
+                self.request,
+                &mut hist.totals,
+            );
+        };
+        let k = classes.domain.len();
+        for &feature in features {
+            let start = self.bins.offsets[feature];
+            let end = self.bins.offsets[feature + 1];
+            hist.totals[start..end].fill(Totals::default());
+            hist.classes[start * k..end * k].fill(ClassCell::default());
+        }
+        let mut block_hl = [(0.0_f64, 0usize); 256];
+        for block in rows.chunks(256) {
+            self.request.active()?;
+            for (slot, &i) in block_hl[..block.len()].iter_mut().zip(block) {
+                *slot = (self.terms[i].h, classes.labels[i]);
+            }
+            for &feature in features {
+                let start = self.bins.offsets[feature];
+                let end = self.bins.offsets[feature + 1];
+                if end - start <= 1 {
+                    continue;
+                }
+                let totals = &mut hist.totals[start..end];
+                let cells = &mut hist.classes[start * k..end * k];
+                let codes = self.bins.column(feature);
+                for (&i, &(h, label)) in block.iter().zip(&block_hl[..block.len()]) {
+                    let bin = usize::from(codes[i]);
+                    totals[bin].h += h;
+                    totals[bin].count += 1;
+                    let cell = &mut cells[bin * k + label];
+                    cell.mass += h;
                     cell.count += 1;
                 }
             }
@@ -823,6 +1046,15 @@ impl TreeBuilder<'_> {
         Ok((tree.push_leaf(leaf_value), total, leaf_value))
     }
 
+    fn total_from_hist(&self, hist: &Histogram) -> Option<Totals> {
+        let feature = self.bins.smallest_feature?;
+        let mut total = Totals::default();
+        for &bin in &hist.totals[self.bins.offsets[feature]..self.bins.offsets[feature + 1]] {
+            total.add(bin);
+        }
+        Some(total)
+    }
+
     fn grow<P: Default + AsRef<[f64]>>(
         &mut self,
         tree: &mut FlatTree<P>,
@@ -833,19 +1065,34 @@ impl TreeBuilder<'_> {
         on_leaf: &mut impl FnMut(&mut FlatTree<P>, usize, &[usize], f64) -> Result<(), Failure>,
     ) -> Result<usize, Failure> {
         self.request.active()?;
-        let (node, total, value) = self.leaf(tree, rows)?;
-        let root_mass = root_mass.unwrap_or(total.h);
         let stop = depth == self.growth.depth
             || rows.len() / 2 < self.growth.min_size
-            || (self.growth.forest
-                && rows
-                    .iter()
-                    .all(|&i| self.request.response[i] == self.request.response[rows[0]]));
-        let split = if stop { None } else { self.split(hist, total)? };
-        let Some(split) = split else {
+            || self.bins.smallest_feature.is_none()
+            || (self.growth.forest && {
+                let first = self.request.response[rows[0]];
+                rows[1..].iter().all(|&i| self.request.response[i] == first)
+            });
+        if stop {
+            let (node, _, value) = self.leaf(tree, rows)?;
+            on_leaf(tree, node, rows, value)?;
+            return Ok(node);
+        }
+        let total = if root_mass.is_none() {
+            let mut sum = Totals::default();
+            for &i in rows.iter() {
+                sum.add(self.terms[i]);
+            }
+            sum
+        } else {
+            self.total_from_hist(hist).unwrap_or_default()
+        };
+        let root_mass = root_mass.unwrap_or(total.h);
+        let Some(split) = self.split(hist, total)? else {
+            let (node, _, value) = self.leaf(tree, rows)?;
             on_leaf(tree, node, rows, value)?;
             return Ok(node);
         };
+        let node = tree.push_leaf(0.0);
         let (left, right) = self.bins.partition(rows, split.feature, split.cut);
         let threshold = self.bins.cuts[split.feature][split.cut];
         if depth + 1 == self.growth.depth || left.len().max(right.len()) / 2 < self.growth.min_size
@@ -854,7 +1101,7 @@ impl TreeBuilder<'_> {
             let (r, _, right_value) = self.leaf(tree, right)?;
             on_leaf(tree, l, left, left_value)?;
             on_leaf(tree, r, right, right_value)?;
-            tree.set_split(node, split.feature, threshold, l, r);
+            tree.set_split(node, split.feature, threshold, l, r)?;
             return Ok(node);
         }
         let left_smaller = left.len() <= right.len();
@@ -865,8 +1112,18 @@ impl TreeBuilder<'_> {
         };
         let mut small_hist = self.scratch.histograms.pop().unwrap_or_default();
         self.histogram(small, &mut small_hist)?;
-        if hist.subtract(&small_hist, root_mass) {
-            self.histogram(large, hist)?;
+        let k = self.classes.map_or(0, |c| c.domain.len());
+        hist.subtract_per_feature(
+            &small_hist,
+            &self.bins.offsets,
+            k,
+            root_mass,
+            &mut self.scratch.recount_features,
+        );
+        if !self.scratch.recount_features.is_empty() {
+            let recount = std::mem::take(&mut self.scratch.recount_features);
+            self.histogram_features(large, &recount, hist)?;
+            self.scratch.recount_features = recount;
         }
         let small_node = self.grow(
             tree,
@@ -883,7 +1140,7 @@ impl TreeBuilder<'_> {
         } else {
             (large_node, small_node)
         };
-        tree.set_split(node, split.feature, threshold, left, right);
+        tree.set_split(node, split.feature, threshold, left, right)?;
         Ok(node)
     }
 }
@@ -913,22 +1170,29 @@ mod tests {
     #[test]
     fn sibling_recount_compares_a_rare_class_to_the_root() {
         let histogram = |rare, common, count| Histogram {
-            totals: vec![Totals {
-                g: 0.0,
-                h: rare + common,
-                count: 2 * count,
-            }],
+            totals: vec![
+                Totals {
+                    g: 0.0,
+                    h: rare + common,
+                    count: 2 * count,
+                },
+                Totals::default(),
+            ],
             classes: vec![
                 ClassCell { mass: rare, count },
                 ClassCell {
                     mass: common,
                     count,
                 },
+                ClassCell::default(),
+                ClassCell::default(),
             ],
         };
         let mut parent = histogram(1e-6, 0.3, 2);
         let small = histogram(9.95e-7, 0.1, 1);
-        assert!(parent.subtract(&small, 1.0));
+        let mut recount = Vec::new();
+        parent.subtract_per_feature(&small, &[0, 2], 2, 1.0, &mut recount);
+        assert_eq!(recount, vec![0]);
     }
 
     #[test]
@@ -939,7 +1203,7 @@ mod tests {
         let mut forest = ProbabilityTree::with_capacity(1);
         forest.push_leaf(1.0);
         assert_eq!(forest.probabilities(&[], 3), Err(Failure::NumericalFailure));
-        forest.nodes[0] = TreeNode::ProbabilityLeaf { offset: usize::MAX };
+        forest.nodes[0] = TreeNode::ProbabilityLeaf { offset: u32::MAX };
         assert_eq!(forest.probabilities(&[], 3), Err(Failure::NumericalFailure));
     }
 
@@ -1089,11 +1353,11 @@ mod tests {
         let split = |node: &TreeNode| match node {
             TreeNode::Split {
                 feature, threshold, ..
-            } => (*feature, *threshold),
+            } => (*feature as usize, *threshold),
             _ => panic!("expected a split"),
         };
         assert_eq!(split(&direct.nodes[0]), (1, 1.0));
-        assert_eq!(split(&tree.nodes[right]), split(&direct.nodes[0]));
+        assert_eq!(split(&tree.nodes[right as usize]), split(&direct.nodes[0]));
         for &i in &all[1..] {
             assert_eq!(
                 tree.predict(x.row(i)).unwrap(),

@@ -151,6 +151,7 @@ pub struct CandidateRecord {
     #[serde(deserialize_with = "crate::checkpoint::participant_map")]
     pub validation_predictions: BTreeMap<String, Vec<f64>>,
     pub validation_loss: Option<f64>,
+    #[serde(deserialize_with = "crate::checkpoint::fit_records")]
     pub fits: Vec<FitRecord>,
     pub tuning: Vec<PenaltySelection>,
     pub failure: Option<String>,
@@ -178,7 +179,7 @@ pub struct PenaltySelection {
     pub selected: Option<f64>,
     pub failed_penalties: Vec<FailedPenalty>,
 }
-fn penalty_losses<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn penalty_losses<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> std::result::Result<Vec<f64>, D::Error> {
     Ok(Vec::<Option<f64>>::deserialize(de)?
@@ -271,7 +272,7 @@ pub(crate) fn degraded_exposure_laws(learning: &[LearningRecord]) -> Vec<Degrade
     }
     degraded
 }
-fn validation_metric<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn validation_metric<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> std::result::Result<ReportLabel, D::Error> {
     label(
@@ -279,7 +280,7 @@ fn validation_metric<'de, D: serde::Deserializer<'de>>(
         &["weighted_squared_error", "weighted_brier_score"],
     )
 }
-fn fallback_reason<'de, D: serde::Deserializer<'de>>(
+pub(crate) fn fallback_reason<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> std::result::Result<Option<ReportLabel>, D::Error> {
     Option::<String>::deserialize(de)?
@@ -346,11 +347,12 @@ fn append_predictions(
     values: &mut Vec<f64>,
 ) -> Result<()> {
     let start = values.len();
-    model.predict_rows(PredictRequest { features: x }, |_, row| {
+    values.reserve(x.rows() * width);
+    model.predict_slices(PredictRequest { features: x }, |_, row| {
         if row.len() != width {
             return Err(Failure::InvalidResponse);
         }
-        values.extend(row);
+        values.extend_from_slice(row);
         Ok(())
     })?;
     check_prediction_count(values.len(), start, x.rows(), width)
@@ -374,12 +376,12 @@ impl Ensemble {
         let mut result = vec![0.0; width * x.rows()];
         for (model, weight) in &self.models {
             let mut rows = result.chunks_exact_mut(width);
-            model.predict_rows(PredictRequest { features: x }, |_, values| {
+            model.predict_slices(PredictRequest { features: x }, |_, values| {
                 if values.len() != width {
                     return Err(Failure::InvalidResponse);
                 }
                 let row = rows.next().ok_or(Failure::InvalidResponse)?;
-                for (out, v) in row.iter_mut().zip(values) {
+                for (out, &v) in row.iter_mut().zip(values) {
                     *out += weight * v;
                 }
                 Ok(())
@@ -465,6 +467,7 @@ pub(crate) fn fit_fixed_target(
     view: &TrainingView<'_, usize>,
     spec: EnsembleSpec<'_>,
     task: &str,
+    detail: ReportDetail,
 ) -> Result<(Ensemble, LearningRecord)> {
     let [candidate] = spec.library else {
         return Err(DataError("expected one fixed target learner").into());
@@ -474,9 +477,11 @@ pub(crate) fn fit_fixed_target(
     }
     let matrix = DesignMatrix::from_view(view.predictors())?;
     let id = format!("{task}/candidate/0");
+    let keep_audit = detail.keeps_audit();
     let request = FitRequest::from_training(&id, spec.kind, &matrix, view)?
         .with_controls(candidate.controls)
-        .with_random_stream(seed(&(spec.root_seed, &id)));
+        .with_random_stream(seed(&(spec.root_seed, &id)))
+        .with_training_diagnostics(keep_audit);
     let model = candidate
         .algorithm
         .fit(request, None)
@@ -485,7 +490,9 @@ pub(crate) fn fit_fixed_target(
         weight: 1.0,
         ..Default::default()
     };
-    record(&model, &training_digest(request), &mut out);
+    if keep_audit {
+        record(&model, &training_digest(request), &mut out);
+    }
     Ok((
         Ensemble {
             models: vec![(model, 1.0)],
@@ -570,6 +577,14 @@ fn record(model: &FittedModel, training_digest: &str, out: &mut CandidateRecord)
         feature_schema: model.feature_schema().to_vec(),
     });
 }
+fn is_fatal_control_error(err: &EngineError) -> bool {
+    matches!(
+        err,
+        EngineError::Checkpoint { .. }
+            | EngineError::IncompatibleCheckpoint { .. }
+            | EngineError::SharedLaw(_)
+    )
+}
 struct CandidateFit<'s> {
     spec: EnsembleSpec<'s>,
     detail: ReportDetail,
@@ -610,10 +625,16 @@ impl CandidateFit<'_> {
                 let scoring = views.score.unwrap();
                 let x = DesignMatrix::from_view(views.train.predictors())?;
                 let fit_id = format!("{identity}/penalty/{fold}");
+                let keep_audit = self.detail.keeps_audit();
                 let r = FitRequest::from_training(&fit_id, kind, &x, &views.train)?
                     .with_controls(controls)
-                    .with_random_stream(seed(&(self.spec.root_seed, &fit_id)));
-                let training_digest = training_digest(r);
+                    .with_random_stream(seed(&(self.spec.root_seed, &fit_id)))
+                    .with_training_diagnostics(keep_audit);
+                let training_digest = if keep_audit {
+                    training_digest(r)
+                } else {
+                    String::new()
+                };
                 let path: Vec<FitOutcome> = if let Some(elastic) = cand.algorithm.elastic() {
                     elastic
                         .penalty_fits(r, &grid.penalties)
@@ -659,7 +680,9 @@ impl CandidateFit<'_> {
                             )))
                         }
                     };
-                    record(&model, &training_digest, out);
+                    if keep_audit {
+                        record(&model, &training_digest, out);
+                    }
                     fitted.push((index, model));
                 }
                 let mut values = Vec::new();
@@ -798,6 +821,7 @@ struct TrainingSplit<'s, 'a, C: CohortIdentity> {
     context: &'s str,
     matrix: &'s OnceLock<std::result::Result<DesignMatrix, Failure>>,
     spec: EnsembleSpec<'s>,
+    detail: ReportDetail,
     inputs: OnceLock<std::result::Result<FitInputs<'s>, Failure>>,
 }
 
@@ -807,6 +831,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
         train: &'s TrainingView<'a, C::Occasion>,
         matrix: &'s OnceLock<std::result::Result<DesignMatrix, Failure>>,
         spec: EnsembleSpec<'s>,
+        detail: ReportDetail,
         task: &'s str,
         context: &'s str,
     ) -> Self {
@@ -817,6 +842,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
             context,
             matrix,
             spec,
+            detail,
             inputs: OnceLock::new(),
         }
     }
@@ -831,7 +857,9 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
                     .as_ref()
                     .map_err(Clone::clone)?;
 
-                let request = FitRequest::from_training(self.task, self.spec.kind, x, self.train)?;
+                let keep_audit = self.detail.keeps_audit();
+                let request = FitRequest::from_training(self.task, self.spec.kind, x, self.train)?
+                    .with_training_diagnostics(keep_audit);
                 let counts: Vec<_> = self
                     .spec
                     .library
@@ -841,7 +869,11 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
                     .collect();
                 Ok(FitInputs {
                     request,
-                    digest: training_digest(request),
+                    digest: if keep_audit {
+                        training_digest(request)
+                    } else {
+                        String::new()
+                    },
                     counts,
                     bins: OnceLock::new(),
                 })
@@ -863,7 +895,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
         for (candidate, out) in jobs {
             let identity = format!("{}/candidate/{}", self.task, candidate.index);
             let controls = match candidate.controls(self, &identity, prepare, out) {
-                Err(e @ EngineError::Checkpoint { .. }) => return Err(e),
+                Err(e) if is_fatal_control_error(&e) => return Err(e),
                 result => result,
             };
             prepared.push((*candidate, &mut **out, identity, controls));
@@ -1033,7 +1065,10 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         let child_context = format!("{split_context}/inner/{fold}");
         let views = match prepare(&split, &child_context, true) {
             Ok(views) => views,
-            Err(e @ (EngineError::AllCandidatesFailed { .. } | EngineError::Checkpoint { .. })) => {
+            Err(e)
+                if matches!(e, EngineError::AllCandidatesFailed { .. })
+                    || is_fatal_control_error(&e) =>
+            {
                 return Err(e)
             }
             Err(e) => {
@@ -1060,21 +1095,31 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         let mut fitted = Vec::with_capacity(candidates.len());
         {
             let matrix = OnceLock::new();
-            let training =
-                TrainingSplit::new(&split, &views.train, &matrix, spec, &label, &child_context);
+            let training = TrainingSplit::new(
+                &split,
+                &views.train,
+                &matrix,
+                spec,
+                detail,
+                &label,
+                &child_context,
+            );
             let mut jobs: Vec<_> = candidates
                 .iter()
                 .zip(&mut records)
                 .filter(|(_, r)| r.failure.is_none())
                 .collect();
+            let keep_audit = detail.keeps_audit();
             let fits = training.fits(&mut jobs, prepare, threads, |model, digest, out| {
-                record(&model, digest, out);
+                if keep_audit {
+                    record(&model, digest, out);
+                }
                 Ok(model)
             })?;
             for ((candidate, out), result) in jobs.into_iter().zip(fits) {
                 match result {
                     Ok(model) => fitted.push((candidate.index, model)),
-                    Err(e @ EngineError::Checkpoint { .. }) => return Err(e),
+                    Err(e) if is_fatal_control_error(&e) => return Err(e),
                     Err(e) => out.failure = Some(format!("{label}: {e}")),
                 }
             }
@@ -1090,7 +1135,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                 let values = &mut validation.predictions[*index];
                 match append_predictions(model, &valid, width, values) {
                     Ok(()) => (),
-                    Err(e @ EngineError::Checkpoint { .. }) => return Err(e),
+                    Err(e) if is_fatal_control_error(&e) => return Err(e),
                     Err(e) => {
                         values.truncate(start);
                         record.failure = Some(format!("{label}: {e}"));
@@ -1174,7 +1219,8 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
     let (mut eligible, mut combination) = select(&mut records)?;
     let train = prepare(part, split_context, false)?.train;
     let matrix = OnceLock::new();
-    let training = TrainingSplit::new(part, &train, &matrix, spec, task, split_context);
+    let training = TrainingSplit::new(part, &train, &matrix, spec, detail, task, split_context);
+    let keep_audit = detail.keeps_audit();
     loop {
         let mut all_zero_fallback_reason = None;
         if matches!(&combination, EnsembleCombination::BestValidationLoss { .. }) {
@@ -1206,10 +1252,12 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             for ((candidate, out), fitted) in batch.iter_mut().zip(fits) {
                 match fitted {
                     Ok((model, digest)) => {
-                        record(&model, digest, out);
+                        if keep_audit {
+                            record(&model, digest, out);
+                        }
                         refits.insert(candidate.index, model);
                     }
-                    Err(e @ EngineError::Checkpoint { .. }) => return Err(e),
+                    Err(e) if is_fatal_control_error(&e) => return Err(e),
                     Err(e) => {
                         out.failure = Some(format!("refit: {e}"));
                         failed = true;

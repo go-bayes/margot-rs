@@ -494,7 +494,7 @@ fn fit_fold(
                     law.q = Some(prediction[0]);
                 }
             }
-            learning.push(fit.record);
+            learning.push((*fit.record).clone());
         }
     }
     Ok(FoldFit {

@@ -429,24 +429,29 @@ margot_rs_lmtp <- function(
   if (!is.null(weight_mechanism)) cfg$weight_mechanism <- weight_mechanism
   if (!is.null(nesting_depth_limit)) cfg$nesting_depth_limit <- as.integer(nesting_depth_limit)
 
-  # Prepare all shifts up front so configuration errors fail before fitting begins.
-  prepared <- lapply(shifts, function(policy) {
-    margot_rs_prepare_multi_wave_batch_input(
-      data = work_data,
-      id = id,
-      weight = weight,
-      exposures = exposures,
-      covariates_by_occasion = covariates_by_occasion,
-      outcomes = outcome_specs,
-      cluster = cluster,
-      masks = shared_masks,
-      exposure_domain = exposure_domain,
-      natural = exposure_domain,
-      shift = policy,
-      config = cfg,
-      weight_dependencies = weight_dependencies
-    )
-  })
+  # Normalise all shifts up front into tagged policy objects so plain shift vectors and tagged maps
+  # enforce identical positivity and unseen-destination checks, and validate before fitting begins.
+  normalized_shifts <- lapply(shifts, .margot_rs_prepare_policy, domain = exposure_domain, waves = waves, tagged = TRUE)
+  if (identical(cfg$exposure, list()) &&
+      any(!vapply(normalized_shifts, .margot_rs_identity_policy, logical(1L), domain = exposure_domain))) {
+    .margot_rs_check_library(cfg$exposure, "exposure", shared_kind)
+  }
+  base_batch <- margot_rs_prepare_multi_wave_batch_input(
+    data = work_data,
+    id = id,
+    weight = weight,
+    exposures = exposures,
+    covariates_by_occasion = covariates_by_occasion,
+    outcomes = outcome_specs,
+    cluster = cluster,
+    masks = shared_masks,
+    exposure_domain = exposure_domain,
+    natural = exposure_domain,
+    shift = normalized_shifts[[1L]],
+    config = cfg,
+    weight_dependencies = weight_dependencies
+  )
+  if (!is.null(names(base_batch$outcomes))) base_batch$outcomes <- unname(base_batch$outcomes)
 
   if (!dir.exists(out_dir) && !dir.create(out_dir, recursive = TRUE, showWarnings = FALSE) && !dir.exists(out_dir)) {
     stop("cannot create output directory: ", out_dir)
@@ -458,8 +463,8 @@ margot_rs_lmtp <- function(
   fitted <- setNames(vector("list", length(shift_names)), shift_names)
   for (nm in shift_names) {
     cp_shift <- if (is.null(checkpoint_dir)) NULL else file.path(checkpoint_dir, nm)
-    batch_input <- prepared[[nm]]
-    if (!is.null(names(batch_input$outcomes))) batch_input$outcomes <- unname(batch_input$outcomes)
+    batch_input <- base_batch
+    batch_input$shift <- normalized_shifts[[nm]]
     batch_res <- .margot_rs_execute_run(
       command = "run-batch",
       input = batch_input,
@@ -1003,10 +1008,27 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
           "model"
         )
       }
-      cobj <- margot_rs_contrast(batch, type = contrast_scale, outcome = y, shift_x = s, allow_degraded = allow_degraded)
-      ckey <- paste0(y, "_", s, "_vs_null")
-      contrasts[[y]] <- put_unique(contrasts[[y]], ckey, cobj, "contrast")
-      individual_tables[[y]] <- put_unique(individual_tables[[y]], ckey, make_tab_row(cobj, y), "individual table")
+      cobj <- if (contrast_scale == "rr" && allow_partial) {
+        tryCatch(
+          margot_rs_contrast(batch, type = contrast_scale, outcome = y, shift_x = s, allow_degraded = allow_degraded),
+          error = function(e) {
+            msg <- conditionMessage(e)
+            if (grepl("risk ratio|ratio contrast|risk_ratio_interval_out_of_range", msg, ignore.case = TRUE)) {
+              warning("skipping unavailable ratio contrast for ", s, " / ", y, ": ", msg, call. = FALSE)
+              NULL
+            } else {
+              stop(e)
+            }
+          }
+        )
+      } else {
+        margot_rs_contrast(batch, type = contrast_scale, outcome = y, shift_x = s, allow_degraded = allow_degraded)
+      }
+      if (!is.null(cobj)) {
+        ckey <- paste0(y, "_", s, "_vs_null")
+        contrasts[[y]] <- put_unique(contrasts[[y]], ckey, cobj, "contrast")
+        individual_tables[[y]] <- put_unique(individual_tables[[y]], ckey, make_tab_row(cobj, y), "individual table")
+      }
     }
     if (include_pairwise && length(shift_names) >= 2L) {
       for (i in seq_len(length(shift_names) - 1L)) {
@@ -1014,20 +1036,47 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
           s1 <- shift_names[[i]]
           s2 <- shift_names[[j]]
           if (!y %in% names(shifts[[s1]]$outcomes) || !y %in% names(shifts[[s2]]$outcomes)) next
-          cobj <- margot_rs_contrast(
-            shifts[[s1]]$outcomes[[y]],
-            ref = shifts[[s2]]$outcomes[[y]],
-            type = contrast_scale,
-            arm_x = "shift",
-            arm_ref = "shift",
-            outcome = y,
-            shift_x = s1,
-            shift_ref = s2,
-            allow_degraded = allow_degraded
-          )
-          ckey <- paste0(y, "_", s1, "_vs_", y, "_", s2)
-          contrasts[[y]] <- put_unique(contrasts[[y]], ckey, cobj, "contrast")
-          individual_tables[[y]] <- put_unique(individual_tables[[y]], ckey, make_tab_row(cobj, y), "individual table")
+          cobj <- if (contrast_scale == "rr" && allow_partial) {
+            tryCatch(
+              margot_rs_contrast(
+                shifts[[s1]]$outcomes[[y]],
+                ref = shifts[[s2]]$outcomes[[y]],
+                type = contrast_scale,
+                arm_x = "shift",
+                arm_ref = "shift",
+                outcome = y,
+                shift_x = s1,
+                shift_ref = s2,
+                allow_degraded = allow_degraded
+              ),
+              error = function(e) {
+                msg <- conditionMessage(e)
+                if (grepl("risk ratio|ratio contrast|risk_ratio_interval_out_of_range", msg, ignore.case = TRUE)) {
+                  warning("skipping unavailable pairwise ratio contrast for ", s1, " vs ", s2, " / ", y, ": ", msg, call. = FALSE)
+                  NULL
+                } else {
+                  stop(e)
+                }
+              }
+            )
+          } else {
+            margot_rs_contrast(
+              shifts[[s1]]$outcomes[[y]],
+              ref = shifts[[s2]]$outcomes[[y]],
+              type = contrast_scale,
+              arm_x = "shift",
+              arm_ref = "shift",
+              outcome = y,
+              shift_x = s1,
+              shift_ref = s2,
+              allow_degraded = allow_degraded
+            )
+          }
+          if (!is.null(cobj)) {
+            ckey <- paste0(y, "_", s1, "_vs_", y, "_", s2)
+            contrasts[[y]] <- put_unique(contrasts[[y]], ckey, cobj, "contrast")
+            individual_tables[[y]] <- put_unique(individual_tables[[y]], ckey, make_tab_row(cobj, y), "individual table")
+          }
         }
       }
     }

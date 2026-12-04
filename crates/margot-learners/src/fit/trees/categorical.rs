@@ -35,33 +35,40 @@ enum Ensemble {
 }
 
 impl CategoricalModel {
-    pub(super) fn predict(&self, x: &[f64]) -> Result<Vec<f64>, Failure> {
+    pub(super) fn predict_into(
+        &self,
+        x: &[f64],
+        margins: &mut Vec<f64>,
+        out: &mut Vec<f64>,
+    ) -> Result<(), Failure> {
         match &self.0 {
             Ensemble::SoftmaxBoost {
                 base_margins,
                 learning_rate,
                 trees,
             } => {
-                let mut margins = base_margins.clone();
+                margins.clear();
+                margins.extend_from_slice(base_margins);
                 for round in trees.chunks_exact(base_margins.len()) {
                     for (margin, tree) in margins.iter_mut().zip(round) {
                         *margin += learning_rate.increment(tree.predict(x)?);
                     }
                 }
-                let mut p = vec![0.0; margins.len()];
-                link::softmax(&margins, &mut p)?;
-                Ok(p)
+                out.resize(margins.len(), 0.0);
+                link::softmax(margins, out)?;
+                Ok(())
             }
             Ensemble::ProbabilityForest { classes, trees } => {
-                let mut p = vec![0.0; *classes];
+                out.clear();
+                out.resize(*classes, 0.0);
                 for tree in trees {
-                    for (sum, &v) in p.iter_mut().zip(tree.probabilities(x, *classes)?) {
+                    for (sum, &v) in out.iter_mut().zip(tree.probabilities(x, *classes)?) {
                         *sum += v;
                     }
                 }
                 // Each tree contributes one unit of probability mass.
-                link::normalise(&mut p)?;
-                Ok(p)
+                link::normalise(out)?;
+                Ok(())
             }
         }
     }
@@ -197,14 +204,22 @@ impl TreeTraining<'_> {
         let model = CategoricalModel(Ensemble::ProbabilityForest { classes: k, trees });
         let mut loss = 0.0;
         let mut gradient = 0.0_f64;
-        for &i in self.positive {
-            self.r.active()?;
-            let w = self.weights.values[i];
-            let probabilities = model.predict(self.r.features.row(i))?;
-            for (class, p) in probabilities.into_iter().enumerate() {
-                let residual = p - f64::from(u8::from(self.classes.labels[i] == class));
-                loss += 0.5 * w * residual * residual;
-                gradient = gradient.max((w * residual).abs());
+        if self.r.compute_training_diagnostics() {
+            let mut scratch_margins = Vec::new();
+            let mut probabilities = Vec::with_capacity(k);
+            for &i in self.positive {
+                self.r.active()?;
+                let w = self.weights.values[i];
+                model.predict_into(
+                    self.r.features.row(i),
+                    &mut scratch_margins,
+                    &mut probabilities,
+                )?;
+                for (class, &p) in probabilities.iter().enumerate() {
+                    let residual = p - f64::from(u8::from(self.classes.labels[i] == class));
+                    loss += 0.5 * w * residual * residual;
+                    gradient = gradient.max((w * residual).abs());
+                }
             }
         }
         Ok(Trained {

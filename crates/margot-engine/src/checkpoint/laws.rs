@@ -65,12 +65,13 @@ impl LawRecoveryCounters {
         }
     }
 
-    fn snapshot(&self) -> LawRecovery {
+    fn snapshot(&self, skipped_oversized_saves: usize) -> LawRecovery {
         LawRecovery {
             recovered_shared_laws: self.shared.load(Ordering::Relaxed),
             recovered_terminal_observation_laws: self.terminal_observation.load(Ordering::Relaxed),
             recovered_terminal_outcome_laws: self.terminal_outcome.load(Ordering::Relaxed),
             recovered_natural_stage_one_laws: self.natural_stage_one.load(Ordering::Relaxed),
+            skipped_oversized_saves,
         }
     }
 }
@@ -683,10 +684,10 @@ impl LawStore {
     }
 
     pub(crate) fn recovery_snapshot(&self) -> LawRecovery {
-        self.disk_recoveries.snapshot()
+        self.disk_recoveries
+            .snapshot(self.skipped_oversized_saves.load(Ordering::Relaxed))
     }
 
-    #[allow(dead_code)]
     pub(crate) fn skipped_oversized_saves(&self) -> usize {
         self.skipped_oversized_saves.load(Ordering::Relaxed)
     }
@@ -922,10 +923,25 @@ fn classify_binary_law_build_stamp(path: &Path, current_stamp: &str) -> LawStamp
     let Ok(mut file) = options.open(path) else {
         return LawStampStatus::Unreadable;
     };
+    let Ok(file_meta) = file.metadata() else {
+        return LawStampStatus::Unreadable;
+    };
+    if !file_meta.is_file() {
+        return LawStampStatus::Unreadable;
+    }
+    let file_len = file_meta.len();
+    if file_len < (LAW_BINARY_HEADER_LEN as u64) + 16 {
+        return LawStampStatus::Unreadable;
+    }
     let mut header = [0u8; LAW_BINARY_HEADER_LEN];
     if file.read_exact(&mut header).is_err() || header[0..4] != LAW_BINARY_MAGIC {
         return LawStampStatus::Unreadable;
     }
+    let version = u32::from_le_bytes(header[4..8].try_into().unwrap());
+    if version != LAW_BINARY_VERSION {
+        return LawStampStatus::Unreadable;
+    }
+    let expected_hash = &header[8..40];
     let Ok(len_bytes) = header[40..44].try_into() else {
         return LawStampStatus::Unreadable;
     };
@@ -933,10 +949,66 @@ fn classify_binary_law_build_stamp(path: &Path, current_stamp: &str) -> LawStamp
     if meta_len > MAX_LAW_META_BYTES {
         return LawStampStatus::Unreadable;
     }
+    let Some(min_end) = (LAW_BINARY_HEADER_LEN as u64)
+        .checked_add(meta_len as u64)
+        .and_then(|v| v.checked_add(16))
+    else {
+        return LawStampStatus::Unreadable;
+    };
+    if min_end > file_len {
+        return LawStampStatus::Unreadable;
+    }
+
+    let mut hasher = Sha256::new();
+    hasher.update(&header[40..44]);
+
     let mut meta_bytes = vec![0u8; meta_len];
     if file.read_exact(&mut meta_bytes).is_err() {
         return LawStampStatus::Unreadable;
     }
+    hasher.update(&meta_bytes);
+
+    let mut remaining = file_len - (LAW_BINARY_HEADER_LEN as u64) - (meta_len as u64);
+    let mut scratch = vec![0u8; 64 * 1024];
+    for _ in 0..2 {
+        if remaining < 8 {
+            return LawStampStatus::Unreadable;
+        }
+        let mut count_buf = [0u8; 8];
+        if file.read_exact(&mut count_buf).is_err() {
+            return LawStampStatus::Unreadable;
+        }
+        hasher.update(count_buf);
+        remaining -= 8;
+        let count = u64::from_le_bytes(count_buf);
+        let Some(mut byte_len) = count.checked_mul(8) else {
+            return LawStampStatus::Unreadable;
+        };
+        if byte_len > remaining {
+            return LawStampStatus::Unreadable;
+        }
+        remaining -= byte_len;
+        while byte_len > 0 {
+            let take = (byte_len as usize).min(scratch.len());
+            if file.read_exact(&mut scratch[..take]).is_err() {
+                return LawStampStatus::Unreadable;
+            }
+            hasher.update(&scratch[..take]);
+            byte_len -= take as u64;
+        }
+    }
+    if remaining != 0 {
+        return LawStampStatus::Unreadable;
+    }
+    let mut extra = [0u8; 1];
+    match file.read(&mut extra) {
+        Ok(0) => {}
+        _ => return LawStampStatus::Unreadable,
+    }
+    if hasher.finalize().as_slice() != expected_hash {
+        return LawStampStatus::Unreadable;
+    }
+
     #[derive(Deserialize)]
     struct StampOnly {
         #[serde(default)]
@@ -1073,6 +1145,8 @@ pub struct LawRecovery {
     pub recovered_terminal_outcome_laws: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub recovered_natural_stage_one_laws: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub skipped_oversized_saves: usize,
 }
 
 impl LawRecovery {
@@ -1090,6 +1164,7 @@ impl LawRecovery {
         self.recovered_terminal_observation_laws += other.recovered_terminal_observation_laws;
         self.recovered_terminal_outcome_laws += other.recovered_terminal_outcome_laws;
         self.recovered_natural_stage_one_laws += other.recovered_natural_stage_one_laws;
+        self.skipped_oversized_saves += other.skipped_oversized_saves;
     }
 }
 
@@ -1210,18 +1285,26 @@ mod tests {
         let v3 = store.dir.clone();
         drop(store);
 
-        // Create one stale-build v3 binary law, one current-build v3 law, and one unreadable file.
+        // Create valid stale-build, current-build, absent-stamp (valid legacy v3),
+        // plus corrupted/truncated/bad-checksum/wrong-version/trailing-garbage v3 files.
         let stale_path = v3.join("law_stale.bin");
+        let absent_stamp_path = v3.join("law_absent_stamp.bin");
         let current_path = v3.join("law_current.bin");
         let corrupt_path = v3.join("law_unreadable.bin");
-        let make_stub = |stamp: &str| -> Vec<u8> {
-            let meta = serde_json::json!({
+        let bad_checksum_path = v3.join("law_bad_checksum.bin");
+        let truncated_path = v3.join("law_truncated.bin");
+        let trailing_path = v3.join("law_trailing.bin");
+        let wrong_version_path = v3.join("law_wrong_version.bin");
+        let make_frame = |stamp: Option<&str>, values: &[f64]| -> Vec<u8> {
+            let mut meta = serde_json::json!({
                 "key_digest": "k",
-                "build_stamp": stamp,
                 "report_detail": "eif",
                 "row_digests": ["", ""],
                 "record": {}
             });
+            if let Some(s) = stamp {
+                meta["build_stamp"] = serde_json::json!(s);
+            }
             let meta_bytes = serde_json::to_vec(&meta).unwrap();
             let mut buf = Vec::new();
             buf.extend_from_slice(&LAW_BINARY_MAGIC);
@@ -1229,31 +1312,68 @@ mod tests {
             buf.extend_from_slice(&[0u8; 32]);
             buf.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
             buf.extend_from_slice(&meta_bytes);
+            buf.extend_from_slice(&(values.len() as u64).to_le_bytes());
+            for &v in values {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
             buf.extend_from_slice(&0u64.to_le_bytes());
-            buf.extend_from_slice(&0u64.to_le_bytes());
+            let checksum = sha256_bytes(&buf[40..]);
+            buf[8..40].copy_from_slice(&checksum);
             buf
         };
-        fs::write(&stale_path, make_stub("old-build-stamp")).unwrap();
-        fs::write(&current_path, make_stub(&ordered_digest(&BUILD_STAMP))).unwrap();
+        fs::write(
+            &stale_path,
+            make_frame(Some("old-build-stamp"), &[0.25, 0.75]),
+        )
+        .unwrap();
+        fs::write(&absent_stamp_path, make_frame(None, &[0.5])).unwrap();
+        fs::write(
+            &current_path,
+            make_frame(Some(&ordered_digest(&BUILD_STAMP)), &[0.1]),
+        )
+        .unwrap();
         fs::write(&corrupt_path, b"not-a-valid-law-frame").unwrap();
+        let mut bad_cs = make_frame(Some("old-build-stamp"), &[0.25]);
+        bad_cs[10] ^= 0xFF;
+        fs::write(&bad_checksum_path, &bad_cs).unwrap();
+        let mut trunc = make_frame(Some("old-build-stamp"), &[0.25, 0.75]);
+        trunc.truncate(trunc.len() - 4);
+        fs::write(&truncated_path, &trunc).unwrap();
+        let mut trail = make_frame(Some("old-build-stamp"), &[0.25]);
+        trail.push(0x00);
+        fs::write(&trailing_path, &trail).unwrap();
+        let mut wrong_ver = make_frame(Some("old-build-stamp"), &[0.25]);
+        wrong_ver[4..8].copy_from_slice(&99u32.to_le_bytes());
+        fs::write(&wrong_version_path, &wrong_ver).unwrap();
 
         let dry = prune_law_store_with_options(&dir, true, true).unwrap();
-        assert_eq!(dry.stale_v3_files_found, 1);
-        assert_eq!(dry.unreadable_v3_files, 1);
+        assert_eq!(dry.stale_v3_files_found, 2);
+        assert_eq!(dry.unreadable_v3_files, 5);
         assert_eq!(dry.files_removed, 0);
         assert!(stale_path.exists());
+        assert!(absent_stamp_path.exists());
         assert!(corrupt_path.exists());
 
         let live = prune_law_store_with_options(&dir, false, true).unwrap();
-        assert_eq!(live.stale_v3_files_found, 1);
-        assert_eq!(live.unreadable_v3_files, 1);
-        assert_eq!(live.files_removed, 1);
+        assert_eq!(live.stale_v3_files_found, 2);
+        assert_eq!(live.unreadable_v3_files, 5);
+        assert_eq!(live.files_removed, 2);
         assert!(!stale_path.exists());
+        assert!(!absent_stamp_path.exists());
         assert!(current_path.exists());
-        assert!(
-            corrupt_path.exists(),
-            "unreadable files must be preserved and reported, not silently deleted as stale"
-        );
+        for preserved in [
+            &corrupt_path,
+            &bad_checksum_path,
+            &truncated_path,
+            &trailing_path,
+            &wrong_version_path,
+        ] {
+            assert!(
+                preserved.exists(),
+                "unreadable/corrupt file {} must be preserved and reported, not silently deleted as stale",
+                preserved.display()
+            );
+        }
 
         // Symlinked `laws/` directory must be refused before reading entries.
         #[cfg(unix)]

@@ -14,7 +14,7 @@ use std::{
     env,
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Seek, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 
@@ -23,7 +23,7 @@ margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threa
 margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--continue-on-outcome-error] [--preflight-failures-json FILE] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
 margot-rs positivity INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
 margot-rs prune-law-store DIR [--dry-run] [--stale-builds] [--out FILE] [--overwrite]
-margot-rs inspect REPORT.json|- [--format text|json]
+margot-rs inspect REPORT.json|- [--format text|json] [--include-eif]
 margot-rs export REPORT.json|- --out-dir DIR [--overwrite]
 margot-rs --version | -V";
 
@@ -36,6 +36,7 @@ struct Options {
     continue_on_outcome_error: bool,
     dry_run: bool,
     stale_builds: bool,
+    include_eif: bool,
     threads: Option<usize>,
     report_detail: Option<ReportDetail>,
     format: Option<String>,
@@ -116,6 +117,9 @@ impl Options {
                     }
                     opts.format = Some(format);
                 }
+                ("inspect", "--include-eif") if !opts.include_eif => {
+                    opts.include_eif = true;
+                }
                 ("export", "--out-dir") if opts.out_dir.is_none() => {
                     opts.out_dir = Some(value()?.into())
                 }
@@ -125,6 +129,9 @@ impl Options {
                     )))
                 }
             }
+        }
+        if opts.include_eif && opts.format.as_deref() != Some("json") {
+            return Err(invalid("inspect --include-eif requires --format json"));
         }
         if command == "export" && opts.out_dir.is_none() {
             return Err(invalid("export requires --out-dir DIR"));
@@ -175,7 +182,7 @@ fn open_run_input(path: &str) -> io::Result<(Option<StdinSpool>, BufReader<File>
     if path != "-" {
         return Ok((
             None,
-            BufReader::with_capacity(256 * 1024, File::open(path)?),
+            BufReader::with_capacity(512 * 1024, File::open(path)?),
         ));
     }
     let mut options = OpenOptions::new();
@@ -322,8 +329,11 @@ fn execute() -> Result<ExitCode, EngineError> {
                         && input.outcomes.len() > 1
                     {
                         let partial = if let Some(out_path) = &opts.out {
-                            let spill_parent =
-                                out_path.parent().filter(|p| !p.as_os_str().is_empty());
+                            let spill_parent = match out_path.parent() {
+                                Some(p) if !p.as_os_str().is_empty() => Some(p),
+                                Some(_) => Some(Path::new(".")),
+                                None => None,
+                            };
                             report_export::save_streaming(out_path, opts.overwrite, |w| {
                                 input.run_streaming_to_writer_in(&options, spill_parent, w)
                             })?
@@ -350,17 +360,24 @@ fn execute() -> Result<ExitCode, EngineError> {
         }
         _ => {
             let (spool, input) = open_run_input(&path).map_err(invalid)?;
-            let summary = report_export::summary_from_reader(input).map_err(invalid)?;
-            drop(spool);
-            if let Some(dir) = opts.out_dir {
-                report_export::export(&dir, opts.overwrite, &summary).map_err(invalid)?;
-            } else if opts.format.as_deref() == Some("json") {
-                opts.emit(&summary)?;
-            } else {
-                let mut out = BufWriter::new(io::stdout().lock());
-                report_export::write_text(&mut out, &summary)
-                    .and_then(|()| out.flush())
+            if opts.include_eif {
+                let mut out = BufWriter::with_capacity(256 * 1024, io::stdout().lock());
+                report_export::write_eif_projection_from_reader(input, &mut out)
                     .map_err(invalid)?;
+                drop(spool);
+            } else {
+                let summary = report_export::summary_from_reader(input).map_err(invalid)?;
+                drop(spool);
+                if let Some(dir) = opts.out_dir {
+                    report_export::export(&dir, opts.overwrite, &summary).map_err(invalid)?;
+                } else if opts.format.as_deref() == Some("json") {
+                    opts.emit(&summary)?;
+                } else {
+                    let mut out = BufWriter::new(io::stdout().lock());
+                    report_export::write_text(&mut out, &summary)
+                        .and_then(|()| out.flush())
+                        .map_err(invalid)?;
+                }
             }
         }
     }

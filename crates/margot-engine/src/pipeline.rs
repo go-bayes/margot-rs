@@ -2073,8 +2073,8 @@ pub(crate) fn run_on_folds(
                 }
                 res
             })?;
-            for result in results {
-                outer.append(result?);
+            for fit_out in collect_outer_fold_results(results)? {
+                outer.append(fit_out);
             }
         }
     }
@@ -2128,6 +2128,7 @@ pub(crate) fn run_on_folds(
         )?,
     ];
     let mut min_exposure_prob: Option<f64> = None;
+    let mut min_policy_destination_prob: Option<f64> = None;
     let mut min_observation_prob: Option<f64> = None;
     for row in &baseline {
         if let Some(row_laws) = laws.get(row.id) {
@@ -2145,6 +2146,17 @@ pub(crate) fn run_on_folds(
                                 Some(cur) => cur.min(p),
                                 None => p,
                             });
+                            let kernel = policies[1][t];
+                            for d in 0..domain.len() {
+                                if kernel.probability(idx, d) > 0.0 {
+                                    let pd = law.g[d];
+                                    min_policy_destination_prob =
+                                        Some(match min_policy_destination_prob {
+                                            Some(cur) => cur.min(pd),
+                                            None => pd,
+                                        });
+                                }
+                            }
                         }
                     }
                 }
@@ -2296,7 +2308,7 @@ pub(crate) fn run_on_folds(
         failed_candidate_count: failed_candidates,
         combiner_fallback_count,
         min_exposure_prob,
-        min_policy_destination_prob: None,
+        min_policy_destination_prob,
         min_observation_prob,
         max_fraction_positive_above_cap,
         trim_binding_warning,
@@ -2317,6 +2329,30 @@ pub(crate) fn run_on_folds(
     times.resumed_components.sort_unstable();
     report.timings = config.record_timings.then_some(times);
     Ok((report, batch_digest))
+}
+
+fn collect_outer_fold_results<T>(results: Vec<Result<T>>) -> Result<Vec<T>> {
+    let mut outputs = Vec::with_capacity(results.len());
+    let mut first_cancelled: Option<EngineError> = None;
+    for result in results {
+        match result {
+            Ok(out) => {
+                if first_cancelled.is_none() {
+                    outputs.push(out);
+                }
+            }
+            Err(EngineError::Cancelled) => {
+                if first_cancelled.is_none() {
+                    first_cancelled = Some(EngineError::Cancelled);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if let Some(err) = first_cancelled {
+        return Err(err);
+    }
+    Ok(outputs)
 }
 
 #[cfg(test)]
@@ -2486,5 +2522,21 @@ mod tests {
         check(&"borrowed reason", "borrowed reason");
         check(&String::from("owned reason"), "owned reason");
         check(&42_u32, "non-string panic payload");
+    }
+
+    #[test]
+    fn schema_v1_fold_cancellation_preserves_non_cancelled_root_cause() {
+        let selected = collect_outer_fold_results(vec![
+            Ok(0usize),
+            Err(EngineError::Cancelled),
+            Err(EngineError::Invalid("root cause in fold 2".into())),
+        ]);
+        assert!(
+            matches!(selected, Err(EngineError::Invalid(ref msg)) if msg == "root cause in fold 2"),
+            "root-cause error must beat earlier Cancelled, got {selected:?}"
+        );
+        let only_cancelled: Result<Vec<usize>> =
+            collect_outer_fold_results(vec![Ok(0usize), Err(EngineError::Cancelled)]);
+        assert!(matches!(only_cancelled, Err(EngineError::Cancelled)));
     }
 }

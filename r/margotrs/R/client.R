@@ -695,40 +695,45 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
 
 .margot_rs_read <- function(path) jsonlite::read_json(path, simplifyVector = FALSE)
 
+.margot_rs_sniff_report_type <- function(path) {
+  con <- file(path, open = "rb")
+  on.exit(close(con), add = TRUE)
+  raw_bytes <- readBin(con, what = "raw", n = 4096L)
+  if (!length(raw_bytes)) return(NULL)
+  head_txt <- rawToChar(raw_bytes[raw_bytes != as.raw(0L)])
+  m <- regexec('"report_type"\\s*:\\s*"([^"]+)"', head_txt, perl = TRUE)
+  hit <- regmatches(head_txt, m)[[1L]]
+  if (length(hit) >= 2L) hit[[2L]] else NULL
+}
+
 .margot_rs_read_report <- function(path, bin = NULL) {
   threshold <- getOption("margot_rs.disk_backed_full_threshold_bytes", 64 * 1024 * 1024)
   sz <- suppressWarnings(file.info(path)$size)
   if (is.finite(sz) && sz > threshold) {
-    if (is.null(bin)) bin <- tryCatch(margot_rs_locate_bin(), error = function(e) NULL)
-    if (!is.null(bin) && file.exists(bin)) {
-      tmp_out <- tempfile(fileext = ".json")
-      tmp_err <- tempfile()
-      on.exit(unlink(c(tmp_out, tmp_err)), add = TRUE)
-      st <- system2(bin, shQuote(c("inspect", path, "--format", "json")), stdout = tmp_out, stderr = tmp_err)
-      if (identical(st, 0L) && file.exists(tmp_out) && file.info(tmp_out)$size > 0) {
-        rep <- jsonlite::read_json(tmp_out, simplifyVector = FALSE)
-        if (!is.null(rep$outcomes) && is.list(rep$outcomes)) {
-          for (nm in names(rep$outcomes)) {
-            est <- rep$outcomes[[nm]]$estimates
-            if (is.list(est)) {
-              for (k in c("natural", "shift", "contrast")) {
-                if (is.null(rep$outcomes[[nm]][[k]]) && !is.null(est[[k]])) {
-                  rep$outcomes[[nm]][[k]] <- est[[k]]
-                }
-              }
-            }
-          }
-        } else if (is.list(rep$estimates)) {
-          for (k in c("natural", "shift", "contrast")) {
-            if (is.null(rep[[k]]) && !is.null(rep$estimates[[k]])) {
-              rep[[k]] <- rep$estimates[[k]]
-            }
-          }
-        }
-        attr(rep, "margot_rs_disk_backed_full") <- TRUE
-        return(rep)
-      }
+    if (is.null(bin)) bin <- margot_rs_locate_bin()
+    if (!file.exists(bin)) {
+      stop("report.json exceeds disk-backed threshold (", sz, " bytes) and margot-rs binary is unavailable: ", bin,
+           call. = FALSE)
     }
+    tmp_out <- tempfile(fileext = ".json")
+    tmp_err <- tempfile()
+    on.exit(unlink(c(tmp_out, tmp_err)), add = TRUE)
+    st <- system2(bin, shQuote(c("inspect", path, "--format", "json", "--include-eif")),
+                  stdout = tmp_out, stderr = tmp_err)
+    if (!identical(st, 0L) || !file.exists(tmp_out) || isTRUE(file.info(tmp_out)$size == 0)) {
+      err_msg <- if (file.exists(tmp_err)) paste(readLines(tmp_err, warn = FALSE), collapse = "\n") else ""
+      out_msg <- if (file.exists(tmp_out) && isTRUE(file.info(tmp_out)$size < 16384)) {
+        paste(readLines(tmp_out, warn = FALSE), collapse = "\n")
+      } else {
+        ""
+      }
+      detail <- paste(c(err_msg, out_msg)[nzchar(c(err_msg, out_msg))], collapse = " | ")
+      stop("margot-rs inspect --format json --include-eif failed (exit ", st, ") for disk-backed report ",
+           path, if (nzchar(detail)) paste0(": ", detail), call. = FALSE)
+    }
+    rep <- jsonlite::read_json(tmp_out, simplifyVector = FALSE)
+    attr(rep, "margot_rs_disk_backed_full") <- TRUE
+    return(rep)
   }
   .margot_rs_read(path)
 }
@@ -748,46 +753,131 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
   TRUE
 }
 
+.margot_rs_escape_regex <- function(x) {
+  gsub("([][{}()+*^$.|?\\\\])", "\\\\\\1", x)
+}
+
 .margot_rs_worker_alive_for_dir <- function(lock, out_dir) {
   if (.Platform$OS.type != "unix") return(FALSE)
   lines <- tryCatch(
-    suppressWarnings(system2("ps", c("-eo", "pid=,args="), stdout = TRUE, stderr = FALSE)),
+    suppressWarnings(system2("ps", c("-ww", "-ax", "-o", "pid=,args="), stdout = TRUE, stderr = FALSE)),
     error = function(e) character()
   )
   if (!length(lines)) return(FALSE)
   target_lock <- normalizePath(lock, mustWork = FALSE)
   target_out <- normalizePath(out_dir, mustWork = FALSE)
-  any(grepl("margot-rs", lines, fixed = TRUE) &
-      (grepl(target_lock, lines, fixed = TRUE) | grepl(target_out, lines, fixed = TRUE)))
+  # Match exact path boundaries so `/tmp/run` never false-matches `/tmp/run_2`.
+  boundary_pat <- function(p) paste0("(^|[[:space:]'\"=])", .margot_rs_escape_regex(p), "($|[/[:space:]'\"])")
+  pat_lock <- boundary_pat(target_lock)
+  pat_out <- boundary_pat(target_out)
+  any(grepl("(^|[/[:space:]])margot-rs([[:space:]]|$)", lines, perl = TRUE) &
+      (grepl(pat_lock, lines, perl = TRUE) | grepl(pat_out, lines, perl = TRUE)))
+}
+
+.margot_rs_write_owner <- function(lock, owner_meta) {
+  tmp <- file.path(lock, "owner.json.tmp")
+  dest <- file.path(lock, "owner.json")
+  .margot_rs_json(owner_meta, tmp)
+  if (!isTRUE(suppressWarnings(file.rename(tmp, dest)))) {
+    stop("cannot update client lock journal: ", dest)
+  }
+  invisible(dest)
+}
+
+.margot_rs_copy_backup_atomic <- function(src, dest) {
+  tmp <- paste0(dest, ".tmp")
+  unlink(tmp, expand = FALSE)
+  if (!isTRUE(file.copy(src, tmp, overwrite = TRUE))) return(FALSE)
+  src_sz <- suppressWarnings(file.info(src)$size)
+  tmp_sz <- suppressWarnings(file.info(tmp)$size)
+  if (!is.finite(src_sz) || !is.finite(tmp_sz) || src_sz != tmp_sz) {
+    unlink(tmp, expand = FALSE)
+    return(FALSE)
+  }
+  if (!isTRUE(suppressWarnings(file.rename(tmp, dest)))) {
+    unlink(tmp, expand = FALSE)
+    return(FALSE)
+  }
+  TRUE
 }
 
 .margot_rs_try_recover_stale_lock <- function(lock, out_dir) {
   owner_path <- file.path(lock, "owner.json")
   if (!file.exists(owner_path)) return(FALSE)
-  owner <- tryCatch(jsonlite::read_json(owner_path, simplifyVector = TRUE), error = function(e) NULL)
+  owner <- tryCatch(jsonlite::read_json(owner_path, simplifyVector = FALSE), error = function(e) NULL)
   if (is.null(owner) || is.null(owner$pid) || is.null(owner$host)) return(FALSE)
   this_host <- as.character(Sys.info()[["nodename"]])
   if (!identical(as.character(owner$host), this_host)) return(FALSE)
-  if (.margot_rs_pid_alive(owner$pid)) return(FALSE)
+  if (.margot_rs_pid_alive(as.numeric(owner$pid))) return(FALSE)
   if (.margot_rs_worker_alive_for_dir(lock, out_dir)) return(FALSE)
 
-  # Owning R process and any child margot-rs worker on this host are verified dead.
-  # Restore any pre-overwrite backups BEFORE clearing the stale lock so interrupted
-  # overwrite runs never lose prior committed results.
-  prev_input <- file.path(lock, "previous-input")
-  prev_report <- file.path(lock, "previous-report")
+  # Atomically claim the stale lock directory before modifying any backups or outputs
+  # so two concurrent recoverers can never race and unlink a freshly acquired lock.
+  claim <- paste0(lock, ".recover-", Sys.getpid(), "-", sprintf("%08x", sample.int(2000000000L, 1L)))
+  if (!isTRUE(suppressWarnings(file.rename(lock, claim)))) return(FALSE)
+
+  claimed_owner <- tryCatch(jsonlite::read_json(file.path(claim, "owner.json"), simplifyVector = FALSE),
+                            error = function(e) owner)
+  stage <- as.character(if (is.null(claimed_owner$stage)) "publishing" else claimed_owner$stage)
+  prev_input <- file.path(claim, "previous-input")
+  prev_report <- file.path(claim, "previous-report")
   input_path <- file.path(out_dir, "input.json")
   report_path <- file.path(out_dir, "report.json")
-  if (file.exists(prev_input)) {
-    ok <- suppressWarnings(file.rename(prev_input, input_path))
-    if (!isTRUE(ok)) return(FALSE)
+  retired_map <- claimed_owner$retired_tables
+
+  if (identical(stage, "committed")) {
+    # All outputs (input.json, report.json, and tables/*.csv) were already published;
+    # NEVER roll back a committed result — only clean up retired backups and the lock.
+    if (is.list(retired_map) && length(retired_map)) {
+      for (entry in retired_map) {
+        if (!is.null(entry$retired) && file.exists(entry$retired)) {
+          unlink(entry$retired, expand = FALSE)
+        }
+      }
+    }
+  } else if (identical(stage, "preparing") || identical(stage, "running")) {
+    # Outputs in out_dir were not yet replaced; restore finalized backups only if missing.
+    if (file.exists(prev_input) && !file.exists(input_path)) {
+      if (!isTRUE(suppressWarnings(file.rename(prev_input, input_path)))) return(FALSE)
+    }
+    if (file.exists(prev_report) && !file.exists(report_path)) {
+      if (!isTRUE(suppressWarnings(file.rename(prev_report, report_path)))) return(FALSE)
+    }
+  } else {
+    # stage == "publishing" (or legacy lock without stage): roll back any partially published
+    # files and restore finalized backups + retired CSVs consistently.
+    had_input <- if (!is.null(claimed_owner$had_input)) isTRUE(claimed_owner$had_input) else file.exists(prev_input)
+    had_report <- if (!is.null(claimed_owner$had_report)) isTRUE(claimed_owner$had_report) else file.exists(prev_report)
+    if (had_input) {
+      if (file.exists(prev_input) && !isTRUE(suppressWarnings(file.rename(prev_input, input_path)))) return(FALSE)
+    } else if (file.exists(input_path)) {
+      if (unlink(input_path, expand = FALSE) != 0L) return(FALSE)
+    }
+    if (had_report) {
+      if (file.exists(prev_report) && !isTRUE(suppressWarnings(file.rename(prev_report, report_path)))) return(FALSE)
+    } else if (file.exists(report_path)) {
+      if (unlink(report_path, expand = FALSE) != 0L) return(FALSE)
+    }
+    if (!is.null(claimed_owner$tables_dir) && dir.exists(claimed_owner$tables_dir)) {
+      all_csvs <- .margot_rs_table_paths(
+        claimed_owner$tables_dir,
+        union(.margot_rs_table_names, .margot_rs_positivity_table_names)
+      )
+      for (p in all_csvs) {
+        if (file.exists(p)) unlink(p, expand = FALSE)
+      }
+    }
+    if (is.list(retired_map) && length(retired_map)) {
+      for (entry in retired_map) {
+        if (!is.null(entry$retired) && !is.null(entry$dest) && file.exists(entry$retired)) {
+          if (!isTRUE(suppressWarnings(file.rename(entry$retired, entry$dest)))) return(FALSE)
+        }
+      }
+    }
   }
-  if (file.exists(prev_report)) {
-    ok <- suppressWarnings(file.rename(prev_report, report_path))
-    if (!isTRUE(ok)) return(FALSE)
-  }
-  if (unlink(lock, recursive = TRUE, expand = FALSE) != 0L) return(FALSE)
-  message("recovered stale margot-rs client lock from dead PID ", owner$pid, " in ", out_dir)
+  if (unlink(claim, recursive = TRUE, expand = FALSE) != 0L) return(FALSE)
+  message("recovered stale margot-rs client lock (stage=", stage, ") from dead PID ",
+          claimed_owner$pid, " in ", out_dir)
   TRUE
 }
 
@@ -888,7 +978,7 @@ margot_rs_read_tables <- function(result) {
     tables_dir <- file.path(result, "tables")
     report_path <- file.path(result, "report.json")
     if (file_test("-f", report_path)) {
-      report_type <- .margot_rs_read_report(report_path)[["report_type"]]
+      report_type <- .margot_rs_sniff_report_type(report_path)
       if (identical(report_type, "positivity")) {
         table_names <- .margot_rs_positivity_table_names
       } else if (!is.null(report_type) && !identical(report_type, "run") && !identical(report_type, "batch")) {
@@ -919,8 +1009,8 @@ margot_rs_read_tables <- function(result) {
     if (!length(header_line) || !nzchar(trimws(header_line))) stop("Empty CSV header in ", path)
     columns <- names(utils::read.csv(text = header_line, check.names = FALSE))
     # outcome labels such as "001" and "NA" must survive import unchanged
-    labels <- c("outcome", "estimand", "scale", "unavailable_reasons", "regularisation_status",
-                "regularisation_note", "arm", "role",
+    labels <- c("outcome", "estimand", "scale", "unavailable_reasons", "interval_status",
+                "regularisation_status", "regularisation_note", "arm", "role",
                 "candidate", "failure_reason", "phase", "resumed_component", "diagnostic", "policy_name",
                 "policy_kind", "policy", "blocking_reasons", "preview_basis", "exposure_law_digest",
                 "observed_mass_quantiles", "observed_q_quantiles", "mechanical_constants", "ratio_quantiles",
@@ -1000,9 +1090,10 @@ margot_rs_read_tables <- function(result) {
   owner_meta <- list(
     pid = Sys.getpid(),
     host = as.character(Sys.info()[["nodename"]]),
-    started_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
+    started_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
+    stage = "preparing"
   )
-  .margot_rs_json(owner_meta, file.path(lock, "owner.json"))
+  .margot_rs_write_owner(lock, owner_meta)
   keep_backups <- FALSE
   on.exit({
     if (!keep_backups && unlink(lock, recursive = TRUE, expand = FALSE) != 0L) warning("cannot remove run backups and lock: ", lock)
@@ -1022,28 +1113,40 @@ margot_rs_read_tables <- function(result) {
   if (any(.margot_rs_link(paths) | dir.exists(paths))) stop("output path is a symbolic link or directory")
   if (!overwrite && any(file.exists(paths))) stop("output exists: ", paths[which(file.exists(paths))[[1L]]])
 
-  # stage the complete input; retain previous results until both Rust commands succeed
-  staged_input <- file.path(lock, "input.json")
+  # Stage the complete input inside the lock so fresh overwrite = FALSE runs never leave
+  # an orphaned input.json if killed before Rust succeeds.
+  staged_input <- file.path(lock, "staged-input.json")
   staged_report <- file.path(lock, "report.json")
   .margot_rs_json(input, staged_input)
-  stale <- character()
-  if (overwrite) {
-    previous <- if (export_csv) all_tables[!names(all_tables) %in% table_names] else all_tables
-    stale <- previous[file.exists(previous)]
-  }
-  outputs <- c(primary, stale)
+  existing_tables <- if (overwrite) all_tables[file.exists(all_tables)] else character()
+  outputs <- c(primary, existing_tables)
   backups <- file.path(lock, c("previous-input", "previous-report"))
   existing <- file.exists(primary)
-  if (any(existing) && !all(file.copy(primary[existing], backups[existing], overwrite = FALSE))) stop("cannot back up existing results")
-  # tables may be on another filesystem; keep their temporary names beside them
-  retired <- if (length(stale)) tempfile(paste0(".", basename(stale), "-"), tmpdir = tables_dir) else character()
+  if (any(existing)) {
+    for (idx in which(existing)) {
+      if (!.margot_rs_copy_backup_atomic(primary[[idx]], backups[[idx]])) {
+        stop("cannot back up existing results: ", basename(primary[[idx]]))
+      }
+    }
+  }
+  # Existing CSV tables may be on another filesystem; retire them beside tables_dir via atomic rename.
+  retired <- if (length(existing_tables)) {
+    tempfile(paste0(".", basename(existing_tables), "-"), tmpdir = tables_dir)
+  } else {
+    character()
+  }
   backups <- c(backups, retired)
-  existing <- c(existing, rep(TRUE, length(stale)))
+  existing <- c(existing, rep(TRUE, length(existing_tables)))
   changed <- logical(length(outputs))
   success <- FALSE
   on.exit({
     if (!success) {
       failed <- character()
+      if (export_csv && dir.exists(tables_dir)) {
+        for (p in tables) {
+          if (file.exists(p) && !p %in% existing_tables) unlink(p, expand = FALSE)
+        }
+      }
       for (i in which(changed)) {
         restored <- if (existing[[i]]) {
           suppressWarnings(file.rename(backups[[i]], outputs[[i]]))
@@ -1060,13 +1163,18 @@ margot_rs_read_tables <- function(result) {
     }
   }, add = TRUE, after = FALSE)
 
-  changed[[1L]] <- .margot_rs_publish(staged_input, input_path, overwrite)
+  owner_meta$stage <- "running"
+  owner_meta$had_input <- existing[[1L]]
+  owner_meta$had_report <- existing[[2L]]
+  owner_meta$tables_dir <- tables_dir
+  .margot_rs_write_owner(lock, owner_meta)
+
   staged_preflight <- NULL
   if (command == "run-batch" && length(preflight_failed) > 0L) {
     staged_preflight <- file.path(lock, "preflight_failures.json")
     .margot_rs_json(preflight_failed, staged_preflight)
   }
-  args <- c(command, input_path, "--out", staged_report,
+  args <- c(command, staged_input, "--out", staged_report,
             if (!is.null(checkpoint_dir)) c("--checkpoint-dir", checkpoint_dir),
             if (!is.null(law_store_dir)) c("--law-store-dir", law_store_dir),
             if (isTRUE(continue_on_outcome_error)) "--continue-on-outcome-error",
@@ -1080,17 +1188,33 @@ margot_rs_read_tables <- function(result) {
     .margot_rs_call(bin, args, stdout)
   }
   report <- .margot_rs_read_report(staged_report, bin = bin)
-  # retire the old tables together; rollback can restore each successful move
-  if (length(stale)) {
-    moved <- suppressWarnings(file.rename(stale, retired))
-    changed[match(stale, outputs)] <- moved
+
+  retired_entries <- if (length(existing_tables)) {
+    lapply(seq_along(existing_tables), function(k) list(dest = unname(existing_tables[[k]]), retired = unname(retired[[k]])))
+  } else {
+    list()
+  }
+  owner_meta$stage <- "publishing"
+  owner_meta$retired_tables <- retired_entries
+  .margot_rs_write_owner(lock, owner_meta)
+
+  # Retire all previous CSV tables together so any crash during publish/export restores them cleanly.
+  if (length(existing_tables)) {
+    moved <- suppressWarnings(file.rename(existing_tables, retired))
+    changed[match(existing_tables, outputs)] <- moved
     if (!all(moved)) {
-      warning("cannot remove previous CSV tables: ", paste(stale[!moved], collapse = ", "))
+      warning("cannot remove previous CSV tables: ", paste(existing_tables[!moved], collapse = ", "))
       stop("cannot complete overwrite")
     }
   }
+  changed[[1L]] <- .margot_rs_publish(staged_input, input_path, overwrite)
   changed[[2L]] <- .margot_rs_publish(staged_report, report_path, overwrite)
   if (export_csv) .margot_rs_call(bin, c("export", report_path, "--out-dir", tables_dir, if (overwrite) "--overwrite"), stdout)
+
+  # Record commit point atomically before deleting retired backups or unlocking:
+  # a crash after this line must NEVER roll back the committed result.
+  owner_meta$stage <- "committed"
+  .margot_rs_write_owner(lock, owner_meta)
   success <- TRUE
   if (length(retired) && unlink(retired, expand = FALSE) != 0L) {
     warning("cannot delete retired CSV files: ", paste(retired[file.exists(retired)], collapse = ", "))
@@ -1103,6 +1227,9 @@ margot_rs_read_tables <- function(result) {
   class <- switch(command, "run-batch" = "margot_rs_batch_result",
                   positivity = "margot_rs_positivity_result", "margot_rs_result")
   res <- structure(result, class = class)
+  if (isTRUE(attr(report, "margot_rs_disk_backed_full"))) {
+    attr(res, "margot_rs_disk_backed_full") <- TRUE
+  }
   if (export_csv && all(file_test("-f", tables))) {
     attr(res, "margot_rs_tables") <- margot_rs_read_tables(res)
   }
@@ -1129,9 +1256,10 @@ margot_rs_read_tables <- function(result) {
 
 print.margot_rs_batch_result <- function(x, ...) {
   fmt <- function(point) if (is.null(point)) "unavailable" else format(point, digits = 6L)
-  interval <- function(ci, reasons) {
+  interval <- function(ci, reasons, status = NULL, binding = FALSE) {
     if (is.null(ci)) return(paste("95% CI unavailable:", paste(unlist(reasons), collapse = ", ")))
-    paste0("95% CI [", fmt(ci[[1L]]), ", ", fmt(ci[[2L]]), "]")
+    badge <- if (identical(status, "approximate_binding_trim") || isTRUE(binding)) " [approximate_binding_trim]" else ""
+    paste0("95% CI [", fmt(ci[[1L]]), ", ", fmt(ci[[2L]]), "]", badge)
   }
   count <- length(x$outcomes)
   failed <- length(x$failed_outcomes)
@@ -1143,7 +1271,8 @@ print.margot_rs_batch_result <- function(x, ...) {
     contrast <- outcome$contrast
     cat(name, "  shifted minus natural = ", fmt(contrast$point),
         "  SE ", fmt(contrast$standard_error), "  ",
-        interval(contrast$confidence_interval, outcome$interval_unavailable_reasons), "\n", sep = "")
+        interval(contrast$confidence_interval, outcome$interval_unavailable_reasons,
+                 outcome$interval_status, outcome$trim_binding_warning), "\n", sep = "")
     .margot_rs_print_degraded_exposure_laws(outcome$degraded_exposure_laws, indent = "  ")
   }
   if (failed > 0L) {
@@ -1158,21 +1287,26 @@ print.margot_rs_batch_result <- function(x, ...) {
 
 print.margot_rs_result <- function(x, ...) {
   fmt <- function(point) if (is.null(point)) "unavailable" else format(point, digits = 6L)
-  interval <- function(ci, reasons) {
+  interval <- function(ci, reasons, status = NULL, binding = FALSE) {
     if (is.null(ci)) return(paste("95% CI unavailable:", paste(unlist(reasons), collapse = ", ")))
-    paste0("95% CI [", fmt(ci[[1L]]), ", ", fmt(ci[[2L]]), "]")
+    badge <- if (identical(status, "approximate_binding_trim") || isTRUE(binding)) " [approximate_binding_trim]" else ""
+    paste0("95% CI [", fmt(ci[[1L]]), ", ", fmt(ci[[2L]]), "]", badge)
   }
   cat("margot ", x$status, "\n", sep = "")
   .margot_rs_print_regularisation(x)
   .margot_rs_print_degraded_exposure_laws(x$degraded_exposure_laws)
   for (name in c("natural", "shift", "contrast")) {
     arm <- x[[name]]
-    cat(name, fmt(arm$point), " SE", fmt(arm$standard_error), " ", interval(arm$confidence_interval, x$interval_unavailable_reasons), "\n")
+    cat(name, fmt(arm$point), " SE", fmt(arm$standard_error), " ",
+        interval(arm$confidence_interval, x$interval_unavailable_reasons,
+                 x$interval_status, x$trim_binding_warning), "\n")
   }
   rr <- x$risk_ratio
   if (!is.null(rr)) {
     label <- if (x$config$outcome_kind == "binary") "Risk ratio" else "Mean ratio"
-    cat(label, fmt(rr$ratio), " log ratio", fmt(rr$log_ratio), " ", interval(rr$confidence_interval, rr$interval_unavailable_reasons), "\n")
+    cat(label, fmt(rr$ratio), " log ratio", fmt(rr$log_ratio), " ",
+        interval(rr$confidence_interval, rr$interval_unavailable_reasons,
+                 x$interval_status, x$trim_binding_warning), "\n")
   }
   timings <- x$timings
   if (is.null(timings)) {

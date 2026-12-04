@@ -337,7 +337,7 @@ fn binary_tables_copy_estimates_and_quote_multiline_failures() {
     let estimates = String::from_utf8(w.read("tables/estimates.csv")).unwrap();
     let header = estimates.lines().next().unwrap();
     assert!(header.starts_with("estimand,point,standard_error,ci_low,ci_high,scale,interval_available,unavailable_reasons,"));
-    assert!(header.ends_with("trim,regularisation_status,regularisation_note,max_cumulative_weight_unweighted,max_cumulative_weight_weighted,top_1pct_contrast_variance_share,untrimmed_correction_shift,untrimmed_correction_shift_se"));
+    assert!(header.ends_with("trim,regularisation_status,regularisation_note,max_cumulative_weight_unweighted,max_cumulative_weight_weighted,top_1pct_contrast_variance_share,untrimmed_correction_shift,untrimmed_correction_shift_se,interval_status"));
     assert_eq!(estimates.lines().count(), 6);
     assert!(estimates.lines().any(|row| row.starts_with(&format!(
         "risk_ratio,{},,,,ratio,",

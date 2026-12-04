@@ -1380,3 +1380,50 @@ fn simplex_combiner_and_tree_learners_are_translation_invariant_at_huge_origins(
         }
     }
 }
+
+#[test]
+fn simplex_and_nnls_are_scale_equivariant_and_order_independent_across_units() {
+    // Small-scale 2-row probe (y = [0, 2e-8] and ±1e-7) in both candidate orders.
+    let w2 = [1.0, 1.0];
+    for (y, c0) in [
+        ([0.0_f64, 2e-8_f64], 1e-8_f64),
+        ([-1e-7_f64, 1e-7_f64], 0.0_f64),
+        ([-1e-12_f64, 1e-12_f64], 0.0_f64),
+    ] {
+        let mean_first = [c0, y[0], c0, y[1]];
+        let c1 = SimplexCombiner.fit_dense(&mean_first, 2, &y, &w2).unwrap();
+        assert!(!c1.combiner_fallback);
+        close(c1.weights[0], 0.0, 1e-12);
+        close(c1.weights[1], 1.0, 1e-12);
+        let exact_first = [y[0], c0, y[1], c0];
+        let c2 = SimplexCombiner.fit_dense(&exact_first, 2, &y, &w2).unwrap();
+        assert!(!c2.combiner_fallback);
+        close(c2.weights[0], 1.0, 1e-12);
+        close(c2.weights[1], 0.0, 1e-12);
+    }
+
+    // Multi-candidate scale equivariance across 1e-8, 1.0, and 1e8 for both Simplex and NNLS.
+    let y_unit = [0.2, 0.9, 1.4, 2.1, 3.3, 4.0];
+    let p_unit = [
+        0.5, 0.25, 0.3, 0.7, 0.95, 1.1, 1.6, 1.35, 1.5, 1.9, 2.15, 2.0, 3.0, 3.35, 3.1, 4.4, 3.95,
+        4.1,
+    ];
+    let w = [1.0, 1.5, 0.8, 1.2, 2.0, 0.9];
+    let base_s = SimplexCombiner.fit_dense(&p_unit, 3, &y_unit, &w).unwrap();
+    let base_n = NormalisedNnlsCombiner
+        .fit_dense(&p_unit, 3, &y_unit, &w)
+        .unwrap();
+    for scale in [1e-8_f64, 1e8_f64] {
+        let ys: Vec<f64> = y_unit.iter().map(|v| v * scale).collect();
+        let ps: Vec<f64> = p_unit.iter().map(|v| v * scale).collect();
+        let cs = SimplexCombiner.fit_dense(&ps, 3, &ys, &w).unwrap();
+        let cn = NormalisedNnlsCombiner.fit_dense(&ps, 3, &ys, &w).unwrap();
+        assert!(!cs.combiner_fallback);
+        for (a, b) in base_s.weights.iter().zip(&cs.weights) {
+            close(*a, *b, 1e-10);
+        }
+        for (a, b) in base_n.weights.iter().zip(&cn.weights) {
+            close(*a, *b, 1e-10);
+        }
+    }
+}

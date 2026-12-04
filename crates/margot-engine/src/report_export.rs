@@ -11,9 +11,10 @@ use margot_sdr::EstimateDiagnostics;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Write},
+    io::{self, BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -187,6 +188,7 @@ const ESTIMATES: &[&str] = &[
     "top_1pct_contrast_variance_share",
     "untrimmed_correction_shift",
     "untrimmed_correction_shift_se",
+    "interval_status",
 ];
 const SUPPORT: &[&str] = &[
     "arm",
@@ -362,10 +364,27 @@ impl<T: Serialize> RunView<T> {
             &self.shift.diagnostics,
             &self.contrast.diagnostics,
         ];
+        let interval_status = self.interval_status.as_deref().unwrap_or_else(|| {
+            if self.contrast.standard_error.is_none() {
+                "unavailable"
+            } else if self.trim_binding_warning {
+                "approximate_binding_trim"
+            } else {
+                "nominal"
+            }
+        });
         for (i, row) in estimates.iter_mut().enumerate() {
             row["trim"] = json!(trim.value());
             row["regularisation_status"] = json!(status);
             row["regularisation_note"] = json!(note);
+            let row_interval_status = if row["interval_available"].as_bool() != Some(true) {
+                "unavailable"
+            } else if interval_status == "approximate_binding_trim" || self.trim_binding_warning {
+                "approximate_binding_trim"
+            } else {
+                "nominal"
+            };
+            row["interval_status"] = json!(row_interval_status);
             let Value::Object(fields) =
                 serde_json::to_value(diagnostics.get(i).copied().unwrap_or(&empty))?
             else {
@@ -434,15 +453,6 @@ impl<T: Serialize> RunView<T> {
         }
         let mut learning = shared_learning_rows.to_vec();
         learning.extend(learning_rows(&self.learning, &self.learning_libraries)?);
-        let interval_status = self.interval_status.as_deref().unwrap_or_else(|| {
-            if self.contrast.standard_error.is_none() {
-                "unavailable"
-            } else if self.trim_binding_warning {
-                "approximate_binding_trim"
-            } else {
-                "nominal"
-            }
-        });
         let mut summary = json!({
             "report_type": "run",
             "schema_version": self.schema_version,
@@ -799,6 +809,618 @@ fn sniff_report_header(prefix: &[u8]) -> Option<SniffedKind> {
     None
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterContainer {
+    Root,
+    OutcomesMap,
+    RunObj,
+    FactorsObj,
+    LearningObj,
+    CandidateObj,
+    EstimateObj,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterAction {
+    Skip,
+    Copy,
+    DescendObject(FilterContainer),
+    DescendArray(FilterContainer),
+}
+
+fn filter_field_action(container: FilterContainer, key: &str, include_eif: bool) -> FilterAction {
+    match container {
+        FilterContainer::Root => match key {
+            "cross_fitted_laws" | "outer_membership" | "training_factors" => FilterAction::Skip,
+            "outcomes" => FilterAction::DescendObject(FilterContainer::OutcomesMap),
+            "natural_factors" | "shift_factors" => {
+                FilterAction::DescendObject(FilterContainer::FactorsObj)
+            }
+            "learning" | "shared_learning" => {
+                FilterAction::DescendArray(FilterContainer::LearningObj)
+            }
+            "natural" | "shift" | "contrast" => {
+                FilterAction::DescendObject(FilterContainer::EstimateObj)
+            }
+            _ => FilterAction::Copy,
+        },
+        // Keys in `outcomes` are arbitrary user outcome labels: never skip them.
+        FilterContainer::OutcomesMap => FilterAction::DescendObject(FilterContainer::RunObj),
+        FilterContainer::RunObj => match key {
+            "cross_fitted_laws" | "outer_membership" | "training_factors" => FilterAction::Skip,
+            "natural_factors" | "shift_factors" => {
+                FilterAction::DescendObject(FilterContainer::FactorsObj)
+            }
+            "learning" => FilterAction::DescendArray(FilterContainer::LearningObj),
+            "natural" | "shift" | "contrast" => {
+                FilterAction::DescendObject(FilterContainer::EstimateObj)
+            }
+            _ => FilterAction::Copy,
+        },
+        FilterContainer::FactorsObj => match key {
+            "raw_joint" | "raw_exposure_ratios" => FilterAction::Skip,
+            _ => FilterAction::Copy,
+        },
+        FilterContainer::LearningObj => match key {
+            "inner_membership" | "fold_membership" | "validation_predictions" => FilterAction::Skip,
+            "candidates" => FilterAction::DescendArray(FilterContainer::CandidateObj),
+            _ => FilterAction::Copy,
+        },
+        FilterContainer::CandidateObj => match key {
+            "fits" | "validation_predictions" => FilterAction::Skip,
+            _ => FilterAction::Copy,
+        },
+        FilterContainer::EstimateObj => match key {
+            "augmented_outcome" | "participant_d" => FilterAction::Skip,
+            "unit_d" | "unit_u" if !include_eif => FilterAction::Skip,
+            _ => FilterAction::Copy,
+        },
+    }
+}
+
+fn json_eof(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::UnexpectedEof, msg)
+}
+
+fn json_invalid(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+fn skip_ws<R: BufRead>(r: &mut R) -> io::Result<()> {
+    loop {
+        let buf = r.fill_buf()?;
+        let len = buf.len();
+        if len == 0 {
+            return Ok(());
+        }
+        let mut i = 0;
+        while i < len && buf[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i > 0 {
+            r.consume(i);
+        }
+        if i < len {
+            return Ok(());
+        }
+    }
+}
+
+fn peek_byte<R: BufRead>(r: &mut R) -> io::Result<Option<u8>> {
+    Ok(r.fill_buf()?.first().copied())
+}
+
+fn expect_byte<R: BufRead>(r: &mut R, expected: u8) -> io::Result<()> {
+    skip_ws(r)?;
+    match peek_byte(r)? {
+        Some(b) if b == expected => {
+            r.consume(1);
+            Ok(())
+        }
+        Some(_) => Err(json_invalid("unexpected JSON token")),
+        None => Err(json_eof("unexpected EOF while reading JSON")),
+    }
+}
+
+fn read_json_string_raw<R: BufRead>(r: &mut R, out: &mut Vec<u8>) -> io::Result<bool> {
+    skip_ws(r)?;
+    if peek_byte(r)? != Some(b'"') {
+        return Err(json_invalid("expected JSON string key"));
+    }
+    r.consume(1);
+    out.push(b'"');
+    let mut esc = false;
+    let mut has_escape = false;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return Err(json_eof("unexpected EOF inside JSON string"));
+        }
+        let mut i = 0;
+        let len = buf.len();
+        while i < len {
+            let b = buf[i];
+            i += 1;
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+                has_escape = true;
+            } else if b == b'"' {
+                out.extend_from_slice(&buf[..i]);
+                r.consume(i);
+                return Ok(has_escape);
+            }
+        }
+        out.extend_from_slice(buf);
+        r.consume(len);
+    }
+}
+
+fn skip_string<R: BufRead>(r: &mut R) -> io::Result<()> {
+    r.consume(1); // opening '"'
+    let mut esc = false;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return Err(json_eof("unexpected EOF inside JSON string"));
+        }
+        let mut i = 0;
+        let len = buf.len();
+        while i < len {
+            let b = buf[i];
+            i += 1;
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                r.consume(i);
+                return Ok(());
+            }
+        }
+        r.consume(len);
+    }
+}
+
+fn skip_compound<R: BufRead>(r: &mut R, open: u8) -> io::Result<()> {
+    r.consume(1);
+    let mut stack: Vec<u8> = Vec::with_capacity(16);
+    stack.push(if open == b'{' { b'}' } else { b']' });
+    let mut in_str = false;
+    let mut esc = false;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return Err(json_eof("unexpected EOF inside JSON compound value"));
+        }
+        let mut i = 0;
+        let len = buf.len();
+        while i < len {
+            if in_str {
+                while i < len {
+                    let b = buf[i];
+                    i += 1;
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                        break;
+                    }
+                }
+            } else {
+                while i < len {
+                    let b = buf[i];
+                    i += 1;
+                    if b == b'"' {
+                        in_str = true;
+                        break;
+                    } else if b == b'{' {
+                        stack.push(b'}');
+                    } else if b == b'[' {
+                        stack.push(b']');
+                    } else if b == b'}' || b == b']' {
+                        if stack.pop() != Some(b) {
+                            return Err(json_invalid("mismatched JSON delimiter"));
+                        }
+                        if stack.is_empty() {
+                            r.consume(i);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        r.consume(len);
+    }
+}
+
+fn skip_primitive<R: BufRead>(r: &mut R) -> io::Result<()> {
+    let mut consumed_any = false;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return if consumed_any {
+                Ok(())
+            } else {
+                Err(json_eof("unexpected EOF inside JSON primitive"))
+            };
+        }
+        let mut i = 0;
+        let len = buf.len();
+        while i < len && !matches!(buf[i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
+            i += 1;
+        }
+        if i > 0 {
+            consumed_any = true;
+            r.consume(i);
+        }
+        if i < len {
+            return if consumed_any {
+                Ok(())
+            } else {
+                Err(json_invalid("empty JSON value"))
+            };
+        }
+    }
+}
+
+fn skip_value<R: BufRead>(r: &mut R) -> io::Result<()> {
+    skip_ws(r)?;
+    match peek_byte(r)? {
+        Some(b'"') => skip_string(r),
+        Some(open @ (b'{' | b'[')) => skip_compound(r, open),
+        Some(b't' | b'f' | b'n' | b'-' | b'0'..=b'9') => skip_primitive(r),
+        Some(_) => Err(json_invalid("invalid start of JSON value")),
+        None => Err(json_eof("unexpected EOF before JSON value")),
+    }
+}
+
+fn copy_string<R: BufRead, W: Write>(r: &mut R, w: &mut W) -> io::Result<()> {
+    r.consume(1);
+    w.write_all(b"\"")?;
+    let mut esc = false;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return Err(json_eof("unexpected EOF inside JSON string"));
+        }
+        let mut i = 0;
+        let len = buf.len();
+        while i < len {
+            let b = buf[i];
+            i += 1;
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                w.write_all(&buf[..i])?;
+                r.consume(i);
+                return Ok(());
+            }
+        }
+        w.write_all(buf)?;
+        r.consume(len);
+    }
+}
+
+fn copy_compound<R: BufRead, W: Write>(r: &mut R, w: &mut W, open: u8) -> io::Result<()> {
+    r.consume(1);
+    w.write_all(&[open])?;
+    let mut stack: Vec<u8> = Vec::with_capacity(16);
+    stack.push(if open == b'{' { b'}' } else { b']' });
+    let mut in_str = false;
+    let mut esc = false;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return Err(json_eof("unexpected EOF inside JSON compound value"));
+        }
+        let mut i = 0;
+        let len = buf.len();
+        while i < len {
+            if in_str {
+                while i < len {
+                    let b = buf[i];
+                    i += 1;
+                    if esc {
+                        esc = false;
+                    } else if b == b'\\' {
+                        esc = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                        break;
+                    }
+                }
+            } else {
+                while i < len {
+                    let b = buf[i];
+                    i += 1;
+                    if b == b'"' {
+                        in_str = true;
+                        break;
+                    } else if b == b'{' {
+                        stack.push(b'}');
+                    } else if b == b'[' {
+                        stack.push(b']');
+                    } else if b == b'}' || b == b']' {
+                        if stack.pop() != Some(b) {
+                            return Err(json_invalid("mismatched JSON delimiter"));
+                        }
+                        if stack.is_empty() {
+                            w.write_all(&buf[..i])?;
+                            r.consume(i);
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        w.write_all(buf)?;
+        r.consume(len);
+    }
+}
+
+fn copy_primitive<R: BufRead, W: Write>(r: &mut R, w: &mut W) -> io::Result<()> {
+    let mut copied_any = false;
+    loop {
+        let buf = r.fill_buf()?;
+        if buf.is_empty() {
+            return if copied_any {
+                Ok(())
+            } else {
+                Err(json_eof("unexpected EOF inside JSON primitive"))
+            };
+        }
+        let mut i = 0;
+        let len = buf.len();
+        while i < len && !matches!(buf[i], b',' | b'}' | b']' | b' ' | b'\n' | b'\r' | b'\t') {
+            i += 1;
+        }
+        if i > 0 {
+            copied_any = true;
+            w.write_all(&buf[..i])?;
+            r.consume(i);
+        }
+        if i < len {
+            return if copied_any {
+                Ok(())
+            } else {
+                Err(json_invalid("empty JSON value"))
+            };
+        }
+    }
+}
+
+fn copy_value<R: BufRead, W: Write>(r: &mut R, w: &mut W) -> io::Result<()> {
+    skip_ws(r)?;
+    match peek_byte(r)? {
+        Some(b'"') => copy_string(r, w),
+        Some(open @ (b'{' | b'[')) => copy_compound(r, w, open),
+        Some(b't' | b'f' | b'n' | b'-' | b'0'..=b'9') => copy_primitive(r, w),
+        Some(_) => Err(json_invalid("invalid start of JSON value")),
+        None => Err(json_eof("unexpected EOF before JSON value")),
+    }
+}
+
+fn filter_array<R: BufRead, W: Write>(
+    r: &mut R,
+    w: &mut W,
+    elem_kind: FilterContainer,
+    include_eif: bool,
+) -> io::Result<()> {
+    expect_byte(r, b'[')?;
+    w.write_all(b"[")?;
+    skip_ws(r)?;
+    if peek_byte(r)? == Some(b']') {
+        r.consume(1);
+        w.write_all(b"]")?;
+        return Ok(());
+    }
+    let mut first = true;
+    loop {
+        if !first {
+            w.write_all(b",")?;
+        }
+        first = false;
+        skip_ws(r)?;
+        if peek_byte(r)? == Some(b'{') {
+            filter_object(r, w, elem_kind, include_eif)?;
+        } else {
+            copy_value(r, w)?;
+        }
+        skip_ws(r)?;
+        match peek_byte(r)? {
+            Some(b',') => {
+                r.consume(1);
+                skip_ws(r)?;
+                if peek_byte(r)? == Some(b']') {
+                    return Err(json_invalid("trailing comma in JSON array"));
+                }
+            }
+            Some(b']') => {
+                r.consume(1);
+                w.write_all(b"]")?;
+                return Ok(());
+            }
+            Some(_) => return Err(json_invalid("expected ',' or ']' in JSON array")),
+            None => return Err(json_eof("unexpected EOF in JSON array")),
+        }
+    }
+}
+
+fn filter_object<R: BufRead, W: Write>(
+    r: &mut R,
+    w: &mut W,
+    container: FilterContainer,
+    include_eif: bool,
+) -> io::Result<()> {
+    expect_byte(r, b'{')?;
+    w.write_all(b"{")?;
+    skip_ws(r)?;
+    if peek_byte(r)? == Some(b'}') {
+        r.consume(1);
+        w.write_all(b"}")?;
+        return Ok(());
+    }
+    let mut emitted_any = false;
+    let mut key_buf = Vec::with_capacity(64);
+    loop {
+        key_buf.clear();
+        let has_escape = read_json_string_raw(r, &mut key_buf)?;
+        let key: Cow<'_, str> = if !has_escape {
+            Cow::Borrowed(
+                std::str::from_utf8(&key_buf[1..key_buf.len() - 1])
+                    .map_err(|_| json_invalid("invalid UTF-8 in JSON key"))?,
+            )
+        } else {
+            Cow::Owned(
+                serde_json::from_slice::<String>(&key_buf)
+                    .map_err(|_| json_invalid("invalid escape in JSON key"))?,
+            )
+        };
+        expect_byte(r, b':')?;
+        skip_ws(r)?;
+        match filter_field_action(container, key.as_ref(), include_eif) {
+            FilterAction::Skip => {
+                skip_value(r)?;
+            }
+            FilterAction::Copy => {
+                if emitted_any {
+                    w.write_all(b",")?;
+                }
+                emitted_any = true;
+                w.write_all(&key_buf)?;
+                w.write_all(b":")?;
+                copy_value(r, w)?;
+            }
+            FilterAction::DescendObject(child) => {
+                if emitted_any {
+                    w.write_all(b",")?;
+                }
+                emitted_any = true;
+                w.write_all(&key_buf)?;
+                w.write_all(b":")?;
+                if peek_byte(r)? == Some(b'{') {
+                    filter_object(r, w, child, include_eif)?;
+                } else {
+                    copy_value(r, w)?;
+                }
+            }
+            FilterAction::DescendArray(elem) => {
+                if emitted_any {
+                    w.write_all(b",")?;
+                }
+                emitted_any = true;
+                w.write_all(&key_buf)?;
+                w.write_all(b":")?;
+                if peek_byte(r)? == Some(b'[') {
+                    filter_array(r, w, elem, include_eif)?;
+                } else {
+                    copy_value(r, w)?;
+                }
+            }
+        }
+        skip_ws(r)?;
+        match peek_byte(r)? {
+            Some(b',') => {
+                r.consume(1);
+                skip_ws(r)?;
+                if peek_byte(r)? == Some(b'}') {
+                    return Err(json_invalid("trailing comma in JSON object"));
+                }
+            }
+            Some(b'}') => {
+                r.consume(1);
+                w.write_all(b"}")?;
+                return Ok(());
+            }
+            Some(_) => return Err(json_invalid("expected ',' or '}' in JSON object")),
+            None => return Err(json_eof("unexpected EOF in JSON object")),
+        }
+    }
+}
+
+fn filter_report_json<R: BufRead, W: Write>(
+    r: &mut R,
+    w: &mut W,
+    include_eif: bool,
+) -> io::Result<()> {
+    skip_ws(r)?;
+    filter_object(r, w, FilterContainer::Root, include_eif)?;
+    skip_ws(r)?;
+    if peek_byte(r)?.is_some() {
+        return Err(json_invalid("trailing content after JSON report"));
+    }
+    Ok(())
+}
+
+/// Stream a bounded EIF-compatible projection of a report JSON directly to `out` in O(1) memory,
+/// stripping multi-GB Full-detail audit payloads while preserving named `natural`/`shift`/`contrast`
+/// estimates, unit influence curves (`unit_d`/`unit_u`), `config`, digests, and diagnostics.
+pub fn write_eif_projection_from_reader<R: io::Read + io::Seek, W: io::Write>(
+    mut reader: R,
+    out: &mut W,
+) -> io::Result<()> {
+    let mut prefix = [0u8; 16 * 1024];
+    let mut filled = 0usize;
+    while filled < prefix.len() {
+        let n = reader.read(&mut prefix[filled..])?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    reader.rewind()?;
+    let sniffed = sniff_report_header(&prefix[..filled]);
+    if let Some(kind) = sniffed {
+        match kind {
+            SniffedKind::Positivity(1)
+            | SniffedKind::Plan(margot_core::SCHEMA_VERSION | 2)
+            | SniffedKind::Batch(RUN_SCHEMA | 2)
+            | SniffedKind::Run(RUN_SCHEMA | 2) => {}
+            _ => {
+                return Err(io::Error::other(
+                    "expected a version-1 or version-2 plan, positivity, or run report",
+                ));
+            }
+        }
+    } else {
+        // Unknown key order: validate header via filtered compact copy first (bounded memory).
+        let mut compact = Vec::with_capacity(256 * 1024);
+        {
+            let mut br = BufReader::with_capacity(512 * 1024, &mut reader);
+            filter_report_json(&mut br, &mut compact, false)?;
+        }
+        let header: Header = serde_json::from_slice(&compact)?;
+        let valid = if header.report_type.as_deref() == Some("positivity") {
+            header.schema_version == 1
+        } else {
+            matches!(
+                (
+                    header.planner_version.is_some(),
+                    header.engine_version.is_some(),
+                    header.schema_version
+                ),
+                (true, false, margot_core::SCHEMA_VERSION | 2) | (false, true, RUN_SCHEMA | 2)
+            )
+        };
+        if !valid {
+            return Err(io::Error::other(
+                "expected a version-1 or version-2 plan, positivity, or run report",
+            ));
+        }
+        reader.rewind()?;
+    }
+    let mut br = BufReader::with_capacity(512 * 1024, &mut reader);
+    filter_report_json(&mut br, out, true)?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
 pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<Summary> {
     let mut prefix = [0u8; 16 * 1024];
     let mut filled = 0usize;
@@ -810,11 +1432,41 @@ pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<
         filled += n;
     }
     reader.rewind()?;
-    let kind = if let Some(sniffed) = sniff_report_header(&prefix[..filled]) {
-        sniffed
+    let sniffed = sniff_report_header(&prefix[..filled]);
+    if let Some(SniffedKind::Plan(version)) = sniffed {
+        if !matches!(version, margot_core::SCHEMA_VERSION | 2) {
+            return Err(io::Error::other(
+                "expected a version-1 or version-2 plan or run report",
+            ));
+        }
+        let p: PlanView = serde_json::from_reader(&mut reader)?;
+        let legacy = serde_json::from_value::<Trim>(p.canonical_request["study"].clone()).ok();
+        let trim = p.trim.or_else(|| legacy.map(Trim::value));
+        let status = p.regularisation_status.or_else(|| legacy.map(Trim::status));
+        return Ok(Summary(json!({
+            "report_type": "plan",
+            "schema_version": version,
+            "status": p.status,
+            "request_digest": p.request_digest,
+            "trim": trim,
+            "regularisation_status": status,
+            "regularisation_note": p.regularisation_note.as_deref().or_else(|| p.regularisation_status.and_then(RegularisationStatus::note)),
+            "axes": p.axes,
+            "inference": p.inference,
+            "task_counts": p.graph.map(|g| g.ledger),
+            "memory_envelope": p.resources,
+            "diagnostics": p.diagnostics,
+        })));
+    }
+    let mut filtered = Vec::with_capacity(256 * 1024);
+    {
+        let mut br = BufReader::with_capacity(512 * 1024, &mut reader);
+        filter_report_json(&mut br, &mut filtered, false)?;
+    }
+    let kind = if let Some(s) = sniffed {
+        s
     } else {
-        let header: Header = serde_json::from_reader(&mut reader)?;
-        reader.rewind()?;
+        let header: Header = serde_json::from_slice(&filtered)?;
         if header.report_type.as_deref() == Some("positivity") {
             SniffedKind::Positivity(header.schema_version)
         } else {
@@ -839,10 +1491,10 @@ pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<
                     "unsupported positivity report schema version {version}"
                 )));
             }
-            serde_json::from_reader::<_, PositivityView>(&mut reader)?.summary()
+            serde_json::from_slice::<PositivityView>(&filtered)?.summary()
         }
         SniffedKind::Plan(version) if matches!(version, margot_core::SCHEMA_VERSION | 2) => {
-            let p: PlanView = serde_json::from_reader(&mut reader)?;
+            let p: PlanView = serde_json::from_slice(&filtered)?;
             let legacy = serde_json::from_value::<Trim>(p.canonical_request["study"].clone()).ok();
             let trim = p.trim.or_else(|| legacy.map(Trim::value));
             let status = p.regularisation_status.or_else(|| legacy.map(Trim::status));
@@ -862,16 +1514,16 @@ pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<
             }))
         }
         SniffedKind::Batch(RUN_SCHEMA) => {
-            serde_json::from_reader::<_, BatchView<Timings>>(&mut reader)?.summary(RUN_SCHEMA)
+            serde_json::from_slice::<BatchView<Timings>>(&filtered)?.summary(RUN_SCHEMA)
         }
         SniffedKind::Batch(2) => {
-            serde_json::from_reader::<_, BatchView<MultiWaveTimings>>(&mut reader)?.summary(2)
+            serde_json::from_slice::<BatchView<MultiWaveTimings>>(&filtered)?.summary(2)
         }
         SniffedKind::Run(RUN_SCHEMA) => {
-            serde_json::from_reader::<_, RunView<Timings>>(&mut reader)?.summary()
+            serde_json::from_slice::<RunView<Timings>>(&filtered)?.summary()
         }
         SniffedKind::Run(2) => {
-            serde_json::from_reader::<_, RunView<MultiWaveTimings>>(&mut reader)?.summary()
+            serde_json::from_slice::<RunView<MultiWaveTimings>>(&filtered)?.summary()
         }
         _ => Err(io::Error::other(
             "expected a version-1 or version-2 plan or run report",
@@ -1002,7 +1654,17 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                     _ => continue,
                 };
                 let ci = if row["interval_available"] == true {
-                    format!("[{}, {}]", field(&row["ci_low"]), field(&row["ci_high"]))
+                    let badge =
+                        if row["interval_status"].as_str() == Some("approximate_binding_trim") {
+                            " [approximate_binding_trim]"
+                        } else {
+                            ""
+                        };
+                    format!(
+                        "[{}, {}]{badge}",
+                        field(&row["ci_low"]),
+                        field(&row["ci_high"])
+                    )
                 } else {
                     show(row, "unavailable_reasons")
                 };
@@ -1064,6 +1726,12 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                 if let Some(recovered) = timings[field].as_u64() {
                     writeln!(out, "{label}: {recovered}.")?;
                 }
+            }
+            if let Some(skipped) = timings["skipped_oversized_saves"]
+                .as_u64()
+                .filter(|&n| n > 0)
+            {
+                writeln!(out, "Skipped oversized law saves: {skipped}.")?;
             }
         }
     } else if s["report_type"] == "plan" {
@@ -1130,9 +1798,14 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                 field(&row["scale"])
             )?;
             if row["interval_available"].as_bool() == Some(true) {
+                let badge = if row["interval_status"].as_str() == Some("approximate_binding_trim") {
+                    " [approximate_binding_trim]"
+                } else {
+                    ""
+                };
                 writeln!(
                     out,
-                    "  95% CI [{}, {}]",
+                    "  95% CI [{}, {}]{badge}",
                     show(row, "ci_low"),
                     show(row, "ci_high")
                 )?;
@@ -2034,5 +2707,191 @@ mod tests {
             "staging directory left behind"
         );
         fs::remove_dir(parent)
+    }
+
+    #[test]
+    fn filter_report_json_preserves_outcomes_named_like_skipped_fields_and_eif_projection() {
+        let make_outcome = |trim_binding: bool| {
+            json!({
+                "schema_version": 2,
+                "status": "completed_with_interval",
+                "engine_version": "0.2.2-alpha.1",
+                "occasions": 2,
+                "nesting_mode": "capped",
+                "effective_nesting_depth": 1,
+                "config": {
+                    "outcome_kind": "continuous",
+                    "request_risk_ratio": false,
+                    "trim": 0.95
+                },
+                "cohort_digest": "coh_abc",
+                "fold_digest": "fld_xyz",
+                "sampling_unit": "participant",
+                "independent_units": 2,
+                "domain": [0, 1],
+                "policy_images": [
+                    [[0, 1], [0, 1]],
+                    [[1, 1], [1, 1]]
+                ],
+                "policy_kind": {"natural": "identity", "shift": "deterministic_map"},
+                "resolved_policies": {},
+                "exposure_law_digests": ["d1", "d2"],
+                "outer_membership": {"p1": 0, "p2": 1},
+                "cross_fitted_laws": {"p1": [{"q": 1.0, "g": [0.5, 0.5]}]},
+                "training_factors": [{"fold": 0, "threshold": 2.0}],
+                "natural_factors": {
+                    "threshold": 2.0,
+                    "raw_joint": {"p1": [1.0, 1.0]},
+                    "raw_exposure_ratios": {"p1": [1.0, 1.0]},
+                    "support": [
+                        {"reached": 2, "unreached": 0, "reached_censored": 0, "policy_zero_on_observed": 0, "positive": 2, "observed": 2, "zero_observed_mass": 0, "positive_above_cap": 0, "skipped_identity_exposure_law": false, "exposure_ratio_outside_fraction": 0.0, "raw_joint_outside_fraction": 0.0, "effective_sample_size": 2.0},
+                        {"reached": 2, "unreached": 0, "reached_censored": 0, "policy_zero_on_observed": 0, "positive": 2, "observed": 2, "zero_observed_mass": 0, "positive_above_cap": 0, "skipped_identity_exposure_law": false, "exposure_ratio_outside_fraction": 0.0, "raw_joint_outside_fraction": 0.0, "effective_sample_size": 2.0}
+                    ]
+                },
+                "shift_factors": {
+                    "threshold": 2.0,
+                    "raw_joint": {"p1": [1.5, 1.5]},
+                    "raw_exposure_ratios": {"p1": [1.5, 1.5]},
+                    "support": [
+                        {"reached": 2, "unreached": 0, "reached_censored": 0, "policy_zero_on_observed": 0, "positive": 2, "observed": 2, "zero_observed_mass": 0, "positive_above_cap": 0, "skipped_identity_exposure_law": false, "exposure_ratio_outside_fraction": 0.0, "raw_joint_outside_fraction": 0.0, "effective_sample_size": 2.0},
+                        {"reached": 2, "unreached": 0, "reached_censored": 0, "policy_zero_on_observed": 0, "positive": 2, "observed": 2, "zero_observed_mass": 0, "positive_above_cap": 0, "skipped_identity_exposure_law": false, "exposure_ratio_outside_fraction": 0.0, "raw_joint_outside_fraction": 0.0, "effective_sample_size": 2.0}
+                    ]
+                },
+                "learning_libraries": [[{"algorithm": "mean"}]],
+                "learning": [{
+                    "task": "outer/0/m/2",
+                    "library_id": 0,
+                    "inner_membership": {"p1": 0, "p2": 1},
+                    "candidates": [{
+                        "weight": 1.0,
+                        "validation_loss": 0.1,
+                        "failure": null,
+                        "fits": [{"diagnostics": {"huge": [1, 2, 3]}, "training_digest": "t", "coefficient_digest": "c", "feature_schema": []}],
+                        "validation_predictions": {"p1": [0.5], "p2": [0.6]}
+                    }],
+                    "combination": {"status": "optimised", "weights": [1.0], "combiner_fallback": false}
+                }],
+                "trim_binding_warning": trim_binding,
+                "interval_status": if trim_binding { "approximate_binding_trim" } else { "nominal" },
+                "natural": {
+                    "point": 1.0,
+                    "variance": 0.01,
+                    "standard_error": 0.1,
+                    "confidence_interval": [0.8, 1.2],
+                    "augmented_outcome": {"p1": 1.0},
+                    "participant_d": {"p1": 0.1},
+                    "unit_d": {"p1": 0.1, "p2": -0.1},
+                    "unit_u": {"p1": 1.1, "p2": 0.9}
+                },
+                "shift": {
+                    "point": 1.5,
+                    "variance": 0.01,
+                    "standard_error": 0.1,
+                    "confidence_interval": [1.3, 1.7],
+                    "augmented_outcome": {"p1": 1.5},
+                    "participant_d": {"p1": 0.2},
+                    "unit_d": {"p1": 0.2, "p2": -0.2},
+                    "unit_u": {"p1": 1.7, "p2": 1.3}
+                },
+                "contrast": {
+                    "point": 0.5,
+                    "variance": 0.01,
+                    "standard_error": 0.1,
+                    "confidence_interval": [0.3, 0.7],
+                    "augmented_outcome": {"p1": 0.5},
+                    "participant_d": {"p1": 0.1},
+                    "unit_d": {"p1": 0.1, "p2": -0.1},
+                    "unit_u": {"p1": 0.6, "p2": 0.4}
+                },
+                "interval_unavailable_reasons": []
+            })
+        };
+        let batch = json!({
+            "schema_version": 2,
+            "engine_version": "0.2.2-alpha.1",
+            "status": "completed",
+            "waves": 2,
+            "trim": 0.95,
+            "shared_laws_digest": "sh_1",
+            "outcomes": {
+                "fits": make_outcome(true),
+                "unit_d": make_outcome(false),
+                "cross_fitted_laws": make_outcome(false),
+                "raw_joint": make_outcome(false)
+            },
+            "failed_outcomes": {},
+            "batch_timings": {
+                "shared_laws_seconds": 0.5,
+                "shared_fit_count": 4,
+                "per_outcome_seconds": {"fits": 0.1, "unit_d": 0.1, "cross_fitted_laws": 0.1, "raw_joint": 0.1},
+                "resumed_outcomes": [],
+                "recovered_shared_laws": 0,
+                "recovered_terminal_observation_laws": 0,
+                "recovered_terminal_outcome_laws": 0,
+                "skipped_oversized_saves": 2
+            }
+        });
+        let raw = serde_json::to_vec(&batch).unwrap();
+
+        // 1. Summary projection preserves ALL 4 unusually-named outcomes, surfaces interval_status
+        //    in estimates and text output, and reports skipped_oversized_saves.
+        let sum = summary_from_reader(io::Cursor::new(&raw)).unwrap();
+        let outcomes = sum.0["outcomes"].as_object().unwrap();
+        for name in ["fits", "unit_d", "cross_fitted_laws", "raw_joint"] {
+            assert!(outcomes.contains_key(name), "missing outcome {name}");
+        }
+        assert_eq!(
+            outcomes["fits"]["estimates"][2]["interval_status"],
+            "approximate_binding_trim"
+        );
+        assert_eq!(
+            outcomes["unit_d"]["estimates"][2]["interval_status"],
+            "nominal"
+        );
+        let mut text = Vec::new();
+        write_text(&mut text, &sum).unwrap();
+        let text_str = String::from_utf8(text).unwrap();
+        assert!(
+            text_str.contains("[approximate_binding_trim]"),
+            "{text_str}"
+        );
+        assert!(
+            text_str.contains("Skipped oversized law saves: 2."),
+            "{text_str}"
+        );
+
+        // 2. EIF projection keeps named natural/shift/contrast + unit_d/unit_u + config + digests,
+        //    while stripping all 11 heavy Full-detail fields and preserving all 4 outcomes.
+        let mut eif_bytes = Vec::new();
+        write_eif_projection_from_reader(io::Cursor::new(&raw), &mut eif_bytes).unwrap();
+        let eif: Value = serde_json::from_slice(&eif_bytes).unwrap();
+        for name in ["fits", "unit_d", "cross_fitted_laws", "raw_joint"] {
+            let o = &eif["outcomes"][name];
+            assert_eq!(o["cohort_digest"], "coh_abc");
+            assert_eq!(o["fold_digest"], "fld_xyz");
+            assert_eq!(o["config"]["trim"], 0.95);
+            assert_eq!(o["contrast"]["unit_d"]["p1"], 0.1);
+            assert_eq!(o["contrast"]["unit_u"]["p1"], 0.6);
+            assert!(o["contrast"].get("augmented_outcome").is_none());
+            assert!(o["contrast"].get("participant_d").is_none());
+            assert!(o.get("cross_fitted_laws").is_none());
+            assert!(o.get("outer_membership").is_none());
+            assert!(o.get("training_factors").is_none());
+            assert!(o["natural_factors"].get("raw_joint").is_none());
+            assert!(o["natural_factors"].get("raw_exposure_ratios").is_none());
+            assert!(o["learning"][0].get("inner_membership").is_none());
+            assert!(o["learning"][0]["candidates"][0].get("fits").is_none());
+            assert!(o["learning"][0]["candidates"][0]
+                .get("validation_predictions")
+                .is_none());
+        }
+
+        // 3. Truncated or syntactically corrupt JSON must fail loudly.
+        let truncated = &raw[..raw.len() / 2];
+        assert!(summary_from_reader(io::Cursor::new(truncated)).is_err());
+        let mut sink = Vec::new();
+        assert!(write_eif_projection_from_reader(io::Cursor::new(truncated), &mut sink).is_err());
+        let bad_delim = br#"{"schema_version":2,"engine_version":"0.2.2","cross_fitted_laws":{]"#;
+        assert!(summary_from_reader(io::Cursor::new(bad_delim)).is_err());
     }
 }

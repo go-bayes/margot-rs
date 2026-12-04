@@ -15,7 +15,7 @@ use std::{
     cell::Cell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom},
+    io::{self, BufWriter, ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -534,6 +534,10 @@ impl BatchCheckpoints {
         LawStore::under_lock(&self.dir, Arc::clone(&self.lock))
     }
 
+    pub(crate) fn lock_handle(&self) -> Arc<File> {
+        Arc::clone(&self.lock)
+    }
+
     pub(crate) fn load<T: DeserializeOwned>(&self, file: &str) -> Result<Option<T>> {
         let path = self.dir.join(file);
         match fs::symlink_metadata(&path) {
@@ -565,10 +569,128 @@ impl BatchCheckpoints {
         .map_err(|e| failure(file, e))
     }
 
+    /// Stream-write a canonical outcome checkpoint in a single pass, computing its SHA-256
+    /// checksum and exact `"report"` byte span on the fly with zero post-save re-read or
+    /// second serialization, returning the verified open file handle for direct copy.
+    pub(crate) fn save_outcome_streaming<B: Serialize, R: Serialize>(
+        &self,
+        file: &str,
+        binding: &B,
+        shared_laws_digest: &str,
+        report: &R,
+    ) -> Result<SavedOutcomeSlice> {
+        struct HashCountWriter<'a, W: Write> {
+            inner: W,
+            hasher: &'a mut Sha256,
+            written: u64,
+        }
+        impl<W: Write> Write for HashCountWriter<'_, W> {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                let n = self.inner.write(buf)?;
+                self.hasher.update(&buf[..n]);
+                self.written += n as u64;
+                Ok(n)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+
+        let dest = self.dir.join(file);
+        let overwrite = self.existing_files.contains(file);
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let tmp_path = loop {
+            let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = self
+                .dir
+                .join(format!(".{file}.tmp-{}-{seq}", std::process::id()));
+            if fs::symlink_metadata(&candidate).is_err() {
+                break candidate;
+            }
+        };
+        let mut opts = OpenOptions::new();
+        opts.create_new(true).read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp_path).map_err(|e| failure(file, e))?;
+        let write_result = (|| -> io::Result<(u64, u64)> {
+            const PREFIX_PREFIX: &[u8] = b"{\"checksum\":\"";
+            const PLACEHOLDER: &[u8; 64] = &[b'0'; 64];
+            const PREFIX_MID: &[u8] = b"\",\"payload\":";
+            let payload_start = (PREFIX_PREFIX.len() + 64 + PREFIX_MID.len()) as u64;
+
+            let mut hasher = Sha256::new();
+            hasher.update(b"[");
+            hasher.update(serde_json::to_vec(&self.binding).map_err(io::Error::other)?);
+            hasher.update(b",");
+            hasher.update(serde_json::to_vec(file).map_err(io::Error::other)?);
+            hasher.update(b",");
+
+            let (report_start, report_end) = {
+                let mut buf = BufWriter::with_capacity(256 * 1024, &mut f);
+                buf.write_all(PREFIX_PREFIX)?;
+                buf.write_all(PLACEHOLDER)?;
+                buf.write_all(PREFIX_MID)?;
+                let mut hw = HashCountWriter {
+                    inner: buf,
+                    hasher: &mut hasher,
+                    written: payload_start,
+                };
+                hw.write_all(b"{\"binding\":")?;
+                serde_json::to_writer(&mut hw, binding).map_err(io::Error::other)?;
+                hw.write_all(b",\"shared_laws_digest\":")?;
+                serde_json::to_writer(&mut hw, shared_laws_digest).map_err(io::Error::other)?;
+                hw.write_all(b",\"report\":")?;
+                let report_start = hw.written;
+                serde_json::to_writer(&mut hw, report).map_err(io::Error::other)?;
+                let report_end = hw.written;
+                hw.write_all(b"}")?;
+                let mut buf = hw.inner;
+                buf.write_all(b"}\n")?;
+                buf.flush()?;
+                (report_start, report_end)
+            };
+
+            hasher.update(b"]");
+            let checksum = format!("{:x}", hasher.finalize());
+            debug_assert_eq!(checksum.len(), 64);
+            f.seek(SeekFrom::Start(PREFIX_PREFIX.len() as u64))?;
+            f.write_all(checksum.as_bytes())?;
+            f.sync_data()?;
+            Ok((report_start, report_end - report_start))
+        })();
+        let (report_start, report_len) = match write_result {
+            Ok(span) => span,
+            Err(e) => {
+                drop(f);
+                let _ = fs::remove_file(&tmp_path);
+                return Err(failure(file, e));
+            }
+        };
+        let pub_res = if overwrite {
+            fs::rename(&tmp_path, &dest)
+        } else {
+            fs::hard_link(&tmp_path, &dest).and_then(|()| fs::remove_file(&tmp_path))
+        };
+        if let Err(e) = pub_res {
+            drop(f);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(failure(file, e));
+        }
+        Ok(SavedOutcomeSlice {
+            file: f,
+            report_start,
+            report_len,
+        })
+    }
+
     /// Stream-verify a canonical `Full`-detail schema-v2 outcome checkpoint directly on disk
-    /// with O(1) RAM, returning its verified metadata and the exact byte slice of its embedded
-    /// `"report"` JSON object. Returns `Ok(None)` if the file does not exist or uses a
-    /// non-canonical envelope layout (allowing the caller to fall back to standard `load`).
+    /// in a single 256 KiB pass (O(1) RAM), extracting its verified metadata and keeping the
+    /// verified open file handle for zero-copy streaming output. Returns `Ok(None)` if the file
+    /// does not exist or uses a non-canonical envelope layout.
     pub(crate) fn verify_outcome_checkpoint_streaming(
         &self,
         file: &str,
@@ -618,7 +740,7 @@ impl BatchCheckpoints {
         if payload_end <= payload_start + 2 {
             return Ok(None);
         }
-        // Stream SHA-256 over `["<binding>","<file>",<payload>]` matching `ordered_digest`.
+        // Single-pass SHA-256 verification + top-level report metadata sniffing.
         let mut hasher = Sha256::new();
         hasher.update(b"[");
         hasher.update(serde_json::to_vec(&self.binding).map_err(|e| failure(file, e))?);
@@ -630,6 +752,9 @@ impl BatchCheckpoints {
         let mut remaining = payload_end - payload_start;
         let mut buf = vec![0u8; 256 * 1024];
         let mut header_probe = Vec::with_capacity(64 * 1024);
+        let mut report_rel_opt: Option<usize> = None;
+        let mut sniffer = ReportMetaSniffer::new();
+        let mut payload_offset = 0u64;
         while remaining > 0 {
             let to_read = (remaining as usize).min(buf.len());
             let n = f.read(&mut buf[..to_read]).map_err(|e| failure(file, e))?;
@@ -639,11 +764,36 @@ impl BatchCheckpoints {
                     "unexpected EOF while hashing batch checkpoint",
                 ));
             }
-            hasher.update(&buf[..n]);
+            let chunk = &buf[..n];
+            hasher.update(chunk);
             if header_probe.len() < 64 * 1024 {
                 let take = n.min(64 * 1024 - header_probe.len());
-                header_probe.extend_from_slice(&buf[..take]);
+                header_probe.extend_from_slice(&chunk[..take]);
             }
+            if let Some(rel_usize) = report_rel_opt {
+                if !sniffer.is_complete() {
+                    let rel = rel_usize as u64;
+                    if payload_offset + n as u64 > rel {
+                        let start_in_chunk = rel.saturating_sub(payload_offset) as usize;
+                        sniffer.feed(&chunk[start_in_chunk..]);
+                    }
+                }
+            } else if let Some(rel) = find_top_level_key_value_start(&header_probe, "report") {
+                report_rel_opt = Some(rel);
+                // Feed any already-buffered bytes of `"report"` into the sniffer.
+                let already_in_chunk = (payload_offset + n as u64) as usize;
+                if rel < header_probe.len() {
+                    sniffer.feed(&header_probe[rel..]);
+                    if already_in_chunk > header_probe.len() {
+                        let extra_start =
+                            header_probe.len().saturating_sub(payload_offset as usize);
+                        if extra_start < n {
+                            sniffer.feed(&chunk[extra_start..]);
+                        }
+                    }
+                }
+            }
+            payload_offset += n as u64;
             remaining -= n as u64;
         }
         hasher.update(b"]");
@@ -651,8 +801,7 @@ impl BatchCheckpoints {
         if actual_checksum != expected_checksum {
             return Err(failure(file, "batch checkpoint checksum mismatch"));
         }
-        // Locate `"report":` at top level of `SavedOutcome` in `header_probe`.
-        let Some(report_rel) = find_top_level_key_value_start(&header_probe, "report") else {
+        let Some(report_rel) = report_rel_opt else {
             return Ok(None);
         };
         let report_start = payload_start + report_rel as u64;
@@ -672,35 +821,40 @@ impl BatchCheckpoints {
         }
         let saved_hdr: SavedHeaderOnly =
             serde_json::from_slice(&prefix_json).map_err(|e| failure(file, e))?;
-        #[derive(Deserialize)]
-        struct ReportMetaOnly {
-            config: MultiWaveRunConfig,
-            #[serde(default)]
-            exposure_law_digests: Vec<String>,
-            #[serde(default)]
-            policy_kind: BTreeMap<String, String>,
-        }
-        f.seek(SeekFrom::Start(report_start))
-            .map_err(|e| failure(file, e))?;
-        let report_len = report_end - report_start;
-        let limited = io::Read::take(f, report_len);
-        let reader = BufReader::with_capacity(256 * 1024, limited);
-        let meta: ReportMetaOnly = serde_json::from_reader(reader).map_err(|e| failure(file, e))?;
+        let Some(config_bytes) = sniffer.config else {
+            return Ok(None);
+        };
+        let config: MultiWaveRunConfig =
+            serde_json::from_slice(&config_bytes).map_err(|e| failure(file, e))?;
+        let exposure_law_digests: Vec<String> = match sniffer.exposure_law_digests {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| failure(file, e))?,
+            None => Vec::new(),
+        };
+        let policy_kind: BTreeMap<String, String> = match sniffer.policy_kind {
+            Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| failure(file, e))?,
+            None => BTreeMap::new(),
+        };
         Ok(Some(StreamedOutcomeCheckpoint {
-            path,
+            file: f,
             report_start,
-            report_len,
+            report_len: report_end - report_start,
             binding: saved_hdr.binding,
             shared_laws_digest: saved_hdr.shared_laws_digest,
-            config: meta.config,
-            exposure_law_digests: meta.exposure_law_digests,
-            policy_kind: meta.policy_kind,
+            config,
+            exposure_law_digests,
+            policy_kind,
         }))
     }
 }
 
+pub(crate) struct SavedOutcomeSlice {
+    pub(crate) file: File,
+    pub(crate) report_start: u64,
+    pub(crate) report_len: u64,
+}
+
 pub(crate) struct StreamedOutcomeCheckpoint {
-    pub(crate) path: PathBuf,
+    pub(crate) file: File,
     pub(crate) report_start: u64,
     pub(crate) report_len: u64,
     pub(crate) binding: OutcomeBinding,
@@ -708,6 +862,200 @@ pub(crate) struct StreamedOutcomeCheckpoint {
     pub(crate) config: MultiWaveRunConfig,
     pub(crate) exposure_law_digests: Vec<String>,
     pub(crate) policy_kind: BTreeMap<String, String>,
+}
+
+/// Incremental single-pass JSON top-level field sniffer for `MultiWaveRunReport`, capturing
+/// only `config`, `policy_kind`, and `exposure_law_digests` during SHA-256 verification and
+/// skipping the multi-GB `learning` payload with zero allocation.
+struct ReportMetaSniffer {
+    started: bool,
+    done: bool,
+    depth: usize,
+    in_str: bool,
+    esc: bool,
+    expect_key: bool,
+    reading_key: bool,
+    after_key: bool,
+    key_buf: Vec<u8>,
+    capturing: Option<&'static str>,
+    capture_buf: Vec<u8>,
+    config: Option<Vec<u8>>,
+    policy_kind: Option<Vec<u8>>,
+    exposure_law_digests: Option<Vec<u8>>,
+}
+
+impl ReportMetaSniffer {
+    fn new() -> Self {
+        Self {
+            started: false,
+            done: false,
+            depth: 0,
+            in_str: false,
+            esc: false,
+            expect_key: false,
+            reading_key: false,
+            after_key: false,
+            key_buf: Vec::with_capacity(32),
+            capturing: None,
+            capture_buf: Vec::new(),
+            config: None,
+            policy_kind: None,
+            exposure_law_digests: None,
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        self.done
+            || (self.config.is_some()
+                && self.policy_kind.is_some()
+                && self.exposure_law_digests.is_some())
+    }
+
+    fn finish_capture(&mut self) {
+        if let Some(target) = self.capturing.take() {
+            let bytes = std::mem::take(&mut self.capture_buf);
+            match target {
+                "config" => self.config = Some(bytes),
+                "policy_kind" => self.policy_kind = Some(bytes),
+                "exposure_law_digests" => self.exposure_law_digests = Some(bytes),
+                _ => {}
+            }
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        const MAX_CAPTURE: usize = 512 * 1024;
+        for &b in bytes {
+            if self.is_complete() {
+                return;
+            }
+            if !self.started {
+                if b.is_ascii_whitespace() {
+                    continue;
+                }
+                if b == b'{' {
+                    self.started = true;
+                    self.depth = 1;
+                    self.expect_key = true;
+                } else {
+                    self.done = true;
+                }
+                continue;
+            }
+            if self.capturing.is_some() {
+                if self.in_str {
+                    if self.capture_buf.len() < MAX_CAPTURE {
+                        self.capture_buf.push(b);
+                    }
+                    if self.esc {
+                        self.esc = false;
+                    } else if b == b'\\' {
+                        self.esc = true;
+                    } else if b == b'"' {
+                        self.in_str = false;
+                        if self.depth == 1 {
+                            self.finish_capture();
+                        }
+                    }
+                    continue;
+                }
+                if self.depth == 1 && self.capture_buf.is_empty() && b.is_ascii_whitespace() {
+                    continue;
+                }
+                if self.depth == 1 && matches!(b, b',' | b'}') {
+                    self.finish_capture();
+                    if b == b',' {
+                        self.expect_key = true;
+                    } else {
+                        self.depth = 0;
+                        self.done = true;
+                    }
+                    continue;
+                }
+                if self.capture_buf.len() < MAX_CAPTURE {
+                    self.capture_buf.push(b);
+                }
+                match b {
+                    b'"' => self.in_str = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => {
+                        self.depth -= 1;
+                        if self.depth == 1 {
+                            self.finish_capture();
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+
+            if self.in_str {
+                if self.esc {
+                    self.esc = false;
+                } else if b == b'\\' {
+                    self.esc = true;
+                } else if b == b'"' {
+                    self.in_str = false;
+                    if self.reading_key {
+                        self.reading_key = false;
+                        self.after_key = true;
+                    }
+                } else if self.reading_key && self.key_buf.len() < 64 {
+                    self.key_buf.push(b);
+                }
+                continue;
+            }
+
+            if self.depth == 1 {
+                if self.expect_key {
+                    match b {
+                        b'"' => {
+                            self.in_str = true;
+                            self.expect_key = false;
+                            self.reading_key = true;
+                            self.key_buf.clear();
+                        }
+                        b'}' => {
+                            self.depth = 0;
+                            self.done = true;
+                        }
+                        _ => {}
+                    }
+                } else if self.after_key {
+                    if b == b':' {
+                        self.after_key = false;
+                        self.capturing = match self.key_buf.as_slice() {
+                            b"config" if self.config.is_none() => Some("config"),
+                            b"policy_kind" if self.policy_kind.is_none() => Some("policy_kind"),
+                            b"exposure_law_digests" if self.exposure_law_digests.is_none() => {
+                                Some("exposure_law_digests")
+                            }
+                            _ => None,
+                        };
+                        self.capture_buf.clear();
+                    }
+                } else {
+                    match b {
+                        b'"' => self.in_str = true,
+                        b'{' | b'[' => self.depth += 1,
+                        b',' => self.expect_key = true,
+                        b'}' => {
+                            self.depth = 0;
+                            self.done = true;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                match b {
+                    b'"' => self.in_str = true,
+                    b'{' | b'[' => self.depth += 1,
+                    b'}' | b']' => self.depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+    }
 }
 
 fn find_top_level_key_value_start(bytes: &[u8], target_key: &str) -> Option<usize> {

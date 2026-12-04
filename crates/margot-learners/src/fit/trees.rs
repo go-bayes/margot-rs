@@ -320,14 +320,14 @@ impl TreeModel {
                         return Err(Failure::NumericalFailure);
                     }
                     let inv_count = model.trees.len() as f64;
+                    let p = features.names().len();
                     let mut sums = [0.0_f64; BLOCK];
                     for start in (0..n).step_by(BLOCK) {
                         let len = (n - start).min(BLOCK);
                         sums[..len].fill(0.0);
+                        let slice = &features.data[start * p..(start + len) * p];
                         for tree in &model.trees {
-                            for (offset, dst) in sums[..len].iter_mut().enumerate() {
-                                *dst += tree.predict(features.row(start + offset))?;
-                            }
+                            tree.predict_block_add(slice, p, &mut sums[..len], 1.0)?;
                         }
                         for (offset, &sum) in sums[..len].iter().enumerate() {
                             let pred = anchor + (delta_mean + sum / inv_count);
@@ -344,14 +344,15 @@ impl TreeModel {
                     rate,
                     logistic,
                 } => {
+                    let p = features.names().len();
+                    let scale = rate.increment(1.0);
                     let mut scores = [0.0_f64; BLOCK];
                     for start in (0..n).step_by(BLOCK) {
                         let len = (n - start).min(BLOCK);
                         scores[..len].fill(initial);
+                        let slice = &features.data[start * p..(start + len) * p];
                         for tree in &model.trees {
-                            for (offset, dst) in scores[..len].iter_mut().enumerate() {
-                                *dst += rate.increment(tree.predict(features.row(start + offset))?);
-                            }
+                            tree.predict_block_add(slice, p, &mut scores[..len], scale)?;
                         }
                         for (offset, &score) in scores[..len].iter().enumerate() {
                             super::finite(&[score])?;
@@ -381,17 +382,17 @@ impl TreeModel {
                         return Err(Failure::NumericalFailure);
                     }
                     if logistic {
+                        let p = features.names().len();
                         let mut prob_sum = [0.0_f64; BLOCK];
                         let mut logits = [0.0_f64; BLOCK];
                         for start in (0..n).step_by(BLOCK) {
                             let len = (n - start).min(BLOCK);
                             prob_sum[..len].fill(0.0);
+                            let slice = &features.data[start * p..(start + len) * p];
                             for sweep in model.trees.chunks_exact(n_trees) {
                                 logits[..len].fill(centre);
                                 for tree in sweep {
-                                    for (offset, dst) in logits[..len].iter_mut().enumerate() {
-                                        *dst += tree.predict(features.row(start + offset))?;
-                                    }
+                                    tree.predict_block_add(slice, p, &mut logits[..len], 1.0)?;
                                 }
                                 for (p, &logit) in prob_sum[..len].iter_mut().zip(&logits[..len]) {
                                     *p += link::probabilities(logit).0;
@@ -404,14 +405,14 @@ impl TreeModel {
                             }
                         }
                     } else {
+                        let p = features.names().len();
                         let mut sums = [0.0_f64; BLOCK];
                         for start in (0..n).step_by(BLOCK) {
                             let len = (n - start).min(BLOCK);
                             sums[..len].fill(0.0);
+                            let slice = &features.data[start * p..(start + len) * p];
                             for tree in &model.trees {
-                                for (offset, dst) in sums[..len].iter_mut().enumerate() {
-                                    *dst += tree.predict(features.row(start + offset))?;
-                                }
+                                tree.predict_block_add(slice, p, &mut sums[..len], 1.0)?;
                             }
                             for (offset, &sum) in sums[..len].iter().enumerate() {
                                 let pred = centre + (delta_mean + scale * (sum / sweeps as f64));

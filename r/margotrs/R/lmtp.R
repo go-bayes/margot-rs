@@ -586,7 +586,12 @@ print.margot_rs_lmtp_result <- function(x, ...) {
     for (i in seq_len(nrow(contrasts))) {
       r <- contrasts[i, ]
       ci <- if (isTRUE(r$interval_available)) {
-        paste0("95% CI [", format(r$ci_low, digits = 5L), ", ", format(r$ci_high, digits = 5L), "]")
+        badge <- if ("interval_status" %in% names(r) && identical(as.character(r$interval_status), "approximate_binding_trim")) {
+          " [approximate_binding_trim]"
+        } else {
+          ""
+        }
+        paste0("95% CI [", format(r$ci_low, digits = 5L), ", ", format(r$ci_high, digits = 5L), "]", badge)
       } else {
         paste0("95% CI unavailable: ", r$unavailable_reasons)
       }
@@ -1253,9 +1258,17 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
     if (y %in% names(degraded_nuisance_counts)) degraded_nuisance_counts[[y]] else 0L
   }, integer(1L))
   avail <- as.logical(keep$interval_available)
-  int_status <- ifelse(is.na(avail) | !avail, "unavailable",
-                       ifelse(as.character(keep$outcome) %in% trim_binding_outcomes,
-                              "approximate_binding_trim", "nominal"))
+  int_status <- if ("interval_status" %in% names(keep) && !all(is.na(keep$interval_status))) {
+    raw_st <- as.character(keep$interval_status)
+    fallback_st <- ifelse(is.na(avail) | !avail, "unavailable",
+                          ifelse(as.character(keep$outcome) %in% trim_binding_outcomes,
+                                 "approximate_binding_trim", "nominal"))
+    ifelse(is.na(raw_st) | !nzchar(raw_st), fallback_st, raw_st)
+  } else {
+    ifelse(is.na(avail) | !avail, "unavailable",
+           ifelse(as.character(keep$outcome) %in% trim_binding_outcomes,
+                  "approximate_binding_trim", "nominal"))
+  }
   data.frame(
     shift = rep(shift_name, nrow(keep)),
     outcome = as.character(keep$outcome),
@@ -1467,6 +1480,22 @@ margot_rs_diagnostics <- function(x) {
     cap_fracs <- vapply(outcomes_list, function(o) as.numeric(.margot_rs_or(o$max_fraction_positive_above_cap, NA_real_)), numeric(1L))
     failed_cands <- vapply(outcomes_list, function(o) as.integer(.margot_rs_or(o$failed_candidate_count, 0L)), integer(1L))
     comb_fallbacks <- vapply(outcomes_list, function(o) as.integer(.margot_rs_or(o$combiner_fallback_count, 0L)), integer(1L))
+    shared_cb_fb <- if (inherits(obj, "margot_rs_batch_result") && is.list(obj$shared_learning) && length(obj$shared_learning)) {
+      sum(vapply(obj$shared_learning, function(r) isTRUE(r$combination$combiner_fallback), logical(1L)))
+    } else {
+      0L
+    }
+    comb_fallback_total <- max(0L, as.integer(sum(comb_fallbacks, na.rm = TRUE) - max(0L, length(outcomes_list) - 1L) * shared_cb_fb))
+    skipped_oversized <- as.integer(.margot_rs_or(
+      obj$batch_timings$skipped_oversized_saves,
+      .margot_rs_or(
+        obj$batch_timings$law_recovery$skipped_oversized_saves,
+        .margot_rs_or(
+          first_outcome$timings$skipped_oversized_saves,
+          .margot_rs_or(first_outcome$timings$law_recovery$skipped_oversized_saves, 0L)
+        )
+      )
+    ))
     min_exp_idx <- if (any(is.finite(exp_probs))) which.min(exp_probs) else NA_integer_
     min_dest_idx <- if (any(is.finite(dest_probs))) which.min(dest_probs) else NA_integer_
     min_obs_idx <- if (any(is.finite(obs_probs))) which.min(obs_probs) else NA_integer_
@@ -1490,7 +1519,8 @@ margot_rs_diagnostics <- function(x) {
       max_fraction_positive_above_cap = max_cap_val,
       trim_binding_warning = is.finite(max_cap_val) && max_cap_val > 0.01,
       failed_candidate_count = failed_cand_total,
-      combiner_fallback_count = sum(comb_fallbacks, na.rm = TRUE),
+      combiner_fallback_count = comb_fallback_total,
+      skipped_oversized_saves = skipped_oversized,
       nuisance_audit_performed = all(vapply(outcomes_list, function(o) isTRUE(o$nuisance_audit_performed), logical(1L))),
       completed_outcomes = if (inherits(obj, "margot_rs_batch_result")) length(obj$outcomes) else 1L,
       failed_outcomes = if (inherits(obj, "margot_rs_batch_result")) length(obj$failed_outcomes) else 0L,

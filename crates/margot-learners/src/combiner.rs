@@ -82,9 +82,11 @@ impl LeastSquares {
             .ok_or(Failure::WorkspaceExceeded)?;
         // Under the simplex constraint sum_j beta_j == 1, shifting each row by y_i is
         // algebraically exact: sum_j beta_j p_ij - y_i == sum_j beta_j (p_ij - y_i).
-        // Solving in residual coordinates keeps Gram entries, gradients and KKT scales O(1)
-        // even when y has a 1e12 offset or large variance.
-        let (values, y) = if simplex {
+        // Two-stage positive rescaling (first by max_abs to prevent overflow/underflow in
+        // squaring, then by sqrt(max_j sum_i w_i r_{ij}^2) so max_j gram[j,j] == 1.0)
+        // makes both simplex and NNLS invariant to arbitrary response units (1e-12..1e12)
+        // and weight scaling while keeping KKT and objective tolerances dimensionless O(1).
+        let (mut values, mut y) = if simplex {
             let mut residuals = Vec::with_capacity(raw_values.len());
             for (row, &yi) in raw_values.chunks_exact(p).zip(raw_y) {
                 for &v in row {
@@ -96,6 +98,51 @@ impl LeastSquares {
         } else {
             (raw_values.to_vec(), raw_y.to_vec())
         };
+        let mut max_abs = 0.0_f64;
+        for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+            let _ = weight;
+            for &v in &values[i * p..(i + 1) * p] {
+                max_abs = max_abs.max(v.abs());
+            }
+            if !simplex {
+                max_abs = max_abs.max(y[i].abs());
+            }
+        }
+        if max_abs > 0.0 && max_abs.is_finite() {
+            let inv_max = max_abs.recip();
+            for v in &mut values {
+                *v *= inv_max;
+            }
+            if !simplex {
+                for yi in &mut y {
+                    *yi *= inv_max;
+                }
+            }
+            let mut max_diag = 0.0_f64;
+            for j in 0..p {
+                let mut diag = 0.0_f64;
+                for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
+                    let v = values[i * p + j];
+                    diag += weight * v * v;
+                }
+                max_diag = max_diag.max(diag);
+            }
+            if max_diag > 0.0 && max_diag.is_finite() {
+                let inv_rms = max_diag.sqrt().recip();
+                if inv_rms.is_finite() && inv_rms > 0.0 {
+                    for v in &mut values {
+                        *v *= inv_rms;
+                    }
+                    if !simplex {
+                        for yi in &mut y {
+                            *yi *= inv_rms;
+                        }
+                    }
+                }
+            }
+        }
+        finite(&values)?;
+        finite(&y)?;
         let mut gram = vec![0.0; size];
         let mut rhs = vec![0.0; p];
         for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {

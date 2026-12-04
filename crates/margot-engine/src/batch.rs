@@ -1,6 +1,7 @@
 //! Outcome-wide runs on one baseline population and one realised outer partition.
 use crate::checkpoint::{
     check_batch_dir_relation, BatchCheckpoints, LawCohort, LawRecovery, LawStore, OutcomeBinding,
+    SavedOutcomeSlice,
 };
 use crate::ensemble::{Candidate, LearningRecord, ThreadBudget};
 use crate::multi_wave::{
@@ -42,12 +43,20 @@ static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 enum SpillEntry {
     WholeFile(PathBuf),
-    CheckpointSlice { path: PathBuf, start: u64, len: u64 },
+    CheckpointSlice {
+        file: File,
+        start: u64,
+        len: u64,
+        /// Replacement serialized `config` JSON object when `max_threads` changed on untimed resume.
+        patched_config_json: Option<Vec<u8>>,
+    },
 }
 
 struct FullOutcomeSpill {
     dir: PathBuf,
     _lock: File,
+    /// Keeps `.margot-checkpoint.lock` held until final batch JSON flush completes.
+    checkpoint_lock: Option<Arc<File>>,
     files: BTreeMap<String, SpillEntry>,
     first_outcome_name: Option<String>,
     first_exposure_law_digests: Vec<String>,
@@ -55,23 +64,106 @@ struct FullOutcomeSpill {
     seq: usize,
 }
 
+/// Copy exactly `expected` bytes from `src` to `dst`, failing if EOF arrives early.
+fn copy_exact_buffered(src: &mut impl Read, dst: &mut impl Write, expected: u64) -> io::Result<()> {
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut rem = expected;
+    while rem > 0 {
+        let to_read = (rem as usize).min(buf.len());
+        let n = src.read(&mut buf[..to_read])?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("checkpoint slice truncated: {rem} bytes missing"),
+            ));
+        }
+        dst.write_all(&buf[..n])?;
+        rem -= n as u64;
+    }
+    Ok(())
+}
+
+/// Replace the top-level `"config":{...}` JSON object within a small report prefix buffer
+/// with an exact `serde_json`-serialized replacement config, preserving every other byte.
+fn replace_config_object_in_prefix(prefix: &[u8], replacement_config: &[u8]) -> Option<Vec<u8>> {
+    let cfg_needle = b"\"config\":";
+    let key_pos = prefix
+        .windows(cfg_needle.len())
+        .position(|w| w == cfg_needle)?;
+    let mut i = key_pos + cfg_needle.len();
+    while i < prefix.len() && prefix[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= prefix.len() || prefix[i] != b'{' {
+        return None;
+    }
+    let val_start = i;
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < prefix.len() {
+        let b = prefix[i];
+        i += 1;
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+        } else {
+            match b {
+                b'"' => in_str = true,
+                b'{' => depth += 1,
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let val_end = i;
+                        let mut out = Vec::with_capacity(
+                            prefix.len() - (val_end - val_start) + replacement_config.len(),
+                        );
+                        out.extend_from_slice(&prefix[..val_start]);
+                        out.extend_from_slice(replacement_config);
+                        out.extend_from_slice(&prefix[val_end..]);
+                        return Some(out);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
 impl FullOutcomeSpill {
     fn sweep_abandoned(parent: &Path) {
         let Ok(entries) = fs::read_dir(parent) else {
             return;
         };
+        let now = std::time::SystemTime::now();
         for entry in entries.flatten() {
             let path = entry.path();
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            if !name.starts_with(".margot-full-spill-") {
+            if !name.starts_with(".margot-full-spill-")
+                || name.starts_with(".margot-full-spill-init-")
+            {
                 continue;
             }
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 continue;
             };
             if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if meta
+                .modified()
+                .ok()
+                .and_then(|m| now.duration_since(m).ok())
+                .is_none_or(|age| age < std::time::Duration::from_secs(5))
+            {
                 continue;
             }
             let lock_path = path.join(".spill.lock");
@@ -94,23 +186,27 @@ impl FullOutcomeSpill {
         })?;
         Self::sweep_abandoned(&parent);
         let id = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = parent.join(format!(
-            ".margot-full-spill-{}-{id}-{}",
+        let stamp = format!(
+            "{}-{id}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
-        ));
+        );
+        let init_dir = parent.join(format!(".margot-full-spill-init-{stamp}"));
+        let dir = parent.join(format!(".margot-full-spill-{stamp}"));
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.create(&dir).map_err(|e| EngineError::Checkpoint {
-            component: "full_report_spill".into(),
-            cause: e.to_string(),
-        })?;
+        builder
+            .create(&init_dir)
+            .map_err(|e| EngineError::Checkpoint {
+                component: "full_report_spill".into(),
+                cause: e.to_string(),
+            })?;
         let mut lock_opts = OpenOptions::new();
         lock_opts
             .create(true)
@@ -122,26 +218,41 @@ impl FullOutcomeSpill {
             use std::os::unix::fs::OpenOptionsExt;
             lock_opts.mode(0o600);
         }
-        let lock =
-            lock_opts
-                .open(dir.join(".spill.lock"))
-                .map_err(|e| EngineError::Checkpoint {
+        let lock = match lock_opts
+            .open(init_dir.join(".spill.lock"))
+            .and_then(|l| l.try_lock().map(|()| l).map_err(io::Error::other))
+        {
+            Ok(l) => l,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&init_dir);
+                return Err(EngineError::Checkpoint {
                     component: "full_report_spill".into(),
                     cause: e.to_string(),
-                })?;
-        lock.try_lock().map_err(|e| EngineError::Checkpoint {
-            component: "full_report_spill".into(),
-            cause: e.to_string(),
-        })?;
+                });
+            }
+        };
+        if let Err(e) = fs::rename(&init_dir, &dir) {
+            drop(lock);
+            let _ = fs::remove_dir_all(&init_dir);
+            return Err(EngineError::Checkpoint {
+                component: "full_report_spill".into(),
+                cause: e.to_string(),
+            });
+        }
         Ok(Self {
             dir,
             _lock: lock,
+            checkpoint_lock: None,
             files: BTreeMap::new(),
             first_outcome_name: None,
             first_exposure_law_digests: Vec::new(),
             first_policy_kind: BTreeMap::new(),
             seq: 0,
         })
+    }
+
+    fn hold_checkpoint_lock(&mut self, lock: Arc<File>) {
+        self.checkpoint_lock = Some(lock);
     }
 
     fn record_header_if_first(
@@ -161,18 +272,27 @@ impl FullOutcomeSpill {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_checkpoint_slice(
         &mut self,
         name: String,
-        path: PathBuf,
+        file: File,
         start: u64,
         len: u64,
+        patched_config_json: Option<Vec<u8>>,
         exposure_law_digests: &[String],
         policy_kind: &BTreeMap<String, String>,
     ) {
         self.record_header_if_first(&name, exposure_law_digests, policy_kind);
-        self.files
-            .insert(name, SpillEntry::CheckpointSlice { path, start, len });
+        self.files.insert(
+            name,
+            SpillEntry::CheckpointSlice {
+                file,
+                start,
+                len,
+                patched_config_json,
+            },
+        );
     }
 
     fn spill(&mut self, name: String, report: &MultiWaveRunReport) -> Result<()> {
@@ -233,13 +353,36 @@ impl FullOutcomeSpill {
             match entry {
                 SpillEntry::WholeFile(path) => {
                     let mut src = File::open(path).map_err(io_err)?;
-                    io::copy(&mut src, writer).map_err(io_err)?;
+                    let expected = src.metadata().map_err(io_err)?.len();
+                    copy_exact_buffered(&mut src, writer, expected).map_err(io_err)?;
                 }
-                SpillEntry::CheckpointSlice { path, start, len } => {
-                    let mut src = File::open(path).map_err(io_err)?;
+                SpillEntry::CheckpointSlice {
+                    file,
+                    start,
+                    len,
+                    patched_config_json,
+                } => {
+                    let mut src = file.try_clone().map_err(io_err)?;
                     src.seek(SeekFrom::Start(*start)).map_err(io_err)?;
-                    let mut limited = src.take(*len);
-                    io::copy(&mut limited, writer).map_err(io_err)?;
+                    if let Some(new_cfg) = patched_config_json {
+                        let head_len = (*len).min(128 * 1024) as usize;
+                        let mut head = vec![0u8; head_len];
+                        src.read_exact(&mut head).map_err(io_err)?;
+                        let patched =
+                            replace_config_object_in_prefix(&head, new_cfg).ok_or_else(|| {
+                                EngineError::Checkpoint {
+                                component: name.clone(),
+                                cause:
+                                    "could not replace config object in streamed checkpoint header"
+                                        .into(),
+                            }
+                            })?;
+                        writer.write_all(&patched).map_err(io_err)?;
+                        copy_exact_buffered(&mut src, writer, *len - head_len as u64)
+                            .map_err(io_err)?;
+                    } else {
+                        copy_exact_buffered(&mut src, writer, *len).map_err(io_err)?;
+                    }
                 }
             }
         }
@@ -820,6 +963,23 @@ impl<R: serde::de::DeserializeOwned + Serialize> BatchProgress<R> {
             )?;
         }
         Ok(())
+    }
+
+    fn save_outcome_checkpoint_streaming(
+        &mut self,
+        name: &str,
+        report: &R,
+        digest: &str,
+    ) -> Result<Option<SavedOutcomeSlice>> {
+        Self::check_digest(&mut self.digest, name, digest)?;
+        if let Some(store) = &self.checkpoints {
+            let file = OutcomeBinding::filename(name);
+            let slice =
+                store.save_outcome_streaming(&file, &store.requested[&file], digest, report)?;
+            Ok(Some(slice))
+        } else {
+            Ok(None)
+        }
     }
 
     fn commit_fold_caches(
@@ -1410,6 +1570,7 @@ impl MultiWaveBatchRunInput {
                 })
                 .collect();
             if let Some(store) = &checkpoints {
+                sp.hold_checkpoint_lock(store.lock_handle());
                 for file in &store.existing_files {
                     if let Some(meta) = store.verify_outcome_checkpoint_streaming(file)? {
                         let name = &meta.binding.name;
@@ -1438,32 +1599,36 @@ impl MultiWaveBatchRunInput {
                             &meta.shared_laws_digest,
                         )?;
                         if current == Some(&meta.binding) {
-                            let needs_thread_patch = requested_threads
-                                .get(name.as_str())
-                                .is_some_and(|&(req_t, rec_t)| {
-                                    !rec_t && meta.config.fitting.max_threads != req_t
-                                });
-                            if needs_thread_patch {
-                                let mut saved = store
-                                    .load::<SavedOutcome<MultiWaveRunReport>>(file)?
-                                    .ok_or_else(|| EngineError::Checkpoint {
-                                        component: file.clone(),
-                                        cause: "outcome checkpoint disappeared".into(),
-                                    })?;
-                                if let Some(&(req_t, _)) = requested_threads.get(name.as_str()) {
-                                    saved.report.config.fitting.max_threads = req_t;
+                            // Untimed reports always serialise `config.max_threads` canonically as 1
+                            // (omitted) via `serialize_config_without_untimed_threads`, so the stored
+                            // report slice is already byte-identical across any `--threads` change.
+                            let patched_cfg = if let Some(&(req_t, rec_t)) =
+                                requested_threads.get(name.as_str())
+                            {
+                                if rec_t && meta.config.fitting.max_threads != req_t {
+                                    let mut cfg = meta.config.clone();
+                                    cfg.fitting.max_threads = req_t;
+                                    Some(serde_json::to_vec(&cfg).map_err(|e| {
+                                        EngineError::Checkpoint {
+                                            component: file.clone(),
+                                            cause: e.to_string(),
+                                        }
+                                    })?)
+                                } else {
+                                    None
                                 }
-                                sp.spill(name.clone(), &saved.report)?;
                             } else {
-                                sp.register_checkpoint_slice(
-                                    name.clone(),
-                                    meta.path,
-                                    meta.report_start,
-                                    meta.report_len,
-                                    &meta.exposure_law_digests,
-                                    &meta.policy_kind,
-                                );
-                            }
+                                None
+                            };
+                            sp.register_checkpoint_slice(
+                                name.clone(),
+                                meta.file,
+                                meta.report_start,
+                                meta.report_len,
+                                patched_cfg,
+                                &meta.exposure_law_digests,
+                                &meta.policy_kind,
+                            );
                             resumed_names.insert(name.clone());
                         }
                     } else {
@@ -1532,10 +1697,25 @@ impl MultiWaveBatchRunInput {
             .map(|_| Some(FoldSharedCache::default()))
             .collect();
         let terminal_obs_cache = TerminalObsCache::default();
-        let mut terminal_mask_counts: HashMap<String, usize> = HashMap::new();
-        for spec in &runnable_outcomes {
-            let mask_digest = ordered_digest(&spec.final_mask);
-            *terminal_mask_counts.entry(mask_digest).or_insert(0) += 1;
+        let terminal_obs_key = |spec: &MultiWaveBatchOutcomeSpec, config: &MultiWaveRunConfig| {
+            let eff_obs = config
+                .fitting
+                .observation_r3
+                .as_deref()
+                .unwrap_or(&config.fitting.observation);
+            ordered_digest(&(
+                &spec.final_mask,
+                eff_obs,
+                config.fitting.combiner,
+                config.fitting.inner_folds,
+                config.fitting.root_seed,
+            ))
+        };
+        let mut terminal_obs_counts: HashMap<String, usize> = HashMap::new();
+        for (spec, config) in runnable_outcomes.iter().zip(&runnable_configs) {
+            *terminal_obs_counts
+                .entry(terminal_obs_key(spec, config))
+                .or_insert(0) += 1;
         }
         let mut pending = VecDeque::new();
         for (spec, config) in runnable_outcomes.into_iter().zip(runnable_configs) {
@@ -1601,12 +1781,8 @@ impl MultiWaveBatchRunInput {
                 }
                 return Err(cause);
             }
-            let spec_mask_digest = ordered_digest(&spec.final_mask);
-            let shared_terminal_obs = terminal_mask_counts
-                .get(&spec_mask_digest)
-                .copied()
-                .unwrap_or(0)
-                > 1;
+            let obs_key = terminal_obs_key(&spec, &config);
+            let shared_terminal_obs = terminal_obs_counts.get(&obs_key).copied().unwrap_or(0) > 1;
             let rebound;
             let is_anchor = spec.name == anchor_name;
             let outcome_result = if is_anchor {
@@ -1673,31 +1849,24 @@ impl MultiWaveBatchRunInput {
                 }
             };
             if let Some(sp) = spill.as_deref_mut() {
-                progress.save_outcome_checkpoint(&spec.name, &report, &digest)?;
+                let saved_slice =
+                    progress.save_outcome_checkpoint_streaming(&spec.name, &report, &digest)?;
                 let shared = progress.drain_fold_shared_timings(&caches);
                 if let Some(t) = &mut progress.timings {
                     t.per_outcome_seconds
                         .insert(spec.name.clone(), (seconds - shared).max(0.0));
                 }
-                let registered = if let Some(store) = progress.checkpoints.as_ref() {
-                    let file = OutcomeBinding::filename(&spec.name);
-                    if let Some(meta) = store.verify_outcome_checkpoint_streaming(&file)? {
-                        sp.register_checkpoint_slice(
-                            spec.name.clone(),
-                            meta.path,
-                            meta.report_start,
-                            meta.report_len,
-                            &report.exposure_law_digests,
-                            &report.policy_kind,
-                        );
-                        true
-                    } else {
-                        false
-                    }
+                if let Some(slice) = saved_slice {
+                    sp.register_checkpoint_slice(
+                        spec.name.clone(),
+                        slice.file,
+                        slice.report_start,
+                        slice.report_len,
+                        None,
+                        &report.exposure_law_digests,
+                        &report.policy_kind,
+                    );
                 } else {
-                    false
-                };
-                if !registered {
                     sp.spill(spec.name, &report)?;
                 }
             } else {
@@ -1767,6 +1936,7 @@ impl MultiWaveBatchRunInput {
                 Completed {
                     name: String,
                     report: Box<MultiWaveRunReport>,
+                    saved_slice: Option<SavedOutcomeSlice>,
                     seconds: f64,
                 },
                 Failed {
@@ -2030,9 +2200,9 @@ impl MultiWaveBatchRunInput {
                              finished: &mut [Option<OutcomeDone>]| {
                     let (spec, config) = remaining[idx].take().expect("unadmitted outcome");
                     let started = Instant::now();
-                    let mask_digest = ordered_digest(&spec.final_mask);
+                    let obs_key = terminal_obs_key(&spec, &config);
                     let shared_terminal_obs =
-                        terminal_mask_counts.get(&mask_digest).copied().unwrap_or(0) > 1;
+                        terminal_obs_counts.get(&obs_key).copied().unwrap_or(0) > 1;
                     match first.clone().with_terminal(
                         spec.final_mask,
                         spec.final_observation_reason,
@@ -2133,6 +2303,7 @@ impl MultiWaveBatchRunInput {
                             OutcomeDone::Completed {
                                 name,
                                 report,
+                                saved_slice,
                                 seconds,
                             } => {
                                 if let Some(sp) = spill.as_deref_mut() {
@@ -2141,37 +2312,20 @@ impl MultiWaveBatchRunInput {
                                         t.per_outcome_seconds
                                             .insert(name.clone(), (seconds - shared).max(0.0));
                                     }
-                                    let registered =
-                                        if let Some(store) = progress.checkpoints.as_ref() {
-                                            let file = OutcomeBinding::filename(&name);
-                                            match store.verify_outcome_checkpoint_streaming(&file) {
-                                                Ok(Some(meta)) => {
-                                                    sp.register_checkpoint_slice(
-                                                        name.clone(),
-                                                        meta.path,
-                                                        meta.report_start,
-                                                        meta.report_len,
-                                                        &report.exposure_law_digests,
-                                                        &report.policy_kind,
-                                                    );
-                                                    true
-                                                }
-                                                Ok(None) => false,
-                                                Err(cause) => {
-                                                    cancel.store(true, Ordering::Release);
-                                                    abort_err = Some(cause);
-                                                    break 'schedule;
-                                                }
-                                            }
-                                        } else {
-                                            false
-                                        };
-                                    if !registered {
-                                        if let Err(cause) = sp.spill(name, &report) {
-                                            cancel.store(true, Ordering::Release);
-                                            abort_err = Some(cause);
-                                            break 'schedule;
-                                        }
+                                    if let Some(slice) = saved_slice {
+                                        sp.register_checkpoint_slice(
+                                            name.clone(),
+                                            slice.file,
+                                            slice.report_start,
+                                            slice.report_len,
+                                            None,
+                                            &report.exposure_law_digests,
+                                            &report.policy_kind,
+                                        );
+                                    } else if let Err(cause) = sp.spill(name, &report) {
+                                        cancel.store(true, Ordering::Release);
+                                        abort_err = Some(cause);
+                                        break 'schedule;
                                     }
                                 } else {
                                     progress.commit_fold_caches(name, *report, seconds, &caches);
@@ -2394,14 +2548,26 @@ impl MultiWaveBatchRunInput {
                                     });
                                 match finalized {
                                     Ok((report, digest, seconds)) => {
-                                        match progress.save_outcome_checkpoint(
-                                            &active.name,
-                                            &report,
-                                            &digest,
-                                        ) {
-                                            Ok(()) => OutcomeDone::Completed {
+                                        let save_res = if spill.is_some() {
+                                            progress.save_outcome_checkpoint_streaming(
+                                                &active.name,
+                                                &report,
+                                                &digest,
+                                            )
+                                        } else {
+                                            progress
+                                                .save_outcome_checkpoint(
+                                                    &active.name,
+                                                    &report,
+                                                    &digest,
+                                                )
+                                                .map(|()| None)
+                                        };
+                                        match save_res {
+                                            Ok(saved_slice) => OutcomeDone::Completed {
                                                 name: active.name.clone(),
                                                 report: Box::new(report),
+                                                saved_slice,
                                                 seconds,
                                             },
                                             Err(cause) => {
@@ -2894,14 +3060,17 @@ mod fault_tests {
             .unwrap());
         assert_eq!(mem_bytes, cold_bytes);
 
-        // 100% completed checkpoint resume must match byte-for-byte.
-        let mut batch_res_all = synthetic_multi_outcome_batch(3, 4);
-        batch_res_all.config.fitting.report_detail = ReportDetail::Full;
-        let mut res_all_bytes = Vec::new();
-        assert!(!batch_res_all
-            .run_streaming_to_writer_in(&opts, Some(&cp_dir), &mut res_all_bytes)
-            .unwrap());
-        assert_eq!(mem_bytes, res_all_bytes);
+        // 100% completed checkpoint resume must match byte-for-byte — including when
+        // resuming with a different `--threads` count (4 -> 1 and 4 -> 2) with O(1) RAM!
+        for resume_threads in [4usize, 1, 2] {
+            let mut batch_res_all = synthetic_multi_outcome_batch(3, resume_threads);
+            batch_res_all.config.fitting.report_detail = ReportDetail::Full;
+            let mut res_all_bytes = Vec::new();
+            assert!(!batch_res_all
+                .run_streaming_to_writer_in(&opts, Some(&cp_dir), &mut res_all_bytes)
+                .unwrap());
+            assert_eq!(mem_bytes, res_all_bytes);
+        }
 
         // Delete one outcome checkpoint and resume partially -> still byte-identical.
         let victim = cp_dir.join(OutcomeBinding::filename("y_1"));
@@ -2931,5 +3100,44 @@ mod fault_tests {
         assert_eq!(eif_mem_bytes, eif_stream_bytes);
 
         let _ = fs::remove_dir_all(&cp_dir);
+    }
+
+    #[test]
+    fn equal_final_mask_with_distinct_terminal_obs_library_isolates_panic() {
+        let mut batch = synthetic_multi_outcome_batch(2, 4);
+        // Both outcomes already share identical `final_mask`; give outcome 0 a distinct
+        // `observation_final` library so their effective terminal-observation keys differ.
+        batch.outcomes[0].observation_final = Some(vec![
+            Candidate {
+                algorithm: crate::ensemble::Algorithm::Mean,
+                controls: margot_learners::Controls::default(),
+                penalty_grid: None,
+            },
+            Candidate {
+                algorithm: crate::ensemble::Algorithm::Logistic,
+                controls: margot_learners::Controls::default(),
+                penalty_grid: None,
+            },
+        ]);
+        let isolated = PipelineOptions {
+            continue_on_outcome_error: true,
+            ..Default::default()
+        };
+        let report = batch
+            .run_with_options_internal(
+                &isolated,
+                None,
+                make_faults(vec![TestFault::WorkerFoldPanic {
+                    outcome: "y_0".into(),
+                    fold: 0,
+                }]),
+            )
+            .expect("distinct terminal-obs library panic must isolate to y_0");
+        assert_eq!(report.status, "partial");
+        assert!(report.failed_outcomes.contains_key("y_0"));
+        assert!(
+            report.outcomes.contains_key("y_1"),
+            "y_1 must still complete when y_0 has a distinct terminal-observation library"
+        );
     }
 }

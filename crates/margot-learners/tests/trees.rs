@@ -1352,3 +1352,60 @@ fn multiclass_bins_weights_support_and_workspace_follow_the_training_partition()
         }
     }
 }
+
+#[test]
+fn xbart_training_loss_matches_rescoring_bit_for_bit_at_huge_origin() {
+    let x = matrix(2, vec![-1.0, 0.2, 0.0, 1.0, 0.5, -0.5, 1.2, 0.8]);
+    let y = [1e12 - 0.8, 1e12 + 0.1, 1e12 + 0.4, 1e12 + 1.3];
+    let w = [1.0, 2.0, 1.5, 0.5];
+    let config = XbartConfig {
+        n_trees: 6,
+        burn_in: 2,
+        n_sweeps: 4,
+        ..Default::default()
+    };
+    let req = FitRequest::unchecked_for_benchmark("xbart_huge", &ResponseKind::Real, &x, &y, &w)
+        .with_random_stream(42);
+    let model = WeightedXbartLearner { config }.fit(req).unwrap();
+    let preds = predict(&model, &x);
+    let wsum: f64 = w.iter().sum();
+    let rescored_loss: f64 = preds
+        .iter()
+        .zip(y.iter().zip(w.iter()))
+        .map(|(&p, (&yi, &wi))| {
+            let e = p - yi;
+            (wi / wsum) * 0.5 * e * e
+        })
+        .sum();
+    assert_eq!(
+        model.diagnostics.objective.to_bits(),
+        rescored_loss.to_bits()
+    );
+}
+
+#[test]
+fn small_forest_workspace_bound_admits_exact_bound_and_rejects_one_byte_below() {
+    let x = matrix(2, vec![0.0, 1.0, 1.0, 0.0, 0.2, 0.8, 0.9, 0.1]);
+    let y = [0.5, 1.5, 0.7, 1.3];
+    let w = [1.0, 1.0, 1.0, 1.0];
+    let learner = WeightedForestLearner {
+        config: ForestConfig {
+            n_trees: 4,
+            max_depth: 3,
+            max_bins: 16,
+            ..Default::default()
+        },
+    };
+    let base = FitRequest::unchecked_for_benchmark("ws", &ResponseKind::Real, &x, &y, &w)
+        .with_random_stream(5);
+    let model = learner.fit(base).unwrap();
+    let bound = model.diagnostics.workspace_bound_bytes;
+    assert_eq!(
+        learner
+            .fit(base.with_workspace_bytes(bound - 1))
+            .unwrap_err()
+            .failure,
+        Failure::WorkspaceExceeded
+    );
+    assert!(learner.fit(base.with_workspace_bytes(bound)).is_ok());
+}

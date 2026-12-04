@@ -351,8 +351,68 @@ impl HistogramBinner {
             }
             return Ok(());
         }
-        // For very wide designs, pack block terms once in L1d and accumulate column by column.
-        let mut block_gh = [Totals::default(); 256];
+        // For very wide designs, gather into a caller-supplied or chunk-sized buffer (no large stack arrays).
+        self.histogram_with_scratch(rows, terms, r, hist, &mut Vec::new())
+    }
+
+    pub(super) fn histogram_with_scratch(
+        &self,
+        rows: &[usize],
+        terms: &[Totals],
+        r: &FitRequest<'_>,
+        hist: &mut Vec<Totals>,
+        block_gh: &mut Vec<Totals>,
+    ) -> Result<(), Failure> {
+        #[cfg(target_arch = "aarch64")]
+        const ROW_MAJOR_SCALAR_LIMIT: usize = 96 * 1024;
+        #[cfg(not(target_arch = "aarch64"))]
+        const ROW_MAJOR_SCALAR_LIMIT: usize = 32 * 1024;
+
+        let total_bins = *self.offsets.last().unwrap();
+        hist.clear();
+        hist.resize(total_bins, Totals::default());
+        if self.non_constant.is_empty() {
+            return Ok(());
+        }
+        if total_bins * size_of::<Totals>() <= ROW_MAJOR_SCALAR_LIMIT {
+            let p = self.p;
+            let offsets = &self.offsets;
+            let row_codes = &self.row_codes;
+            if !self.has_constant {
+                for block in rows.chunks(256) {
+                    r.active()?;
+                    for &i in block {
+                        let t = terms[i];
+                        let row = &row_codes[i * p..(i + 1) * p];
+                        for (feature, &code) in row.iter().enumerate() {
+                            let cell = &mut hist[offsets[feature] + usize::from(code)];
+                            cell.g += t.g;
+                            cell.h += t.h;
+                            cell.count += t.count;
+                        }
+                    }
+                }
+            } else {
+                for block in rows.chunks(256) {
+                    r.active()?;
+                    for &i in block {
+                        let t = terms[i];
+                        let row = &row_codes[i * p..(i + 1) * p];
+                        for &feature in &self.non_constant {
+                            let cell = &mut hist[offsets[feature] + usize::from(row[feature])];
+                            cell.g += t.g;
+                            cell.h += t.h;
+                            cell.count += t.count;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        let tile = rows.len().min(256);
+        if block_gh.len() < tile {
+            block_gh.resize(tile, Totals::default());
+        }
         for block in rows.chunks(256) {
             r.active()?;
             for (slot, &i) in block_gh[..block.len()].iter_mut().zip(block) {
@@ -380,10 +440,25 @@ impl HistogramBinner {
         r: &FitRequest<'_>,
         hist: &mut [Totals],
     ) -> Result<(), Failure> {
+        self.histogram_features_with_scratch(rows, features, terms, r, hist, &mut Vec::new())
+    }
+
+    pub(super) fn histogram_features_with_scratch(
+        &self,
+        rows: &[usize],
+        features: &[usize],
+        terms: &[Totals],
+        r: &FitRequest<'_>,
+        hist: &mut [Totals],
+        block_gh: &mut Vec<Totals>,
+    ) -> Result<(), Failure> {
         for &feature in features {
             hist[self.offsets[feature]..self.offsets[feature + 1]].fill(Totals::default());
         }
-        let mut block_gh = [Totals::default(); 256];
+        let tile = rows.len().min(256);
+        if block_gh.len() < tile {
+            block_gh.resize(tile, Totals::default());
+        }
         for block in rows.chunks(256) {
             r.active()?;
             for (slot, &i) in block_gh[..block.len()].iter_mut().zip(block) {
@@ -519,6 +594,176 @@ impl FlatTree {
             return Err(Failure::NumericalFailure);
         };
         Ok(*leaf_value)
+    }
+
+    /// Validate all node child and feature indices once, then accumulate `scale * tree(x)` across
+    /// a contiguous row-major block of `len` rows using 4-row interleaved traversal to hide
+    /// pointer-chasing load latency. Output is bit-for-bit identical to calling `predict` per row.
+    pub(super) fn predict_block_add(
+        &self,
+        data: &[f64],
+        p: usize,
+        dst: &mut [f64],
+        scale: f64,
+    ) -> Result<(), Failure> {
+        let nodes = &self.nodes;
+        if nodes.is_empty() || data.len() < dst.len().saturating_mul(p) {
+            return Err(Failure::NumericalFailure);
+        }
+        for node in nodes {
+            match *node {
+                TreeNode::Leaf { .. } => {}
+                TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
+                TreeNode::Split {
+                    feature,
+                    left,
+                    right,
+                    ..
+                } => {
+                    if (feature as usize) >= p
+                        || (left as usize) >= nodes.len()
+                        || (right as usize) >= nodes.len()
+                    {
+                        return Err(if (feature as usize) >= p {
+                            Failure::InvalidDesign
+                        } else {
+                            Failure::NumericalFailure
+                        });
+                    }
+                }
+            }
+        }
+        let n = dst.len();
+        let mut i = 0usize;
+        while i + 4 <= n {
+            let r0 = &data[i * p..(i + 1) * p];
+            let r1 = &data[(i + 1) * p..(i + 2) * p];
+            let r2 = &data[(i + 2) * p..(i + 3) * p];
+            let r3 = &data[(i + 3) * p..(i + 4) * p];
+            let mut a0 = 0usize;
+            let mut a1 = 0usize;
+            let mut a2 = 0usize;
+            let mut a3 = 0usize;
+            let mut v0 = None;
+            let mut v1 = None;
+            let mut v2 = None;
+            let mut v3 = None;
+            while v0.is_none() || v1.is_none() || v2.is_none() || v3.is_none() {
+                if v0.is_none() {
+                    match nodes[a0] {
+                        TreeNode::Leaf { leaf_value } => v0 = Some(leaf_value),
+                        TreeNode::Split {
+                            feature,
+                            threshold,
+                            left,
+                            right,
+                        } => {
+                            a0 = if r0[feature as usize] <= threshold {
+                                left as usize
+                            } else {
+                                right as usize
+                            };
+                        }
+                        TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
+                    }
+                }
+                if v1.is_none() {
+                    match nodes[a1] {
+                        TreeNode::Leaf { leaf_value } => v1 = Some(leaf_value),
+                        TreeNode::Split {
+                            feature,
+                            threshold,
+                            left,
+                            right,
+                        } => {
+                            a1 = if r1[feature as usize] <= threshold {
+                                left as usize
+                            } else {
+                                right as usize
+                            };
+                        }
+                        TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
+                    }
+                }
+                if v2.is_none() {
+                    match nodes[a2] {
+                        TreeNode::Leaf { leaf_value } => v2 = Some(leaf_value),
+                        TreeNode::Split {
+                            feature,
+                            threshold,
+                            left,
+                            right,
+                        } => {
+                            a2 = if r2[feature as usize] <= threshold {
+                                left as usize
+                            } else {
+                                right as usize
+                            };
+                        }
+                        TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
+                    }
+                }
+                if v3.is_none() {
+                    match nodes[a3] {
+                        TreeNode::Leaf { leaf_value } => v3 = Some(leaf_value),
+                        TreeNode::Split {
+                            feature,
+                            threshold,
+                            left,
+                            right,
+                        } => {
+                            a3 = if r3[feature as usize] <= threshold {
+                                left as usize
+                            } else {
+                                right as usize
+                            };
+                        }
+                        TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
+                    }
+                }
+            }
+            if scale == 1.0 {
+                dst[i] += v0.unwrap();
+                dst[i + 1] += v1.unwrap();
+                dst[i + 2] += v2.unwrap();
+                dst[i + 3] += v3.unwrap();
+            } else {
+                dst[i] += scale * v0.unwrap();
+                dst[i + 1] += scale * v1.unwrap();
+                dst[i + 2] += scale * v2.unwrap();
+                dst[i + 3] += scale * v3.unwrap();
+            }
+            i += 4;
+        }
+        while i < n {
+            let row = &data[i * p..(i + 1) * p];
+            let mut at = 0usize;
+            let val = loop {
+                match nodes[at] {
+                    TreeNode::Leaf { leaf_value } => break leaf_value,
+                    TreeNode::Split {
+                        feature,
+                        threshold,
+                        left,
+                        right,
+                    } => {
+                        at = if row[feature as usize] <= threshold {
+                            left as usize
+                        } else {
+                            right as usize
+                        };
+                    }
+                    TreeNode::ProbabilityLeaf { .. } => return Err(Failure::NumericalFailure),
+                }
+            };
+            if scale == 1.0 {
+                dst[i] += val;
+            } else {
+                dst[i] += scale * val;
+            }
+            i += 1;
+        }
+        Ok(())
     }
 }
 
@@ -656,16 +901,28 @@ impl Growth {
             charge(&[n, size_of::<Totals>() + size_of::<[u64; 8]>()])?; // weights, labels, indices, sort scratch and margins
             charge(&[self.depth + 1, p, bins, size_of::<Totals>()])?;
             charge(&[bins, size_of::<Totals>()])?; // suffix scan
+            let tile = n.min(256);
+            charge(&[tile, size_of::<Totals>()])?; // lazy block_terms gather scratch
+            if self.forest {
+                let mtry_bins = self.mtry.min(p).checked_mul(bins)?;
+                charge(&[mtry_bins, size_of::<Totals>()])?; // small_totals
+                if bins > 32 && classes.is_none() {
+                    charge(&[256 + 128, size_of::<Totals>()])?; // touched_table + packed_totals + packed_suffix
+                }
+            }
             charge(&[trees, size_of::<FlatTree>()])?;
             charge(&[trees, self.max_nodes(draws), size_of::<TreeNode>()])?;
             charge(&[128])?; // offsets sentinel and binary class vectors
             if classes.is_some() {
                 charge(&[k, 128])?; // class lookup, supports, priors and per-row prediction
+                charge(&[tile, size_of::<(f64, usize, usize)>()])?; // lazy block_hlc gather scratch
                 if self.forest {
                     charge(&[trees, size_of::<Vec<f64>>()])?;
                     let leaves = self.max_nodes(draws).div_ceil(2);
                     charge(&[trees, leaves, k, size_of::<f64>()])?;
                     charge(&[self.depth + 1, p, bins, k, size_of::<ClassCell>()])?;
+                    let mtry_bins = self.mtry.min(p).checked_mul(bins)?;
+                    charge(&[mtry_bins, k, size_of::<ClassCell>()])?; // small_classes
                     charge(&[bins + 1, k, size_of::<f64>()])?; // suffix and left scan
                 } else {
                     charge(&[2, n, k, size_of::<f64>()])?; // margins and frozen probabilities
@@ -829,6 +1086,7 @@ impl GiniScan {
     }
 }
 
+#[derive(Default)]
 pub(super) struct TreeScratch {
     histograms: Vec<Histogram>,
     gini: GiniScan,
@@ -841,36 +1099,13 @@ pub(super) struct TreeScratch {
     sampled_features: Vec<(usize, usize, usize)>,
     sampled_min_bins: Vec<usize>,
     sampled_max_bins: Vec<usize>,
-    /// Persistent all-zero 256-bin table for small-node touched-bin accumulation (zeroed selectively).
-    touched_table: Box<[Totals; 256]>,
-    /// Reusable block gather buffers to avoid per-node stack memset overhead.
-    block_terms: Box<[Totals; 256]>,
-    block_hlc: Box<[(f64, usize, usize); 256]>,
-    packed_totals: Box<[Totals; 64]>,
-    packed_suffix: Box<[Totals; 64]>,
-}
-
-impl Default for TreeScratch {
-    fn default() -> Self {
-        Self {
-            histograms: Vec::new(),
-            gini: GiniScan::default(),
-            features: Vec::new(),
-            recount_features: Vec::new(),
-            suffix: Vec::new(),
-            right_rows: Vec::new(),
-            small_totals: Vec::new(),
-            small_classes: Vec::new(),
-            sampled_features: Vec::new(),
-            sampled_min_bins: Vec::new(),
-            sampled_max_bins: Vec::new(),
-            touched_table: Box::new([Totals::default(); 256]),
-            block_terms: Box::new([Totals::default(); 256]),
-            block_hlc: Box::new([(0.0, 0, 0); 256]),
-            packed_totals: Box::new([Totals::default(); 64]),
-            packed_suffix: Box::new([Totals::default(); 64]),
-        }
-    }
+    /// Lazy all-zero 256-bin table for high-bin (> 32) small-node touched-bin accumulation.
+    touched_table: Vec<Totals>,
+    /// Lazy tile gather buffers sized at most `min(n, 256)` — zero upfront allocation on tiny fits.
+    block_terms: Vec<Totals>,
+    block_hlc: Vec<(f64, usize, usize)>,
+    packed_totals: Vec<Totals>,
+    packed_suffix: Vec<Totals>,
 }
 
 pub(super) struct TreeBuilder<'a> {
@@ -923,11 +1158,15 @@ impl TreeBuilder<'_> {
         Ok(tree)
     }
 
-    fn histogram(&self, rows: &[usize], hist: &mut Histogram) -> Result<(), Failure> {
+    fn histogram(&mut self, rows: &[usize], hist: &mut Histogram) -> Result<(), Failure> {
         let Some(classes) = self.classes else {
-            return self
-                .bins
-                .histogram(rows, self.terms, self.request, &mut hist.totals);
+            return self.bins.histogram_with_scratch(
+                rows,
+                self.terms,
+                self.request,
+                &mut hist.totals,
+                &mut self.scratch.block_terms,
+            );
         };
         let k = classes.domain.len();
         let bins = *self.bins.offsets.last().unwrap();
@@ -967,7 +1206,11 @@ impl TreeBuilder<'_> {
             }
             return Ok(());
         }
-        let mut block_hlc = [(0.0_f64, 0usize, 0usize); 256];
+        let tile = rows.len().min(256);
+        if self.scratch.block_hlc.len() < tile {
+            self.scratch.block_hlc.resize(tile, (0.0, 0, 0));
+        }
+        let block_hlc = &mut self.scratch.block_hlc;
         for block in rows.chunks(256) {
             self.request.active()?;
             for (slot, &i) in block_hlc[..block.len()].iter_mut().zip(block) {
@@ -994,18 +1237,19 @@ impl TreeBuilder<'_> {
     }
 
     fn histogram_features(
-        &self,
+        &mut self,
         rows: &[usize],
         features: &[usize],
         hist: &mut Histogram,
     ) -> Result<(), Failure> {
         let Some(classes) = self.classes else {
-            return self.bins.histogram_features(
+            return self.bins.histogram_features_with_scratch(
                 rows,
                 features,
                 self.terms,
                 self.request,
                 &mut hist.totals,
+                &mut self.scratch.block_terms,
             );
         };
         let k = classes.domain.len();
@@ -1015,7 +1259,11 @@ impl TreeBuilder<'_> {
             hist.totals[start..end].fill(Totals::default());
             hist.classes[start * k..end * k].fill(ClassCell::default());
         }
-        let mut block_hlc = [(0.0_f64, 0usize, 0usize); 256];
+        let tile = rows.len().min(256);
+        if self.scratch.block_hlc.len() < tile {
+            self.scratch.block_hlc.resize(tile, (0.0, 0, 0));
+        }
+        let block_hlc = &mut self.scratch.block_hlc;
         for block in rows.chunks(256) {
             self.request.active()?;
             for (slot, &i) in block_hlc[..block.len()].iter_mut().zip(block) {
@@ -1207,11 +1455,11 @@ impl TreeBuilder<'_> {
     }
 
     /// Build compact L1d-resident histograms only for the mtry sampled features on forest
-    /// nodes, using three specialized tiers:
-    /// - scalar binary (`n_bins == 2`): register-only 2-bin accumulation,
-    /// - small nodes (`rows.len() <= 64`): once-gathered terms + selective touched-bin scan/zero,
-    /// - larger nodes (`rows.len() > 64`): 256-row tiled term gather into bounds-check-free
-    ///   `[Totals; 256]` tables with post-loop occupied-range bounds.
+    /// nodes. Samples mtry features once in exact RNG order, then accumulates all sampled
+    /// features in a single sequential pass over row-major `row_codes` when the compact
+    /// mtry histogram fits in L1d (1 cache line per row instead of `mtry` random column gathers,
+    /// and zero touched-bin sort overhead on <= 32-bin features), falling back to tiled
+    /// column-major or touched-bin accumulation for high-bin / wide designs.
     fn split_small_forest(
         &mut self,
         rows: &[usize],
@@ -1225,76 +1473,144 @@ impl TreeBuilder<'_> {
         let gini = &mut self.scratch.gini;
         let small_totals = &mut self.scratch.small_totals;
         let small_classes = &mut self.scratch.small_classes;
+        let sampled = &mut self.scratch.sampled_features;
+        let min_bins = &mut self.scratch.sampled_min_bins;
+        let max_bins = &mut self.scratch.sampled_max_bins;
 
-        if rows.len() <= 64 {
-            if let Some(classes) = self.classes {
-                let block_hlc = &mut self.scratch.block_hlc[..rows.len()];
-                for (slot, &i) in block_hlc.iter_mut().zip(rows) {
-                    let t = self.terms[i];
-                    *slot = (t.h, classes.labels[i], t.count);
-                }
-                for j in 0..self.growth.mtry.min(features.len()) {
-                    let other = j + self.rng.index(features.len() - j);
-                    features.swap(j, other);
-                    let feature = features[j];
-                    let n_bins = self.bins.offsets[feature + 1] - self.bins.offsets[feature];
-                    if n_bins < 2 {
-                        continue;
-                    }
-                    small_totals.clear();
-                    small_totals.resize(n_bins, Totals::default());
-                    small_classes.clear();
-                    small_classes.resize(n_bins * k, ClassCell::default());
-                    let codes = self.bins.column(feature);
-                    let mut min_bin = n_bins;
-                    let mut max_bin = 0usize;
-                    for (&i, &(h, label, count)) in rows.iter().zip(block_hlc.iter()) {
-                        let bin = usize::from(codes[i]);
-                        min_bin = min_bin.min(bin);
-                        max_bin = max_bin.max(bin);
-                        let total = &mut small_totals[bin];
-                        total.h += h;
-                        total.count += count;
-                        let cell = &mut small_classes[bin * k + label];
-                        cell.mass += h;
-                        cell.count += count;
-                    }
-                    if min_bin >= max_bin {
-                        continue;
-                    }
-                    Self::scan_feature_split(
-                        self.growth,
-                        gini,
-                        suffix,
-                        &small_totals[min_bin..=max_bin],
-                        &small_classes[min_bin * k..(max_bin + 1) * k],
-                        k,
-                        feature,
-                        min_bin,
-                        parent.h,
-                        0.0,
-                        &mut best,
-                    )?;
-                }
-                return Ok(best);
+        sampled.clear();
+        min_bins.clear();
+        max_bins.clear();
+        let mut total_bins = 0usize;
+        let mut max_n_bins = 0usize;
+        for j in 0..self.growth.mtry.min(features.len()) {
+            let other = j + self.rng.index(features.len() - j);
+            features.swap(j, other);
+            let feature = features[j];
+            let n_bins = self.bins.offsets[feature + 1] - self.bins.offsets[feature];
+            if n_bins < 2 {
+                continue;
             }
+            sampled.push((feature, total_bins, n_bins));
+            min_bins.push(n_bins);
+            max_bins.push(0);
+            total_bins += n_bins;
+            max_n_bins = max_n_bins.max(n_bins);
+        }
+        if sampled.is_empty() {
+            return Ok(None);
+        }
 
+        let p = self.bins.p;
+        let row_codes = &self.bins.row_codes;
+
+        if let Some(classes) = self.classes {
+            small_totals.clear();
+            small_totals.resize(total_bins, Totals::default());
+            small_classes.clear();
+            small_classes.resize(total_bins * k, ClassCell::default());
+            #[cfg(target_arch = "aarch64")]
+            const MTRY_CAT_ROW_LIMIT: usize = 64 * 1024;
+            #[cfg(not(target_arch = "aarch64"))]
+            const MTRY_CAT_ROW_LIMIT: usize = 24 * 1024;
+            let hist_bytes = total_bins * (size_of::<Totals>() + k * size_of::<ClassCell>());
+            if !row_codes.is_empty() && hist_bytes <= MTRY_CAT_ROW_LIMIT && p <= 256 {
+                for block in rows.chunks(256) {
+                    self.request.active()?;
+                    for &i in block {
+                        let t = self.terms[i];
+                        let label = classes.labels[i];
+                        let rc = &row_codes[i * p..(i + 1) * p];
+                        for &(feature, offset, _) in sampled.iter() {
+                            let bin = offset + usize::from(rc[feature]);
+                            let total = &mut small_totals[bin];
+                            total.h += t.h;
+                            total.count += t.count;
+                            let cell = &mut small_classes[bin * k + label];
+                            cell.mass += t.h;
+                            cell.count += t.count;
+                        }
+                    }
+                }
+            } else {
+                let tile = rows.len().min(256);
+                if self.scratch.block_hlc.len() < tile {
+                    self.scratch.block_hlc.resize(tile, (0.0, 0, 0));
+                }
+                let block_hlc = &mut self.scratch.block_hlc;
+                for block in rows.chunks(256) {
+                    self.request.active()?;
+                    for (slot, &i) in block_hlc[..block.len()].iter_mut().zip(block) {
+                        let t = self.terms[i];
+                        *slot = (t.h, classes.labels[i], t.count);
+                    }
+                    for &(feature, offset, n_bins) in sampled.iter() {
+                        let totals = &mut small_totals[offset..offset + n_bins];
+                        let cells = &mut small_classes[offset * k..(offset + n_bins) * k];
+                        let codes = self.bins.column(feature);
+                        for (&i, &(h, label, count)) in block.iter().zip(&block_hlc[..block.len()])
+                        {
+                            let bin = usize::from(codes[i]);
+                            totals[bin].h += h;
+                            totals[bin].count += count;
+                            let cell = &mut cells[bin * k + label];
+                            cell.mass += h;
+                            cell.count += count;
+                        }
+                    }
+                }
+            }
+            for &(feature, offset, n_bins) in sampled.iter() {
+                let totals = &small_totals[offset..offset + n_bins];
+                let Some(lo) = totals.iter().position(|t| t.count > 0) else {
+                    continue;
+                };
+                let hi = totals.iter().rposition(|t| t.count > 0).unwrap();
+                if lo >= hi {
+                    continue;
+                }
+                Self::scan_feature_split(
+                    self.growth,
+                    gini,
+                    suffix,
+                    &totals[lo..=hi],
+                    &small_classes[(offset + lo) * k..(offset + hi + 1) * k],
+                    k,
+                    feature,
+                    lo,
+                    parent.h,
+                    0.0,
+                    &mut best,
+                )?;
+            }
+            return Ok(best);
+        }
+
+        // High-bin (> 32) tiny nodes (<= 64 rows): selective touched-bin path avoids scanning
+        // sparse 256-bin arrays.
+        if rows.len() <= 64 && max_n_bins > 32 {
+            if self.scratch.block_terms.len() < rows.len() {
+                self.scratch
+                    .block_terms
+                    .resize(rows.len(), Totals::default());
+            }
             let block_terms = &mut self.scratch.block_terms[..rows.len()];
             for (slot, &i) in block_terms.iter_mut().zip(rows) {
                 *slot = self.terms[i];
             }
-            let table = &mut *self.scratch.touched_table;
-            let packed = &mut *self.scratch.packed_totals;
-            let packed_suffix = &mut *self.scratch.packed_suffix;
+            if self.scratch.touched_table.len() < 256 {
+                self.scratch.touched_table.resize(256, Totals::default());
+            }
+            if self.scratch.packed_totals.len() < 64 {
+                self.scratch.packed_totals.resize(64, Totals::default());
+            }
+            if self.scratch.packed_suffix.len() < 64 {
+                self.scratch.packed_suffix.resize(64, Totals::default());
+            }
+            let table = &mut self.scratch.touched_table;
+            let packed = &mut self.scratch.packed_totals;
+            let packed_suffix = &mut self.scratch.packed_suffix;
             let mut touched = [0u8; 64];
-            for j in 0..self.growth.mtry.min(features.len()) {
-                let other = j + self.rng.index(features.len() - j);
-                features.swap(j, other);
-                let feature = features[j];
-                let n_bins = self.bins.offsets[feature + 1] - self.bins.offsets[feature];
-                if n_bins < 2 {
-                    continue;
-                }
+            for &(feature, _, n_bins) in sampled.iter() {
                 let codes = self.bins.column(feature);
                 if n_bins == 2 {
                     let mut left = Totals::default();
@@ -1393,87 +1709,36 @@ impl TreeBuilder<'_> {
             return Ok(best);
         }
 
-        // Larger forest nodes (> 64 unique rows): sample mtry features once in exact RNG order,
-        // gather block terms once per 256-row tile into compact L1d-resident per-feature bins.
-        let sampled = &mut self.scratch.sampled_features;
-        let min_bins = &mut self.scratch.sampled_min_bins;
-        let max_bins = &mut self.scratch.sampled_max_bins;
-        sampled.clear();
-        min_bins.clear();
-        max_bins.clear();
-        let mut total_bins = 0usize;
-        for j in 0..self.growth.mtry.min(features.len()) {
-            let other = j + self.rng.index(features.len() - j);
-            features.swap(j, other);
-            let feature = features[j];
-            let n_bins = self.bins.offsets[feature + 1] - self.bins.offsets[feature];
-            if n_bins < 2 {
-                continue;
-            }
-            sampled.push((feature, total_bins, n_bins));
-            min_bins.push(n_bins);
-            max_bins.push(0);
-            total_bins += n_bins;
-        }
-        if sampled.is_empty() {
-            return Ok(None);
-        }
-        if let Some(classes) = self.classes {
-            small_totals.clear();
-            small_totals.resize(total_bins, Totals::default());
-            small_classes.clear();
-            small_classes.resize(total_bins * k, ClassCell::default());
-            let block_hlc = &mut *self.scratch.block_hlc;
+        // Compact scalar mtry path: single sequential row-major pass when L1d-resident.
+        small_totals.clear();
+        small_totals.resize(total_bins, Totals::default());
+        #[cfg(target_arch = "aarch64")]
+        const MTRY_SCALAR_ROW_LIMIT: usize = 64 * 1024;
+        #[cfg(not(target_arch = "aarch64"))]
+        const MTRY_SCALAR_ROW_LIMIT: usize = 24 * 1024;
+        if !row_codes.is_empty()
+            && total_bins * size_of::<Totals>() <= MTRY_SCALAR_ROW_LIMIT
+            && p <= 256
+        {
             for block in rows.chunks(256) {
                 self.request.active()?;
-                for (slot, &i) in block_hlc[..block.len()].iter_mut().zip(block) {
+                for &i in block {
                     let t = self.terms[i];
-                    *slot = (t.h, classes.labels[i], t.count);
-                }
-                for (idx, &(feature, offset, n_bins)) in sampled.iter().enumerate() {
-                    let totals = &mut small_totals[offset..offset + n_bins];
-                    let cells = &mut small_classes[offset * k..(offset + n_bins) * k];
-                    let codes = self.bins.column(feature);
-                    let mut lo = min_bins[idx];
-                    let mut hi = max_bins[idx];
-                    for (&i, &(h, label, count)) in block.iter().zip(&block_hlc[..block.len()]) {
-                        let bin = usize::from(codes[i]);
-                        lo = lo.min(bin);
-                        hi = hi.max(bin);
-                        totals[bin].h += h;
-                        totals[bin].count += count;
-                        let cell = &mut cells[bin * k + label];
-                        cell.mass += h;
-                        cell.count += count;
+                    let rc = &row_codes[i * p..(i + 1) * p];
+                    for &(feature, offset, _) in sampled.iter() {
+                        let slot = &mut small_totals[offset + usize::from(rc[feature])];
+                        slot.g += t.g;
+                        slot.h += t.h;
+                        slot.count += t.count;
                     }
-                    min_bins[idx] = lo;
-                    max_bins[idx] = hi;
                 }
-            }
-            for (idx, &(feature, offset, _)) in sampled.iter().enumerate() {
-                let lo = min_bins[idx];
-                let hi = max_bins[idx];
-                if lo >= hi {
-                    continue;
-                }
-                Self::scan_feature_split(
-                    self.growth,
-                    gini,
-                    suffix,
-                    &small_totals[offset + lo..=offset + hi],
-                    &small_classes[(offset + lo) * k..(offset + hi + 1) * k],
-                    k,
-                    feature,
-                    lo,
-                    parent.h,
-                    0.0,
-                    &mut best,
-                )?;
             }
         } else {
-            small_totals.clear();
-            small_totals.resize(total_bins, Totals::default());
-            let block_terms = &mut *self.scratch.block_terms;
+            let tile = rows.len().min(256);
+            if self.scratch.block_terms.len() < tile {
+                self.scratch.block_terms.resize(tile, Totals::default());
+            }
+            let block_terms = &mut self.scratch.block_terms;
             for block in rows.chunks(256) {
                 self.request.active()?;
                 for (slot, &i) in block_terms[..block.len()].iter_mut().zip(block) {
@@ -1520,58 +1785,58 @@ impl TreeBuilder<'_> {
                     }
                 }
             }
-            for &(feature, offset, n_bins) in sampled.iter() {
-                let totals = &small_totals[offset..offset + n_bins];
-                if n_bins == 2 {
-                    let left = totals[0];
-                    let right = totals[1];
-                    if left.count > 0
-                        && right.count > 0
-                        && self.growth.admits(left)
-                        && self.growth.admits(right)
-                    {
-                        let (gain, roundoff) =
-                            self.growth
-                                .gain_with_root(left, right, parent.h, inv_parent_h, 0.0);
-                        if !gain.is_finite() || !roundoff.is_finite() {
-                            return Err(Failure::NumericalFailure);
-                        }
-                        let improves = best.as_ref().map_or(gain > roundoff, |s| {
-                            gain - s.gain > roundoff.max(s.roundoff)
-                        });
-                        if improves {
-                            best = Some(Split {
-                                feature,
-                                cut: 0,
-                                gain,
-                                roundoff,
-                                left_count: left.count,
-                            });
-                        }
+        }
+        for &(feature, offset, n_bins) in sampled.iter() {
+            let totals = &small_totals[offset..offset + n_bins];
+            if n_bins == 2 {
+                let left = totals[0];
+                let right = totals[1];
+                if left.count > 0
+                    && right.count > 0
+                    && self.growth.admits(left)
+                    && self.growth.admits(right)
+                {
+                    let (gain, roundoff) =
+                        self.growth
+                            .gain_with_root(left, right, parent.h, inv_parent_h, 0.0);
+                    if !gain.is_finite() || !roundoff.is_finite() {
+                        return Err(Failure::NumericalFailure);
                     }
-                    continue;
+                    let improves = best.as_ref().map_or(gain > roundoff, |s| {
+                        gain - s.gain > roundoff.max(s.roundoff)
+                    });
+                    if improves {
+                        best = Some(Split {
+                            feature,
+                            cut: 0,
+                            gain,
+                            roundoff,
+                            left_count: left.count,
+                        });
+                    }
                 }
-                let Some(lo) = totals.iter().position(|t| t.count > 0) else {
-                    continue;
-                };
-                let hi = totals.iter().rposition(|t| t.count > 0).unwrap();
-                if lo >= hi {
-                    continue;
-                }
-                Self::scan_feature_split(
-                    self.growth,
-                    gini,
-                    suffix,
-                    &totals[lo..=hi],
-                    &[],
-                    0,
-                    feature,
-                    lo,
-                    parent.h,
-                    0.0,
-                    &mut best,
-                )?;
+                continue;
             }
+            let Some(lo) = totals.iter().position(|t| t.count > 0) else {
+                continue;
+            };
+            let hi = totals.iter().rposition(|t| t.count > 0).unwrap();
+            if lo >= hi {
+                continue;
+            }
+            Self::scan_feature_split(
+                self.growth,
+                gini,
+                suffix,
+                &totals[lo..=hi],
+                &[],
+                0,
+                feature,
+                lo,
+                parent.h,
+                0.0,
+                &mut best,
+            )?;
         }
         Ok(best)
     }

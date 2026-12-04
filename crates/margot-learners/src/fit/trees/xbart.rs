@@ -536,9 +536,8 @@ pub(super) fn fit(
                 let log_p = (posterior_sum[i] - (c.n_sweeps as f64).ln()).min(0.0);
                 (-log_p, log_p.exp_m1())
             } else {
-                let centred_pred = scale * (posterior_sum[i] / c.n_sweeps as f64);
-                let centred_y = (r.response[i] - centre) - delta_mean;
-                let error = centred_pred - centred_y;
+                let pred = centre + (delta_mean + scale * (posterior_sum[i] / c.n_sweeps as f64));
+                let error = pred - r.response[i];
                 (0.5 * error * error, error)
             };
             loss += w[i] * row_loss;

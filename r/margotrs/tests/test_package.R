@@ -172,6 +172,7 @@ test_overwrite_rollback <- function(out_dir, paths) {
   input <- file.path(out_dir, "input.json")
   report <- file.path(out_dir, "report.json")
   lock <- file.path(out_dir, ".margot-client.lock")
+  staged_input <- file.path(lock, "staged-input.json")
   staged_report <- file.path(lock, "report.json")
   writeLines('{"input":"old"}', input)
   writeLines('{"report":"old"}', report)
@@ -190,7 +191,7 @@ test_overwrite_rollback <- function(out_dir, paths) {
   # the executable can finish writing its report and then fail to sync the directory
   files$.margot_rs_call <- function(bin, args, stdout) {
     writeLines('{"run":"new"}', args[[4L]])
-    stopifnot(identical(args, c("run", input, "--out", staged_report)))
+    stopifnot(identical(args, c("run", staged_input, "--out", staged_report)))
     stop("margot-rs run exited 1: directory sync failed")
   }
   expect_error(replace(TRUE), "directory sync failed")
@@ -1357,34 +1358,157 @@ test_lmtp_workflow_and_adapters <- function(root) {
   stopifnot("interval_status" %in% names(eff_dir),
             identical(eff_dir$interval_status, eff_in_mem$interval_status[eff_in_mem$shift == "shift_down"]))
 
-  # Stale R client lock recovery: dead same-host PID restores previous backups cleanly,
-  # while a live PID lock is strictly refused.
-  lock_dir_dead <- file.path(root, "stale_lock_dead")
-  dir.create(file.path(lock_dir_dead, ".margot-client.lock"), recursive = TRUE)
-  writeLines("prior-report", file.path(lock_dir_dead, ".margot-client.lock", "previous-report"))
-  writeLines("prior-input", file.path(lock_dir_dead, ".margot-client.lock", "previous-input"))
-  jsonlite::write_json(
-    list(pid = 999999L, host = as.character(Sys.info()[["nodename"]]), started_at = "2026-01-01T00:00:00Z"),
-    file.path(lock_dir_dead, ".margot-client.lock", "owner.json"),
-    auto_unbox = TRUE
+  # Disk-backed > 64 MiB loader (forced via threshold = 1 byte) must preserve 100% parity
+  # across print(), margot_rs_effects(), margot_rs_diagnostics(), margot_rs_as_lmtp(),
+  # margot_rs_contrast(), and margot_rs_as_margot_lmtp() on Full reports, and fail loudly on errors.
+  fit_full_mem <- margot_rs_lmtp(
+    data = d, id = "pid", exposures = c("a1", "a2", "a3"), outcomes = c("y_cont", "y_bin"),
+    outcome_kinds = c(y_cont = "continuous", y_bin = "binary"),
+    baseline = "l0", time_varying = list("l1", "l2"), censoring = c("r2", "r3", "r4"),
+    shifts = list(up = c(1L, 1L), down = c(0L, 0L)), exposure_domain = 0:1,
+    weight = "wt", weight_mechanism = "known_baseline_rule", weight_dependencies = character(0),
+    cluster = "cl", preset = "linear", exposure_preset = "exposure_linear",
+    observation_preset = "observation_linear", folds = 2L, inner_folds = 2L,
+    trim = 0.99, inference = "interval_required", seed = 77L,
+    report_detail = "full", out_dir = file.path(root, "full_mem"),
+    law_store_dir = fit$meta$law_store_dir, bin = bin
   )
-  recovered <- suppressMessages(
-    margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_dir_dead, ".margot-client.lock"), lock_dir_dead)
+  old_thresh <- options(margot_rs.disk_backed_full_threshold_bytes = 1L)
+  on.exit(options(old_thresh), add = TRUE)
+  fit_full_disk <- margot_rs_lmtp(
+    data = d, id = "pid", exposures = c("a1", "a2", "a3"), outcomes = c("y_cont", "y_bin"),
+    outcome_kinds = c(y_cont = "continuous", y_bin = "binary"),
+    baseline = "l0", time_varying = list("l1", "l2"), censoring = c("r2", "r3", "r4"),
+    shifts = list(up = c(1L, 1L), down = c(0L, 0L)), exposure_domain = 0:1,
+    weight = "wt", weight_mechanism = "known_baseline_rule", weight_dependencies = character(0),
+    cluster = "cl", preset = "linear", exposure_preset = "exposure_linear",
+    observation_preset = "observation_linear", folds = 2L, inner_folds = 2L,
+    trim = 0.99, inference = "interval_required", seed = 77L,
+    report_detail = "full", out_dir = file.path(root, "full_disk"),
+    law_store_dir = fit$meta$law_store_dir, bin = bin
   )
-  stopifnot(isTRUE(recovered),
-            !dir.exists(file.path(lock_dir_dead, ".margot-client.lock")),
-            identical(readLines(file.path(lock_dir_dead, "report.json")), "prior-report"),
-            identical(readLines(file.path(lock_dir_dead, "input.json")), "prior-input"))
+  stopifnot(isTRUE(attr(fit_full_disk$shifts$up, "margot_rs_disk_backed_full")),
+            identical(capture.output(print(fit_full_disk)), capture.output(print(fit_full_mem))),
+            identical(margot_rs_effects(fit_full_disk), margot_rs_effects(fit_full_mem)),
+            identical(margot_rs_diagnostics(fit_full_disk)$summary, margot_rs_diagnostics(fit_full_mem)$summary))
+  lmtp_mem <- margot_rs_as_lmtp(fit_full_mem, outcome = "y_cont", shift = "up")
+  lmtp_disk <- margot_rs_as_lmtp(fit_full_disk, outcome = "y_cont", shift = "up")
+  stopifnot(isTRUE(all.equal(lmtp_disk$estimate@x, lmtp_mem$estimate@x, tolerance = 1e-15)),
+            isTRUE(all.equal(lmtp_disk$estimate@std_error, lmtp_mem$estimate@std_error, tolerance = 1e-15)),
+            isTRUE(all.equal(lmtp_disk$estimate@eif, lmtp_mem$estimate@eif, tolerance = 1e-15)))
+  ctr_mem <- margot_rs_contrast(fit_full_mem, fit_full_mem, outcome = "y_cont", arm_ref = "shift", shift_x = "up", shift_ref = "down")
+  ctr_disk <- margot_rs_contrast(fit_full_disk, fit_full_disk, outcome = "y_cont", arm_ref = "shift", shift_x = "up", shift_ref = "down")
+  stopifnot(isTRUE(all.equal(ctr_disk$estimates, ctr_mem$estimates, tolerance = 1e-15)))
+  ml_mem <- margot_rs_as_margot_lmtp(fit_full_mem)
+  ml_disk <- margot_rs_as_margot_lmtp(fit_full_disk)
+  stopifnot(isTRUE(all.equal(ml_disk$combined_tables, ml_mem$combined_tables, tolerance = 1e-15)))
+  # Corrupt > threshold report must fail loudly (never silently fall back to full R JSON parsing).
+  bad_big <- file.path(root, "bad_big_report.json")
+  writeLines("{corrupt_json_trunc", bad_big)
+  expect_error(margotrs:::.margot_rs_read_report(bad_big, bin = bin), "inspect --format json --include-eif failed")
+  options(old_thresh)
 
+  # Deduplicated batch combiner_fallback_count + [approximate_binding_trim] print badge.
+  fake_cb <- fit$shifts$shift_up
+  fake_cb$shared_learning <- list(list(task = "outer/0/g/1", combination = list(combiner_fallback = TRUE)))
+  fake_cb$outcomes$y_cont$combiner_fallback_count <- 2L
+  fake_cb$outcomes$y_bin$combiner_fallback_count <- 1L
+  stopifnot(identical(margot_rs_diagnostics(fake_cb)$summary$combiner_fallback_count, 2L))
+  fake_cb$outcomes$y_cont$interval_status <- "approximate_binding_trim"
+  fake_cb$outcomes$y_cont$trim_binding_warning <- TRUE
+  stopifnot(any(grepl("[approximate_binding_trim]", capture.output(print(fake_cb)), fixed = TRUE)))
+
+  # Crash-safe R client lock recovery matrix (all 5 cases):
+  this_host <- as.character(Sys.info()[["nodename"]])
+  # (i) Truncated previous-report.tmp during stage="preparing" must NOT overwrite intact original.
+  lock_prep <- file.path(root, "stale_lock_preparing")
+  dir.create(file.path(lock_prep, ".margot-client.lock"), recursive = TRUE)
+  writeLines("intact-original-report", file.path(lock_prep, "report.json"))
+  writeLines("truncated-tmp", file.path(lock_prep, ".margot-client.lock", "previous-report.tmp"))
+  jsonlite::write_json(
+    list(pid = 999999L, host = this_host, started_at = "2026-01-01T00:00:00Z", stage = "preparing"),
+    file.path(lock_prep, ".margot-client.lock", "owner.json"), auto_unbox = TRUE
+  )
+  stopifnot(isTRUE(suppressMessages(
+    margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_prep, ".margot-client.lock"), lock_prep)
+  )), !dir.exists(file.path(lock_prep, ".margot-client.lock")),
+      identical(readLines(file.path(lock_prep, "report.json")), "intact-original-report"))
+
+  # (ii) Kill during stage="publishing" rolls back partial report/input/new CSVs AND restores retired CSVs.
+  lock_pub <- file.path(root, "stale_lock_publishing")
+  dir.create(file.path(lock_pub, ".margot-client.lock"), recursive = TRUE)
+  dir.create(file.path(lock_pub, "tables"), recursive = TRUE)
+  writeLines("new-partial-report", file.path(lock_pub, "report.json"))
+  writeLines("new-partial-input", file.path(lock_pub, "input.json"))
+  writeLines("new-partial-csv", file.path(lock_pub, "tables", "estimates.csv"))
+  retired_est <- file.path(lock_pub, "tables", ".estimates.csv-retired")
+  writeLines("prior-estimates-csv", retired_est)
+  writeLines("prior-report", file.path(lock_pub, ".margot-client.lock", "previous-report"))
+  writeLines("prior-input", file.path(lock_pub, ".margot-client.lock", "previous-input"))
+  jsonlite::write_json(
+    list(pid = 999999L, host = this_host, started_at = "2026-01-01T00:00:00Z",
+         stage = "publishing", had_input = TRUE, had_report = TRUE,
+         tables_dir = file.path(lock_pub, "tables"),
+         retired_tables = list(list(dest = file.path(lock_pub, "tables", "estimates.csv"), retired = retired_est))),
+    file.path(lock_pub, ".margot-client.lock", "owner.json"), auto_unbox = TRUE
+  )
+  stopifnot(isTRUE(suppressMessages(
+    margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_pub, ".margot-client.lock"), lock_pub)
+  )), !dir.exists(file.path(lock_pub, ".margot-client.lock")),
+      identical(readLines(file.path(lock_pub, "report.json")), "prior-report"),
+      identical(readLines(file.path(lock_pub, "input.json")), "prior-input"),
+      identical(readLines(file.path(lock_pub, "tables", "estimates.csv")), "prior-estimates-csv"),
+      !file.exists(retired_est))
+
+  # (iii) Kill during stage="committed" MUST preserve committed new files (never roll back!).
+  lock_comm <- file.path(root, "stale_lock_committed")
+  dir.create(file.path(lock_comm, ".margot-client.lock"), recursive = TRUE)
+  dir.create(file.path(lock_comm, "tables"), recursive = TRUE)
+  writeLines("committed-new-report", file.path(lock_comm, "report.json"))
+  writeLines("committed-new-input", file.path(lock_comm, "input.json"))
+  writeLines("committed-new-csv", file.path(lock_comm, "tables", "estimates.csv"))
+  retired_comm <- file.path(lock_comm, "tables", ".estimates.csv-old")
+  writeLines("old-retired-csv", retired_comm)
+  writeLines("old-report", file.path(lock_comm, ".margot-client.lock", "previous-report"))
+  jsonlite::write_json(
+    list(pid = 999999L, host = this_host, started_at = "2026-01-01T00:00:00Z",
+         stage = "committed", had_input = TRUE, had_report = TRUE,
+         tables_dir = file.path(lock_comm, "tables"),
+         retired_tables = list(list(dest = file.path(lock_comm, "tables", "estimates.csv"), retired = retired_comm))),
+    file.path(lock_comm, ".margot-client.lock", "owner.json"), auto_unbox = TRUE
+  )
+  stopifnot(isTRUE(suppressMessages(
+    margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_comm, ".margot-client.lock"), lock_comm)
+  )), !dir.exists(file.path(lock_comm, ".margot-client.lock")),
+      identical(readLines(file.path(lock_comm, "report.json")), "committed-new-report"),
+      identical(readLines(file.path(lock_comm, "tables", "estimates.csv")), "committed-new-csv"),
+      !file.exists(retired_comm))
+
+  # (iv) Kill during stage="running" on fresh overwrite=FALSE leaves zero input.json/report.json.
+  lock_fresh <- file.path(root, "stale_lock_fresh_running")
+  dir.create(file.path(lock_fresh, ".margot-client.lock"), recursive = TRUE)
+  writeLines("staged-only", file.path(lock_fresh, ".margot-client.lock", "staged-input.json"))
+  jsonlite::write_json(
+    list(pid = 999999L, host = this_host, started_at = "2026-01-01T00:00:00Z",
+         stage = "running", had_input = FALSE, had_report = FALSE),
+    file.path(lock_fresh, ".margot-client.lock", "owner.json"), auto_unbox = TRUE
+  )
+  stopifnot(isTRUE(suppressMessages(
+    margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_fresh, ".margot-client.lock"), lock_fresh)
+  )), !dir.exists(file.path(lock_fresh, ".margot-client.lock")),
+      !file.exists(file.path(lock_fresh, "input.json")),
+      !file.exists(file.path(lock_fresh, "report.json")))
+
+  # (v) Live PID lock is strictly refused AND second concurrent recoverer returns FALSE cleanly.
   lock_dir_live <- file.path(root, "stale_lock_live")
   dir.create(file.path(lock_dir_live, ".margot-client.lock"), recursive = TRUE)
   jsonlite::write_json(
-    list(pid = Sys.getpid(), host = as.character(Sys.info()[["nodename"]]), started_at = "2026-01-01T00:00:00Z"),
-    file.path(lock_dir_live, ".margot-client.lock", "owner.json"),
-    auto_unbox = TRUE
+    list(pid = Sys.getpid(), host = this_host, started_at = "2026-01-01T00:00:00Z", stage = "running"),
+    file.path(lock_dir_live, ".margot-client.lock", "owner.json"), auto_unbox = TRUE
   )
   stopifnot(!isTRUE(margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_dir_live, ".margot-client.lock"), lock_dir_live)),
-            dir.exists(file.path(lock_dir_live, ".margot-client.lock")))
+            dir.exists(file.path(lock_dir_live, ".margot-client.lock")),
+            !isTRUE(margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_fresh, ".margot-client.lock"), lock_fresh)))
 }
 
 test_package <- function() {

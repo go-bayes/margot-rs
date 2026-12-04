@@ -2537,11 +2537,27 @@ impl MultiWaveRunConfig {
             results.swap_remove(idx)?;
         }
         let mut fold_outputs = Vec::with_capacity(outer_folds);
+        let mut first_cancelled: Option<EngineError> = None;
         for result in results {
-            fold_outputs.push(result?);
+            match result {
+                Ok(out) => {
+                    if first_cancelled.is_none() {
+                        fold_outputs.push(out);
+                    }
+                }
+                Err(EngineError::Cancelled) => {
+                    if first_cancelled.is_none() {
+                        first_cancelled = Some(EngineError::Cancelled);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if let Some(err) = first_cancelled {
+            return Err(err);
         }
         let fitted = Instant::now();
-        self.finalize_folds(
+        let (mut report, digest, seconds) = self.finalize_folds(
             cohort,
             plan,
             folds,
@@ -2551,7 +2567,13 @@ impl MultiWaveRunConfig {
             store.is_some(),
             started,
             fitted,
-        )
+        )?;
+        if let (Some(store), Some(timings)) = (store, report.timings.as_mut()) {
+            if let Some(recovery) = timings.law_recovery.as_mut() {
+                recovery.skipped_oversized_saves = store.skipped_oversized_saves();
+            }
+        }
+        Ok((report, digest, seconds))
     }
 }
 #[derive(Debug, Serialize, Deserialize)]

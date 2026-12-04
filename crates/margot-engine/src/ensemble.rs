@@ -1746,9 +1746,11 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             .all(|c| c.candidate.penalty_grid.is_none())
         && (threads > 1 || budget.as_deref().is_some_and(|b| b.available() > 0));
     if can_flatten_inner {
-        // Prepare all inner folds in deterministic order first, then dispatch all
-        // (inner_fold × candidate) fits + held-out scoring in one work-stealing pool.
-        // Results are replayed in exact (fold, candidate) order for bit-identical outputs.
+        // Prepare inner folds in memory-bounded chunks (<= 256 MiB of materialized matrices per
+        // chunk), dispatching all (chunk_fold × active_candidate) fits + held-out scoring in one
+        // work-stealing pool. Results are replayed in exact (fold, candidate) order with identical
+        // error, audit, and prediction semantics to the serial path.
+        const MAX_FLATTENED_INNER_BYTES: u64 = 256 * 1024 * 1024;
         struct PreparedInner<'a, C: CohortIdentity> {
             split: Partition<'a, C>,
             label: String,
@@ -1757,8 +1759,159 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             scoring: ScoringView<'a, C::Occasion>,
             matrix: OnceLock<std::result::Result<DesignMatrix, Failure>>,
         }
-        let mut prepared_folds: Vec<PreparedInner<'a, C>> =
-            Vec::with_capacity(usize::from(spec.inner_folds));
+        enum FlatOutcome {
+            Ok {
+                fit_rec: Option<FitRecord>,
+                preds: Vec<f64>,
+            },
+            CandidateErr {
+                fit_rec: Option<FitRecord>,
+                err: EngineError,
+            },
+            TaskErr(EngineError),
+        }
+        let flush_chunk = |prepared_folds: &mut Vec<PreparedInner<'a, C>>,
+                           records: &mut [CandidateRecord],
+                           validation: &mut Validation<'a>|
+         -> Result<()> {
+            if prepared_folds.is_empty() {
+                return Ok(());
+            }
+            let trainings: Vec<TrainingSplit<'_, 'a, C>> = prepared_folds
+                .iter()
+                .map(|pf| {
+                    TrainingSplit::new(
+                        &pf.split,
+                        &pf.train,
+                        &pf.matrix,
+                        spec,
+                        detail,
+                        &pf.label,
+                        &pf.child_context,
+                        cancel_ref,
+                    )
+                })
+                .collect();
+            let active_candidates: Vec<usize> = records
+                .iter()
+                .enumerate()
+                .filter_map(|(i, r)| r.failure.is_none().then_some(i))
+                .collect();
+            if active_candidates.is_empty() {
+                prepared_folds.clear();
+                return Ok(());
+            }
+            let mut flat_jobs = Vec::with_capacity(prepared_folds.len() * active_candidates.len());
+            for fold_idx in 0..prepared_folds.len() {
+                for &cand_idx in &active_candidates {
+                    flat_jobs.push((fold_idx, cand_idx));
+                }
+            }
+            let flat_results = map_ordered_budgeted(
+                flat_jobs,
+                threads,
+                budget.as_deref(),
+                |(fold_idx, cand_idx)| -> FlatOutcome {
+                    let training = &trainings[fold_idx];
+                    let pf = &prepared_folds[fold_idx];
+                    let candidate = &candidates[cand_idx];
+                    let identity = format!("{}/candidate/{}", training.task, candidate.index);
+                    let inputs = match training.inputs() {
+                        Ok(inputs) => inputs,
+                        Err(err) => {
+                            let e: EngineError = err.into();
+                            if is_fatal_control_error(&e) {
+                                return FlatOutcome::TaskErr(e);
+                            }
+                            return FlatOutcome::CandidateErr {
+                                fit_rec: None,
+                                err: e,
+                            };
+                        }
+                    };
+                    let r = inputs
+                        .request
+                        .with_task_identity(&identity)
+                        .with_controls(candidate.candidate.controls)
+                        .with_random_stream(seed(&(candidate.spec.root_seed, &identity)));
+                    let algorithm = candidate.candidate.algorithm;
+                    let model = match algorithm.fit(r, inputs.bins(algorithm)) {
+                        Ok(m) => m,
+                        Err(e) if e.failure == Failure::Cancelled => {
+                            return FlatOutcome::TaskErr(EngineError::Cancelled)
+                        }
+                        Err(e) => {
+                            return FlatOutcome::CandidateErr {
+                                fit_rec: None,
+                                err: EngineError::Invalid(format!(
+                                    "{}: {}",
+                                    e.task_identity, e.failure
+                                )),
+                            }
+                        }
+                    };
+                    let fit_rec = keep_audit.then(|| make_fit_record(&model, &inputs.digest));
+                    let mut preds = Vec::with_capacity(pf.scoring.predictors().len() * width);
+                    for batch in prediction_batches(pf.scoring.predictors(), None) {
+                        let valid = match batch {
+                            Ok(v) => v,
+                            Err(e) => return FlatOutcome::TaskErr(e),
+                        };
+                        if let Err(e) = append_predictions(&model, &valid, width, &mut preds) {
+                            if is_fatal_control_error(&e) {
+                                return FlatOutcome::TaskErr(e);
+                            }
+                            return FlatOutcome::CandidateErr { fit_rec, err: e };
+                        }
+                    }
+                    if let Err(e) =
+                        check_prediction_count(preds.len(), 0, pf.scoring.predictors().len(), width)
+                    {
+                        return FlatOutcome::TaskErr(e);
+                    }
+                    FlatOutcome::Ok { fit_rec, preds }
+                },
+            )?;
+            let mut iter = flat_results.into_iter();
+            for pf in prepared_folds.iter() {
+                for &cand_idx in &active_candidates {
+                    let out = &mut records[cand_idx];
+                    let res = iter.next().expect("matching flat result");
+                    if out.failure.is_some() {
+                        if let FlatOutcome::TaskErr(e) = res {
+                            if is_fatal_control_error(&e) {
+                                return Err(e);
+                            }
+                        }
+                        continue;
+                    }
+                    match res {
+                        FlatOutcome::Ok { fit_rec, preds } => {
+                            if let Some(rec) = fit_rec {
+                                out.fits.push(rec);
+                            }
+                            validation.predictions[cand_idx].extend(preds);
+                        }
+                        FlatOutcome::CandidateErr { fit_rec, err } => {
+                            if is_fatal_control_error(&err) {
+                                return Err(err);
+                            }
+                            if let Some(rec) = fit_rec {
+                                out.fits.push(rec);
+                            }
+                            out.failure = Some(format!("{}: {err}", pf.label));
+                        }
+                        FlatOutcome::TaskErr(e) => return Err(e),
+                    }
+                }
+            }
+            drop(trainings);
+            prepared_folds.clear();
+            Ok(())
+        };
+
+        let mut prepared_folds: Vec<PreparedInner<'a, C>> = Vec::new();
+        let mut chunk_bytes = 0u64;
         let mut prepare_failed: Option<(String, String)> = None;
         for fold in 0..spec.inner_folds {
             let split = splits.partition(fold)?;
@@ -1777,6 +1930,15 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                     break;
                 }
             };
+            let est_bytes = (views.train.predictors().len() as u64)
+                .saturating_mul(views.train.predictors().names().len().max(1) as u64)
+                .saturating_mul(10);
+            if !prepared_folds.is_empty()
+                && chunk_bytes.saturating_add(est_bytes) > MAX_FLATTENED_INNER_BYTES
+            {
+                flush_chunk(&mut prepared_folds, &mut records, &mut validation)?;
+                chunk_bytes = 0;
+            }
             let scoring = views.score.unwrap();
             for (i, (&response, &weight)) in
                 scoring.response().iter().zip(scoring.weights()).enumerate()
@@ -1788,6 +1950,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                     offset: validation.rows.len() * width,
                 });
             }
+            chunk_bytes = chunk_bytes.saturating_add(est_bytes);
             prepared_folds.push(PreparedInner {
                 split,
                 label,
@@ -1797,88 +1960,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                 matrix: OnceLock::new(),
             });
         }
-        if !prepared_folds.is_empty() {
-            let trainings: Vec<TrainingSplit<'_, 'a, C>> = prepared_folds
-                .iter()
-                .map(|pf| {
-                    TrainingSplit::new(
-                        &pf.split,
-                        &pf.train,
-                        &pf.matrix,
-                        spec,
-                        detail,
-                        &pf.label,
-                        &pf.child_context,
-                        cancel_ref,
-                    )
-                })
-                .collect();
-            let mut flat_jobs = Vec::with_capacity(prepared_folds.len() * candidates.len());
-            for fold_idx in 0..prepared_folds.len() {
-                for cand_idx in 0..candidates.len() {
-                    flat_jobs.push((fold_idx, cand_idx));
-                }
-            }
-            let flat_results = map_ordered_budgeted(
-                flat_jobs,
-                threads,
-                budget.as_deref(),
-                |(fold_idx, cand_idx)| -> Result<(Option<FitRecord>, Vec<f64>)> {
-                    let training = &trainings[fold_idx];
-                    let pf = &prepared_folds[fold_idx];
-                    let candidate = &candidates[cand_idx];
-                    let identity = format!("{}/candidate/{}", training.task, candidate.index);
-                    let inputs = training.inputs()?;
-                    let r = inputs
-                        .request
-                        .with_task_identity(&identity)
-                        .with_controls(candidate.candidate.controls)
-                        .with_random_stream(seed(&(candidate.spec.root_seed, &identity)));
-                    let algorithm = candidate.candidate.algorithm;
-                    let model = algorithm.fit(r, inputs.bins(algorithm)).map_err(|e| {
-                        if e.failure == Failure::Cancelled {
-                            EngineError::Cancelled
-                        } else {
-                            EngineError::Invalid(format!("{}: {}", e.task_identity, e.failure))
-                        }
-                    })?;
-                    let fit_rec = keep_audit.then(|| make_fit_record(&model, &inputs.digest));
-                    let mut preds = Vec::with_capacity(pf.scoring.predictors().len() * width);
-                    for batch in prediction_batches(pf.scoring.predictors(), None) {
-                        let valid = batch?;
-                        append_predictions(&model, &valid, width, &mut preds)?;
-                    }
-                    check_prediction_count(preds.len(), 0, pf.scoring.predictors().len(), width)?;
-                    Ok((fit_rec, preds))
-                },
-            )?;
-            let mut iter = flat_results.into_iter();
-            for pf in &prepared_folds {
-                for (cand_idx, out) in records.iter_mut().enumerate() {
-                    let res = iter.next().expect("matching flat result");
-                    if out.failure.is_some() {
-                        if let Err(e) = res {
-                            if is_fatal_control_error(&e) {
-                                return Err(e);
-                            }
-                        }
-                        continue;
-                    }
-                    match res {
-                        Ok((fit_rec, preds)) => {
-                            if let Some(rec) = fit_rec {
-                                out.fits.push(rec);
-                            }
-                            validation.predictions[cand_idx].extend(preds);
-                        }
-                        Err(e) if is_fatal_control_error(&e) => return Err(e),
-                        Err(e) => {
-                            out.failure = Some(format!("{}: {e}", pf.label));
-                        }
-                    }
-                }
-            }
-        }
+        flush_chunk(&mut prepared_folds, &mut records, &mut validation)?;
         if let Some((label, err)) = prepare_failed {
             for r in &mut records {
                 if r.failure.is_none() {

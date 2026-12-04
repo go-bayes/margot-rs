@@ -121,9 +121,20 @@ margot_rs_prepare_multi_wave_input <- function(data, id, weight = NULL, exposure
   ifelse(!reached, "not_reached", ifelse(observed, "observed", "unknown"))
 }
 
+.margot_rs_unicode_whitespace <- c(
+  0x0009L:0x000DL, 0x0020L, 0x0085L, 0x00A0L, 0x1680L,
+  0x2000L:0x200AL, 0x2028L, 0x2029L, 0x202FL, 0x205FL, 0x3000L
+)
+
 .margot_rs_validate_outcome_name <- function(name) {
-  if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name) ||
-      grepl("^\\p{White_Space}|\\p{White_Space}$|\\p{Cc}", enc2utf8(name), perl = TRUE)) {
+  if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name)) {
+    stop("batch outcome names must be nonempty, trimmed and free of control characters")
+  }
+  cps <- utf8ToInt(enc2utf8(name))
+  if (!length(cps) || anyNA(cps) ||
+      cps[[1L]] %in% .margot_rs_unicode_whitespace ||
+      cps[[length(cps)]] %in% .margot_rs_unicode_whitespace ||
+      any(cps <= 0x1FL | (cps >= 0x7FL & cps <= 0x9FL))) {
     stop("batch outcome names must be nonempty, trimmed and free of control characters")
   }
   if (name == "__batch__") stop("reserved batch outcome name __batch__")

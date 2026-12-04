@@ -5,7 +5,7 @@
 .margot_rs_is_true_vec <- function(x) !is.na(x) & as.logical(x)
 
 .margot_rs_is_regular_file <- function(path) {
-  if (.Platform$OS.type == "unix" && nzchar(Sys.which("test"))) {
+  if (.Platform$OS.type == "unix") {
     return(identical(suppressWarnings(system2("test", c("-f", shQuote(path)))), 0L))
   }
   file_test("-f", path)

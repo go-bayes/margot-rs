@@ -308,6 +308,11 @@ margot_rs_lmtp <- function(
   for (y in outcomes) {
     fm_col <- resolved_final_masks[[y]]
     err <- tryCatch({
+      if (!is.character(y) || length(y) != 1L || is.na(y) || !nzchar(y) || trimws(y) != y ||
+          grepl("\\p{Cc}", enc2utf8(y), perl = TRUE)) {
+        stop("batch outcome names must be nonempty, trimmed and free of control characters")
+      }
+      if (y == "__batch__") stop("reserved batch outcome name __batch__")
       if (y %in% shared_role_cols || fm_col %in% shared_role_cols || identical(y, fm_col)) {
         stop("duplicate roles or reserved covariate names")
       }
@@ -382,13 +387,16 @@ margot_rs_lmtp <- function(
       }
     }
   }
-  if (!overwrite) {
-    all_tab_names <- union(.margot_rs_table_names, .margot_rs_positivity_table_names)
-    for (nm in shift_names) {
-      candidates <- c(
-        file.path(shift_dirs[[nm]], c("input.json", "report.json")),
-        .margot_rs_table_paths(shift_table_dirs[[nm]], all_tab_names)
-      )
+  all_tab_names <- union(.margot_rs_table_names, .margot_rs_positivity_table_names)
+  for (nm in shift_names) {
+    candidates <- c(
+      file.path(shift_dirs[[nm]], c("input.json", "report.json")),
+      .margot_rs_table_paths(shift_table_dirs[[nm]], all_tab_names)
+    )
+    if (any(.margot_rs_link(candidates) | dir.exists(candidates))) {
+      stop("output path is a symbolic link or directory")
+    }
+    if (!overwrite) {
       existing <- candidates[file.exists(candidates)]
       if (length(existing)) stop("output exists: ", existing[[1L]])
     }
@@ -664,9 +672,11 @@ print.margot_rs_lmtp_result <- function(x, ...) {
     natural_point = if (!is.null(fit$natural)) fit$natural$point else NULL,
     natural_se = if (!is.null(fit$natural)) fit$natural$standard_error else NULL,
     natural_unit_d = if (!is.null(fit$natural)) fit$natural$unit_d else NULL,
+    natural_participant_d = if (!is.null(fit$natural)) fit$natural$participant_d else NULL,
     shift_point = if (!is.null(fit$shift)) fit$shift$point else NULL,
     shift_se = if (!is.null(fit$shift)) fit$shift$standard_error else NULL,
     shift_unit_d = if (!is.null(fit$shift)) fit$shift$unit_d else NULL,
+    shift_participant_d = if (!is.null(fit$shift)) fit$shift$participant_d else NULL,
     contrast_point = if (!is.null(fit$contrast)) fit$contrast$point else NULL,
     contrast_se = if (!is.null(fit$contrast)) fit$contrast$standard_error else NULL
   )
@@ -1014,14 +1024,15 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
     }
   }
 
+  expected_keys <- list()
   for (s in shift_names) {
-    rows <- lapply(outcomes, function(y) individual_tables[[y]][[paste0(y, "_", s, "_vs_null")]])
-    rows <- Filter(Negate(is.null), rows)
-    if (length(rows)) {
-      combined_tables <- put_unique(
-        combined_tables, paste0("combined_outcomes_", s, "_vs_null"),
-        do.call(rbind, rows), "combined table"
-      )
+    ckeys <- setNames(paste0(outcomes, "_", s, "_vs_null"), outcomes)
+    rows <- lapply(outcomes, function(y) individual_tables[[y]][[ckeys[[y]]]])
+    keep_idx <- !vapply(rows, is.null, logical(1L))
+    if (any(keep_idx)) {
+      cname <- paste0("combined_outcomes_", s, "_vs_null")
+      combined_tables <- put_unique(combined_tables, cname, do.call(rbind, rows[keep_idx]), "combined table")
+      expected_keys[[cname]] <- ckeys[keep_idx]
     }
   }
   if (include_pairwise && length(shift_names) >= 2L) {
@@ -1029,19 +1040,19 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
       for (j in seq.int(i + 1L, length(shift_names))) {
         s1 <- shift_names[[i]]
         s2 <- shift_names[[j]]
-        rows <- lapply(outcomes, function(y) individual_tables[[y]][[paste0(y, "_", s1, "_vs_", y, "_", s2)]])
-        rows <- Filter(Negate(is.null), rows)
-        if (length(rows)) {
-          combined_tables <- put_unique(
-            combined_tables, paste0("combined_outcomes_", s1, "_vs_", s2),
-            do.call(rbind, rows), "combined table"
-          )
+        ckeys <- setNames(paste0(outcomes, "_", s1, "_vs_", outcomes, "_", s2), outcomes)
+        rows <- lapply(outcomes, function(y) individual_tables[[y]][[ckeys[[y]]]])
+        keep_idx <- !vapply(rows, is.null, logical(1L))
+        if (any(keep_idx)) {
+          cname <- paste0("combined_outcomes_", s1, "_vs_", s2)
+          combined_tables <- put_unique(combined_tables, cname, do.call(rbind, rows[keep_idx]), "combined table")
+          expected_keys[[cname]] <- ckeys[keep_idx]
         }
       }
     }
   }
 
-  # Verify every combined_tables key resolves uniquely under margot_lmtp_effects() lookup rules.
+  # Verify every combined_tables key resolves uniquely to its exact source contrast under margot_lmtp_effects() lookup rules.
   for (cname in names(combined_tables)) {
     k <- sub("^combined_outcomes_", "", cname)
     parts <- strsplit(k, "_vs_", fixed = TRUE)[[1L]]
@@ -1057,9 +1068,10 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
         }
       }
       matched <- intersect(unique(cand_keys), names(contrasts[[o]]))
-      if (length(matched) != 1L) {
+      expected <- expected_keys[[cname]][[o]]
+      if (length(matched) != 1L || !identical(matched[[1L]], expected)) {
         stop("ambiguous margot contrast lookup for '", k, "' and outcome '", o,
-             "' (matches: ", paste(matched, collapse = ", "), ")")
+             "' (expected: ", expected, "; matches: ", paste(matched, collapse = ", "), ")")
       }
     }
   }

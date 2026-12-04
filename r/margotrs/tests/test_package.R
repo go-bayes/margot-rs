@@ -890,6 +890,25 @@ test_lmtp_workflow_and_adapters <- function(root) {
     stopifnot(abs(margot_rs_contrast(lx, ref = lr, type = "additive")$estimates$estimate - 0.1) < 1e-12,
               abs(margot_rs_contrast(lx, ref = lr, type = "rr")$estimates$estimate - 1.2) < 1e-12)
   }
+  # Legacy participant_d-only fits with swapped arm EIFs must not falsely match as same-fit.
+  legacy_a <- structure(list(
+    status = "completed_with_interval",
+    cohort_digest = "cd", fold_digest = "fd", sampling_unit = "participant", independent_units = 2L,
+    config = list(outcome_kind = "continuous", trim = 1.0),
+    regularisation_status = "untrimmed", interval_unavailable_reasons = list(), degraded_exposure_laws = list(),
+    natural = list(point = 0.5, standard_error = 0.5, participant_d = list(p1 = -0.5, p2 = 0.5)),
+    shift = list(point = 0.6, standard_error = 0.5, participant_d = list(p1 = 0.5, p2 = -0.5)),
+    contrast = list(point = 0.1, standard_error = 1.0)
+  ), class = "margot_rs_result")
+  legacy_b <- legacy_a
+  legacy_b$natural$participant_d <- list(p1 = 0.5, p2 = -0.5)
+  legacy_b$shift$participant_d <- list(p1 = -0.5, p2 = 0.5)
+  stopifnot(abs(margot_rs_contrast(legacy_a, ref = legacy_b, type = "additive")$estimates$std.error) < 1e-12)
+  if (requireNamespace("ife", quietly = TRUE)) {
+    la_s <- margot_rs_as_lmtp(legacy_a, arm = "shift")
+    lb_n <- margot_rs_as_lmtp(legacy_b, arm = "natural")
+    stopifnot(abs(margot_rs_contrast(la_s, ref = lb_n, type = "additive")$estimates$std.error) < 1e-12)
+  }
   # RR contrast honours stored unavailability reasons and rejects overflow to [0, Inf].
   rr_unavail <- make_synth_fit(rr_reasons = "risk_ratio_interval_out_of_range")
   expect_error(margot_rs_contrast(rr_unavail, type = "rr"), "risk_ratio_interval_out_of_range")
@@ -923,6 +942,18 @@ test_lmtp_workflow_and_adapters <- function(root) {
   ambig_lmtp <- structure(list(shifts = list(a = coll_batch("a"), b = coll_batch("b"), y_b = coll_batch("y_b"))),
                           class = "margot_rs_lmtp_result")
   expect_error(margot_rs_as_margot_lmtp(ambig_lmtp, include_pairwise = TRUE), "ambiguous margot contrast lookup")
+  trail_lmtp <- structure(list(shifts = list(a = coll_batch("a"), b_vs_ = coll_batch("b_vs_"), b = coll_batch("b"))),
+                          class = "margot_rs_lmtp_result")
+  expect_error(margot_rs_as_margot_lmtp(trail_lmtp, include_pairwise = TRUE), "ambiguous margot contrast lookup")
+
+  # A directory at a later shift's CSV path must be rejected before fitting even when overwrite = TRUE.
+  bad_dest_out <- file.path(root, "bad_dest_out")
+  dir.create(file.path(bad_dest_out, "shift_down", "tables", "estimates.csv"), recursive = TRUE)
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", baseline = "l0", time_varying = list("l1", "l2"),
+                              censoring = c("r2", "r3", "r4"), shifts = shifts, exposure_domain = 0:1,
+                              seed = 1L, out_dir = bad_dest_out, overwrite = TRUE, bin = ""),
+               "symbolic link or directory")
 
   # Symlinked shared tables/ destinations across distinct shift directories are rejected before fitting.
   if (.Platform$OS.type != "windows") {
@@ -1172,15 +1203,18 @@ test_lmtp_workflow_and_adapters <- function(root) {
   d_iso$r4_nonmono[[dropped_idx]] <- TRUE
   d_iso$y_nonmono <- d_iso$y_cont
   d_iso$y_nonmono[[dropped_idx]] <- 1.0
+  d_iso[["__batch__"]] <- d_iso$y_cont
   iso_warn <- character()
   fit_iso <- withCallingHandlers(
     margot_rs_lmtp(
       data = d_iso, id = "pid", exposures = c("a1", "a2", "a3"),
-      outcomes = c("y_bad_bin", "y_nonmono", "l0", "y_cont"),
-      outcome_kinds = c(y_bad_bin = "binary", y_nonmono = "continuous", l0 = "continuous", y_cont = "continuous"),
+      outcomes = c("y_bad_bin", "y_nonmono", "l0", "__batch__", "y_cont"),
+      outcome_kinds = c(y_bad_bin = "binary", y_nonmono = "continuous", l0 = "continuous",
+                        "__batch__" = "continuous", y_cont = "continuous"),
       baseline = "l0", time_varying = list("l1", "l2"),
       censoring = c("r2", "r3"),
-      final_masks = c(y_bad_bin = "r4", y_nonmono = "r4_nonmono", l0 = "r4", y_cont = "r4"),
+      final_masks = c(y_bad_bin = "r4", y_nonmono = "r4_nonmono", l0 = "r4",
+                      "__batch__" = "r4", y_cont = "r4"),
       shifts = list(up = c(1L, 1L)), exposure_domain = 0:1,
       weight = "wt", weight_mechanism = "known_baseline_rule", weight_dependencies = character(0),
       cluster = "cl", preset = "linear", exposure_preset = "exposure_linear",
@@ -1195,7 +1229,7 @@ test_lmtp_workflow_and_adapters <- function(root) {
     }
   )
   stopifnot(identical(names(fit_iso$shifts$up$outcomes), "y_cont"),
-            setequal(fit_iso$failed_outcomes$outcome, c("y_bad_bin", "y_nonmono", "l0")),
+            setequal(fit_iso$failed_outcomes$outcome, c("y_bad_bin", "y_nonmono", "l0", "__batch__")),
             identical(fit_iso$shifts$up$status, "partial"),
             length(iso_warn) >= 1L)
   expect_error(margot_rs_effects(fit_iso), "allow_partial = TRUE")
@@ -1205,7 +1239,7 @@ test_lmtp_workflow_and_adapters <- function(root) {
   stopifnot(nrow(margot_rs_effects(iso_dir, allow_partial = TRUE)) > 0L)
   iso_inspected <- margot_rs_inspect(fit_iso$shifts$up$paths$report, format = "json", bin = bin)
   stopifnot(identical(iso_inspected$status, "partial"),
-            setequal(names(iso_inspected$failed_outcomes), c("y_bad_bin", "y_nonmono", "l0")))
+            setequal(names(iso_inspected$failed_outcomes), c("y_bad_bin", "y_nonmono", "l0", "__batch__")))
 
   # Overwriting an output directory on disk must not mutate an existing in-memory result object's effects.
   eff_before <- margot_rs_effects(fit)

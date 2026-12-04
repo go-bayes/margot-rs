@@ -784,12 +784,15 @@ impl Runner<'_> {
                         let ids = ordered_digest(&ordered_sequence(view.row_ids()));
                         let q = &fit.predictions[s];
                         let g = masses.as_ref().map(|p| &p[s]);
-                        if ids != q.row_digest
-                            || q.values.len() != view.len()
-                            || g.is_some_and(|g| {
-                                g.row_digest != ids || g.values.len() != view.len() * domain.len()
-                            })
-                        {
+                        if g.is_some_and(|g| {
+                            g.row_digest != ids || g.values.len() != view.len() * domain.len()
+                        }) {
+                            return Err(EngineError::SharedLaw(Box::new(
+                                DataError("law predictions differ from the partition risk set")
+                                    .into(),
+                            )));
+                        }
+                        if ids != q.row_digest || q.values.len() != view.len() {
                             return Err(wrap_shared(
                                 DataError("law predictions differ from the partition risk set")
                                     .into(),

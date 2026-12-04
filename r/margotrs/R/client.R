@@ -775,9 +775,99 @@ margot_rs_read_tables <- function(result) {
   TRUE
 }
 
+.margot_rs_patch_batch_report_json <- function(path, preflight_failed, existing_failed) {
+  raw_bytes <- readBin(path, what = "raw", n = file.info(path)$size)
+  txt <- rawToChar(raw_bytes)
+  Encoding(txt) <- "UTF-8"
+  chars <- strsplit(txt, "", fixed = TRUE)[[1L]]
+  n <- length(chars)
+  # Locate top-level object key/value spans without re-serialising other report fields.
+  skip_ws <- function(i) {
+    while (i <= n && chars[[i]] %in% c(" ", "\t", "\r", "\n")) i <- i + 1L
+    i
+  }
+  scan_string <- function(i) {
+    i <- i + 1L
+    while (i <= n) {
+      ch <- chars[[i]]
+      if (ch == "\\") {
+        i <- i + 2L
+      } else if (ch == "\"") {
+        return(i)
+      } else {
+        i <- i + 1L
+      }
+    }
+    stop("unterminated JSON string in staged batch report")
+  }
+  scan_value <- function(i) {
+    i <- skip_ws(i)
+    ch <- chars[[i]]
+    if (ch == "\"") return(scan_string(i))
+    if (ch %in% c("{", "[")) {
+      depth <- 0L
+      while (i <= n) {
+        c2 <- chars[[i]]
+        if (c2 == "\"") {
+          i <- scan_string(i) + 1L
+          next
+        }
+        if (c2 %in% c("{", "[")) depth <- depth + 1L
+        if (c2 %in% c("}", "]")) {
+          depth <- depth - 1L
+          if (depth == 0L) return(i)
+        }
+        i <- i + 1L
+      }
+      stop("unterminated JSON container in staged batch report")
+    }
+    while (i <= n && !(chars[[i]] %in% c(",", "}", "]", " ", "\t", "\r", "\n"))) i <- i + 1L
+    i - 1L
+  }
+  i <- skip_ws(1L)
+  if (i > n || chars[[i]] != "{") stop("expected JSON object in staged batch report")
+  i <- skip_ws(i + 1L)
+  entries <- list()
+  while (i <= n && chars[[i]] != "}") {
+    k_start <- i
+    k_end <- scan_string(k_start)
+    key <- jsonlite::fromJSON(paste0(chars[k_start:k_end], collapse = ""))
+    i <- skip_ws(k_end + 1L)
+    if (i > n || chars[[i]] != ":") stop("expected ':' in staged batch report")
+    v_start <- skip_ws(i + 1L)
+    v_end <- scan_value(v_start)
+    entries[[key]] <- list(k_start = k_start, v_start = v_start, v_end = v_end)
+    i <- skip_ws(v_end + 1L)
+    if (i <= n && chars[[i]] == ",") i <- skip_ws(i + 1L)
+  }
+  if (is.null(entries$status)) stop("missing status field in staged batch report")
+  merged_failed <- c(preflight_failed, if (is.null(existing_failed)) list() else existing_failed)
+  failed_json <- as.character(jsonlite::toJSON(merged_failed, auto_unbox = TRUE))
+  # Build replacement edits sorted from right to left so earlier indices remain valid.
+  edits <- list(list(start = entries$status$v_start, end = entries$status$v_end, text = "\"partial\""))
+  if (!is.null(entries$failed_outcomes)) {
+    edits[[2L]] <- list(start = entries$failed_outcomes$v_start, end = entries$failed_outcomes$v_end, text = failed_json)
+  } else {
+    insert_pos <- entries$status$v_end
+    edits[[2L]] <- list(start = insert_pos + 1L, end = insert_pos, text = paste0(",\"failed_outcomes\":", failed_json))
+  }
+  ord <- order(vapply(edits, `[[`, integer(1L), "start"), decreasing = TRUE)
+  out_txt <- txt
+  for (idx in ord) {
+    ed <- edits[[idx]]
+    prefix <- if (ed$start > 1L) substr(out_txt, 1L, ed$start - 1L) else ""
+    suffix <- if (ed$end < nchar(out_txt)) substr(out_txt, ed$end + 1L, nchar(out_txt)) else ""
+    out_txt <- paste0(prefix, ed$text, suffix)
+  }
+  con <- file(path, open = "wb")
+  on.exit(close(con), add = TRUE)
+  writeBin(charToRaw(enc2utf8(out_txt)), con)
+  invisible(merged_failed)
+}
+
 .margot_rs_execute_run <- function(command, input, out_dir, checkpoint_dir, threads, overwrite, export_csv, bin,
                                    allow_in_repo, report_detail, law_store_dir = NULL,
-                                   continue_on_outcome_error = FALSE) {
+                                   continue_on_outcome_error = FALSE, preflight_failed = NULL) {
   force(bin)
   .margot_rs_flag(overwrite, "overwrite")
   .margot_rs_flag(export_csv, "export_csv")
@@ -875,6 +965,11 @@ margot_rs_read_tables <- function(result) {
     .margot_rs_call(bin, args, stdout)
   }
   report <- .margot_rs_read(staged_report)
+  if (command == "run-batch" && length(preflight_failed) > 0L) {
+    merged_failed <- .margot_rs_patch_batch_report_json(staged_report, preflight_failed, report$failed_outcomes)
+    report$failed_outcomes <- merged_failed
+    report$status <- "partial"
+  }
   # retire the old tables together; rollback can restore each successful move
   if (length(stale)) {
     moved <- suppressWarnings(file.rename(stale, retired))

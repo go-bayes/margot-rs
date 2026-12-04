@@ -54,7 +54,10 @@ test_client <- function() {
   }
   expect_error(make_input(data, "z", "continuous"), "supply weight_dependencies explicitly")
   config$weight_mechanism <- "unknown"
+  expect_error(make_input(data, "z", "continuous"), "interval_required with a weight column")
+  config$inference <- "point_allowed"
   stopifnot(identical(make_input(data, "z", "continuous")$cohort$weight_dependencies, I(character(0))))
+  config$inference <- "interval_required"
   config$weight_mechanism <- "known_baseline_rule"
   input <- make_input(data, "z", "continuous", weight_dependencies = "W")
   config$profile <- NULL
@@ -193,7 +196,8 @@ test_client <- function() {
   multi_summary <- margot_rs_inspect(multi_fit$paths$report, "json", bin)
   multi_support <- read.csv(multi_fit$paths$tables[["support"]])
   multi_estimates <- read.csv(multi_fit$paths$tables[["estimates"]])
-  stopifnot(multi_fit$schema_version == 2L, multi_fit$effective_nesting_depth == 2L,
+  stopifnot(multi_fit$schema_version == 2L, multi_fit$effective_nesting_depth == 1L,
+            identical(multi_fit$nesting_mode, "partial"),
             isTRUE(all.equal(multi_fit$risk_ratio$ratio, 2)),
             length(multi_summary$support) == 6L, identical(multi_support$occasion, rep(1:3, 2L)),
             isTRUE(all.equal(multi_estimates$point[multi_estimates$estimand == "risk_ratio"], 2)))
@@ -277,7 +281,11 @@ test_client <- function() {
             all(file.exists(unlist(result$paths))))
   missing_point <- result
   missing_point$outcomes$event$contrast$point <- NULL
-  stopifnot("event  shifted minus natural = unavailable" %in% capture.output(print(missing_point)))
+  missing_point$outcomes$event$contrast$standard_error <- NULL
+  missing_point$outcomes$event$contrast$confidence_interval <- NULL
+  missing_point$outcomes$event$interval_unavailable_reasons <- list("point_only_requested")
+  stopifnot("event  shifted minus natural = unavailable  SE unavailable  95% CI unavailable: point_only_requested" %in%
+            capture.output(print(missing_point)))
   compact <- margot_rs_run_batch(batch, file.path(root, "compact batch"), bin = bin, report_detail = "compact")
   stopifnot(identical(compact$shared_laws_digest, result$shared_laws_digest),
             all(vapply(compact$outcomes, function(x) identical(x$config$report_detail, "compact") &&

@@ -736,3 +736,38 @@ fn malformed_shared_masks_are_reported_before_outcome_validation() {
         );
     }
 }
+
+#[test]
+fn batch_text_inspection_surfaces_degraded_exposure_laws_per_outcome() {
+    let (mut batch, _) = fixture::three_wave();
+    batch.outcomes.truncate(1);
+    batch.shared.exposure_domain = vec![0, 1, 2];
+    batch.natural = margot_engine::MultiWavePolicyImages::Shared(vec![0, 1, 2]);
+    batch.shift = margot_engine::MultiWavePolicyImages::ByOccasion(vec![
+        vec![0, 1, 2],
+        vec![1, 1, 1],
+        vec![1, 1, 1],
+    ]);
+    batch.config.fitting.skip_identity_exposure_laws = true;
+    batch.config.fitting.report_detail = margot_engine::ReportDetail::Compact;
+    batch.config.fitting.exposure = serde_json::from_value(json!([
+        {"algorithm": "mean"},
+        {"algorithm": "proportional_odds"}
+    ]))
+    .unwrap();
+    let report = batch.run().unwrap();
+    let name = report.outcomes.keys().next().unwrap();
+    assert!(!report.outcomes[name].degraded_exposure_laws.is_empty());
+    let bytes = serde_json::to_vec(&report).unwrap();
+    let summary = margot_engine::report_export::summary(&bytes).unwrap();
+    let mut text = Vec::new();
+    margot_engine::report_export::write_text(&mut text, &summary).unwrap();
+    let rendered = String::from_utf8(text).unwrap();
+    assert!(
+        rendered.contains(&format!(
+            "Warning ({name}): {} exposure law(s) degraded to mean-only after candidate failure:",
+            report.outcomes[name].degraded_exposure_laws.len()
+        )),
+        "{rendered}"
+    );
+}

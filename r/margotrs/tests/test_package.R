@@ -508,6 +508,20 @@ test_client_inputs <- function(root) {
     bad_w$config["weight_mechanism"] <- list(bad_mech)
     expect_error(do.call(margot_rs_prepare_input, bad_w), "interval_required with a weight column")
   }
+  # named character scalars must not bypass or falsely trip the weight guard
+  named_bad <- c(two, list(outcome = "score2"))
+  named_bad$config$inference <- c(mode = "interval_required")
+  named_bad$config$weight_mechanism <- c(mech = "unknown")
+  expect_error(do.call(margot_rs_prepare_input, named_bad), "interval_required with a weight column")
+  named_ok <- c(two, list(outcome = "score2"))
+  named_ok$config$inference <- c(mode = "interval_required")
+  named_ok$config$weight_mechanism <- c(mech = "known_baseline_rule")
+  prep_named <- do.call(margot_rs_prepare_input, named_ok)
+  stopifnot(identical(prep_named$config$inference, "interval_required"),
+            identical(prep_named$config$weight_mechanism, "known_baseline_rule"))
+  named_unweighted <- unweighted
+  named_unweighted$config$weight_mechanism <- c(mech = "known_baseline_rule")
+  stopifnot(identical(do.call(margot_rs_prepare_input, named_unweighted)$config$weight_mechanism, "known_baseline_rule"))
   ok_point <- c(two, list(outcome = "score2"))
   ok_point$config$inference <- "point_allowed"
   ok_point$config$weight_mechanism <- "unknown"

@@ -1173,3 +1173,82 @@ fn top_one_percent_uses_paired_cluster_scores_and_rounds_up() {
         .top_1pct_contrast_variance_share
         .is_none());
 }
+
+#[test]
+fn unit_d_recovers_arm_contrast_and_log_rr_se_and_is_omitted_when_point_only() {
+    let clusters = ["c0", "c0", "c0", "c1", "c2", "c2", "c3", "c3", "c3", "c3"];
+    let weights = [1.0, 2.5, 0.5, 3.0, 1.2, 0.8, 1.5, 2.0, 0.7, 1.3];
+    let ids = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9"];
+    let rows: Vec<_> = (0..10)
+        .map(|i| {
+            let arm = |name, h, m1, m2| MultiWaveArmPredictions {
+                factors: vec![
+                    StepFactor::Uncapped(
+                        RawJointStepFactor::from_observed_value(name, &FINAL, h).unwrap(),
+                    ),
+                    StepFactor::Uncapped(
+                        RawJointStepFactor::from_observed_value(name, &FINAL, 1.0).unwrap(),
+                    ),
+                ],
+                m_natural: vec![Some(m1), Some(m2)],
+                m_shifted: vec![Some(m1 + 0.1), Some(m2 + 0.1)],
+            };
+            MultiWaveParticipant {
+                id: ids[i],
+                cluster: Some(clusters[i]),
+                baseline_population_weight: weights[i],
+                observed: vec![true, true, true],
+                outcome: Some(if i % 3 == 0 { 1.0 } else { 0.0 }),
+                shifted: arm("lower", if i % 2 == 0 { 1.5 } else { 0.6 }, 0.3, 0.4),
+                natural: arm("natural", 1.0, 0.25, 0.35),
+            }
+        })
+        .collect();
+    let fit = evaluate_multi_wave_with_detail(
+        SPEC,
+        &rows,
+        InferenceRequest::IntervalRequired,
+        OutcomeScale::Binary,
+        true,
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(fit.shifted.contributions.is_empty());
+    assert!(fit.natural.contributions.is_empty());
+    assert!(fit.contrast.unit_d.is_empty());
+    assert_eq!(fit.shifted.unit_d.len(), 4);
+    assert_eq!(fit.natural.unit_d.len(), 4);
+    let se_from_d = |vals: &[f64]| {
+        let c = vals.len() as f64;
+        let mean = vals.iter().sum::<f64>() / c;
+        let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (c - 1.0);
+        (var / c).sqrt()
+    };
+    let ds: Vec<f64> = fit.shifted.unit_d.values().copied().collect();
+    let dn: Vec<f64> = fit.natural.unit_d.values().copied().collect();
+    let dd: Vec<f64> = ds.iter().zip(&dn).map(|(s, n)| s - n).collect();
+    let a = fit.shifted.point;
+    let b = fit.natural.point;
+    let d_log_rr: Vec<f64> = ds.iter().zip(&dn).map(|(s, n)| s / a - n / b).collect();
+    close(se_from_d(&ds), fit.shifted.standard_error.unwrap());
+    close(se_from_d(&dn), fit.natural.standard_error.unwrap());
+    close(se_from_d(&dd), fit.contrast.standard_error.unwrap());
+    close(
+        se_from_d(&d_log_rr),
+        fit.risk_ratio.unwrap().log_standard_error.unwrap(),
+    );
+
+    let point_only = evaluate_multi_wave_with_detail(
+        SPEC,
+        &rows,
+        InferenceRequest::PointOnly,
+        OutcomeScale::Binary,
+        true,
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(point_only.shifted.unit_d.is_empty());
+    assert!(point_only.natural.unit_d.is_empty());
+}

@@ -20,16 +20,51 @@ use serde_json::{value::RawValue, Value};
 use std::{
     fs::{self, OpenOptions},
     io::{ErrorKind, Read},
-    path::{Path, PathBuf},
-    sync::Arc,
+    path::{Component, Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 const LAW_STORE_SCHEMA: u32 = 2;
 const LAW_DIRECTORY: &str = "laws";
 
+#[derive(Default)]
+struct LawRecoveryCounters {
+    shared: AtomicUsize,
+    terminal_observation: AtomicUsize,
+    terminal_outcome: AtomicUsize,
+}
+
+impl LawRecoveryCounters {
+    fn record(&self, role: MultiWaveRole, waves: usize) {
+        match role {
+            Role::Outcome(_) => {
+                self.terminal_outcome.fetch_add(1, Ordering::Relaxed);
+            }
+            Role::Observation(t) if t + 1 == waves => {
+                self.terminal_observation.fetch_add(1, Ordering::Relaxed);
+            }
+            _ => {
+                self.shared.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn snapshot(&self) -> LawRecovery {
+        LawRecovery {
+            recovered_shared_laws: self.shared.load(Ordering::Relaxed),
+            recovered_terminal_observation_laws: self.terminal_observation.load(Ordering::Relaxed),
+            recovered_terminal_outcome_laws: self.terminal_outcome.load(Ordering::Relaxed),
+        }
+    }
+}
+
 pub(crate) struct LawStore {
     dir: PathBuf,
     _lock: Arc<fs::File>,
+    disk_recoveries: LawRecoveryCounters,
 }
 
 pub(crate) struct LawCohort {
@@ -228,6 +263,76 @@ fn read_file(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+/// Canonicalise a path by resolving `.` and `..` components and canonicalising every existing prefix.
+pub(crate) fn canonical_dir_path(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| failure("law_store", e))?
+            .join(path)
+    };
+    let mut resolved = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(prefix) => resolved.push(prefix.as_os_str()),
+            Component::RootDir => resolved.push(comp.as_os_str()),
+            Component::CurDir => continue,
+            Component::ParentDir => {
+                resolved.pop();
+            }
+            Component::Normal(part) => resolved.push(part),
+        }
+        if !resolved.as_os_str().is_empty() {
+            match fs::symlink_metadata(&resolved) {
+                Ok(_) => {
+                    resolved = fs::canonicalize(&resolved).map_err(|e| failure("law_store", e))?;
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(failure("law_store", e)),
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// Check whether a checkpoint directory and a law-store directory are identical (`Ok(true)`),
+/// distinct (`Ok(false)`), or illegally nested (`Err`).
+pub(crate) fn check_batch_dir_relation(cp: &Path, ls: &Path) -> Result<bool> {
+    let cp_canon = canonical_dir_path(cp)?;
+    let ls_canon = canonical_dir_path(ls)?;
+    if cp_canon == ls_canon {
+        Ok(true)
+    } else if cp_canon.starts_with(&ls_canon) || ls_canon.starts_with(&cp_canon) {
+        Err(crate::EngineError::Invalid(
+            "--law-store-dir and --checkpoint-dir must not nest inside each other".into(),
+        ))
+    } else {
+        Ok(false)
+    }
+}
+
+/// Resolve a single-run or positivity law store directory from optional checkpoint and law-store flags.
+pub(crate) fn resolve_single_law_store_dir<'a>(
+    checkpoint_dir: Option<&'a Path>,
+    law_store_dir: Option<&'a Path>,
+) -> Result<Option<&'a Path>> {
+    match (checkpoint_dir, law_store_dir) {
+        (None, None) => Ok(None),
+        (Some(dir), None) | (None, Some(dir)) => Ok(Some(dir)),
+        (Some(cp), Some(ls)) => {
+            if canonical_dir_path(cp)? == canonical_dir_path(ls)? {
+                Ok(Some(cp))
+            } else {
+                Err(crate::EngineError::Invalid(
+                    "supply either --checkpoint-dir or --law-store-dir (or the same path), not two distinct directories"
+                        .into(),
+                ))
+            }
+        }
+    }
+}
+
 impl LawStore {
     pub(crate) fn open(root: &Path) -> Result<Self> {
         let lock = Arc::new(lock_directory(root)?);
@@ -277,7 +382,15 @@ impl LawStore {
             }
             Err(e) => return Err(failure(LAW_DIRECTORY, e)),
         }
-        Ok(Self { dir, _lock: lock })
+        Ok(Self {
+            dir,
+            _lock: lock,
+            disk_recoveries: LawRecoveryCounters::default(),
+        })
+    }
+
+    pub(crate) fn recovery_snapshot(&self) -> LawRecovery {
+        self.disk_recoveries.snapshot()
     }
 
     pub(crate) fn get_or_fit(
@@ -287,6 +400,7 @@ impl LawStore {
         detail: ReportDetail,
         fit: impl FnOnce() -> Result<LawFit>,
     ) -> Result<(LawFit, bool)> {
+        let target_detail = detail.law_detail();
         let (key, width) = request.identity(cohort)?;
         let name = format!("law_{key}.json");
         let path = self.dir.join(&name);
@@ -305,15 +419,18 @@ impl LawStore {
                 predictions: Arc::new(saved.predictions),
             };
             request.verify(&name, width, &saved)?;
-            if stored.report_detail.is_full() || !detail.is_full() {
-                if stored.report_detail.is_full() && !detail.is_full() {
+            if stored.report_detail.keeps_audit() || !target_detail.keeps_audit() {
+                if stored.report_detail.keeps_audit() && !target_detail.keeps_audit() {
                     saved.project_compact();
                 }
+                self.disk_recoveries.record(request.role, cohort.waves);
                 return Ok((saved, true));
             }
         }
         let fit = fit()?;
-        request.verify(&name, width, &fit)?;
+        request.verify(&name, width, &fit).map_err(|err| {
+            crate::EngineError::Invalid(format!("freshly fitted law failed validation: {err}"))
+        })?;
         #[derive(Serialize)]
         struct Payload<'a> {
             record: &'a LearningRecord,
@@ -323,13 +440,13 @@ impl LawStore {
             record: &fit.record,
             predictions: &fit.predictions,
         };
-        let checksum = ordered_digest(&(&key, detail, &payload));
+        let checksum = ordered_digest(&(&key, target_detail, &payload));
         save_private_json(
             &path,
             true,
             &LawEnvelope {
                 key_digest: key,
-                report_detail: detail,
+                report_detail: target_detail,
                 checksum,
                 payload,
             },

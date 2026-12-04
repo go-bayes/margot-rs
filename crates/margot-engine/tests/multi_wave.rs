@@ -1028,8 +1028,8 @@ fn degraded_exposure_law_surfaces_in_reports_and_fails_when_requested() {
 
     assert!(matches!(
         make_degraded(margot_engine::ReportDetail::Full, true).run(),
-        Err(margot_engine::EngineError::Invalid(message))
-            if message.contains("exposure law degraded to mean-only after candidate failure")
+        Err(margot_engine::EngineError::SharedLaw(inner))
+            if inner.to_string().contains("exposure law degraded to mean-only after candidate failure")
     ));
 
     // When a non-mean candidate succeeds, degraded_exposure_laws must stay empty.
@@ -1042,4 +1042,67 @@ fn degraded_exposure_law_surfaces_in_reports_and_fails_when_requested() {
     healthy.config.fitting.fail_on_degraded_exposure_law = true;
     let ok = healthy.run().unwrap();
     assert!(ok.degraded_exposure_laws.is_empty());
+}
+
+#[test]
+fn eif_report_detail_emits_unit_d_only_when_intervals_eligible_and_roundtrips_cleanly() {
+    let mut full_in = input(3, true, 16);
+    full_in.config.fitting.report_detail = margot_engine::ReportDetail::Full;
+    let full = full_in.run().unwrap();
+
+    let mut eif_in = input(3, true, 16);
+    eif_in.config.fitting.report_detail = margot_engine::ReportDetail::Eif;
+    let eif = eif_in.run().unwrap();
+
+    assert_eq!(eif.natural.point, full.natural.point);
+    assert_eq!(eif.shift.point, full.shift.point);
+    assert_eq!(eif.contrast.point, full.contrast.point);
+    assert_eq!(eif.natural.standard_error, full.natural.standard_error);
+    assert_eq!(eif.shift.standard_error, full.shift.standard_error);
+    assert_eq!(eif.contrast.standard_error, full.contrast.standard_error);
+    assert_eq!(eif.natural.unit_d, full.natural.unit_d);
+    assert_eq!(eif.shift.unit_d, full.shift.unit_d);
+    assert_eq!(eif.natural.unit_d.len(), eif.independent_units);
+    assert!(eif.contrast.unit_d.is_empty());
+
+    let bytes = serde_json::to_vec(&eif).unwrap();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    for stripped in [
+        "\"outer_membership\"",
+        "\"cross_fitted_laws\"",
+        "\"participant_d\"",
+        "\"unit_u\"",
+        "\"augmented_outcome\"",
+        "\"validation_predictions\"",
+    ] {
+        assert!(!text.contains(stripped), "Eif report leaked {stripped}");
+    }
+    assert!(text.contains("\"unit_d\""));
+    let parsed: MultiWaveRunReport = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(parsed.natural.unit_d, eif.natural.unit_d);
+    assert_eq!(parsed.shift.unit_d, eif.shift.unit_d);
+
+    let full_summary =
+        margot_engine::report_export::summary(&serde_json::to_vec(&full).unwrap()).unwrap();
+    let eif_summary = margot_engine::report_export::summary(&bytes).unwrap();
+    assert_eq!(
+        serde_json::to_value(&eif_summary).unwrap(),
+        serde_json::to_value(&full_summary).unwrap()
+    );
+
+    // Point-only Eif report omits unit_d and rejects forged unit_d on deserialisation.
+    let mut point_only = input(3, true, 16);
+    point_only.config.fitting.report_detail = margot_engine::ReportDetail::Eif;
+    point_only.config.fitting.inference = margot_engine::InferenceRequest::PointOnly;
+    let po_report = point_only.run().unwrap();
+    assert!(po_report.natural.unit_d.is_empty());
+    assert!(po_report.shift.unit_d.is_empty());
+    let mut forged = serde_json::to_value(&po_report).unwrap();
+    forged["natural"]["unit_d"] = json!({"c0": 0.1});
+    assert!(serde_json::from_value::<MultiWaveRunReport>(forged).is_err());
+
+    // Eligible Eif report also rejects forged contrast.unit_d.
+    let mut forged_contrast = serde_json::to_value(&eif).unwrap();
+    forged_contrast["contrast"]["unit_d"] = json!({"c0": 0.1});
+    assert!(serde_json::from_value::<MultiWaveRunReport>(forged_contrast).is_err());
 }

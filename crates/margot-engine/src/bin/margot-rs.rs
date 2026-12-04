@@ -17,9 +17,9 @@ use std::{
 };
 
 const HELP: &str = "margot-rs plan REQUEST.json|- [--out FILE] [--overwrite]
-margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
-margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail full|compact] [--out FILE] [--overwrite]
-margot-rs positivity INPUT.json|- [--checkpoint-dir DIR] [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
+margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
+margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--continue-on-outcome-error] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
+margot-rs positivity INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
 margot-rs inspect REPORT.json|- [--format text|json]
 margot-rs export REPORT.json|- --out-dir DIR [--overwrite]
 margot-rs --version | -V";
@@ -28,6 +28,8 @@ margot-rs --version | -V";
 struct Options {
     out: Option<PathBuf>,
     checkpoint_dir: Option<PathBuf>,
+    law_store_dir: Option<PathBuf>,
+    continue_on_outcome_error: bool,
     threads: Option<usize>,
     report_detail: Option<ReportDetail>,
     format: Option<String>,
@@ -62,6 +64,14 @@ impl Options {
                 {
                     opts.checkpoint_dir = Some(value()?.into())
                 }
+                ("run" | "run-batch" | "positivity", "--law-store-dir")
+                    if opts.law_store_dir.is_none() =>
+                {
+                    opts.law_store_dir = Some(value()?.into())
+                }
+                ("run-batch", "--continue-on-outcome-error") if !opts.continue_on_outcome_error => {
+                    opts.continue_on_outcome_error = true;
+                }
                 ("run" | "run-batch" | "positivity", "--threads") if opts.threads.is_none() => {
                     opts.threads = Some(
                         value()?
@@ -77,7 +87,8 @@ impl Options {
                     opts.report_detail = Some(match value()?.as_str() {
                         "full" => ReportDetail::Full,
                         "compact" => ReportDetail::Compact,
-                        _ => return Err(invalid("expected --report-detail full or compact")),
+                        "eif" => ReportDetail::Eif,
+                        _ => return Err(invalid("expected --report-detail full, compact or eif")),
                     });
                 }
                 ("inspect", "--format") if opts.format.is_none() => {
@@ -224,6 +235,8 @@ fn execute() -> Result<ExitCode, EngineError> {
             }
             opts.emit(&input.run_with_options(&PipelineOptions {
                 checkpoint_dir: opts.checkpoint_dir.clone(),
+                law_store_dir: opts.law_store_dir.clone(),
+                continue_on_outcome_error: false,
             })?)?;
         }
         "run" | "run-batch" => {
@@ -238,6 +251,8 @@ fn execute() -> Result<ExitCode, EngineError> {
             input.rewind().map_err(invalid)?;
             let options = PipelineOptions {
                 checkpoint_dir: opts.checkpoint_dir.clone(),
+                law_store_dir: opts.law_store_dir.clone(),
+                continue_on_outcome_error: opts.continue_on_outcome_error,
             };
             match (command.as_str(), version) {
                 ("run", 1) => {
@@ -265,7 +280,12 @@ fn execute() -> Result<ExitCode, EngineError> {
                         serde_json::from_reader(input).map_err(invalid)?;
                     drop(spool);
                     opts.configure_run(&mut input.config.fitting);
-                    opts.emit(&input.run_with_options(&options)?)?;
+                    let report = input.run_with_options(&options)?;
+                    let partial = report.status == "partial";
+                    opts.emit(&report)?;
+                    if partial {
+                        return Ok(ExitCode::from(3));
+                    }
                 }
                 _ => return Err(invalid("unsupported run input schema")),
             }

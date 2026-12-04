@@ -1,11 +1,15 @@
 //! Outcome-wide runs on one baseline population and one realised outer partition.
-use crate::checkpoint::{BatchCheckpoints, LawRecovery, OutcomeBinding};
+use crate::checkpoint::{
+    check_batch_dir_relation, BatchCheckpoints, LawRecovery, LawStore, OutcomeBinding,
+};
 use crate::ensemble::Candidate;
 use crate::multi_wave::MultiWavePlan;
 use crate::pipeline::{
     outer_assignment, run_on_folds, validate_outcome, SharedLawCache, RUN_SCHEMA,
 };
-use crate::{EngineError, PipelineOptions, PolicyImages, Result, RunConfig, RunReport};
+use crate::{
+    EngineError, PipelineOptions, PolicyImages, ReportDetail, Result, RunConfig, RunReport,
+};
 use crate::{MultiWavePolicyImages, MultiWaveRunConfig, MultiWaveRunReport};
 use margot_core::encoding::ordered_digest;
 use margot_core::{OutcomeKind, RegularisationStatus};
@@ -256,6 +260,21 @@ impl BatchRunInput {
     }
 
     pub fn run_with_options(mut self, options: &PipelineOptions) -> Result<BatchRunReport> {
+        if self.config.report_detail == ReportDetail::Eif {
+            return Err(EngineError::Invalid(
+                "report_detail = \"eif\" requires schema version 2".into(),
+            ));
+        }
+        if options.law_store_dir.is_some() {
+            return Err(EngineError::Invalid(
+                "--law-store-dir requires schema version 2".into(),
+            ));
+        }
+        if options.continue_on_outcome_error {
+            return Err(EngineError::Invalid(
+                "--continue-on-outcome-error applies only to schema version 2 batches".into(),
+            ));
+        }
         let configs = self.validate()?;
         let rows = canonical_participant_rows(&self.shared.participant_id);
         if !rows.iter().copied().eq(0..rows.len()) {
@@ -444,11 +463,24 @@ impl<R: serde::de::DeserializeOwned + Serialize> BatchProgress<R> {
             *expected = digest.to_owned();
         }
         if expected != digest {
-            return Err(EngineError::Invalid(format!(
-                "outcome {name:?} has shared_laws_digest {digest}, expected {expected}"
-            )));
+            return Err(EngineError::SharedLaw(Box::new(EngineError::Invalid(
+                format!("outcome {name:?} has shared_laws_digest {digest}, expected {expected}"),
+            ))));
         }
         Ok(())
+    }
+
+    fn drain_shared_timings(&mut self, caches: &mut [Option<SharedLawCache>]) -> f64 {
+        let shared: f64 = caches
+            .iter_mut()
+            .flatten()
+            .map(|c| std::mem::take(&mut c.fit_seconds))
+            .sum();
+        if let Some(t) = &mut self.timings {
+            t.shared_laws_seconds += shared;
+            t.shared_fit_count = caches.iter().flatten().map(SharedLawCache::fit_count).sum();
+        }
+        shared
     }
 
     fn complete(
@@ -471,14 +503,8 @@ impl<R: serde::de::DeserializeOwned + Serialize> BatchProgress<R> {
                 },
             )?;
         }
+        let shared = self.drain_shared_timings(caches);
         if let Some(t) = &mut self.timings {
-            let shared: f64 = caches
-                .iter_mut()
-                .flatten()
-                .map(|c| std::mem::take(&mut c.fit_seconds))
-                .sum();
-            t.shared_laws_seconds += shared;
-            t.shared_fit_count = caches.iter().flatten().map(SharedLawCache::fit_count).sum();
             t.per_outcome_seconds
                 .insert(name.clone(), (seconds - shared).max(0.0));
         }
@@ -530,9 +556,17 @@ pub struct MultiWaveBatchRunInput {
     pub outcomes: Vec<MultiWaveBatchOutcomeSpec>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchOutcomeFailure {
+    pub stage: String,
+    pub error: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct MultiWaveBatchRunReport {
     pub schema_version: u32,
+    pub status: &'static str,
     pub engine_version: String,
     pub trim: f64,
     pub regularisation_status: RegularisationStatus,
@@ -542,6 +576,8 @@ pub struct MultiWaveBatchRunReport {
     pub exposure_law_digests: Vec<String>,
     pub policy_kind: BTreeMap<String, String>,
     pub outcomes: BTreeMap<String, MultiWaveRunReport>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub failed_outcomes: BTreeMap<String, BatchOutcomeFailure>,
     pub batch_timings: Option<BatchTimings>,
 }
 
@@ -631,10 +667,15 @@ impl MultiWaveBatchRunInput {
             .observation_masks
             .last()
             .ok_or_else(|| EngineError::Invalid("missing shared observation masks".into()))?;
+        let mut failed_outcomes = BTreeMap::<String, BatchOutcomeFailure>::new();
+        let mut valid_outcomes = Vec::new();
         let mut configs = Vec::new();
         let mut names = BTreeSet::new();
         for spec in &self.outcomes {
             validate_name(&spec.name, &mut names)?;
+        }
+        drop(names);
+        for spec in self.outcomes {
             let config = outcome_config(
                 &self.config.fitting,
                 spec.outcome_kind,
@@ -647,24 +688,49 @@ impl MultiWaveBatchRunInput {
                 name: spec.name.clone(),
                 cause: Box::new(cause),
             };
-            MultiWaveCohort::validate_terminal(
+            let validation = MultiWaveCohort::validate_terminal(
                 reached,
                 &spec.final_mask,
                 &spec.final_observation_reason,
                 &spec.outcome,
                 &spec.outcome_original_missingness,
             )
-            .map_err(|e| error(e.into()))?;
-            validate_outcome(&config, spec.outcome.iter().flatten().copied()).map_err(error)?;
-            configs.push(MultiWaveRunConfig {
-                fitting: config,
-                nesting_depth_limit: self.config.nesting_depth_limit,
-            });
+            .map_err(EngineError::from)
+            .and_then(|()| validate_outcome(&config, spec.outcome.iter().flatten().copied()));
+            match validation {
+                Ok(()) => {
+                    valid_outcomes.push(spec);
+                    configs.push(MultiWaveRunConfig {
+                        fitting: config,
+                        nesting_depth_limit: self.config.nesting_depth_limit,
+                    });
+                }
+                Err(cause) if options.continue_on_outcome_error => {
+                    failed_outcomes.insert(
+                        spec.name,
+                        BatchOutcomeFailure {
+                            stage: "validation".into(),
+                            error: cause.to_string(),
+                        },
+                    );
+                }
+                Err(cause) => return Err(error(cause)),
+            }
+        }
+        if valid_outcomes.is_empty() {
+            let summary: Vec<_> = failed_outcomes
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", v.error))
+                .collect();
+            return Err(EngineError::Invalid(format!(
+                "all batch outcomes failed validation: {}",
+                summary.join("; ")
+            )));
         }
         let rows = canonical_participant_rows(&self.shared.participant_id);
         if !rows.iter().copied().eq(0..rows.len()) {
             self.shared.reorder(&rows)?;
-            for spec in &mut self.outcomes {
+            for spec in &mut valid_outcomes {
                 reorder_column(&mut spec.final_mask, &rows)?;
                 reorder_column(&mut spec.final_observation_reason, &rows)?;
                 reorder_column(&mut spec.outcome, &rows)?;
@@ -676,7 +742,8 @@ impl MultiWaveBatchRunInput {
             .checkpoint_dir
             .as_deref()
             .map(|dir| (dir, ordered_digest(&self.shared)));
-        let first = self.shared.prepare(&self.outcomes[0])?;
+        let anchor_name = valid_outcomes[0].name.clone();
+        let first = self.shared.prepare(&valid_outcomes[0])?;
         let base = &self.config.fitting;
         let images = [&self.natural, &self.shift];
         let plan = MultiWavePlan::new(&first, images, &self.config)?;
@@ -684,17 +751,50 @@ impl MultiWaveBatchRunInput {
             fitting: self.config.fitting.clone(),
             nesting_depth_limit: Some(plan.depth()),
         };
-        for config in &mut configs {
+        let mut runnable_outcomes = Vec::new();
+        let mut runnable_configs = Vec::new();
+        for (spec, mut config) in valid_outcomes.into_iter().zip(configs) {
             config.nesting_depth_limit = Some(plan.depth());
+            match plan.check_budget(&config.fitting) {
+                Ok(()) => {
+                    runnable_outcomes.push(spec);
+                    runnable_configs.push(config);
+                }
+                Err(cause) if options.continue_on_outcome_error => {
+                    failed_outcomes.insert(
+                        spec.name,
+                        BatchOutcomeFailure {
+                            stage: "budget".into(),
+                            error: cause.to_string(),
+                        },
+                    );
+                }
+                Err(cause) => {
+                    return Err(EngineError::BatchOutcome {
+                        name: spec.name,
+                        cause: Box::new(cause),
+                    });
+                }
+            }
         }
-        for (spec, config) in self.outcomes.iter().zip(&configs) {
-            plan.check_budget(&config.fitting)
-                .map_err(|cause| EngineError::BatchOutcome {
-                    name: spec.name.clone(),
-                    cause: Box::new(cause),
-                })?;
+        if runnable_outcomes.is_empty() {
+            let summary: Vec<_> = failed_outcomes
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", v.error))
+                .collect();
+            return Err(EngineError::Invalid(format!(
+                "all batch outcomes failed preflight: {}",
+                summary.join("; ")
+            )));
         }
         let folds = first.assign_folds(base.outer_folds, base.root_seed)?;
+        let mut same_law_store = match (
+            options.checkpoint_dir.as_deref(),
+            options.law_store_dir.as_deref(),
+        ) {
+            (Some(cp), Some(ls)) => check_batch_dir_relation(cp, ls)?,
+            _ => false,
+        };
         let checkpoints = checkpoint
             .map(|(dir, digest)| {
                 BatchCheckpoints::open(
@@ -704,17 +804,28 @@ impl MultiWaveBatchRunInput {
                     images,
                     folds.row_digest(),
                     resolved_base.batch_checkpoint_config(),
-                    self.outcomes.iter().zip(&configs).map(|(spec, config)| {
-                        OutcomeBinding::new(&spec.name, spec, config.batch_checkpoint_config())
-                    }),
+                    runnable_outcomes
+                        .iter()
+                        .zip(&runnable_configs)
+                        .map(|(spec, config)| {
+                            OutcomeBinding::new(&spec.name, spec, config.batch_checkpoint_config())
+                        }),
                 )
             })
             .transpose()?;
-        let law_store = checkpoints
-            .as_ref()
-            .map(BatchCheckpoints::law_store)
-            .transpose()?;
-        let mut law_recovery = LawRecovery::default();
+        if let (Some(cp), Some(ls)) = (
+            options.checkpoint_dir.as_deref(),
+            options.law_store_dir.as_deref(),
+        ) {
+            // Re-check after checkpoint creation to resolve case-insensitive filesystem aliases.
+            same_law_store = check_batch_dir_relation(cp, ls)?;
+        }
+        let law_store = match (options.law_store_dir.as_deref(), checkpoints.as_ref()) {
+            (Some(_), Some(cp)) if same_law_store => Some(cp.law_store()?),
+            (Some(ls), _) => Some(LawStore::open(ls)?),
+            (None, Some(cp)) => Some(cp.law_store()?),
+            (None, None) => None,
+        };
         let mut progress = BatchProgress::<MultiWaveRunReport>::restore(
             checkpoints,
             base.record_timings,
@@ -724,7 +835,7 @@ impl MultiWaveBatchRunInput {
             .map(|_| Some(SharedLawCache::default()))
             .collect();
         let mut working = None::<MultiWaveCohort>;
-        for (index, (spec, config)) in self.outcomes.into_iter().zip(configs).enumerate() {
+        for (spec, config) in runnable_outcomes.into_iter().zip(runnable_configs) {
             if let Some(saved) = progress.outcomes.get_mut(&spec.name) {
                 if !config.fitting.record_timings {
                     saved.config.fitting.max_threads = config.fitting.max_threads;
@@ -733,10 +844,11 @@ impl MultiWaveBatchRunInput {
             }
             let started = Instant::now();
             let rebound;
-            let (cohort, assignment) = if index == 0 {
-                (&first, &folds)
+            let is_anchor = spec.name == anchor_name;
+            let outcome_result = if is_anchor {
+                Ok((&first, &folds))
             } else {
-                let cohort = working
+                match working
                     .take()
                     .unwrap_or_else(|| first.clone())
                     .with_terminal(
@@ -744,13 +856,22 @@ impl MultiWaveBatchRunInput {
                         spec.final_observation_reason,
                         spec.outcome,
                         spec.outcome_original_missingness,
-                    )?;
-                let cohort: &MultiWaveCohort = working.insert(cohort);
-                rebound = folds.for_cohort(cohort)?;
-                (cohort, &rebound)
+                    ) {
+                    Ok(cohort) => {
+                        let cohort: &MultiWaveCohort = working.insert(cohort);
+                        match folds.for_cohort(cohort) {
+                            Ok(assignment) => {
+                                rebound = assignment;
+                                Ok((cohort, &rebound))
+                            }
+                            Err(e) => Err(EngineError::from(e)),
+                        }
+                    }
+                    Err(e) => Err(EngineError::from(e)),
+                }
             };
-            let (report, digest, seconds) = config
-                .run_on_folds(
+            let run_result = outcome_result.and_then(|(cohort, assignment)| {
+                config.run_on_folds(
                     cohort,
                     &plan,
                     assignment,
@@ -758,27 +879,59 @@ impl MultiWaveBatchRunInput {
                     law_store.as_ref(),
                     started,
                 )
-                .map_err(|cause| match cause {
-                    EngineError::Checkpoint { .. } => cause,
-                    cause => EngineError::BatchOutcome {
-                        name: spec.name.clone(),
+            });
+            let (report, digest, seconds) = match run_result {
+                Ok(done) => done,
+                Err(cause) => {
+                    progress.drain_shared_timings(&mut caches);
+                    let fatal = matches!(
+                        cause,
+                        EngineError::Checkpoint { .. }
+                            | EngineError::IncompatibleCheckpoint { .. }
+                            | EngineError::SharedLaw(_)
+                    );
+                    if fatal {
+                        return Err(cause);
+                    }
+                    if options.continue_on_outcome_error {
+                        failed_outcomes.insert(
+                            spec.name,
+                            BatchOutcomeFailure {
+                                stage: "fit".into(),
+                                error: cause.to_string(),
+                            },
+                        );
+                        continue;
+                    }
+                    return Err(EngineError::BatchOutcome {
+                        name: spec.name,
                         cause: Box::new(cause),
-                    },
-                })?;
-            if let Some(recovered) = report
-                .timings
-                .as_ref()
-                .and_then(|t| t.law_recovery.as_ref())
-            {
-                law_recovery.accumulate(recovered);
-            }
+                    });
+                }
+            };
             progress.complete(spec.name, report, digest, seconds, &mut caches)?;
         }
-        if let Some(timing) = &mut progress.timings {
-            timing.law_recovery = law_store.as_ref().map(|_| law_recovery);
+        if progress.outcomes.is_empty() {
+            let summary: Vec<_> = failed_outcomes
+                .iter()
+                .map(|(k, v)| format!("{k}: {}", v.error))
+                .collect();
+            return Err(EngineError::Invalid(format!(
+                "all batch outcomes failed: {}",
+                summary.join("; ")
+            )));
         }
+        if let Some(timing) = &mut progress.timings {
+            timing.law_recovery = law_store.as_ref().map(LawStore::recovery_snapshot);
+        }
+        let status = if failed_outcomes.is_empty() {
+            "completed"
+        } else {
+            "partial"
+        };
         Ok(MultiWaveBatchRunReport {
             schema_version: 2,
+            status,
             engine_version: env!("CARGO_PKG_VERSION").into(),
             trim: base.trim.value(),
             regularisation_status: base.trim.status(),
@@ -798,6 +951,7 @@ impl MultiWaveBatchRunInput {
                 .map(|r| r.policy_kind.clone())
                 .unwrap_or_default(),
             outcomes: progress.outcomes,
+            failed_outcomes,
             batch_timings: progress.timings,
         })
     }

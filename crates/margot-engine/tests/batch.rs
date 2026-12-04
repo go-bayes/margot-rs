@@ -771,3 +771,185 @@ fn batch_text_inspection_surfaces_degraded_exposure_laws_per_outcome() {
         "{rendered}"
     );
 }
+
+#[test]
+fn law_store_dir_reuses_laws_across_distinct_shifts_and_guards_lock_paths() {
+    let law_dir = common::Directory::create();
+    let cp_a = common::Directory::create();
+    let cp_b = common::Directory::create();
+
+    let (mut batch_a, _) = fixture::three_wave();
+    batch_a.config.fitting.record_timings = true;
+    batch_a.config.fitting.report_detail = margot_engine::ReportDetail::Compact;
+    // Shift every occasion so all exposure laws are fitted and stored.
+    batch_a.shift = margot_engine::MultiWavePolicyImages::Shared(vec![1, 1]);
+    let opts_a = margot_engine::PipelineOptions {
+        checkpoint_dir: Some(cp_a.0.clone()),
+        law_store_dir: Some(law_dir.0.clone()),
+        continue_on_outcome_error: false,
+    };
+    let report_a = batch_a.clone().run_with_options(&opts_a).unwrap();
+    assert_eq!(report_a.status, "completed");
+    // Empty law store on cold start must record zero disk recoveries (memory cache hits are not disk reads).
+    let cold_recovery = report_a
+        .batch_timings
+        .as_ref()
+        .unwrap()
+        .law_recovery
+        .as_ref()
+        .unwrap();
+    assert_eq!(cold_recovery.recovered_shared_laws, 0);
+    assert_eq!(cold_recovery.recovered_terminal_observation_laws, 0);
+    assert_eq!(cold_recovery.recovered_terminal_outcome_laws, 0);
+
+    // Second shift (all zeros) with Eif detail must reuse Compact laws from the shared law_store_dir.
+    let mut batch_b = batch_a.clone();
+    batch_b.shift = margot_engine::MultiWavePolicyImages::Shared(vec![0, 0]);
+    batch_b.config.fitting.report_detail = margot_engine::ReportDetail::Eif;
+    let opts_b = margot_engine::PipelineOptions {
+        checkpoint_dir: Some(cp_b.0.clone()),
+        law_store_dir: Some(law_dir.0.clone()),
+        continue_on_outcome_error: false,
+    };
+    let report_b = batch_b.clone().run_with_options(&opts_b).unwrap();
+    let recovery = report_b
+        .batch_timings
+        .as_ref()
+        .unwrap()
+        .law_recovery
+        .as_ref()
+        .unwrap();
+    assert!(recovery.recovered_shared_laws > 0);
+    assert!(recovery.recovered_terminal_observation_laws > 0);
+    assert!(recovery.recovered_terminal_outcome_laws > 0);
+    assert_eq!(report_b.batch_timings.as_ref().unwrap().shared_fit_count, 0);
+
+    // Cold run of shift B without law store must match point estimates and unit_d identically.
+    let mut cold_b = batch_b.clone();
+    cold_b.config.fitting.record_timings = false;
+    let cold_report = cold_b.run().unwrap();
+    for (name, est) in &report_b.outcomes {
+        assert_eq!(est.natural.point, cold_report.outcomes[name].natural.point);
+        assert_eq!(est.shift.point, cold_report.outcomes[name].shift.point);
+        assert_eq!(
+            est.natural.unit_d,
+            cold_report.outcomes[name].natural.unit_d
+        );
+        assert_eq!(est.shift.unit_d, cold_report.outcomes[name].shift.unit_d);
+    }
+
+    // Same directory for checkpoint_dir and law_store_dir shares one lock without deadlocking.
+    let same_dir = common::Directory::create();
+    let opts_same = margot_engine::PipelineOptions {
+        checkpoint_dir: Some(same_dir.0.clone()),
+        law_store_dir: Some(same_dir.0.clone()),
+        continue_on_outcome_error: false,
+    };
+    assert_eq!(
+        batch_a.clone().run_with_options(&opts_same).unwrap().status,
+        "completed"
+    );
+
+    // Nested law_store_dir inside checkpoint_dir is rejected fail-closed (including via `..` traversal).
+    let nested = margot_engine::PipelineOptions {
+        checkpoint_dir: Some(same_dir.0.clone()),
+        law_store_dir: Some(same_dir.0.join("nested")),
+        continue_on_outcome_error: false,
+    };
+    assert!(matches!(
+        batch_a.clone().run_with_options(&nested),
+        Err(EngineError::Invalid(msg)) if msg.contains("must not nest")
+    ));
+    let nested_dotdot = margot_engine::PipelineOptions {
+        checkpoint_dir: Some(same_dir.0.join("nonexistent/../cp_sub")),
+        law_store_dir: Some(same_dir.0.join("cp_sub/child")),
+        continue_on_outcome_error: false,
+    };
+    assert!(matches!(
+        batch_a.run_with_options(&nested_dotdot),
+        Err(EngineError::Invalid(msg)) if msg.contains("must not nest")
+    ));
+}
+
+#[test]
+fn batch_isolation_recovers_partial_outcomes_and_keeps_shared_errors_fatal() {
+    let cp = common::Directory::create();
+    let (mut batch, _) = fixture::three_wave();
+    batch.config.fitting.record_timings = true;
+    // Outcome 0 fails validation (outcome present where final_mask is false), testing first-valid anchor.
+    let bad_zero = batch.outcomes[0].name.clone();
+    let good_one = batch.outcomes[1].name.clone();
+    let mut bad_first = batch.outcomes[0].clone();
+    let hidden = bad_first
+        .final_mask
+        .iter()
+        .position(|&obs| !obs)
+        .expect("at least one censored row");
+    bad_first.outcome[hidden] = Some(999.0);
+    batch.outcomes[0] = bad_first;
+
+    // Strict mode (default) fails fast on outcome 0.
+    assert!(batch.clone().run().is_err());
+
+    // Isolated mode skips bad outcome 0, completes good outcome 1, and records status = "partial".
+    let opts = margot_engine::PipelineOptions {
+        checkpoint_dir: Some(cp.0.clone()),
+        law_store_dir: None,
+        continue_on_outcome_error: true,
+    };
+    let partial = batch.run_with_options(&opts).unwrap();
+    assert_eq!(partial.status, "partial");
+    assert!(partial.outcomes.contains_key(&good_one));
+    assert!(!partial.outcomes.contains_key(&bad_zero));
+    assert_eq!(partial.failed_outcomes[&bad_zero].stage, "validation");
+
+    // Inspect summary reflects status = "partial" and failed_outcomes.
+    let bytes = serde_json::to_vec(&partial).unwrap();
+    let summary = margot_engine::report_export::summary(&bytes).unwrap();
+    let summary_json = serde_json::to_value(&summary).unwrap();
+    assert_eq!(summary_json["status"], json!("partial"));
+    assert!(summary_json["failed_outcomes"][&bad_zero].is_object());
+    let mut text = Vec::new();
+    margot_engine::report_export::write_text(&mut text, &summary).unwrap();
+    assert!(String::from_utf8(text)
+        .unwrap()
+        .contains("Failed outcomes (1):"));
+
+    // Fixing outcome 0 and resuming recovers good_one from checkpoint and completes with status = "completed".
+    let (mut fixed, _) = fixture::three_wave();
+    fixed.config.fitting.record_timings = true;
+    let completed = fixed.run_with_options(&opts).unwrap();
+    assert_eq!(completed.status, "completed");
+    assert!(completed.failed_outcomes.is_empty());
+    assert!(completed
+        .batch_timings
+        .as_ref()
+        .unwrap()
+        .resumed_outcomes
+        .contains(&good_one));
+
+    // Shared exposure-law degradation stays fatal even with continue_on_outcome_error = true.
+    let (mut degraded, _) = fixture::three_wave();
+    degraded.shared.exposure_domain = vec![0, 1, 2];
+    degraded.natural = margot_engine::MultiWavePolicyImages::Shared(vec![0, 1, 2]);
+    degraded.shift = margot_engine::MultiWavePolicyImages::ByOccasion(vec![
+        vec![0, 1, 2],
+        vec![1, 1, 1],
+        vec![1, 1, 1],
+    ]);
+    degraded.config.fitting.skip_identity_exposure_laws = true;
+    degraded.config.fitting.fail_on_degraded_exposure_law = true;
+    degraded.config.fitting.exposure = serde_json::from_value(json!([
+        {"algorithm": "mean"},
+        {"algorithm": "proportional_odds"}
+    ]))
+    .unwrap();
+    assert!(matches!(
+        degraded.run_with_options(&margot_engine::PipelineOptions {
+            checkpoint_dir: None,
+            law_store_dir: None,
+            continue_on_outcome_error: true,
+        }),
+        Err(EngineError::SharedLaw(_))
+    ));
+}

@@ -328,6 +328,7 @@ fn compact_preserves_scientific_results_and_learning_for_both_outcomes() {
             a.augmented_outcome.clear();
             a.participant_d.clear();
             a.unit_u.clear();
+            a.unit_d.clear();
         }
         let a = full.risk_ratio.as_ref().unwrap();
         let b = compact.risk_ratio.as_ref().unwrap();

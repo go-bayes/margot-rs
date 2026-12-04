@@ -20,7 +20,7 @@ local({
       break
     }
   }
-  sources <- file.path(script_dir, "margotrs", "R", c("client.R", "presets.R"))
+  sources <- file.path(script_dir, "margotrs", "R", c("client.R", "presets.R", "lmtp.R"))
   if (!all(file.exists(sources))) {
     stop("Cannot find the margotrs package sources. Install margotrs and call library(margotrs), or source this file from a complete repository checkout.")
   }

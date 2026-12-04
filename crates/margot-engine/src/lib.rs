@@ -23,6 +23,7 @@ pub enum EngineError {
         name: String,
         cause: Box<EngineError>,
     },
+    SharedLaw(Box<EngineError>),
     IncompatibleCheckpoint {
         expected: String,
         found: String,
@@ -46,6 +47,7 @@ impl std::fmt::Display for EngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BatchOutcome { name, cause } => write!(f, "outcome {name:?}: {cause}"),
+            Self::SharedLaw(cause) => write!(f, "shared law: {cause}"),
             Self::IncompatibleCheckpoint { expected, found } => write!(
                 f,
                 "incompatible checkpoint: expected {expected}, found {found}"

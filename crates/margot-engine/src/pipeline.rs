@@ -22,9 +22,11 @@ use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Instant};
 
 pub(crate) const RUN_SCHEMA: u32 = 1;
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct PipelineOptions {
     pub checkpoint_dir: Option<PathBuf>,
+    pub law_store_dir: Option<PathBuf>,
+    pub continue_on_outcome_error: bool,
 }
 
 pub(crate) const INFERENCE_CONVENTION: &str = "D = w*(phi-point)/mean(w). U sums w*(phi-point) within independent units. Paired covariance uses the finite-unit correction. Eligible intervals use the two-sided 95% normal critical value. Weight-estimation uncertainty is omitted.";
@@ -40,11 +42,29 @@ pub enum ReportDetail {
     #[default]
     Full,
     Compact,
+    Eif,
 }
 
 impl ReportDetail {
     pub(crate) fn is_full(&self) -> bool {
         *self == Self::Full
+    }
+
+    pub(crate) fn keeps_audit(self) -> bool {
+        self == Self::Full
+    }
+
+    pub(crate) fn keeps_eif(self) -> bool {
+        matches!(self, Self::Full | Self::Eif)
+    }
+
+    /// Law-store files store full or compact nuisance records; Eif shares Compact law files.
+    pub(crate) fn law_detail(self) -> Self {
+        if self.keeps_audit() {
+            Self::Full
+        } else {
+            Self::Compact
+        }
     }
 }
 
@@ -177,6 +197,21 @@ impl RunInput {
         if self.schema_version != RUN_SCHEMA {
             return Err(EngineError::Invalid("unsupported run input schema".into()));
         }
+        if self.config.report_detail == ReportDetail::Eif {
+            return Err(EngineError::Invalid(
+                "report_detail = \"eif\" requires schema version 2".into(),
+            ));
+        }
+        if options.law_store_dir.is_some() {
+            return Err(EngineError::Invalid(
+                "--law-store-dir requires schema version 2".into(),
+            ));
+        }
+        if options.continue_on_outcome_error {
+            return Err(EngineError::Invalid(
+                "--continue-on-outcome-error applies only to schema version 2 batches".into(),
+            ));
+        }
         let domain = &self.cohort.exposure_domain;
         let natural = self.natural.resolve(domain)?;
         let shift = self.shift.resolve(domain)?;
@@ -233,6 +268,8 @@ pub struct Estimate {
     pub participant_d: BTreeMap<String, f64>,
     #[serde(default)]
     pub unit_u: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub unit_d: BTreeMap<String, f64>,
 }
 impl Estimate {
     pub(crate) fn from_sdr(est: margot_sdr::Estimate<'_>) -> Self {
@@ -257,6 +294,11 @@ impl Estimate {
                 .unit_totals
                 .into_iter()
                 .map(|(id, u)| (id.into(), u))
+                .collect(),
+            unit_d: est
+                .unit_d
+                .into_iter()
+                .map(|(id, d)| (id.into(), d))
                 .collect(),
         }
     }
@@ -457,12 +499,75 @@ struct CachedLawFit {
     include_training: bool,
     partition_digest: String,
     report_detail: ReportDetail,
-    fit: Result<LawFit>,
+    fit: LawFit,
 }
 
 impl SharedLawCache {
     pub(crate) fn fit_count(&self) -> usize {
         self.fit_attempts
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        task: &str,
+        include_training: bool,
+        partition_digest: &str,
+        spec_digest: &str,
+        report_detail: ReportDetail,
+    ) -> Result<Option<LawFit>> {
+        let key = SharedLawKey {
+            task: task.to_owned(),
+            include_training,
+            partition_digest: partition_digest.to_owned(),
+            spec_digest: spec_digest.to_owned(),
+        };
+        let Some(saved) = self.fits.get(&key) else {
+            return Ok(None);
+        };
+        if saved.include_training != include_training || saved.partition_digest != partition_digest
+        {
+            return Err(EngineError::SharedLaw(Box::new(EngineError::Invalid(
+                format!(
+                    "shared law cache mismatch for {task}: expected ({include_training}, {partition_digest}), found ({}, {})",
+                    saved.include_training, saved.partition_digest
+                ),
+            ))));
+        }
+        let target_detail = report_detail.law_detail();
+        if saved.report_detail.keeps_audit() || !target_detail.keeps_audit() {
+            let mut fit = saved.fit.clone();
+            if saved.report_detail.keeps_audit() && !target_detail.keeps_audit() {
+                fit.project_compact();
+            }
+            return Ok(Some(fit));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn insert(
+        &mut self,
+        task: &str,
+        include_training: bool,
+        partition_digest: &str,
+        spec_digest: String,
+        report_detail: ReportDetail,
+        fit: LawFit,
+    ) {
+        let key = SharedLawKey {
+            task: task.to_owned(),
+            include_training,
+            partition_digest: partition_digest.to_owned(),
+            spec_digest,
+        };
+        self.fits.insert(
+            key,
+            CachedLawFit {
+                include_training,
+                partition_digest: partition_digest.to_owned(),
+                report_detail: report_detail.law_detail(),
+                fit,
+            },
+        );
     }
 
     pub(crate) fn get_or_fit(
@@ -474,43 +579,29 @@ impl SharedLawCache {
         report_detail: ReportDetail,
         fit: impl FnOnce() -> Result<LawFit>,
     ) -> Result<LawFit> {
-        use std::collections::btree_map::Entry;
-        let key = SharedLawKey {
-            task: task.to_owned(),
+        if let Some(hit) = self.lookup(
+            task,
             include_training,
-            partition_digest: partition_digest.to_owned(),
-            spec_digest,
-        };
-        let entry = self.fits.entry(key);
-        if let Entry::Occupied(entry) = &entry {
-            let saved = entry.get();
-            if saved.include_training != include_training
-                || saved.partition_digest != partition_digest
-            {
-                return Err(EngineError::Invalid(format!(
-                    "shared law cache mismatch for {task}: expected ({include_training}, {partition_digest}), found ({}, {})",
-                    saved.include_training, saved.partition_digest
-                )));
-            }
-            if saved.report_detail.is_full() || !report_detail.is_full() {
-                let mut fit = saved.fit.clone()?;
-                if saved.report_detail.is_full() && !report_detail.is_full() {
-                    fit.project_compact();
-                }
-                return Ok(fit);
-            }
+            partition_digest,
+            &spec_digest,
+            report_detail,
+        )? {
+            return Ok(hit);
         }
         let started = Instant::now();
-        let fit = fit();
+        let result = fit();
         self.fit_attempts += 1;
         self.fit_seconds += started.elapsed().as_secs_f64();
-        entry.insert_entry(CachedLawFit {
+        let fit = result?;
+        self.insert(
+            task,
             include_training,
-            partition_digest: partition_digest.to_owned(),
+            partition_digest,
+            spec_digest,
             report_detail,
-            fit: fit.clone(),
-        });
-        fit
+            fit.clone(),
+        );
+        Ok(fit)
     }
 }
 
@@ -1873,7 +1964,7 @@ mod tests {
         }
         assert_eq!(cache.fit_count(), 2 * 2 * 3);
         for entry in cache.fits.values() {
-            let fit = entry.fit.as_ref().unwrap();
+            let fit = &entry.fit;
             assert!(fit
                 .record
                 .candidates
@@ -1922,18 +2013,18 @@ mod tests {
 
         cache.fits.get_mut(&exposure_key).unwrap().include_training = false;
         assert!(
-            matches!(laws(&input.config, Some(&mut cache), &part, true), Err(EngineError::Invalid(s)) if s.contains("cache mismatch"))
+            matches!(laws(&input.config, Some(&mut cache), &part, true), Err(EngineError::SharedLaw(inner)) if inner.to_string().contains("cache mismatch"))
         );
         let saved = cache.fits.get_mut(&exposure_key).unwrap();
         saved.include_training = true;
         saved.partition_digest.clear();
         assert!(
-            matches!(laws(&input.config, Some(&mut cache), &part, true), Err(EngineError::Invalid(s)) if s.contains("cache mismatch"))
+            matches!(laws(&input.config, Some(&mut cache), &part, true), Err(EngineError::SharedLaw(inner)) if inner.to_string().contains("cache mismatch"))
         );
         cache.fits.get_mut(&exposure_key).unwrap().partition_digest = digest;
         for key in [exposure_key, observation_key] {
             let saved = cache.fits.get_mut(&key).unwrap();
-            Arc::get_mut(&mut saved.fit.as_mut().unwrap().predictions).unwrap()[0].row_digest =
+            Arc::get_mut(&mut saved.fit.predictions).unwrap()[0].row_digest =
                 ordered_digest(&["foreign"]);
         }
         assert!(

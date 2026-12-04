@@ -121,6 +121,26 @@ margot_rs_prepare_multi_wave_input <- function(data, id, weight = NULL, exposure
   ifelse(!reached, "not_reached", ifelse(observed, "observed", "unknown"))
 }
 
+.margot_rs_unicode_whitespace <- c(
+  0x0009L:0x000DL, 0x0020L, 0x0085L, 0x00A0L, 0x1680L,
+  0x2000L:0x200AL, 0x2028L, 0x2029L, 0x202FL, 0x205FL, 0x3000L
+)
+
+.margot_rs_validate_outcome_name <- function(name) {
+  if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name)) {
+    stop("batch outcome names must be nonempty, trimmed and free of control characters")
+  }
+  cps <- utf8ToInt(enc2utf8(name))
+  if (!length(cps) || anyNA(cps) ||
+      cps[[1L]] %in% .margot_rs_unicode_whitespace ||
+      cps[[length(cps)]] %in% .margot_rs_unicode_whitespace ||
+      any(cps <= 0x1FL | (cps >= 0x7FL & cps <= 0x9FL))) {
+    stop("batch outcome names must be nonempty, trimmed and free of control characters")
+  }
+  if (name == "__batch__") stop("reserved batch outcome name __batch__")
+  invisible(name)
+}
+
 # masks name the shared R2 through RT columns; each endpoint names its own final mask
 margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, exposures, covariates_by_occasion,
                                                      outcomes, cluster = NULL, masks, exposure_domain, natural,
@@ -164,11 +184,7 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, ex
       stop("outcome_kind must be continuous or binary for batch outcome at index ", i)
     }
     name <- spec$name
-    if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name) || trimws(name) != name ||
-        grepl("\\p{Cc}", enc2utf8(name), perl = TRUE)) {
-      stop("batch outcome names must be nonempty, trimmed and free of control characters")
-    }
-    if (name == "__batch__") stop("reserved batch outcome name __batch__")
+    .margot_rs_validate_outcome_name(name)
     outcome_names[[i]] <- name
     if (anyDuplicated(outcome_names[seq_len(i)])) stop("batch outcome names must be unique")
     if (!is.null(spec$request_risk_ratio)) .margot_rs_flag(spec$request_risk_ratio, "request_risk_ratio")
@@ -519,7 +535,9 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
     choices$all_zero_policy <- c("fail", "best_validation_loss")
   }
   if (!is.null(config$weight_mechanism)) choices$weight_mechanism <- c("known_baseline_rule", "estimated", "unknown")
-  if (!is.null(config$report_detail)) choices$report_detail <- c("full", "compact")
+  if (!is.null(config$report_detail)) {
+    choices$report_detail <- if (!outcome_free && schema_version == 2L) c("full", "compact", "eif") else c("full", "compact")
+  }
   for (name in names(choices)) {
     value <- config[[name]]
     if (!is.character(value) || length(value) != 1L || !is.null(dim(value))) stop("invalid ", name)
@@ -601,7 +619,7 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
 
 .margot_rs_read <- function(path) jsonlite::read_json(path, simplifyVector = FALSE)
 
-.margot_rs_call <- function(bin, args, stdout, plan_output = NULL) {
+.margot_rs_call <- function(bin, args, stdout, plan_output = NULL, partial_batch_output = NULL) {
   stderr <- tempfile()
   on.exit(unlink(stderr))
   status <- system2(bin, shQuote(args), stdout = stdout, stderr = stderr)
@@ -611,6 +629,12 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
   if (!is.null(plan_output) && status == 2L) {
     plan <- if (file.size(stdout) == 0 && file.exists(plan_output)) .margot_rs_read(plan_output) else reply
     if (!is.null(plan$planner_version) && identical(plan$status, "invalid")) return(invisible(status))
+  }
+  if (!is.null(partial_batch_output) && status == 3L && file.exists(partial_batch_output)) {
+    partial <- tryCatch(.margot_rs_read(partial_batch_output), error = function(e) NULL)
+    if (identical(partial$status, "partial") && length(partial$outcomes) > 0L && length(partial$failed_outcomes) > 0L) {
+      return(invisible(status))
+    }
   }
   if (!is.null(reply$error)) message <- as.character(jsonlite::toJSON(reply$error, auto_unbox = TRUE))
   stop("margot-rs ", args[[1L]], " exited ", status, if (nzchar(message)) paste0(": ", message), call. = FALSE)
@@ -651,22 +675,27 @@ margot_rs_inspect <- function(report_path, format = c("text", "json"), bin = mar
 }
 
 margot_rs_run <- function(input, out_dir, checkpoint_dir = NULL, threads = NULL, overwrite = FALSE,
-                          export_csv = TRUE, bin = margot_rs_locate_bin(), allow_in_repo = FALSE, report_detail = NULL) {
-  .margot_rs_execute_run("run", input, out_dir, checkpoint_dir, threads, overwrite, export_csv, bin, allow_in_repo, report_detail)
+                          export_csv = TRUE, bin = margot_rs_locate_bin(), allow_in_repo = FALSE,
+                          report_detail = NULL, law_store_dir = NULL) {
+  .margot_rs_execute_run("run", input, out_dir, checkpoint_dir, threads, overwrite, export_csv, bin,
+                         allow_in_repo, report_detail, law_store_dir = law_store_dir)
 }
 
 margot_rs_run_batch <- function(input, out_dir, threads = NULL, overwrite = FALSE,
                                 bin = margot_rs_locate_bin(), allow_in_repo = FALSE, report_detail = NULL,
-                                checkpoint_dir = NULL, export_csv = TRUE) {
+                                checkpoint_dir = NULL, export_csv = TRUE, law_store_dir = NULL,
+                                continue_on_outcome_error = FALSE) {
   if (!is.null(names(input$outcomes))) input$outcomes <- unname(input$outcomes)
-  .margot_rs_execute_run("run-batch", input, out_dir, checkpoint_dir, threads, overwrite, export_csv, bin, allow_in_repo, report_detail)
+  .margot_rs_execute_run("run-batch", input, out_dir, checkpoint_dir, threads, overwrite, export_csv, bin,
+                         allow_in_repo, report_detail, law_store_dir = law_store_dir,
+                         continue_on_outcome_error = continue_on_outcome_error)
 }
 
 margot_rs_positivity <- function(input, out_dir, threads = NULL, overwrite = FALSE, export_csv = TRUE,
                                  bin = margot_rs_locate_bin(), allow_in_repo = FALSE,
-                                 report_detail = NULL, checkpoint_dir = NULL) {
+                                 report_detail = NULL, checkpoint_dir = NULL, law_store_dir = NULL) {
   .margot_rs_execute_run("positivity", input, out_dir, checkpoint_dir, threads, overwrite, export_csv, bin,
-                         allow_in_repo, report_detail)
+                         allow_in_repo, report_detail, law_store_dir = law_store_dir)
 }
 
 .margot_rs_table_names <- c("estimates", "support", "learning", "timings")
@@ -762,15 +791,117 @@ margot_rs_read_tables <- function(result) {
   TRUE
 }
 
-.margot_rs_execute_run <- function(command, input, out_dir, checkpoint_dir, threads, overwrite, export_csv, bin, allow_in_repo, report_detail) {
+.margot_rs_patch_batch_report_json <- function(path, preflight_failed, existing_failed) {
+  raw_bytes <- readBin(path, what = "raw", n = file.info(path)$size)
+  txt <- rawToChar(raw_bytes)
+  Encoding(txt) <- "UTF-8"
+  chars <- strsplit(txt, "", fixed = TRUE)[[1L]]
+  n <- length(chars)
+  # Locate top-level object key/value spans without re-serialising other report fields.
+  skip_ws <- function(i) {
+    while (i <= n && chars[[i]] %in% c(" ", "\t", "\r", "\n")) i <- i + 1L
+    i
+  }
+  scan_string <- function(i) {
+    i <- i + 1L
+    while (i <= n) {
+      ch <- chars[[i]]
+      if (ch == "\\") {
+        i <- i + 2L
+      } else if (ch == "\"") {
+        return(i)
+      } else {
+        i <- i + 1L
+      }
+    }
+    stop("unterminated JSON string in staged batch report")
+  }
+  scan_value <- function(i) {
+    i <- skip_ws(i)
+    ch <- chars[[i]]
+    if (ch == "\"") return(scan_string(i))
+    if (ch %in% c("{", "[")) {
+      depth <- 0L
+      while (i <= n) {
+        c2 <- chars[[i]]
+        if (c2 == "\"") {
+          i <- scan_string(i) + 1L
+          next
+        }
+        if (c2 %in% c("{", "[")) depth <- depth + 1L
+        if (c2 %in% c("}", "]")) {
+          depth <- depth - 1L
+          if (depth == 0L) return(i)
+        }
+        i <- i + 1L
+      }
+      stop("unterminated JSON container in staged batch report")
+    }
+    while (i <= n && !(chars[[i]] %in% c(",", "}", "]", " ", "\t", "\r", "\n"))) i <- i + 1L
+    i - 1L
+  }
+  i <- skip_ws(1L)
+  if (i > n || chars[[i]] != "{") stop("expected JSON object in staged batch report")
+  i <- skip_ws(i + 1L)
+  entries <- list()
+  while (i <= n && chars[[i]] != "}") {
+    k_start <- i
+    k_end <- scan_string(k_start)
+    key <- jsonlite::fromJSON(paste0(chars[k_start:k_end], collapse = ""))
+    i <- skip_ws(k_end + 1L)
+    if (i > n || chars[[i]] != ":") stop("expected ':' in staged batch report")
+    v_start <- skip_ws(i + 1L)
+    v_end <- scan_value(v_start)
+    entries[[key]] <- list(k_start = k_start, v_start = v_start, v_end = v_end)
+    i <- skip_ws(v_end + 1L)
+    if (i <= n && chars[[i]] == ",") i <- skip_ws(i + 1L)
+  }
+  if (is.null(entries$status)) stop("missing status field in staged batch report")
+  merged_failed <- c(preflight_failed, if (is.null(existing_failed)) list() else existing_failed)
+  failed_json <- as.character(jsonlite::toJSON(merged_failed, auto_unbox = TRUE))
+  # Build replacement edits sorted from right to left so earlier indices remain valid.
+  edits <- list(list(start = entries$status$v_start, end = entries$status$v_end, text = "\"partial\""))
+  if (!is.null(entries$failed_outcomes)) {
+    edits[[2L]] <- list(start = entries$failed_outcomes$v_start, end = entries$failed_outcomes$v_end, text = failed_json)
+  } else {
+    insert_pos <- entries$status$v_end
+    edits[[2L]] <- list(start = insert_pos + 1L, end = insert_pos, text = paste0(",\"failed_outcomes\":", failed_json))
+  }
+  ord <- order(vapply(edits, `[[`, integer(1L), "start"), decreasing = TRUE)
+  out_txt <- txt
+  for (idx in ord) {
+    ed <- edits[[idx]]
+    prefix <- if (ed$start > 1L) substr(out_txt, 1L, ed$start - 1L) else ""
+    suffix <- if (ed$end < nchar(out_txt)) substr(out_txt, ed$end + 1L, nchar(out_txt)) else ""
+    out_txt <- paste0(prefix, ed$text, suffix)
+  }
+  con <- file(path, open = "wb")
+  on.exit(close(con), add = TRUE)
+  writeBin(charToRaw(enc2utf8(out_txt)), con)
+  invisible(merged_failed)
+}
+
+.margot_rs_execute_run <- function(command, input, out_dir, checkpoint_dir, threads, overwrite, export_csv, bin,
+                                   allow_in_repo, report_detail, law_store_dir = NULL,
+                                   continue_on_outcome_error = FALSE, preflight_failed = NULL) {
   force(bin)
   .margot_rs_flag(overwrite, "overwrite")
   .margot_rs_flag(export_csv, "export_csv")
+  .margot_rs_flag(continue_on_outcome_error, "continue_on_outcome_error")
   if (!is.null(threads)) .margot_rs_count(threads, "threads", 1)
-  if (!is.null(report_detail) && (!is.character(report_detail) || length(report_detail) != 1L ||
-      !report_detail %in% c("full", "compact"))) stop("report_detail must be full or compact")
+  allowed_details <- if (command == "positivity") c("full", "compact") else c("full", "compact", "eif")
+  if (!is.null(report_detail)) {
+    if (!is.character(report_detail) || length(report_detail) != 1L || !is.null(dim(report_detail))) {
+      stop(if (command == "positivity") "report_detail must be full or compact" else "report_detail must be full, compact or eif")
+    }
+    attributes(report_detail) <- NULL
+    if (!report_detail %in% allowed_details) {
+      stop(if (command == "positivity") "report_detail must be full or compact" else "report_detail must be full, compact or eif")
+    }
+  }
   out_dir <- margot_rs_assert_external_dir(out_dir, allow_in_repo)
   if (!is.null(checkpoint_dir)) checkpoint_dir <- margot_rs_assert_external_dir(checkpoint_dir, allow_in_repo)
+  if (!is.null(law_store_dir)) law_store_dir <- margot_rs_assert_external_dir(law_store_dir, allow_in_repo)
   if (!dir.exists(out_dir) && !dir.create(out_dir, recursive = TRUE, showWarnings = FALSE) && !dir.exists(out_dir)) {
     stop("cannot create output directory: ", out_dir)
   }
@@ -839,11 +970,22 @@ margot_rs_read_tables <- function(result) {
   changed[[1L]] <- .margot_rs_publish(staged_input, input_path, overwrite)
   args <- c(command, input_path, "--out", staged_report,
             if (!is.null(checkpoint_dir)) c("--checkpoint-dir", checkpoint_dir),
+            if (!is.null(law_store_dir)) c("--law-store-dir", law_store_dir),
+            if (isTRUE(continue_on_outcome_error)) "--continue-on-outcome-error",
             if (!is.null(threads)) c("--threads", as.character(as.integer(threads))),
             if (!is.null(report_detail)) c("--report-detail", report_detail))
   stdout <- file.path(lock, "stdout")
-  .margot_rs_call(bin, args, stdout)
+  exit_status <- if (command == "run-batch" && isTRUE(continue_on_outcome_error)) {
+    .margot_rs_call(bin, args, stdout, partial_batch_output = staged_report)
+  } else {
+    .margot_rs_call(bin, args, stdout)
+  }
   report <- .margot_rs_read(staged_report)
+  if (command == "run-batch" && length(preflight_failed) > 0L) {
+    merged_failed <- .margot_rs_patch_batch_report_json(staged_report, preflight_failed, report$failed_outcomes)
+    report$failed_outcomes <- merged_failed
+    report$status <- "partial"
+  }
   # retire the old tables together; rollback can restore each successful move
   if (length(stale)) {
     moved <- suppressWarnings(file.rename(stale, retired))
@@ -859,10 +1001,18 @@ margot_rs_read_tables <- function(result) {
   if (length(retired) && unlink(retired, expand = FALSE) != 0L) {
     warning("cannot delete retired CSV files: ", paste(retired[file.exists(retired)], collapse = ", "))
   }
+  if (identical(exit_status, 3L) && length(report$failed_outcomes)) {
+    warning("margot-rs batch completed partially; failed outcomes: ",
+            paste(names(report$failed_outcomes), collapse = ", "), call. = FALSE)
+  }
   result <- c(report, list(paths = list(input = input_path, report = report_path, tables = if (export_csv) tables else character())))
   class <- switch(command, "run-batch" = "margot_rs_batch_result",
                   positivity = "margot_rs_positivity_result", "margot_rs_result")
-  structure(result, class = class)
+  res <- structure(result, class = class)
+  if (export_csv && all(file_test("-f", tables))) {
+    attr(res, "margot_rs_tables") <- margot_rs_read_tables(res)
+  }
+  res
 }
 
 .margot_rs_print_regularisation <- function(x) {
@@ -890,7 +1040,9 @@ print.margot_rs_batch_result <- function(x, ...) {
     paste0("95% CI [", fmt(ci[[1L]]), ", ", fmt(ci[[2L]]), "]")
   }
   count <- length(x$outcomes)
-  cat("margot batch (", count, if (count == 1L) " outcome" else " outcomes", ")\n", sep = "")
+  failed <- length(x$failed_outcomes)
+  suffix <- if (failed > 0L) paste0(", ", failed, " failed; partial") else ""
+  cat("margot batch (", count, if (count == 1L) " outcome" else " outcomes", suffix, ")\n", sep = "")
   .margot_rs_print_regularisation(x)
   for (name in names(x$outcomes)) {
     outcome <- x$outcomes[[name]]
@@ -899,6 +1051,13 @@ print.margot_rs_batch_result <- function(x, ...) {
         "  SE ", fmt(contrast$standard_error), "  ",
         interval(contrast$confidence_interval, outcome$interval_unavailable_reasons), "\n", sep = "")
     .margot_rs_print_degraded_exposure_laws(outcome$degraded_exposure_laws, indent = "  ")
+  }
+  if (failed > 0L) {
+    cat("Failed outcomes (", failed, "):\n", sep = "")
+    for (name in names(x$failed_outcomes)) {
+      entry <- x$failed_outcomes[[name]]
+      cat("  ", name, " [", entry$stage, "]: ", entry$error, "\n", sep = "")
+    }
   }
   invisible(x)
 }

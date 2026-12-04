@@ -1,5 +1,5 @@
 //! Outcome-free cross-fitted support diagnostics for fixed exposure kernels.
-use crate::checkpoint::{LawCohort, LawRequest, LawStore};
+use crate::checkpoint::{resolve_single_law_store_dir, LawCohort, LawRequest, LawStore};
 use crate::ensemble::{
     fit_with, map_ordered, AllZeroPolicy, Candidate, Combiner, EnsembleCombination, EnsembleSpec,
     FitOptions, LearningRecord, Views,
@@ -1078,11 +1078,23 @@ impl PositivityInput {
         let rows: Vec<_> = cohort.baseline_rows().collect();
         let folds = cohort.assign_folds(c.outer_folds, c.root_seed)?;
         let workers = c.max_threads.min(usize::from(c.outer_folds));
-        let store = options
-            .checkpoint_dir
-            .as_deref()
-            .map(LawStore::open)
-            .transpose()?;
+        if c.report_detail == ReportDetail::Eif {
+            return Err(EngineError::Invalid(
+                "report_detail = \"eif\" is not supported for outcome-free positivity audits"
+                    .into(),
+            ));
+        }
+        if options.continue_on_outcome_error {
+            return Err(EngineError::Invalid(
+                "--continue-on-outcome-error applies only to schema version 2 batches".into(),
+            ));
+        }
+        let store = resolve_single_law_store_dir(
+            options.checkpoint_dir.as_deref(),
+            options.law_store_dir.as_deref(),
+        )?
+        .map(LawStore::open)
+        .transpose()?;
         let law_cohort = store.as_ref().map(|_| LawCohort::positivity(&cohort));
         let mut recovered_shared_laws = 0;
         let mut laws = AuditLaws::new();

@@ -242,10 +242,11 @@ test_shim <- function(root) {
   stopifnot(file.copy(fixture, shim))
   writeLines("loaded_client <- TRUE", file.path(sources, "client.R"))
   writeLines("loaded_presets <- TRUE", file.path(sources, "presets.R"))
+  writeLines("loaded_lmtp <- TRUE", file.path(sources, "lmtp.R"))
   check_source <- function(path, chdir = FALSE) {
     target <- new.env(parent = baseenv())
     source(path, local = target, chdir = chdir)
-    stopifnot(isTRUE(target$loaded_client), isTRUE(target$loaded_presets))
+    stopifnot(isTRUE(target$loaded_client), isTRUE(target$loaded_presets), isTRUE(target$loaded_lmtp))
   }
   path <- normalizePath(shim, winslash = "/")
   check_source(paste0("file://", path))
@@ -757,6 +758,518 @@ test_positivity <- function(root) {
                                    checkpoint_dir = file.path(checkout, "laws")), "Git checkout")
 }
 
+test_lmtp_workflow_and_adapters <- function(root) {
+  # Synthetic 3-wave dataset with unequal weights, unequal cluster sizes, shuffled rows,
+  # monotone attrition, and both binary and continuous outcomes.
+  set.seed(20261204L)
+  cluster_sizes <- rep(c(16L, 24L, 32L, 48L), length.out = 20L)
+  n <- sum(cluster_sizes)
+  cluster <- rep(sprintf("cl_%02d", seq_along(cluster_sizes)), times = cluster_sizes)
+  w_base <- rep(seq(0.6, 2.4, length.out = length(cluster_sizes)), times = cluster_sizes) *
+    stats::runif(n, 0.7, 1.4)
+  l0 <- stats::rnorm(n)
+  a1 <- as.integer(stats::rbinom(n, 1L, stats::plogis(0.3 * l0)))
+  r2 <- stats::rbinom(n, 1L, stats::plogis(1.4 + 0.2 * l0)) == 1L
+  l1 <- ifelse(r2, 0.4 * l0 + 0.3 * a1 + stats::rnorm(n, sd = 0.7), NA_real_)
+  a2_latent <- as.integer(stats::rbinom(n, 1L, stats::plogis(-0.1 + 0.3 * a1 + 0.2 * l0)))
+  a2 <- ifelse(r2, a2_latent, NA_integer_)
+  r3 <- r2 & (stats::rbinom(n, 1L, stats::plogis(1.3 + 0.2 * l0)) == 1L)
+  l2 <- ifelse(r3, 0.3 * ifelse(r2, l1, 0) + 0.3 * a2_latent + stats::rnorm(n, sd = 0.7), NA_real_)
+  a3_latent <- as.integer(stats::rbinom(n, 1L, stats::plogis(-0.1 + 0.3 * a2_latent + 0.2 * l0)))
+  a3 <- ifelse(r3, a3_latent, NA_integer_)
+  r4 <- r3 & (stats::rbinom(n, 1L, stats::plogis(1.2 + 0.2 * l0)) == 1L)
+  y_cont <- ifelse(r4, 1.5 + 0.4 * l0 + 0.5 * a1 + 0.6 * a2_latent + 0.8 * a3_latent + stats::rnorm(n, sd = 0.6), NA_real_)
+  y_bin <- ifelse(r4, as.integer(stats::rbinom(n, 1L, stats::plogis(-0.8 + 0.4 * l0 + 0.4 * a1 + 0.5 * a2_latent + 0.7 * a3_latent))), NA_integer_)
+  d <- data.frame(
+    pid = sprintf("p_%04d", seq_len(n)),
+    cl = cluster,
+    wt = w_base,
+    l0 = l0, l1 = l1, l2 = l2,
+    a1 = a1, a2 = a2, a3 = a3,
+    r2 = r2, r3 = r3, r4 = r4,
+    y_cont = y_cont, y_bin = y_bin,
+    stringsAsFactors = FALSE
+  )
+  # Shuffle row order deliberately to verify canonical alignment.
+  d <- d[sample.int(nrow(d)), , drop = FALSE]
+  rownames(d) <- NULL
+
+  shifts <- list(shift_up = c(1L, 1L), shift_down = c(0L, 0L))
+  out_dir <- file.path(root, "lmtp_workflow")
+
+  # Offline fail-closed validation checks.
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), c("y_cont", "y_bin"),
+                              outcome_kinds = NULL, shifts = shifts, exposure_domain = 0:1,
+                              seed = 1L, out_dir = out_dir, bin = ""), "outcome_kinds")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), c("y_cont", "y_bin"),
+                              outcome_kinds = c(y_cont = "continuous", y_bin = "binary"),
+                              shifts = shifts, exposure_domain = 0:1,
+                              seed = NULL, out_dir = out_dir, bin = ""), "seed")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", shifts = list(natural = c(1L, 1L)),
+                              exposure_domain = 0:1, seed = 1L, out_dir = out_dir, bin = ""), "shift names")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", shifts = list(null = c(1L, 1L)),
+                              exposure_domain = 0:1, seed = 1L, out_dir = out_dir, bin = ""), "shift names")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", shifts = list(NATURAL = c(1L, 1L)),
+                              exposure_domain = 0:1, seed = 1L, out_dir = out_dir, bin = ""), "shift names")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", shifts = list(Up = c(1L, 1L), up = c(0L, 0L)),
+                              exposure_domain = 0:1, seed = 1L, out_dir = out_dir, bin = ""), "case-insensitively")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", shifts = shifts,
+                              exposure_domain = NULL, seed = 1L, out_dir = out_dir, bin = ""), "exposure_domain")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous",
+                              shifts = list(up = margot_rs_policy_map(c(1L, 1L))),
+                              exposure_domain = NULL, seed = 1L, out_dir = out_dir, bin = ""), "exposure_domain")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous",
+                              shifts = list(up = margot_rs_policy_kernel(matrix(c(0, 1, 0, 1), 2, 2, byrow = TRUE))),
+                              exposure_domain = NULL, seed = 1L, out_dir = out_dir, bin = ""), "exposure_domain")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", shifts = shifts, exposure_domain = 0:1,
+                              censoring = c("r2", "r3", "r4"), folds = 2.5,
+                              seed = 1L, out_dir = out_dir, bin = ""), "whole number")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", shifts = shifts, exposure_domain = 0:1,
+                              censoring = c("r2", "r3", "r4"), inner_folds = 2.5,
+                              seed = 1L, out_dir = out_dir, bin = ""), "whole number")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", shifts = shifts, exposure_domain = 0:1,
+                              censoring = c("r2", "r3", "r4"), nesting_depth_limit = 0.5,
+                              seed = 1L, out_dir = out_dir, bin = ""), "whole number")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", shifts = shifts, exposure_domain = 0:1,
+                              censoring = NULL, seed = 1L, out_dir = out_dir, bin = ""), "supply censoring explicitly")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", shifts = shifts, exposure_domain = 0:1,
+                              censoring = c("r2", "r3", "r4"), final_masks = "r4",
+                              seed = 1L, out_dir = out_dir, bin = ""), "final_masks = NULL")
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", shifts = shifts, exposure_domain = 0:1,
+                              censoring = c("r2", "r3", "r4"), learner_args = list(typo = 1L),
+                              seed = 1L, out_dir = out_dir, bin = ""), "unknown learner_args")
+
+  # Package namespace must not leak unprefixed %||% or isTRUE_vec helpers.
+  ns_names <- ls(asNamespace("margotrs"), all.names = TRUE)
+  stopifnot(!("%||%" %in% ns_names), !("isTRUE_vec" %in% ns_names))
+
+  # Synthetic unit tests for same-fit precision, RR range/unavailability, degraded gate, tol, and key collisions.
+  make_synth_fit <- function(p_nat = 0.5, p_shift = 0.6, d_nat = c(u1 = -0.1, u2 = 0.1),
+                             d_shift = c(u1 = 0.2, u2 = -0.2), contrast_pt = p_shift - p_nat,
+                             contrast_se = sqrt(stats::var(d_shift - d_nat) / length(d_nat)),
+                             rr_reasons = character(0), degraded = list()) {
+    structure(list(
+      status = "completed_with_interval",
+      cohort_digest = "cd", fold_digest = "fd", sampling_unit = "cluster", independent_units = length(d_nat),
+      config = list(outcome_kind = "binary", trim = 0.99),
+      regularisation_status = "trimmed_approximate_interval",
+      interval_unavailable_reasons = list(),
+      degraded_exposure_laws = degraded,
+      natural = list(point = p_nat, standard_error = sqrt(stats::var(d_nat) / length(d_nat)), unit_d = as.list(d_nat)),
+      shift = list(point = p_shift, standard_error = sqrt(stats::var(d_shift) / length(d_shift)), unit_d = as.list(d_shift)),
+      contrast = list(point = contrast_pt, standard_error = contrast_se),
+      risk_ratio = if (length(rr_reasons)) list(interval_unavailable_reasons = as.list(rr_reasons)) else NULL
+    ), class = "margot_rs_result")
+  }
+  # Same-fit additive contrast preserves paired precision without 1e16 cancellation,
+  # including when pairing an eif report with a full report of the same fit.
+  hi_fit <- make_synth_fit(p_nat = 1e16, p_shift = 1e16, contrast_pt = 1.0, contrast_se = 0.5)
+  hi_full <- hi_fit
+  hi_full$natural$participant_d <- list(p1 = -0.1, p2 = 0.1)
+  hi_full$shift$participant_d <- list(p1 = 0.2, p2 = -0.2)
+  stopifnot(identical(margot_rs_contrast(hi_fit, type = "additive")$estimates$estimate, 1.0),
+            identical(margot_rs_contrast(hi_fit, type = "additive", arm_x = "natural", arm_ref = "shift")$estimates$estimate, -1.0),
+            identical(margot_rs_contrast(hi_fit, type = "additive", arm_x = "s", arm_ref = "n")$estimates$estimate, 1.0),
+            identical(margot_rs_contrast(hi_full, ref = hi_fit, type = "additive")$estimates$estimate, 1.0))
+  # Cross-fit contrasts between distinct standalone fits must never borrow the other fit's stored contrast or RR reason.
+  fit_x <- make_synth_fit(p_nat = 0.4, p_shift = 0.6, contrast_pt = 0.2, rr_reasons = "risk_ratio_interval_out_of_range")
+  fit_r <- make_synth_fit(p_nat = 0.5, p_shift = 0.8, contrast_pt = 0.3)
+  stopifnot(abs(margot_rs_contrast(fit_x, ref = fit_r, type = "additive")$estimates$estimate - 0.1) < 1e-12,
+            abs(margot_rs_contrast(fit_x, ref = fit_r, type = "rr")$estimates$estimate - 1.2) < 1e-12)
+  if (requireNamespace("ife", quietly = TRUE)) {
+    lx <- margot_rs_as_lmtp(fit_x, arm = "shift")
+    lr <- margot_rs_as_lmtp(fit_r, arm = "natural")
+    stopifnot(abs(margot_rs_contrast(lx, ref = lr, type = "additive")$estimates$estimate - 0.1) < 1e-12,
+              abs(margot_rs_contrast(lx, ref = lr, type = "rr")$estimates$estimate - 1.2) < 1e-12)
+  }
+  # Legacy participant_d-only fits with swapped arm EIFs must not falsely match as same-fit.
+  legacy_a <- structure(list(
+    status = "completed_with_interval",
+    cohort_digest = "cd", fold_digest = "fd", sampling_unit = "participant", independent_units = 2L,
+    config = list(outcome_kind = "continuous", trim = 1.0),
+    regularisation_status = "untrimmed", interval_unavailable_reasons = list(), degraded_exposure_laws = list(),
+    natural = list(point = 0.5, standard_error = 0.5, participant_d = list(p1 = -0.5, p2 = 0.5)),
+    shift = list(point = 0.6, standard_error = 0.5, participant_d = list(p1 = 0.5, p2 = -0.5)),
+    contrast = list(point = 0.1, standard_error = 1.0)
+  ), class = "margot_rs_result")
+  legacy_b <- legacy_a
+  legacy_b$natural$participant_d <- list(p1 = 0.5, p2 = -0.5)
+  legacy_b$shift$participant_d <- list(p1 = -0.5, p2 = 0.5)
+  stopifnot(abs(margot_rs_contrast(legacy_a, ref = legacy_b, type = "additive")$estimates$std.error) < 1e-12)
+  if (requireNamespace("ife", quietly = TRUE)) {
+    la_s <- margot_rs_as_lmtp(legacy_a, arm = "shift")
+    lb_n <- margot_rs_as_lmtp(legacy_b, arm = "natural")
+    stopifnot(abs(margot_rs_contrast(la_s, ref = lb_n, type = "additive")$estimates$std.error) < 1e-12)
+  }
+  # RR contrast honours stored unavailability reasons and rejects overflow to [0, Inf].
+  rr_unavail <- make_synth_fit(rr_reasons = "risk_ratio_interval_out_of_range")
+  expect_error(margot_rs_contrast(rr_unavail, type = "rr"), "risk_ratio_interval_out_of_range")
+  rr_overflow <- make_synth_fit(p_nat = 1.0, p_shift = 1000.0, d_nat = c(u1 = 0, u2 = 0), d_shift = c(u1 = -1e6, u2 = 1e6))
+  expect_error(margot_rs_contrast(rr_overflow, type = "rr"), "risk_ratio_interval_out_of_range")
+  # Degraded exposure law refused by default unless allow_degraded = TRUE.
+  deg_fit <- make_synth_fit(degraded = list(list(task = "fold1/g2", failed_candidates = list("1/po"),
+                                                 failure_reasons = list("err"), surviving_candidates = list("0/mean"))))
+  expect_error(margot_rs_contrast(deg_fit), "degraded exposure law")
+  stopifnot(is.finite(margot_rs_contrast(deg_fit, allow_degraded = TRUE)$estimates$estimate))
+  if (requireNamespace("ife", quietly = TRUE)) {
+    expect_error(margot_rs_as_lmtp(make_synth_fit(), tol = NA_real_), "tol must be")
+    expect_error(margot_rs_as_lmtp(deg_fit), "degraded exposure law")
+    l_deg <- margot_rs_as_lmtp(deg_fit, allow_degraded = TRUE)
+    expect_error(margot_rs_contrast(l_deg, ref = l_deg), "degraded exposure")
+    # Document and check finite-cluster centring convention against native ife:
+    # equal cluster weights agree; unequal cluster sizes (1 and 2) with constant score 1 differ (0 vs 1/3).
+    ife_uncentred <- ife::influence_func_estimate(x = 1, eif = c(1, 1, 1), weights = c(1, 1, 1), id = c("c1", "c2", "c2"))
+    ife_centred <- ife::influence_func_estimate(x = 1, eif = c(0, 0), weights = c(1, 1), id = c("c1", "c2"))
+    stopifnot(abs(ife_uncentred@std_error - 1 / 3) < 1e-12, abs(ife_centred@std_error) < 1e-12)
+  }
+  # Pairwise contrast key collision and margot_lmtp_effects() lookup ambiguity rejected in margot_rs_as_margot_lmtp.
+  coll_batch <- function(nm) {
+    structure(list(status = "completed", outcomes = list(y = make_synth_fit()), failed_outcomes = list()),
+              class = "margot_rs_batch_result")
+  }
+  coll_lmtp <- structure(list(shifts = list(a = coll_batch("a"), b_vs_c = coll_batch("b_vs_c"),
+                                            a_vs_b = coll_batch("a_vs_b"), c = coll_batch("c"))),
+                         class = "margot_rs_lmtp_result")
+  expect_error(margot_rs_as_margot_lmtp(coll_lmtp, include_pairwise = TRUE), "colliding shift names")
+  ambig_lmtp <- structure(list(shifts = list(a = coll_batch("a"), b = coll_batch("b"), y_b = coll_batch("y_b"))),
+                          class = "margot_rs_lmtp_result")
+  expect_error(margot_rs_as_margot_lmtp(ambig_lmtp, include_pairwise = TRUE), "ambiguous margot contrast lookup")
+  trail_lmtp <- structure(list(shifts = list(a = coll_batch("a"), b_vs_ = coll_batch("b_vs_"), b = coll_batch("b"))),
+                          class = "margot_rs_lmtp_result")
+  expect_error(margot_rs_as_margot_lmtp(trail_lmtp, include_pairwise = TRUE), "ambiguous margot contrast lookup")
+
+  # A directory or FIFO at a later shift's CSV path must be rejected before fitting even when overwrite = TRUE.
+  bad_dest_out <- file.path(root, "bad_dest_out")
+  dir.create(file.path(bad_dest_out, "shift_down", "tables", "estimates.csv"), recursive = TRUE)
+  expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                              outcome_kinds = "continuous", baseline = "l0", time_varying = list("l1", "l2"),
+                              censoring = c("r2", "r3", "r4"), shifts = shifts, exposure_domain = 0:1,
+                              seed = 1L, out_dir = bad_dest_out, overwrite = TRUE, bin = ""),
+               "not a regular file")
+  if (.Platform$OS.type != "windows" && nzchar(Sys.which("mkfifo"))) {
+    fifo_out <- file.path(root, "fifo_dest_out")
+    dir.create(file.path(fifo_out, "shift_down", "tables"), recursive = TRUE)
+    if (system2("mkfifo", shQuote(file.path(fifo_out, "shift_down", "tables", "estimates.csv"))) == 0L) {
+      expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                                  outcome_kinds = "continuous", baseline = "l0", time_varying = list("l1", "l2"),
+                                  censoring = c("r2", "r3", "r4"), shifts = shifts, exposure_domain = 0:1,
+                                  seed = 1L, out_dir = fifo_out, overwrite = TRUE, bin = ""),
+                   "not a regular file")
+    }
+  }
+
+  # Symlinked shared tables/ destinations across distinct shift directories are rejected before fitting.
+  if (.Platform$OS.type != "windows") {
+    sym_out <- file.path(root, "sym_tables_out")
+    shared_tab <- file.path(root, "shared_tables_target")
+    dir.create(file.path(sym_out, "shift_up"), recursive = TRUE)
+    dir.create(file.path(sym_out, "shift_down"), recursive = TRUE)
+    dir.create(shared_tab, recursive = TRUE)
+    file.symlink(shared_tab, file.path(sym_out, "shift_up", "tables"))
+    file.symlink(shared_tab, file.path(sym_out, "shift_down", "tables"))
+    expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                                outcome_kinds = "continuous", baseline = "l0", time_varying = list("l1", "l2"),
+                                censoring = c("r2", "r3", "r4"), shifts = shifts, exposure_domain = 0:1,
+                                seed = 1L, out_dir = sym_out, bin = ""), "tables directories must resolve to distinct")
+  }
+
+  # Directory diagnostics must succeed when valid CSVs live at the root alongside an empty tables/ subdir.
+  diag_dir <- file.path(root, "diag_root_csv")
+  dir.create(file.path(diag_dir, "tables"), recursive = TRUE)
+  writeLines(c("estimand,scale,point,standard_error,ci_low,ci_high,interval_available,unavailable_reasons",
+               "natural,mean,0.5,0.1,0.3,0.7,true,",
+               "shift,mean,0.6,0.1,0.4,0.8,true,",
+               "contrast,difference,0.1,0.05,0.0,0.2,true,"), file.path(diag_dir, "estimates.csv"))
+  writeLines(c("arm,occasion,reached,observed,effective_sample_size",
+               "natural,1,10,10,10", "shift,1,10,10,10"), file.path(diag_dir, "support.csv"))
+  writeLines(c("role,fold,candidate,weight,failed",
+               "g1,1,0/mean,1,false"), file.path(diag_dir, "learning.csv"))
+  writeLines(c("phase,seconds,count,resumed_component",
+               "total,0.1,,"), file.path(diag_dir, "timings.csv"))
+  d_root <- margot_rs_diagnostics(diag_dir)
+  stopifnot(nrow(d_root$support) == 2L, nrow(d_root$learners) == 1L)
+
+  bin <- tryCatch(margot_rs_locate_bin(), error = function(e) NULL)
+  if (is.null(bin)) {
+    message("Skipping live LMTP workflow and adapter parity tests because MARGOT_RS_BIN is unset.")
+    return(invisible(NULL))
+  }
+
+  fit <- margot_rs_lmtp(
+    data = d,
+    id = "pid",
+    exposures = c("a1", "a2", "a3"),
+    outcomes = c("y_cont", "y_bin"),
+    outcome_kinds = c(y_cont = "continuous", y_bin = "binary"),
+    baseline = "l0",
+    time_varying = list("l1", "l2"),
+    censoring = c("r2", "r3"),
+    final_masks = "r4",
+    shifts = shifts,
+    exposure_domain = 0:1,
+    weight = "wt",
+    weight_mechanism = "known_baseline_rule",
+    weight_dependencies = character(0),
+    cluster = "cl",
+    preset = "linear",
+    exposure_preset = "exposure_linear",
+    observation_preset = "observation_linear",
+    folds = 2L,
+    inner_folds = 2L,
+    trim = 0.99,
+    inference = "interval_required",
+    seed = 77L,
+    threads = 2L,
+    out_dir = out_dir,
+    checkpoint_dir = file.path(root, "lmtp_cp"),
+    report_detail = "eif",
+    bin = bin
+  )
+  stopifnot(inherits(fit, "margot_rs_lmtp_result"),
+            identical(names(fit$shifts), c("shift_up", "shift_down")),
+            nrow(fit$failed_outcomes) == 0L,
+            any(grepl("margot-rs LMTP workflow (2 shifts, 2 outcomes)", capture.output(print(fit)), fixed = TRUE)))
+
+  # Second shift must reuse shared exposure/observation and terminal laws from .law_store.
+  bt2 <- fit$shifts$shift_down$batch_timings
+  stopifnot(bt2$shared_fit_count == 0L,
+            bt2$recovered_shared_laws > 0L,
+            bt2$recovered_terminal_observation_laws > 0L,
+            bt2$recovered_terminal_outcome_laws > 0L)
+
+  # Native tidy effects table joins log_standard_error onto risk_ratio and leaves arm p_value NA.
+  eff <- margot_rs_effects(fit)
+  rr_rows <- eff[eff$estimand == "risk_ratio", , drop = FALSE]
+  arm_rows <- eff[eff$estimand %in% c("natural", "shift"), , drop = FALSE]
+  stopifnot(nrow(rr_rows) == 2L,
+            all(is.finite(rr_rows$standard_error)),
+            all(is.finite(rr_rows$p_value)),
+            all(is.na(arm_rows$p_value)))
+
+  # Diagnostics deduplicate shared exposure laws across the 2 outcomes.
+  diag <- margot_rs_diagnostics(fit)
+  stopifnot(all(c("top_1pct_contrast_variance_share", "untrimmed_correction_shift") %in% names(diag$support)),
+            any(diag$learners$scope == "shared"),
+            all(diag$learners$n_fits[diag$learners$scope == "shared"] == 2L))
+
+  # Base-R margot_rs_contrast matches Rust's paired additive & binary RR SE/CI to 1e-10.
+  for (y in c("y_cont", "y_bin")) {
+    rust_fit <- fit$shifts$shift_up$outcomes[[y]]
+    c_add <- margot_rs_contrast(fit, type = "additive", outcome = y, shift_x = "shift_up")
+    stopifnot(abs(c_add$estimates$estimate - rust_fit$contrast$point) < 1e-10,
+              abs(c_add$estimates$std.error - rust_fit$contrast$standard_error) < 1e-10,
+              abs(c_add$estimates$conf.low - rust_fit$contrast$confidence_interval[[1L]]) < 1e-10,
+              abs(c_add$estimates$conf.high - rust_fit$contrast$confidence_interval[[2L]]) < 1e-10)
+  }
+  rust_bin <- fit$shifts$shift_up$outcomes$y_bin
+  c_rr <- margot_rs_contrast(fit, type = "rr", outcome = "y_bin", shift_x = "shift_up")
+  stopifnot(abs(c_rr$estimates$estimate - rust_bin$risk_ratio$ratio) < 1e-10,
+            abs(c_rr$estimates$std.error - rust_bin$risk_ratio$log_standard_error) < 1e-10,
+            abs(c_rr$estimates$conf.low - rust_bin$risk_ratio$confidence_interval[[1L]]) < 1e-10,
+            abs(c_rr$estimates$conf.high - rust_bin$risk_ratio$confidence_interval[[2L]]) < 1e-10)
+
+  # Cross-shift contrast (shift_up vs shift_down) and fail-closed shift_ref with ref = NULL.
+  expect_error(margot_rs_contrast(fit, outcome = "y_cont", shift_x = "shift_up", shift_ref = "shift_down"),
+               "supply ref")
+  c_cross <- margot_rs_contrast(fit, ref = fit, type = "additive", arm_x = "shift", arm_ref = "shift",
+                                outcome = "y_cont", shift_x = "shift_up", shift_ref = "shift_down")
+  stopifnot(is.finite(c_cross$estimates$std.error), c_cross$estimates$std.error > 0)
+
+  # Pinned lmtp 1.5.4 / ife 0.2.5 exact SE/CI parity acceptance gate.
+  if (requireNamespace("ife", quietly = TRUE) && requireNamespace("lmtp", quietly = TRUE)) {
+    for (y in c("y_cont", "y_bin")) {
+      rust_fit <- fit$shifts$shift_up$outcomes[[y]]
+      l_shift <- margot_rs_as_lmtp(fit, arm = "shift", outcome = y, shift = "shift_up")
+      l_nat <- margot_rs_as_lmtp(fit, arm = "natural", outcome = y, shift = "shift_up")
+      stopifnot(identical(class(l_shift), "lmtp"), identical(class(l_nat), "lmtp"))
+      lc_add <- lmtp::lmtp_contrast(l_shift, ref = l_nat, type = "additive")
+      stopifnot(abs(lc_add$estimates$estimate - rust_fit$contrast$point) < 1e-10,
+                abs(lc_add$estimates$std.error - rust_fit$contrast$standard_error) < 1e-10,
+                abs(lc_add$estimates$conf.low - rust_fit$contrast$confidence_interval[[1L]]) < 1e-10,
+                abs(lc_add$estimates$conf.high - rust_fit$contrast$confidence_interval[[2L]]) < 1e-10)
+    }
+    l_bin_s <- margot_rs_as_lmtp(fit, arm = "shift", outcome = "y_bin", shift = "shift_up")
+    l_bin_n <- margot_rs_as_lmtp(fit, arm = "natural", outcome = "y_bin", shift = "shift_up")
+    lc_rr <- lmtp::lmtp_contrast(l_bin_s, ref = l_bin_n, type = "rr")
+    stopifnot(abs(lc_rr$estimates$estimate - rust_bin$risk_ratio$ratio) < 1e-10,
+              abs(lc_rr$estimates$std.error - rust_bin$risk_ratio$log_standard_error) < 1e-10,
+              abs(lc_rr$estimates$conf.low - rust_bin$risk_ratio$confidence_interval[[1L]]) < 1e-10,
+              abs(lc_rr$estimates$conf.high - rust_bin$risk_ratio$confidence_interval[[2L]]) < 1e-10)
+
+    # Cross-shift lmtp_contrast must match margot_rs_contrast to 1e-10.
+    l_up <- margot_rs_as_lmtp(fit, arm = "shift", outcome = "y_cont", shift = "shift_up")
+    l_dn <- margot_rs_as_lmtp(fit, arm = "shift", outcome = "y_cont", shift = "shift_down")
+    lc_cross <- lmtp::lmtp_contrast(l_up, ref = l_dn, type = "additive")
+    stopifnot(abs(lc_cross$estimates$estimate - c_cross$estimates$estimate) < 1e-10,
+              abs(lc_cross$estimates$std.error - c_cross$estimates$std.error) < 1e-10,
+              abs(lc_cross$estimates$conf.low - c_cross$estimates$conf.low) < 1e-10,
+              abs(lc_cross$estimates$conf.high - c_cross$estimates$conf.high) < 1e-10)
+  }
+
+  # margot container round-trip (additive + pairwise).
+  mc <- margot_rs_as_margot_lmtp(fit, contrast_scale = "additive", include_pairwise = TRUE)
+  stopifnot(all(c("models", "contrasts", "individual_tables", "combined_tables") %in% names(mc)),
+            "combined_outcomes_shift_up_vs_null" %in% names(mc$combined_tables),
+            "combined_outcomes_shift_up_vs_shift_down" %in% names(mc$combined_tables))
+  if (requireNamespace("margot", quietly = TRUE) &&
+      exists("margot_lmtp_effects", envir = asNamespace("margot"), inherits = FALSE)) {
+    me <- margot::margot_lmtp_effects(mc)
+    stopifnot(is.data.frame(me), nrow(me) >= 4L, all(c("y_cont", "y_bin") %in% me$outcome),
+              all(is.finite(me$estimate)), all(is.finite(me$standard_error)))
+    # Verify exact numeric agreement between margot_lmtp_effects() and margot_rs_contrast().
+    me_up_cont <- me[me$outcome == "y_cont" & grepl("shift_up_vs_null$", me$contrast), , drop = FALSE]
+    c_up_cont <- margot_rs_contrast(fit, type = "additive", outcome = "y_cont", shift_x = "shift_up")$estimates
+    stopifnot(nrow(me_up_cont) == 1L,
+              abs(me_up_cont$estimate - c_up_cont$estimate) < 1e-10,
+              abs(me_up_cont$standard_error - c_up_cont$std.error) < 1e-10)
+  }
+
+  # Point-only and compact fits must refuse adapter & contrast conversion (no fabricated intervals).
+  fit_po <- margot_rs_lmtp(
+    data = d, id = "pid", exposures = c("a1", "a2", "a3"), outcomes = "y_cont",
+    outcome_kinds = "continuous", baseline = "l0", time_varying = list("l1", "l2"),
+    censoring = c("r2", "r3", "r4"), shifts = list(up = c(1L, 1L)), exposure_domain = 0:1,
+    weight = "wt", weight_mechanism = "known_baseline_rule", weight_dependencies = character(0),
+    cluster = "cl", preset = "linear", exposure_preset = "exposure_linear",
+    observation_preset = "observation_linear", folds = 2L, inner_folds = 2L,
+    inference = "point_only", seed = 77L, out_dir = file.path(root, "lmtp_po"),
+    law_store_dir = fit$meta$law_store_dir, report_detail = "eif", bin = bin
+  )
+  expect_error(margot_rs_contrast(fit_po, outcome = "y_cont", shift_x = "up"), "unavailable")
+  if (requireNamespace("ife", quietly = TRUE)) {
+    expect_error(margot_rs_as_lmtp(fit_po, outcome = "y_cont", shift = "up"), "unavailable")
+  }
+  fit_compact <- margot_rs_lmtp(
+    data = d, id = "pid", exposures = c("a1", "a2", "a3"), outcomes = "y_cont",
+    outcome_kinds = "continuous", baseline = "l0", time_varying = list("l1", "l2"),
+    censoring = c("r2", "r3", "r4"), shifts = list(up = c(1L, 1L)), exposure_domain = 0:1,
+    weight = "wt", weight_mechanism = "known_baseline_rule", weight_dependencies = character(0),
+    cluster = "cl", preset = "linear", exposure_preset = "exposure_linear",
+    observation_preset = "observation_linear", folds = 2L, inner_folds = 2L,
+    inference = "interval_required", seed = 77L, out_dir = file.path(root, "lmtp_compact"),
+    law_store_dir = fit$meta$law_store_dir, report_detail = "compact", bin = bin
+  )
+  expect_error(margot_rs_contrast(fit_compact, outcome = "y_cont", shift_x = "up"), "neither unit_d nor participant_d")
+  if (requireNamespace("ife", quietly = TRUE)) {
+    expect_error(margot_rs_as_lmtp(fit_compact, outcome = "y_cont", shift = "up"), "neither unit_d nor participant_d")
+  }
+
+  # Partial batch isolation via margot_rs_run_batch(continue_on_outcome_error = TRUE).
+  d_bad <- d
+  d_bad$r4_bad <- d_bad$r4 & FALSE
+  d_bad$y_bad <- NA_real_
+  bad_batch <- margot_rs_prepare_multi_wave_batch_input(
+    data = d_bad, id = "pid", weight = "wt", exposures = c("a1", "a2", "a3"),
+    covariates_by_occasion = list("l0", "l1", "l2"),
+    outcomes = list(
+      list(name = "y_bad", outcome_kind = "continuous", outcome = "y_bad", final_mask = "r4_bad"),
+      list(name = "y_cont", outcome_kind = "continuous", outcome = "y_cont", final_mask = "r4")
+    ),
+    cluster = "cl", masks = c("r2", "r3"), exposure_domain = 0:1,
+    natural = 0:1, shift = c(1L, 1L),
+    config = list(
+      outer_folds = 2L, inner_folds = 2L, root_seed = 77L, combiner = "simplex",
+      trim = 0.99, inference = "interval_required", weight_mechanism = "known_baseline_rule",
+      report_detail = "eif", record_timings = TRUE,
+      exposure = margot_rs_library("exposure_linear"),
+      observation = margot_rs_library("observation_linear"),
+      terminal = margot_rs_library("linear", "continuous"),
+      stage_one = margot_rs_library("linear", "continuous")
+    ),
+    weight_dependencies = character(0)
+  )
+  warn_msg <- NULL
+  partial <- withCallingHandlers(
+    margot_rs_run_batch(bad_batch, file.path(root, "partial_batch"), bin = bin,
+                        law_store_dir = fit$meta$law_store_dir, continue_on_outcome_error = TRUE),
+    warning = function(w) {
+      warn_msg <<- conditionMessage(w)
+      invokeRestart("muffleWarning")
+    }
+  )
+  stopifnot(identical(partial$status, "partial"),
+            identical(names(partial$outcomes), "y_cont"),
+            identical(names(partial$failed_outcomes), "y_bad"),
+            grepl("y_bad", warn_msg, fixed = TRUE),
+            any(grepl("Failed outcomes (1):", capture.output(print(partial)), fixed = TRUE)))
+  expect_error(margot_rs_effects(partial), "allow_partial = TRUE")
+  stopifnot(nrow(margot_rs_effects(partial, allow_partial = TRUE)) > 0L)
+
+  # High-level margot_rs_lmtp(..., continue_on_outcome_error = TRUE) isolates endpoint-local validation errors
+  # (invalid binary value 2 and non-monotone final mask) while completing valid endpoints.
+  d_iso <- d
+  d_iso$y_bad_bin <- d_iso$y_bin
+  obs_idx <- which(d_iso$r4)[[1L]]
+  d_iso$y_bad_bin[[obs_idx]] <- 2L
+  d_iso$r4_nonmono <- d_iso$r4
+  dropped_idx <- which(!d_iso$r3)[[1L]]
+  d_iso$r4_nonmono[[dropped_idx]] <- TRUE
+  d_iso$y_nonmono <- d_iso$y_cont
+  d_iso$y_nonmono[[dropped_idx]] <- 1.0
+  d_iso[["__batch__"]] <- d_iso$y_cont
+  nbsp_name <- "bad\u00a0"
+  d_iso[[nbsp_name]] <- d_iso$y_cont
+  iso_warn <- character()
+  fit_iso <- withCallingHandlers(
+    margot_rs_lmtp(
+      data = d_iso, id = "pid", exposures = c("a1", "a2", "a3"),
+      outcomes = c("y_bad_bin", "y_nonmono", "l0", "__batch__", nbsp_name, "y_cont"),
+      outcome_kinds = stats::setNames(
+        c("binary", "continuous", "continuous", "continuous", "continuous", "continuous"),
+        c("y_bad_bin", "y_nonmono", "l0", "__batch__", nbsp_name, "y_cont")
+      ),
+      baseline = "l0", time_varying = list("l1", "l2"),
+      censoring = c("r2", "r3"),
+      final_masks = stats::setNames(
+        c("r4", "r4_nonmono", "r4", "r4", "r4", "r4"),
+        c("y_bad_bin", "y_nonmono", "l0", "__batch__", nbsp_name, "y_cont")
+      ),
+      shifts = list(up = c(1L, 1L)), exposure_domain = 0:1,
+      weight = "wt", weight_mechanism = "known_baseline_rule", weight_dependencies = character(0),
+      cluster = "cl", preset = "linear", exposure_preset = "exposure_linear",
+      observation_preset = "observation_linear", folds = 2L, inner_folds = 2L,
+      trim = 0.99, inference = "interval_required", seed = 77L,
+      out_dir = file.path(root, "lmtp_iso"), law_store_dir = fit$meta$law_store_dir,
+      continue_on_outcome_error = TRUE, bin = bin
+    ),
+    warning = function(w) {
+      iso_warn <<- c(iso_warn, conditionMessage(w))
+      invokeRestart("muffleWarning")
+    }
+  )
+  expected_failed <- c("y_bad_bin", "y_nonmono", "l0", "__batch__", nbsp_name)
+  stopifnot(identical(names(fit_iso$shifts$up$outcomes), "y_cont"),
+            setequal(fit_iso$failed_outcomes$outcome, expected_failed),
+            identical(fit_iso$shifts$up$status, "partial"),
+            length(iso_warn) >= 1L)
+  expect_error(margot_rs_effects(fit_iso), "allow_partial = TRUE")
+  # Published report.json on disk, directory readers and Rust CLI inspect must all agree on partial status.
+  iso_dir <- dirname(fit_iso$shifts$up$paths$report)
+  expect_error(margot_rs_effects(iso_dir), "allow_partial = TRUE")
+  stopifnot(nrow(margot_rs_effects(iso_dir, allow_partial = TRUE)) > 0L)
+  iso_inspected <- margot_rs_inspect(fit_iso$shifts$up$paths$report, format = "json", bin = bin)
+  stopifnot(identical(iso_inspected$status, "partial"),
+            setequal(names(iso_inspected$failed_outcomes), expected_failed))
+
+  # Overwriting an output directory on disk must not mutate an existing in-memory result object's effects.
+  eff_before <- margot_rs_effects(fit)
+  writeLines("corrupted,header", fit$shifts$shift_up$paths$tables[["estimates"]])
+  stopifnot(identical(margot_rs_effects(fit), eff_before))
+}
+
 test_package <- function() {
   root <- tempfile("margotrs-")
   dir.create(root)
@@ -768,6 +1281,7 @@ test_package <- function() {
   test_client_inputs(root)
   test_print_run_recovery()
   test_positivity(root)
+  test_lmtp_workflow_and_adapters(root)
 }
 
 test_package()

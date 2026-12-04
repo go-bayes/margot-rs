@@ -1607,8 +1607,9 @@ fn indexed_batch_separates_terminal_outcome_laws_for_the_same_mask() {
     let [shared, terminal_q, terminal_m] = law_task_counts(first);
     assert!(shared > 10 && terminal_q > 2 && terminal_m > 2);
     assert_eq!(recovered(&first["timings"]), [0; 3]);
-    assert_eq!(recovered(&second["timings"]), [shared, terminal_q, 0]);
-    assert_eq!(recovered(&fitted["batch_timings"]), [shared, terminal_q, 0]);
+    // Shared laws are reused from in-memory SharedLawCache (0 disk reads); matching terminal_q is recovered from disk.
+    assert_eq!(recovered(&second["timings"]), [0, terminal_q, 0]);
+    assert_eq!(recovered(&fitted["batch_timings"]), [0, terminal_q, 0]);
     assert!(
         (second["natural"]["point"].as_f64().unwrap()
             - first["natural"]["point"].as_f64().unwrap()
@@ -1618,7 +1619,7 @@ fn indexed_batch_separates_terminal_outcome_laws_for_the_same_mask() {
     );
 
     let text = String::from_utf8(w.run(&["inspect", "-"], &report, 0).stdout).unwrap();
-    assert!(text.contains(&format!("Recovered shared laws: {shared}.")));
+    assert!(text.contains("Recovered shared laws: 0."));
     assert!(text.contains(&format!(
         "Recovered terminal observation laws: {terminal_q}."
     )));
@@ -1650,8 +1651,8 @@ fn indexed_batch_recovers_shared_laws_for_unfinished_outcomes() {
     let second = &cold["outcomes"]["binary_rr"];
     let shared = law_task_counts(second)[0];
     assert_eq!(recovered(&first["timings"]), [10, 0, 0]);
-    assert_eq!(recovered(&second["timings"]), [shared, 0, 0]);
-    assert_eq!(recovered(&cold["batch_timings"]), [10 + shared, 0, 0]);
+    assert_eq!(recovered(&second["timings"]), [0, 0, 0]);
+    assert_eq!(recovered(&cold["batch_timings"]), [10, 0, 0]);
     assert_eq!(cold["batch_timings"]["shared_fit_count"], shared - 10);
     assert!(w
         .0
@@ -1677,4 +1678,115 @@ fn indexed_batch_recovers_shared_laws_for_unfinished_outcomes() {
     );
     assert_eq!(resumed["batch_timings"]["shared_fit_count"], 0);
     assert_eq!(resumed["outcomes"]["zscore_continuous"], *first);
+}
+
+#[test]
+fn cli_eif_law_store_and_partial_batch_exit_code_three() {
+    let w = Work::new();
+    let (batch, _) = common::batch::three_wave();
+    let mut partial_batch = serde_json::to_value(&batch).unwrap();
+    // Corrupt outcome 0 terminal response so validation fails on outcome 0 while outcome 1 succeeds.
+    let masks = partial_batch["outcomes"][0]["final_mask"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let hidden = masks.iter().position(|m| m == false).unwrap();
+    partial_batch["outcomes"][0]["outcome"][hidden] = json!(123.0);
+    let input_path = w.0.join("partial_batch.json");
+    fs::write(&input_path, serde_json::to_vec(&partial_batch).unwrap()).unwrap();
+
+    let out_path = w.0.join("partial_report.json");
+    let law_dir = w.0.join("shared_laws");
+    let run = w.run(
+        &[
+            "run-batch",
+            input_path.to_str().unwrap(),
+            "--report-detail",
+            "eif",
+            "--law-store-dir",
+            law_dir.to_str().unwrap(),
+            "--continue-on-outcome-error",
+            "--out",
+            out_path.to_str().unwrap(),
+        ],
+        &[],
+        3,
+    );
+    assert!(run.stdout.is_empty());
+    let saved = fs::read(&out_path).unwrap();
+    let report = json(&saved);
+    assert_eq!(report["status"], json!("partial"));
+    assert_eq!(
+        report["outcomes"].as_object().unwrap().len(),
+        batch.outcomes.len() - 1
+    );
+    assert_eq!(report["failed_outcomes"].as_object().unwrap().len(), 1);
+    let good = report["outcomes"]
+        .as_object()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap();
+    assert!(!good["natural"]["unit_d"].as_object().unwrap().is_empty());
+    assert!(!good["shift"]["unit_d"].as_object().unwrap().is_empty());
+    assert!(good["natural"].get("participant_d").is_none());
+
+    // Inspect & export work cleanly on the partial Eif report, keeping the 4-CSV contract.
+    let summary = json(
+        &w.run(
+            &["inspect", out_path.to_str().unwrap(), "--format", "json"],
+            &[],
+            0,
+        )
+        .stdout,
+    );
+    assert_eq!(summary["status"], json!("partial"));
+    let csv_dir = w.0.join("tables");
+    w.run(
+        &[
+            "export",
+            out_path.to_str().unwrap(),
+            "--out-dir",
+            csv_dir.to_str().unwrap(),
+        ],
+        &[],
+        0,
+    );
+    let mut files: Vec<_> = fs::read_dir(&csv_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(
+        files,
+        [
+            "estimates.csv",
+            "learning.csv",
+            "support.csv",
+            "timings.csv"
+        ]
+    );
+
+    // Schema v1 rejects --report-detail eif and --law-store-dir.
+    let (v1_batch, _) = common::batch::inputs();
+    let v1_bytes = serde_json::to_vec(&v1_batch).unwrap();
+    let err_eif = json(
+        &w.run(&["run-batch", "-", "--report-detail", "eif"], &v1_bytes, 2)
+            .stdout,
+    );
+    assert_eq!(err_eif["status"], json!("failed"));
+    let err_ls = json(
+        &w.run(
+            &[
+                "run-batch",
+                "-",
+                "--law-store-dir",
+                law_dir.to_str().unwrap(),
+            ],
+            &v1_bytes,
+            2,
+        )
+        .stdout,
+    );
+    assert_eq!(err_ls["status"], json!("failed"));
 }

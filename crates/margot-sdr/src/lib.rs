@@ -113,6 +113,8 @@ pub struct Estimate<'a> {
     pub contributions: Vec<Contribution<'a>>,
     /// U for each declared independent unit (singleton totals for participant sampling).
     pub unit_totals: BTreeMap<&'a str, f64>,
+    /// Unit-scaled centred influence D_c = C * (T_c - mean(T)) for each independent unit when intervals are eligible.
+    pub unit_d: BTreeMap<&'a str, f64>,
     pub diagnostics: EstimateDiagnostics,
 }
 
@@ -323,6 +325,7 @@ struct Baseline<'a> {
 
 struct ScoredEstimate<'a> {
     estimate: Estimate<'a>,
+    unit_ids: Vec<&'a str>,
     centred_unit_totals: Vec<f64>,
 }
 
@@ -472,15 +475,18 @@ impl<'a> Baseline<'a> {
                 *total = finite(*total + w * residual)?;
             }
         }
+        let unit_ids: Vec<_> = normalised_totals.keys().copied().collect();
         Ok(ScoredEstimate {
             estimate: Estimate {
                 point,
                 contributions,
                 unit_totals,
+                unit_d: BTreeMap::new(),
                 standard_error: None,
                 confidence_interval: None,
                 diagnostics: EstimateDiagnostics::default(),
             },
+            unit_ids,
             centred_unit_totals: centre(normalised_totals.into_values().collect()),
         })
     }
@@ -663,6 +669,7 @@ pub fn estimate_paired_with_contributions<'a>(
         inference,
         outcome_scale == OutcomeScale::Binary || request_risk_ratio,
         retain_contributions,
+        retain_contributions,
     )
 }
 
@@ -673,6 +680,7 @@ fn finish_paired<'a>(
     inference: InferenceRequest,
     ratio: bool,
     retain_contributions: bool,
+    retain_unit_d: bool,
 ) -> Result<PairedSdrEstimate<'a>> {
     let shifted_phi = &shifted_scores.augmented;
     let natural_phi = &natural_scores.augmented;
@@ -713,6 +721,14 @@ fn finish_paired<'a>(
                 finite(estimate.point - NORMAL_975 * se)?,
                 finite(estimate.point + NORMAL_975 * se)?,
             ]);
+        }
+        if retain_unit_d {
+            let units = independent_units as f64;
+            for scored in [&mut shifted, &mut natural] {
+                for (&id, &centred) in scored.unit_ids.iter().zip(&scored.centred_unit_totals) {
+                    scored.estimate.unit_d.insert(id, finite(units * centred)?);
+                }
+            }
         }
     }
     let risk_ratio = ratio.then(|| {
@@ -795,6 +811,26 @@ pub fn evaluate_multi_wave<'a>(
     outcome_scale: OutcomeScale,
     request_risk_ratio: bool,
     retain_contributions: bool,
+) -> Result<PairedSdrEstimate<'a>> {
+    evaluate_multi_wave_with_detail(
+        spec,
+        rows,
+        inference,
+        outcome_scale,
+        request_risk_ratio,
+        retain_contributions,
+        retain_contributions,
+    )
+}
+
+pub fn evaluate_multi_wave_with_detail<'a>(
+    spec: Specification<'a>,
+    rows: &[MultiWaveParticipant<'a>],
+    inference: InferenceRequest,
+    outcome_scale: OutcomeScale,
+    request_risk_ratio: bool,
+    retain_contributions: bool,
+    retain_unit_d: bool,
 ) -> Result<PairedSdrEstimate<'a>> {
     if spec.shifted_arm.is_empty()
         || spec.natural_arm.is_empty()
@@ -885,6 +921,7 @@ pub fn evaluate_multi_wave<'a>(
         inference,
         outcome_scale == OutcomeScale::Binary || request_risk_ratio,
         retain_contributions,
+        retain_unit_d,
     )
 }
 

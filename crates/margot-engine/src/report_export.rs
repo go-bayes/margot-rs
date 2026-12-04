@@ -424,7 +424,11 @@ struct BatchView<T> {
     #[serde(default)]
     policy_kind: Value,
     waves: Option<usize>,
+    #[serde(default)]
+    status: Option<String>,
     outcomes: BTreeMap<String, RunView<T>>,
+    #[serde(default)]
+    failed_outcomes: BTreeMap<String, crate::BatchOutcomeFailure>,
     batch_timings: Option<BatchTimings>,
     trim: Option<f64>,
     regularisation_status: Option<RegularisationStatus>,
@@ -461,10 +465,21 @@ impl<T: Serialize> BatchView<T> {
             }
             outcomes.insert(name, run.summary()?);
         }
+        let batch_status = match self.status.as_deref() {
+            Some("partial") => "partial",
+            Some("completed") | None if self.failed_outcomes.is_empty() => "completed",
+            Some("completed") | None => "partial",
+            Some(other) => {
+                return Err(io::Error::other(format!(
+                    "unknown batch report status {other:?}"
+                )))
+            }
+        };
         Ok(json!({
-            "report_type": "batch", "status": "completed", "schema_version": version, "waves": waves,
+            "report_type": "batch", "status": batch_status, "schema_version": version, "waves": waves,
             "trim": trim, "regularisation_status": status, "regularisation_note": note,
-            "shared_laws_digest": self.shared_laws_digest, "outcomes": outcomes, "batch_timings": self.batch_timings,
+            "shared_laws_digest": self.shared_laws_digest, "outcomes": outcomes,
+            "failed_outcomes": self.failed_outcomes, "batch_timings": self.batch_timings,
             "exposure_law_digests": self.exposure_law_digests, "policy_kind": self.policy_kind,
         }))
     }
@@ -701,6 +716,25 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
             }
             if let Some(degraded) = run["degraded_exposure_laws"].as_array() {
                 write_degraded_exposure_laws(out, degraded, Some(&label))?;
+            }
+        }
+        if let Some(failed) = s["failed_outcomes"]
+            .as_object()
+            .filter(|map| !map.is_empty())
+        {
+            writeln!(out, "Failed outcomes ({}):", failed.len())?;
+            for (name, entry) in failed {
+                let label = if name.chars().any(char::is_control) {
+                    format!("{name:?}")
+                } else {
+                    name.clone()
+                };
+                writeln!(
+                    out,
+                    "  {label} [{}]: {}",
+                    field(&entry["stage"]),
+                    field(&entry["error"])
+                )?;
             }
         }
         let timings = &s["batch_timings"];

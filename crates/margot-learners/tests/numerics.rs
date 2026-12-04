@@ -44,6 +44,7 @@ fn check_raw_multinomial(p: usize, algorithm: &str, reference: [f64; 7]) {
         penalty: 0.1,
         tolerance: 1e-14,
         max_iterations: 79,
+        standardize: false,
     };
     let request =
         FitRequest::unchecked_for_benchmark("raw-scale", &kind, &x, &y, &w).with_controls(controls);
@@ -737,6 +738,7 @@ fn raw_ordinal_lbfgs_recovers_the_same_known_optimum_after_centring() {
                     penalty: 0.0,
                     tolerance: 1e-13,
                     max_iterations: 79,
+                    standardize: false,
                 });
         let fitted = WeightedProportionalOddsLearner.fit(request).unwrap();
         assert_eq!(fitted.diagnostics.algorithm, "proportional_odds_lbfgs_v1");
@@ -854,9 +856,13 @@ fn elastic_net_path_matches_independent_subgradient_and_ridge_limit() {
         assert!(b[2] > 0.0 && b[4] < 0.0);
         let scaled: Vec<_> = w.iter().map(|v| v * 19.5).collect();
         let rescaled = solver
-            .fit(FitRequest::unchecked_for_benchmark(
-                "scaled", &real, &x, &y, &scaled,
-            ))
+            .fit(
+                FitRequest::unchecked_for_benchmark("scaled", &real, &x, &y, &scaled)
+                    .with_controls(Controls {
+                        penalty: 0.1,
+                        ..Controls::default()
+                    }),
+            )
             .unwrap();
         for (&a, &b) in rescaled.coefficients().iter().zip(b) {
             close(a, b, 1e-12);
@@ -892,4 +898,123 @@ fn standardised_solution_maps_to_raw_features_and_uses_training_scale() {
     let extreme = values(&model, &matrix(&[&[16.0, 42.0], &[1e90, -1e99]]));
     assert_eq!(one[0], extreme[0]);
     close(one[0][0], 27.0 + 3.5 * slope, 1e-11);
+}
+
+#[test]
+fn standardised_glm_solvers_are_affine_invariant_and_stable_at_light_penalty() {
+    let n = 180;
+    let mut base_data = Vec::with_capacity(n * 4);
+    let mut scaled_data = Vec::with_capacity(n * 4);
+    let scales = [1e-5, 1e6, 1.0, 1.0];
+    let shifts = [-42.0, 1e7, 0.0, 9.5];
+    let mut y_real = Vec::with_capacity(n);
+    let mut y_bin = Vec::with_capacity(n);
+    let mut y_cat = Vec::with_capacity(n);
+    let mut w = Vec::with_capacity(n);
+    for i in 0..n {
+        let u = ((i * 37 + 13) % 97) as f64 / 97.0 - 0.5;
+        let v = ((i * 53 + 7) % 89) as f64 / 89.0 - 0.5;
+        let rare_ind = if i % 20 == 0 { 1.0 } else { 0.0 };
+        let constant = 3.25;
+        let row = [u, v, rare_ind, constant];
+        base_data.extend_from_slice(&row);
+        for j in 0..4 {
+            scaled_data.push(row[j] * scales[j] + shifts[j]);
+        }
+        let lin = 0.8 * u - 1.1 * v + 1.5 * rare_ind;
+        let noise = ((i * 19 + 5) % 11) as f64 / 11.0 - 0.5;
+        y_real.push(2.0 + lin + 0.4 * noise);
+        y_bin.push(if lin + 0.9 * noise > 0.15 { 1.0 } else { 0.0 });
+        y_cat.push(if lin + 0.7 * noise < -0.3 {
+            0.0
+        } else if lin + 0.7 * noise < 0.25 {
+            1.0
+        } else {
+            2.0
+        });
+        w.push(1.0 + (i % 5) as f64 * 0.5);
+    }
+    let names: Vec<String> = (0..4).map(|j| format!("x{j}")).collect();
+    let ids: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+    let x_base = DesignMatrix::new(ids.clone(), names.clone(), base_data).unwrap();
+    let x_scaled = DesignMatrix::new(ids, names, scaled_data).unwrap();
+    let controls = Controls {
+        penalty: 1e-4,
+        tolerance: 1e-12,
+        max_iterations: 150,
+        standardize: true,
+    };
+    let cat_kind = ResponseKind::Categorical(vec![0, 1, 2]);
+    for (learner, kind, y) in [
+        (
+            &WeightedRidgeLearner as &dyn Learner,
+            &ResponseKind::Real,
+            &y_real,
+        ),
+        (
+            &WeightedLogisticRidgeLearner as &dyn Learner,
+            &ResponseKind::Binary,
+            &y_bin,
+        ),
+        (
+            &WeightedMultinomialRidgeLearner as &dyn Learner,
+            &cat_kind,
+            &y_cat,
+        ),
+        (
+            &WeightedProportionalOddsLearner as &dyn Learner,
+            &cat_kind,
+            &y_cat,
+        ),
+    ] {
+        let m_base = learner
+            .fit(
+                FitRequest::unchecked_for_benchmark("base", kind, &x_base, y, &w)
+                    .with_controls(controls),
+            )
+            .unwrap();
+        let m_scaled = learner
+            .fit(
+                FitRequest::unchecked_for_benchmark("scaled", kind, &x_scaled, y, &w)
+                    .with_controls(controls),
+            )
+            .unwrap();
+        let p_base = values(&m_base, &x_base);
+        let p_scaled = values(&m_scaled, &x_scaled);
+        for (a, b) in p_base.iter().zip(&p_scaled) {
+            for (&va, &vb) in a.iter().zip(b) {
+                close(va, vb, 1e-8);
+            }
+        }
+    }
+
+    // Complete separation + exact collinearity remain finite and convergent at penalty = 1e-4.
+    let mut sep_rows = Vec::with_capacity(60 * 3);
+    let mut sep_y = Vec::with_capacity(60);
+    for i in 0..60 {
+        let z = (i as f64 - 29.5) / 10.0;
+        sep_rows.extend_from_slice(&[z, 2.0 * z + 5.0, 1.0]);
+        sep_y.push(if z > 0.0 { 1.0 } else { 0.0 });
+    }
+    let x_sep = DesignMatrix::new(
+        (0..60).map(|i| i.to_string()).collect(),
+        vec!["a".into(), "collinear".into(), "const".into()],
+        sep_rows,
+    )
+    .unwrap();
+    let sep_w = vec![1.0; 60];
+    let sep_fit = WeightedLogisticRidgeLearner
+        .fit(
+            FitRequest::unchecked_for_benchmark(
+                "sep",
+                &ResponseKind::Binary,
+                &x_sep,
+                &sep_y,
+                &sep_w,
+            )
+            .with_controls(controls),
+        )
+        .unwrap();
+    assert!(sep_fit.coefficients().iter().all(|v| v.is_finite()));
+    assert_eq!(sep_fit.coefficients()[3], 0.0);
 }

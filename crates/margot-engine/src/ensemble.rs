@@ -15,7 +15,10 @@ use margot_learners::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    sync::{Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+    },
     thread,
 };
 
@@ -224,10 +227,13 @@ pub struct DegradedExposureLaw {
 
 /// Flag unskipped exposure laws where candidate failures collapsed the ensemble to mean-only.
 /// Legitimate selection of `mean` when non-mean candidates succeeded is not flagged.
-pub(crate) fn degraded_exposure_laws(learning: &[LearningRecord]) -> Vec<DegradedExposureLaw> {
+fn degraded_laws_matching(
+    learning: &[LearningRecord],
+    predicate: impl Fn(&LearningRecord) -> bool,
+) -> Vec<DegradedExposureLaw> {
     let mut degraded = Vec::new();
     for record in learning {
-        if !matches!(record.response_kind, ResponseKind::Categorical(_)) {
+        if !predicate(record) {
             continue;
         }
         let mut failed_candidates = Vec::new();
@@ -271,6 +277,18 @@ pub(crate) fn degraded_exposure_laws(learning: &[LearningRecord]) -> Vec<Degrade
         }
     }
     degraded
+}
+
+pub(crate) fn degraded_exposure_laws(learning: &[LearningRecord]) -> Vec<DegradedExposureLaw> {
+    degraded_laws_matching(learning, |record| {
+        matches!(record.response_kind, ResponseKind::Categorical(_))
+    })
+}
+
+pub(crate) fn degraded_nuisance_laws(learning: &[LearningRecord]) -> Vec<DegradedExposureLaw> {
+    degraded_laws_matching(learning, |record| {
+        !matches!(record.response_kind, ResponseKind::Categorical(_))
+    })
 }
 pub(crate) fn validation_metric<'de, D: serde::Deserializer<'de>>(
     de: D,
@@ -437,14 +455,89 @@ pub fn fit_ensemble(
         FitOptions {
             detail: ReportDetail::Full,
             threads: 1,
+            budget: None,
         },
     )
 }
 
-#[derive(Clone, Copy)]
+/// Lock-free pool of spare thread tokens shared across active outer folds so
+/// idle cores help during warm-up and tail phases without oversubscription.
+#[derive(Debug)]
+pub(crate) struct ThreadBudget {
+    extra: AtomicUsize,
+}
+
+pub(crate) struct ThreadPermit<'a> {
+    budget: &'a ThreadBudget,
+    extra: usize,
+}
+
+impl ThreadPermit<'_> {
+    pub(crate) fn extra(&self) -> usize {
+        self.extra
+    }
+}
+
+impl Drop for ThreadPermit<'_> {
+    fn drop(&mut self) {
+        if self.extra > 0 {
+            self.budget.extra.fetch_add(self.extra, Ordering::Release);
+        }
+    }
+}
+
+impl ThreadBudget {
+    pub(crate) fn new(extra: usize) -> Self {
+        Self {
+            extra: AtomicUsize::new(extra),
+        }
+    }
+
+    pub(crate) fn release(&self, count: usize) {
+        if count > 0 {
+            self.extra.fetch_add(count, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn acquire_up_to(&self, max_extra: usize) -> ThreadPermit<'_> {
+        if max_extra == 0 {
+            return ThreadPermit {
+                budget: self,
+                extra: 0,
+            };
+        }
+        let mut cur = self.extra.load(Ordering::Acquire);
+        loop {
+            let take = cur.min(max_extra);
+            if take == 0 {
+                return ThreadPermit {
+                    budget: self,
+                    extra: 0,
+                };
+            }
+            match self.extra.compare_exchange_weak(
+                cur,
+                cur - take,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return ThreadPermit {
+                        budget: self,
+                        extra: take,
+                    };
+                }
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct FitOptions {
     pub detail: ReportDetail,
     pub threads: usize,
+    pub budget: Option<Arc<ThreadBudget>>,
 }
 
 pub(crate) fn fit_ensemble_budgeted(
@@ -750,6 +843,52 @@ impl CandidateFit<'_> {
     }
 }
 
+/// Like `map_ordered`, but when a worker drains the queue and exits it releases
+/// its token into `tail_budget` so remaining active jobs can burst onto idle cores.
+pub(crate) fn map_ordered_with_tail_budget<J: Send, T: Send>(
+    jobs: Vec<J>,
+    threads: usize,
+    tail_budget: &ThreadBudget,
+    run: impl Fn(J) -> T + Sync,
+) -> Result<Vec<T>> {
+    let workers = threads.min(jobs.len());
+    if workers <= 1 {
+        return Ok(jobs.into_iter().map(run).collect());
+    }
+    let queue = Mutex::new(jobs.into_iter().enumerate().rev());
+    let work = || {
+        let mut results = Vec::new();
+        loop {
+            let job = queue.lock().unwrap().next();
+            let Some((i, job)) = job else { break };
+            results.push((i, run(job)));
+        }
+        tail_budget.release(1);
+        results
+    };
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 1..workers {
+            handles.push(
+                thread::Builder::new()
+                    .spawn_scoped(scope, work)
+                    .map_err(|e| {
+                        EngineError::Invalid(format!("could not start fit worker: {e}"))
+                    })?,
+            );
+        }
+        let mut results = work();
+        for handle in handles {
+            match handle.join() {
+                Ok(batch) => results.extend(batch),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        results.sort_unstable_by_key(|(i, _)| *i);
+        Ok(results.into_iter().map(|(_, result)| result).collect())
+    })
+}
+
 // Each worker takes another independent fit as soon as it finishes. The calling
 // thread is one worker, including when the caller is itself an outer-fold worker.
 pub(crate) fn map_ordered<J: Send, T: Send>(
@@ -887,6 +1026,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
         jobs: &mut [(&CandidateFit<'_>, &mut CandidateRecord)],
         prepare: &mut Prepare<'_, 'a, C>,
         threads: usize,
+        budget: Option<&ThreadBudget>,
         finish: impl Fn(FittedModel, &'b str, &mut CandidateRecord) -> Result<T> + Sync,
     ) -> Result<Vec<Result<T>>> {
         // Tuning may recursively prepare and record shared stage-one targets. Keep
@@ -900,21 +1040,28 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
             };
             prepared.push((*candidate, &mut **out, identity, controls));
         }
-        map_ordered(prepared, threads, |(candidate, out, identity, controls)| {
-            controls.and_then(|controls| {
-                let inputs = self.inputs()?;
-                let r = inputs
-                    .request
-                    .with_task_identity(&identity)
-                    .with_controls(controls)
-                    .with_random_stream(seed(&(candidate.spec.root_seed, &identity)));
-                let algorithm = candidate.candidate.algorithm;
-                let model = algorithm.fit(r, inputs.bins(algorithm)).map_err(|e| {
-                    EngineError::Invalid(format!("{}: {}", e.task_identity, e.failure))
-                })?;
-                finish(model, &inputs.digest, out)
-            })
-        })
+        let needed = prepared.len().saturating_sub(threads);
+        let permit = budget.map(|b| b.acquire_up_to(needed));
+        let effective_threads = threads + permit.as_ref().map_or(0, ThreadPermit::extra);
+        map_ordered(
+            prepared,
+            effective_threads,
+            |(candidate, out, identity, controls)| {
+                controls.and_then(|controls| {
+                    let inputs = self.inputs()?;
+                    let r = inputs
+                        .request
+                        .with_task_identity(&identity)
+                        .with_controls(controls)
+                        .with_random_stream(seed(&(candidate.spec.root_seed, &identity)));
+                    let algorithm = candidate.candidate.algorithm;
+                    let model = algorithm.fit(r, inputs.bins(algorithm)).map_err(|e| {
+                        EngineError::Invalid(format!("{}: {}", e.task_identity, e.failure))
+                    })?;
+                    finish(model, &inputs.digest, out)
+                })
+            },
+        )
     }
 }
 
@@ -1036,7 +1183,11 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
     options: FitOptions,
     prepare: &mut Prepare<'_, 'a, C>,
 ) -> Result<(Ensemble, LearningRecord)> {
-    let FitOptions { detail, threads } = options;
+    let FitOptions {
+        detail,
+        threads,
+        budget,
+    } = options;
     let splits = assign_nested_folds(part, spec.inner_folds, spec.root_seed, split_context)?;
     let candidates: Vec<_> = spec
         .library
@@ -1110,12 +1261,18 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                 .filter(|(_, r)| r.failure.is_none())
                 .collect();
             let keep_audit = detail.keeps_audit();
-            let fits = training.fits(&mut jobs, prepare, threads, |model, digest, out| {
-                if keep_audit {
-                    record(&model, digest, out);
-                }
-                Ok(model)
-            })?;
+            let fits = training.fits(
+                &mut jobs,
+                prepare,
+                threads,
+                budget.as_deref(),
+                |model, digest, out| {
+                    if keep_audit {
+                        record(&model, digest, out);
+                    }
+                    Ok(model)
+                },
+            )?;
             for ((candidate, out), result) in jobs.into_iter().zip(fits) {
                 match result {
                     Ok(model) => fitted.push((candidate.index, model)),
@@ -1242,13 +1399,19 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         // Only speculate on untuned fits, and record results up to the first failure.
         let batch_size = if jobs.iter().any(|(c, _)| c.candidate.penalty_grid.is_some()) {
             1
+        } else if budget.is_some() {
+            jobs.len().max(1)
         } else {
             threads
         };
         'refit: for batch in jobs.chunks_mut(batch_size) {
-            let fits = training.fits(batch, prepare, threads, |model, digest, _| {
-                Ok((model, digest))
-            })?;
+            let fits = training.fits(
+                batch,
+                prepare,
+                threads,
+                budget.as_deref(),
+                |model, digest, _| Ok((model, digest)),
+            )?;
             for ((candidate, out), fitted) in batch.iter_mut().zip(fits) {
                 match fitted {
                     Ok((model, digest)) => {
@@ -1454,6 +1617,7 @@ mod tests {
                 FitOptions {
                     detail: ReportDetail::Full,
                     threads,
+                    budget: None,
                 },
                 &mut |p, _, inner| {
                     Ok(Views {

@@ -1058,3 +1058,119 @@ fn concurrent_batch_partial_isolation_matches_serial_order() {
     let parallel_bytes = serde_json::to_vec(&parallel.run_with_options(&opts).unwrap()).unwrap();
     assert_eq!(serial_bytes, parallel_bytes);
 }
+
+#[test]
+fn post_preflight_worker_fold_failure_and_eif_parity_and_nuisance_degradation() {
+    let (mut base, _) = fixture::three_wave();
+    base.config.fitting.record_timings = false;
+    base.config.fitting.report_detail = margot_engine::ReportDetail::Eif;
+    base.config.fitting.outer_folds = 2;
+
+    // Build an outcome that passes preflight (has both 0 and 1 overall) but fails inside a
+    // worker fold because logistic without a mean fallback cannot converge in 0 iterations.
+    let mut worker_fail = base.outcomes[1].clone();
+    worker_fail.name = "worker_fold_fail".into();
+    worker_fail.terminal = Some(vec![margot_engine::ensemble::Candidate {
+        algorithm: margot_engine::ensemble::Algorithm::Logistic,
+        controls: margot_learners::Controls {
+            penalty: 1e-4,
+            tolerance: 1e-15,
+            max_iterations: 0,
+            standardize: true,
+        },
+        penalty_grid: None,
+    }]);
+
+    // Build an outcome whose non-mean terminal candidate fails while mean survives,
+    // exercising degraded_nuisance_laws independently of degraded_exposure_laws.
+    let mut degraded_y = base.outcomes[1].clone();
+    degraded_y.name = "degraded_terminal".into();
+    degraded_y.terminal = Some(vec![
+        margot_engine::ensemble::Candidate {
+            algorithm: margot_engine::ensemble::Algorithm::Mean,
+            controls: margot_learners::Controls::default(),
+            penalty_grid: None,
+        },
+        margot_engine::ensemble::Candidate {
+            algorithm: margot_engine::ensemble::Algorithm::Logistic,
+            controls: margot_learners::Controls {
+                penalty: 1e-4,
+                tolerance: 1e-15,
+                max_iterations: 0,
+                standardize: true,
+            },
+            penalty_grid: None,
+        },
+    ]);
+
+    let mut extra_ok = base.outcomes[0].clone();
+    extra_ok.name = "tail_after_worker_fail".into();
+    base.outcomes.push(worker_fail);
+    base.outcomes.push(degraded_y);
+    base.outcomes.push(extra_ok);
+
+    let opts = margot_engine::PipelineOptions {
+        checkpoint_dir: None,
+        law_store_dir: None,
+        continue_on_outcome_error: true,
+    };
+    let mut serial = base.clone();
+    serial.config.fitting.max_threads = 1;
+    let serial_report = serial.run_with_options(&opts).unwrap();
+    let serial_bytes = serde_json::to_vec(&serial_report).unwrap();
+    assert_eq!(serial_report.status, "partial");
+    assert_eq!(
+        serial_report.failed_outcomes["worker_fold_fail"].stage,
+        "fit"
+    );
+    assert!(serial_report
+        .outcomes
+        .contains_key("tail_after_worker_fail"));
+    let deg_rep = &serial_report.outcomes["degraded_terminal"];
+    assert!(deg_rep.degraded_exposure_laws.is_empty());
+    assert!(
+        !deg_rep.degraded_nuisance_laws.is_empty(),
+        "expected degraded_nuisance_laws to flag failed non-mean terminal candidate"
+    );
+
+    for threads in [2, 4, 8] {
+        let mut par = base.clone();
+        par.config.fitting.max_threads = threads;
+        let par_bytes = serde_json::to_vec(&par.run_with_options(&opts).unwrap()).unwrap();
+        assert_eq!(
+            par_bytes, serial_bytes,
+            "post-preflight worker-fold failure differed at max_threads = {threads}"
+        );
+    }
+
+    // Verify Full vs Eif scientific parity (exact points, SEs, CIs, unit_d) and interned libraries.
+    let mut full_in = base.clone();
+    full_in.config.fitting.report_detail = margot_engine::ReportDetail::Full;
+    full_in.config.fitting.max_threads = 4;
+    let full_report = full_in.run_with_options(&opts).unwrap();
+    let eif_val: serde_json::Value = serde_json::from_slice(&serial_bytes).unwrap();
+    let y0_eif_json = &eif_val["outcomes"][base.outcomes[0].name.as_str()];
+    assert!(
+        y0_eif_json["learning_libraries"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "Eif report must intern learning_libraries"
+    );
+    assert!(
+        y0_eif_json["learning"][0].get("library").is_none()
+            && y0_eif_json["learning"][0].get("library_id").is_some(),
+        "Eif learning entries must reference library_id instead of repeating inline library"
+    );
+    for (name, eif_outcome) in &serial_report.outcomes {
+        let full_outcome = &full_report.outcomes[name];
+        assert_eq!(eif_outcome.natural.point, full_outcome.natural.point);
+        assert_eq!(eif_outcome.shift.point, full_outcome.shift.point);
+        assert_eq!(eif_outcome.contrast.point, full_outcome.contrast.point);
+        assert_eq!(
+            eif_outcome.contrast.standard_error,
+            full_outcome.contrast.standard_error
+        );
+        assert_eq!(eif_outcome.natural.unit_d, full_outcome.natural.unit_d);
+        assert_eq!(eif_outcome.shift.unit_d, full_outcome.shift.unit_d);
+    }
+}

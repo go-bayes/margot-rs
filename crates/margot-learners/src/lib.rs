@@ -81,13 +81,16 @@ pub struct Controls {
     pub penalty: f64,
     pub tolerance: f64,
     pub max_iterations: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub standardize: bool,
 }
 impl Default for Controls {
     fn default() -> Self {
         Self {
-            penalty: 0.1,
+            penalty: 1e-4,
             tolerance: 1e-12,
             max_iterations: 150,
+            standardize: false,
         }
     }
 }
@@ -383,15 +386,36 @@ impl FittedModel {
             ResponseKind::Categorical(domain) => domain.len(),
             ResponseKind::Real | ResponseKind::Binary => 1,
         };
+        let validate = |slice: &[f64]| -> Result<(), Failure> {
+            match &self.kind {
+                ResponseKind::Real if !slice[0].is_finite() => {
+                    return Err(Failure::NumericalFailure)
+                }
+                ResponseKind::Binary if !(0.0..=1.0).contains(&slice[0]) => {
+                    return Err(Failure::InvalidProbability)
+                }
+                ResponseKind::Categorical(domain) => {
+                    if slice.len() != domain.len() {
+                        return Err(Failure::InvalidProbability);
+                    }
+                    check_probabilities(slice).map_err(|_| Failure::InvalidProbability)?;
+                }
+                _ => {}
+            }
+            Ok(())
+        };
+        if let ModelForm::Trees(trees) = &self.form {
+            return trees.predict_batch_slices(req.features, |i, slice| {
+                validate(slice)?;
+                emit(&req.features.ids[i], slice)
+            });
+        }
         let mut buf = Vec::with_capacity(width.max(2));
         let mut scratch = Vec::with_capacity(width.max(2));
         for i in 0..req.features.rows() {
             let x = req.features.row(i);
             let slice: &[f64] = match &self.form {
-                ModelForm::Trees(trees) => {
-                    trees.predict_into(x, &mut scratch, &mut buf)?;
-                    &buf
-                }
+                ModelForm::Trees(_) => unreachable!(),
                 ModelForm::Constant => &self.coefficients,
                 ModelForm::Linear => {
                     buf.clear();
@@ -418,21 +442,7 @@ impl FittedModel {
                     }
                 }
             };
-            match &self.kind {
-                ResponseKind::Real if !slice[0].is_finite() => {
-                    return Err(Failure::NumericalFailure)
-                }
-                ResponseKind::Binary if !(0.0..=1.0).contains(&slice[0]) => {
-                    return Err(Failure::InvalidProbability)
-                }
-                ResponseKind::Categorical(domain) => {
-                    if slice.len() != domain.len() {
-                        return Err(Failure::InvalidProbability);
-                    }
-                    check_probabilities(slice).map_err(|_| Failure::InvalidProbability)?;
-                }
-                _ => {}
-            }
+            validate(slice)?;
             emit(&req.features.ids[i], slice)?;
         }
         Ok(())

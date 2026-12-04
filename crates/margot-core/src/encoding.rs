@@ -30,6 +30,11 @@ pub fn ordered_digest(value: &impl serde::Serialize) -> String {
     format!("{:x}", hash.finalize())
 }
 
+/// Compute a raw 32-byte SHA-256 digest over a byte slice.
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 /// Serialise an iterator as a JSON array without collecting a second copy of its rows.
 pub fn ordered_sequence<I>(rows: I) -> impl serde::Serialize
 where

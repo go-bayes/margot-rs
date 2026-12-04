@@ -1,5 +1,13 @@
 # High-level multi-shift LMTP workflow, lmtp 1.5.4 / margot adapters, contrasts and diagnostics.
 
+.margot_rs_rr_unavailable_error <- function(...) {
+  msg <- paste0(...)
+  stop(structure(
+    list(message = msg, call = NULL),
+    class = c("margot_rs_rr_unavailable", "error", "condition")
+  ))
+}
+
 .margot_rs_or <- function(a, b) if (is.null(a)) b else a
 
 .margot_rs_is_true_vec <- function(x) !is.na(x) & as.logical(x)
@@ -47,20 +55,21 @@
 }
 
 .margot_rs_allowed_learner_args <- function(preset) {
-  known <- c("n_trees", "n_rounds", "xbart_trees", "xbart_burn_in", "xbart_sweeps",
+  base <- c("glm_penalty", "glm_standardize")
+  known <- c(base, "n_trees", "n_rounds", "xbart_trees", "xbart_burn_in", "xbart_sweeps",
              "xbart_prior_beta", "xbart_leaf_prior_scale")
   if (preset %in% c("linear", "exposure_linear", "observation_linear")) {
-    character(0)
+    base
   } else if (preset == "five_fam_xbart") {
     known
   } else {
-    c("n_trees", "n_rounds")
+    c(base, "n_trees", "n_rounds")
   }
 }
 
 .margot_rs_role_library <- function(preset, outcome_kind, learner_args) {
-  known <- c("n_trees", "n_rounds", "xbart_trees", "xbart_burn_in", "xbart_sweeps",
-             "xbart_prior_beta", "xbart_leaf_prior_scale")
+  known <- c("glm_penalty", "glm_standardize", "n_trees", "n_rounds", "xbart_trees",
+             "xbart_burn_in", "xbart_sweeps", "xbart_prior_beta", "xbart_leaf_prior_scale")
   if (length(learner_args)) {
     if (!is.list(learner_args) || is.null(names(learner_args)) || anyNA(names(learner_args)) ||
         any(!nzchar(names(learner_args))) || anyDuplicated(names(learner_args))) {
@@ -897,23 +906,23 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
     if (original_arm_pair) {
       rr_reasons <- unique(c(a$rr_unavailable, b$rr_unavailable))
       if (length(rr_reasons) > 0L) {
-        stop("risk ratio interval unavailable: ", paste(rr_reasons, collapse = ", "))
+        .margot_rs_rr_unavailable_error("risk ratio interval unavailable: ", paste(rr_reasons, collapse = ", "))
       }
     }
     if (!is.finite(a$point) || !is.finite(b$point) || a$point <= 0 || b$point <= 0) {
-      stop("ratio contrast requires strictly positive arm means")
+      .margot_rs_rr_unavailable_error("ratio contrast requires strictly positive arm means")
     }
     est <- a$point / b$point
     log_est <- log(a$point) - log(b$point)
     log_eif <- a$eif / a$point - b$eif / b$point
     log_se <- .margot_rs_se_from_eif(log_eif, a$id)
     if (!is.finite(log_est) || !is.finite(log_se) || log_se < 0) {
-      stop("risk_ratio_interval_out_of_range: non-finite log ratio or standard error")
+      .margot_rs_rr_unavailable_error("risk_ratio_interval_out_of_range: non-finite log ratio or standard error")
     }
     lo <- exp(log_est - z * log_se)
     hi <- exp(log_est + z * log_se)
     if (!is.finite(est) || est <= 0 || !is.finite(lo) || !is.finite(hi) || lo <= 0 || hi <= 0) {
-      stop("risk_ratio_interval_out_of_range: ratio or confidence interval limits are non-positive or non-finite")
+      .margot_rs_rr_unavailable_error("risk_ratio_interval_out_of_range: ratio or confidence interval limits are non-positive or non-finite")
     }
     pval <- if (log_se == 0) {
       if (log_est == 0) 1.0 else 0.0
@@ -1011,14 +1020,9 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
       cobj <- if (contrast_scale == "rr" && allow_partial) {
         tryCatch(
           margot_rs_contrast(batch, type = contrast_scale, outcome = y, shift_x = s, allow_degraded = allow_degraded),
-          error = function(e) {
-            msg <- conditionMessage(e)
-            if (grepl("risk ratio|ratio contrast|risk_ratio_interval_out_of_range", msg, ignore.case = TRUE)) {
-              warning("skipping unavailable ratio contrast for ", s, " / ", y, ": ", msg, call. = FALSE)
-              NULL
-            } else {
-              stop(e)
-            }
+          margot_rs_rr_unavailable = function(e) {
+            warning("skipping unavailable ratio contrast for ", s, " / ", y, ": ", conditionMessage(e), call. = FALSE)
+            NULL
           }
         )
       } else {
@@ -1049,14 +1053,9 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
                 shift_ref = s2,
                 allow_degraded = allow_degraded
               ),
-              error = function(e) {
-                msg <- conditionMessage(e)
-                if (grepl("risk ratio|ratio contrast|risk_ratio_interval_out_of_range", msg, ignore.case = TRUE)) {
-                  warning("skipping unavailable pairwise ratio contrast for ", s1, " vs ", s2, " / ", y, ": ", msg, call. = FALSE)
-                  NULL
-                } else {
-                  stop(e)
-                }
+              margot_rs_rr_unavailable = function(e) {
+                warning("skipping unavailable pairwise ratio contrast for ", s1, " vs ", s2, " / ", y, ": ", conditionMessage(e), call. = FALSE)
+                NULL
               }
             )
           } else {
@@ -1142,13 +1141,13 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
   )
 }
 
-.margot_rs_collect_degraded <- function(shifts_list) {
+.margot_rs_collect_degraded <- function(shifts_list, field = "degraded_exposure_laws") {
   rows <- list()
   for (s in names(shifts_list)) {
     obj <- shifts_list[[s]]
     if (inherits(obj, "margot_rs_batch_result")) {
       for (y in names(obj$outcomes)) {
-        deg <- obj$outcomes[[y]]$degraded_exposure_laws
+        deg <- obj$outcomes[[y]][[field]]
         for (item in deg) {
           rows[[length(rows) + 1L]] <- data.frame(
             shift = s,
@@ -1162,7 +1161,7 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
         }
       }
     } else if (inherits(obj, "margot_rs_result")) {
-      for (item in obj$degraded_exposure_laws) {
+      for (item in obj[[field]]) {
         rows[[length(rows) + 1L]] <- data.frame(
           shift = s,
           outcome = "outcome",
@@ -1394,6 +1393,7 @@ margot_rs_diagnostics <- function(x) {
     summary = summary_df,
     support = support_df,
     learners = learners_df,
-    degraded = .margot_rs_collect_degraded(shifts)
+    degraded = .margot_rs_collect_degraded(shifts, field = "degraded_exposure_laws"),
+    degraded_nuisance = .margot_rs_collect_degraded(shifts, field = "degraded_nuisance_laws")
   )
 }

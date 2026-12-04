@@ -4,11 +4,12 @@ use super::{
     BATCH_MANIFEST_BINDING, BUILD_STAMP,
 };
 use crate::ensemble::{EnsembleSpec, LearningRecord};
+use crate::multi_wave::{read_learning_row_with_detail, CompactLearningRecordView};
 use crate::pipeline::{LawFit, LawPredictions};
-use crate::report_export::{save_private_json, sync_directory};
+use crate::report_export::{save_private_bytes, sync_directory};
 use crate::{ReportDetail, Result};
 use margot_core::{
-    encoding::{ordered_digest, ordered_sequence},
+    encoding::{ordered_digest, ordered_sequence, sha256_bytes},
     OutcomeKind,
 };
 use margot_data::{
@@ -28,8 +29,11 @@ use std::{
     },
 };
 
-const LAW_STORE_SCHEMA: u32 = 2;
+const LAW_STORE_SCHEMA: u32 = 3;
 const LAW_DIRECTORY: &str = "laws";
+const LAW_BINARY_MAGIC: [u8; 4] = *b"MGLW";
+const LAW_BINARY_VERSION: u32 = 1;
+const LAW_BINARY_HEADER_LEN: usize = 44;
 
 #[derive(Default)]
 struct LawRecoveryCounters {
@@ -69,6 +73,7 @@ pub(crate) struct LawStore {
     inflight: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct LawCohort {
     exposure: String,
     waves: usize,
@@ -76,6 +81,7 @@ pub(crate) struct LawCohort {
     terminal: Option<TerminalBindings>,
 }
 
+#[derive(Clone)]
 struct TerminalBindings {
     observation: String,
     response: String,
@@ -84,8 +90,16 @@ struct TerminalBindings {
 
 impl LawCohort {
     pub(crate) fn estimation(cohort: &MultiWaveCohort, outcome_kind: OutcomeKind) -> Self {
+        Self::estimation_with_exposure(cohort, outcome_kind, cohort.exposure_content_digest())
+    }
+
+    pub(crate) fn estimation_with_exposure(
+        cohort: &MultiWaveCohort,
+        outcome_kind: OutcomeKind,
+        exposure: String,
+    ) -> Self {
         Self {
-            exposure: cohort.exposure_content_digest(),
+            exposure,
             waves: cohort.occasions(),
             domain_width: cohort.exposure_domain().len(),
             terminal: Some(TerminalBindings {
@@ -229,20 +243,158 @@ impl LawRequest<'_, '_> {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct LawEnvelope<T> {
-    key_digest: String,
+#[derive(Serialize)]
+struct BinaryLawMetaWrite<'a, R: Serialize> {
+    key_digest: &'a str,
     report_detail: ReportDetail,
-    checksum: String,
-    payload: T,
+    row_digests: [&'a str; 2],
+    record: R,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LawPayload {
-    record: LearningRecord,
-    predictions: [LawPredictions; 2],
+struct BinaryLawMetaRead {
+    key_digest: String,
+    report_detail: ReportDetail,
+    row_digests: [String; 2],
+    record: Box<RawValue>,
+}
+
+fn encode_binary_law(key: &str, detail: ReportDetail, fit: &LawFit, name: &str) -> Result<Vec<u8>> {
+    let row_digests = [
+        fit.predictions[0].row_digest.as_str(),
+        fit.predictions[1].row_digest.as_str(),
+    ];
+    let meta_bytes = if detail.keeps_audit() {
+        serde_json::to_vec(&BinaryLawMetaWrite {
+            key_digest: key,
+            report_detail: detail,
+            row_digests,
+            record: &*fit.record,
+        })
+    } else {
+        serde_json::to_vec(&BinaryLawMetaWrite {
+            key_digest: key,
+            report_detail: detail,
+            row_digests,
+            record: CompactLearningRecordView(&fit.record),
+        })
+    }
+    .map_err(|e| failure(name, e))?;
+    let meta_len = u32::try_from(meta_bytes.len())
+        .map_err(|_| failure(name, "law metadata exceeds binary frame limit"))?;
+    let v0 = &fit.predictions[0].values;
+    let v1 = &fit.predictions[1].values;
+    let payload_bytes = (v0.len() + v1.len())
+        .checked_mul(8)
+        .and_then(|b| b.checked_add(16))
+        .and_then(|b| b.checked_add(meta_bytes.len()))
+        .and_then(|b| b.checked_add(LAW_BINARY_HEADER_LEN))
+        .ok_or_else(|| failure(name, "law binary frame size overflow"))?;
+    let mut buf = Vec::with_capacity(payload_bytes);
+    buf.extend_from_slice(&LAW_BINARY_MAGIC);
+    buf.extend_from_slice(&LAW_BINARY_VERSION.to_le_bytes());
+    buf.extend_from_slice(&[0u8; 32]); // SHA-256 placeholder
+    buf.extend_from_slice(&meta_len.to_le_bytes());
+    buf.extend_from_slice(&meta_bytes);
+    buf.extend_from_slice(&(v0.len() as u64).to_le_bytes());
+    for &v in v0 {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(&(v1.len() as u64).to_le_bytes());
+    for &v in v1 {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    let checksum = sha256_bytes(&buf[40..]);
+    buf[8..40].copy_from_slice(&checksum);
+    Ok(buf)
+}
+
+fn decode_binary_law(
+    bytes: &[u8],
+    expected_key: &str,
+    name: &str,
+) -> Result<(ReportDetail, LawFit)> {
+    if bytes.len() < LAW_BINARY_HEADER_LEN {
+        return Err(failure(name, "truncated binary law header"));
+    }
+    if bytes[0..4] != LAW_BINARY_MAGIC {
+        return Err(failure(name, "invalid binary law magic"));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if version != LAW_BINARY_VERSION {
+        return Err(failure(name, "unsupported binary law format version"));
+    }
+    let expected_hash = &bytes[8..40];
+    let actual_hash = sha256_bytes(&bytes[40..]);
+    if actual_hash != expected_hash {
+        return Err(failure(name, "law key or checksum mismatch"));
+    }
+    let meta_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+    let meta_end = LAW_BINARY_HEADER_LEN
+        .checked_add(meta_len)
+        .ok_or_else(|| failure(name, "corrupt law metadata length"))?;
+    if meta_end
+        .checked_add(16)
+        .is_none_or(|min_end| min_end > bytes.len())
+    {
+        return Err(failure(name, "truncated binary law metadata"));
+    }
+    let meta: BinaryLawMetaRead = serde_json::from_slice(&bytes[LAW_BINARY_HEADER_LEN..meta_end])
+        .map_err(|e| failure(name, e))?;
+    if meta.key_digest != expected_key {
+        return Err(failure(name, "law key or checksum mismatch"));
+    }
+    let record = read_learning_row_with_detail(&meta.record, meta.report_detail)
+        .map_err(|e| failure(name, e))?;
+    let mut cursor = meta_end;
+    let read_vec = |cursor: &mut usize| -> Result<Vec<f64>> {
+        if *cursor + 8 > bytes.len() {
+            return Err(failure(name, "truncated binary law prediction count"));
+        }
+        let count_u64 = u64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap());
+        *cursor += 8;
+        let count = usize::try_from(count_u64)
+            .map_err(|_| failure(name, "binary law prediction count overflow"))?;
+        let byte_len = count
+            .checked_mul(8)
+            .ok_or_else(|| failure(name, "binary law prediction byte length overflow"))?;
+        let end = cursor
+            .checked_add(byte_len)
+            .ok_or_else(|| failure(name, "binary law prediction slice overflow"))?;
+        if end > bytes.len() {
+            return Err(failure(name, "truncated binary law predictions"));
+        }
+        let values: Vec<f64> = bytes[*cursor..end]
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        *cursor = end;
+        Ok(values)
+    };
+    let values0 = read_vec(&mut cursor)?;
+    let values1 = read_vec(&mut cursor)?;
+    if cursor != bytes.len() {
+        return Err(failure(name, "trailing bytes in binary law frame"));
+    }
+    let [rd0, rd1] = meta.row_digests;
+    let predictions = [
+        LawPredictions {
+            row_digest: rd0,
+            values: values0,
+        },
+        LawPredictions {
+            row_digest: rd1,
+            values: values1,
+        },
+    ];
+    Ok((
+        meta.report_detail,
+        LawFit {
+            record: Arc::new(record),
+            predictions: Arc::new(predictions),
+        },
+    ))
 }
 
 fn read_file(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
@@ -415,25 +567,13 @@ impl LawStore {
         let _single_flight = key_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let name = format!("law_{key}.json");
+        let name = format!("law_{key}.bin");
         let path = self.dir.join(&name);
         if let Some(bytes) = read_file(&path, &name)? {
-            let stored: LawEnvelope<&RawValue> =
-                serde_json::from_slice(&bytes).map_err(|e| failure(&name, e))?;
-            if stored.key_digest != key
-                || stored.checksum != ordered_digest(&(&key, stored.report_detail, stored.payload))
-            {
-                return Err(failure(&name, "law key or checksum mismatch"));
-            }
-            let saved: LawPayload =
-                serde_json::from_str(stored.payload.get()).map_err(|e| failure(&name, e))?;
-            let mut saved = LawFit {
-                record: Arc::new(saved.record),
-                predictions: Arc::new(saved.predictions),
-            };
+            let (stored_detail, mut saved) = decode_binary_law(&bytes, &key, &name)?;
             request.verify(&name, width, &saved)?;
-            if stored.report_detail.keeps_audit() || !target_detail.keeps_audit() {
-                if stored.report_detail.keeps_audit() && !target_detail.keeps_audit() {
+            if stored_detail.keeps_audit() || !target_detail.keeps_audit() {
+                if stored_detail.keeps_audit() && !target_detail.keeps_audit() {
                     saved.project_compact();
                 }
                 self.disk_recoveries.record(request.role, cohort.waves);
@@ -444,27 +584,8 @@ impl LawStore {
         request.verify(&name, width, &fit).map_err(|err| {
             crate::EngineError::Invalid(format!("freshly fitted law failed validation: {err}"))
         })?;
-        #[derive(Serialize)]
-        struct Payload<'a> {
-            record: &'a LearningRecord,
-            predictions: &'a [LawPredictions; 2],
-        }
-        let payload = Payload {
-            record: &fit.record,
-            predictions: &fit.predictions,
-        };
-        let checksum = ordered_digest(&(&key, target_detail, &payload));
-        save_private_json(
-            &path,
-            true,
-            &LawEnvelope {
-                key_digest: key,
-                report_detail: target_detail,
-                checksum,
-                payload,
-            },
-        )
-        .map_err(|e| failure(&name, e))?;
+        let encoded = encode_binary_law(&key, target_detail, &fit, &name)?;
+        save_private_bytes(&path, true, &encoded).map_err(|e| failure(&name, e))?;
         Ok((fit, false))
     }
 }

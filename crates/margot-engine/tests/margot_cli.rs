@@ -1086,7 +1086,7 @@ fn checkpoint_laws(w: &Work, dir: &str) -> Vec<PathBuf> {
     let mut paths: Vec<_> = fs::read_dir(w.0.join(dir).join("laws"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .filter(|path| path.extension().is_some_and(|ext| ext == "bin"))
         .collect();
     paths.sort();
     paths
@@ -1317,6 +1317,58 @@ fn trim_and_policy_changes_reuse_compatible_laws_and_terminal_predictions() {
     assert_eq!(recovered(&filled["timings"]), untrimmed_counts);
 }
 
+fn parse_binary_law(bytes: &[u8]) -> (Value, Vec<f64>, Vec<f64>) {
+    assert!(bytes.len() >= 44 && &bytes[0..4] == b"MGLW");
+    let meta_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+    let meta_end = 44 + meta_len;
+    let meta: Value = serde_json::from_slice(&bytes[44..meta_end]).unwrap();
+    let mut cursor = meta_end;
+    let read_vec = |cursor: &mut usize| {
+        let count = u64::from_le_bytes(bytes[*cursor..*cursor + 8].try_into().unwrap()) as usize;
+        *cursor += 8;
+        let end = *cursor + count * 8;
+        let vals: Vec<f64> = bytes[*cursor..end]
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        *cursor = end;
+        vals
+    };
+    let v0 = read_vec(&mut cursor);
+    let v1 = read_vec(&mut cursor);
+    assert_eq!(cursor, bytes.len());
+    (meta, v0, v1)
+}
+
+fn encode_binary_law_frame(
+    meta: &Value,
+    v0: &[f64],
+    v1: &[f64],
+    corrupt_checksum: bool,
+) -> Vec<u8> {
+    let meta_bytes = serde_json::to_vec(meta).unwrap();
+    let mut buf = Vec::new();
+    buf.extend_from_slice(b"MGLW");
+    buf.extend_from_slice(&1u32.to_le_bytes());
+    buf.extend_from_slice(&[0u8; 32]);
+    buf.extend_from_slice(&(meta_bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&meta_bytes);
+    buf.extend_from_slice(&(v0.len() as u64).to_le_bytes());
+    for &v in v0 {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    buf.extend_from_slice(&(v1.len() as u64).to_le_bytes());
+    for &v in v1 {
+        buf.extend_from_slice(&v.to_le_bytes());
+    }
+    let mut hash = margot_core::encoding::sha256_bytes(&buf[40..]);
+    if corrupt_checksum {
+        hash[0] ^= 0xff;
+    }
+    buf[8..40].copy_from_slice(&hash);
+    buf
+}
+
 #[test]
 fn checkpoint_changes_miss_for_changed_inputs_and_upgrade_report_detail_in_place() {
     let w = Work::new();
@@ -1328,7 +1380,7 @@ fn checkpoint_changes_miss_for_changed_inputs_and_upgrade_report_detail_in_place
     let envelopes = || {
         paths
             .iter()
-            .map(|p| json(&fs::read(p).unwrap()))
+            .map(|p| parse_binary_law(&fs::read(p).unwrap()).0)
             .collect::<Vec<_>>()
     };
     assert!(envelopes().iter().all(|e| e["report_detail"] == "compact"));
@@ -1416,8 +1468,8 @@ fn corrupt_penalty_split_law_aborts_with_an_untuned_candidate_available() {
     let law = checkpoint_laws(&w, "tuned")
         .into_iter()
         .find(|path| {
-            let envelope = json(&fs::read(path).unwrap());
-            let task = envelope["payload"]["record"]["task"].as_str().unwrap();
+            let (meta, _, _) = parse_binary_law(&fs::read(path).unwrap());
+            let task = meta["record"]["task"].as_str().unwrap();
             task.starts_with("outer/0/inner/0/penalty/2/0/") && task.ends_with("/m/3")
         })
         .expect("terminal law used only by the ridge penalty split");
@@ -1447,12 +1499,14 @@ fn indexed_checkpoint_corruption_and_legacy_collision_are_structured_errors() {
         "length",
         "g probability",
         "q probability",
+        "bad magic",
+        "truncated",
     ] {
         let path = files
             .iter()
             .find(|p| {
-                let envelope = json(&fs::read(p).unwrap());
-                let task = envelope["payload"]["record"]["task"].as_str().unwrap();
+                let (meta, _, _) = parse_binary_law(&fs::read(p).unwrap());
+                let task = meta["record"]["task"].as_str().unwrap();
                 if case == "q probability" {
                     task.ends_with("/q/3")
                 } else {
@@ -1461,30 +1515,30 @@ fn indexed_checkpoint_corruption_and_legacy_collision_are_structured_errors() {
             })
             .unwrap();
         let original = fs::read(path).unwrap();
-        let mut envelope = json(&original);
-        match case {
-            "checksum" => envelope["checksum"] = json!("damaged"),
-            "wrong key" => envelope["key_digest"] = json!("wrong key"),
-            "coverage" => envelope["payload"]["predictions"][1]["row_digest"] = json!("wrong rows"),
-            "length" => {
-                envelope["payload"]["predictions"][1]["values"]
-                    .as_array_mut()
-                    .unwrap()
-                    .pop();
+        let damaged = match case {
+            "bad magic" => {
+                let mut b = original.clone();
+                b[0] = b'X';
+                b
             }
-            "g probability" | "q probability" => {
-                envelope["payload"]["predictions"][1]["values"][0] = json!(2.0)
+            "truncated" => original[..20].to_vec(),
+            _ => {
+                let (mut meta, v0, mut v1) = parse_binary_law(&original);
+                match case {
+                    "checksum" => {}
+                    "wrong key" => meta["key_digest"] = json!("wrong key"),
+                    "coverage" => meta["row_digests"][1] = json!("wrong rows"),
+                    "length" => {
+                        v1.pop();
+                    }
+                    "g probability" | "q probability" => {
+                        v1[0] = 2.0;
+                    }
+                    _ => unreachable!(),
+                }
+                encode_binary_law_frame(&meta, &v0, &v1, case == "checksum")
             }
-            _ => unreachable!(),
-        }
-        if case != "checksum" {
-            envelope["checksum"] = json!(margot_core::encoding::ordered_digest(&(
-                &envelope["key_digest"],
-                &envelope["report_detail"],
-                &envelope["payload"],
-            )));
-        }
-        let damaged = serde_json::to_vec(&envelope).unwrap();
+        };
         fs::write(path, &damaged).unwrap();
         let failed = w.run(&["run", "-", "--checkpoint-dir", "checked"], &bytes, 2);
         let error = json(&failed.stdout);
@@ -1494,6 +1548,8 @@ fn indexed_checkpoint_corruption_and_legacy_collision_are_structured_errors() {
             "coverage" | "length" => "row coverage",
             "g probability" => "probabilit",
             "q probability" => "outside [0, 1]",
+            "bad magic" => "magic",
+            "truncated" => "truncated",
             _ => unreachable!(),
         };
         assert!(cause.contains(expected), "{case}: {cause}");

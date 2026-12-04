@@ -236,73 +236,84 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, ex
       batch$shared <- cohort
       last_shared_mask <- as.logical(cohort$observation_masks[[waves]])
     } else {
-      # Shared cohort columns are already validated; validate only endpoint-specific columns.
-      if (!is.character(spec$outcome) || length(spec$outcome) != 1L || is.na(spec$outcome) ||
-          !nzchar(spec$outcome) || !spec$outcome %in% names(data)) {
-        stop("invalid column names for outcome")
-      }
-      if (!is.character(spec$final_mask) || length(spec$final_mask) != 1L || is.na(spec$final_mask) ||
-          !nzchar(spec$final_mask) || !spec$final_mask %in% names(data)) {
-        stop("invalid column names for masks")
-      }
-      if (spec$outcome %in% shared_role_cols || spec$final_mask %in% shared_role_cols ||
-          identical(spec$outcome, spec$final_mask)) {
-        stop("duplicate roles or reserved covariate names")
-      }
-      fm_raw <- data[[spec$final_mask]]
-      if (!(is.logical(fm_raw) || is.numeric(fm_raw)) || !is.null(dim(fm_raw)) || !all(fm_raw %in% c(0, 1))) {
-        stop("expected complete 0/1 masks in ", spec$final_mask)
-      }
-      fm <- as.logical(fm_raw)
-      if (any(fm & !last_shared_mask)) stop("observation masks must be monotone")
-      y <- data[[spec$outcome]]
-      if (!is.numeric(y) || !is.null(dim(y)) || any(is.infinite(y) | is.nan(y))) {
-        stop("expected finite numeric values or NA in ", spec$outcome)
-      }
-      if (any(!is.na(y[!fm]))) stop("outcome present on a row with R", waves + 1L, " = 0")
-      if (anyNA(y[fm])) stop("missing reached value in Y")
-      if (spec$outcome_kind == "binary" && !all(y[fm] %in% c(0, 1))) {
-        stop("observed binary outcomes must be 0 or 1")
-      }
-      final_reason <- if (is.null(spec$final_observation_reason)) {
-        .margot_rs_reasons(last_shared_mask, fm)
-      } else {
-        spec$final_observation_reason
-      }
-      if (!is.character(final_reason) || length(final_reason) != nrow(data) || !all(final_reason %in% valid_reasons) ||
-          any((final_reason == "not_reached") != !last_shared_mask) ||
-          any((final_reason == "observed") != fm)) {
-        stop("invalid observation_reason at occasion ", waves)
-      }
-      y_miss <- if (is.null(spec$outcome_original_missingness)) {
-        ifelse(is.na(y), "unknown", "recorded")
-      } else {
-        spec$outcome_original_missingness
-      }
-      if (!is.character(y_miss) || length(y_miss) != nrow(data) || !all(y_miss %in% valid_miss) ||
-          any(y_miss[fm] != "recorded")) {
-        stop("invalid original_missingness for Y")
-      }
-      endpoint <- list(name = name, outcome_kind = spec$outcome_kind, outcome = I(y),
-                       final_mask = I(fm), final_observation_reason = I(final_reason),
-                       outcome_original_missingness = I(y_miss))
-      endpoint$request_risk_ratio <- spec$request_risk_ratio
-      if (!is.null(spec$terminal)) {
-        endpoint$terminal <- .margot_rs_check_library(spec$terminal, "terminal", spec$outcome_kind)
-      } else {
-        .margot_rs_check_library(config$terminal, "terminal", spec$outcome_kind)
-        if (is.null(shared_kind)) shared_kind <- spec$outcome_kind
-      }
-      for (role in c("stage_one", "observation_final")) {
-        if (!is.null(spec[[role]])) endpoint[[role]] <- .margot_rs_check_library(spec[[role]], role, spec$outcome_kind)
-      }
-      endpoints[[i]] <- endpoint
+      endpoints[[i]] <- .margot_rs_validate_batch_endpoint(
+        data, spec, name, waves, shared_role_cols, last_shared_mask,
+        valid_reasons, valid_miss, config
+      )
+      if (is.null(spec$terminal) && is.null(shared_kind)) shared_kind <- spec$outcome_kind
     }
   }
   if (!is.null(shared_kind)) batch$config$outcome_kind <- shared_kind
   batch$config$terminal <- .margot_rs_check_library(config$terminal, "terminal", shared_kind)
   batch$outcomes <- endpoints
   batch
+}
+
+.margot_rs_validate_batch_endpoint <- function(data, spec, name, waves, shared_role_cols, last_shared_mask,
+                                               valid_reasons, valid_miss, config) {
+  if (!is.character(spec$outcome_kind) || length(spec$outcome_kind) != 1L || !is.null(dim(spec$outcome_kind)) ||
+      !spec$outcome_kind %in% c("continuous", "binary")) {
+    stop("outcome_kind must be \"continuous\" or \"binary\"")
+  }
+  if (!is.character(spec$outcome) || length(spec$outcome) != 1L || is.na(spec$outcome) ||
+      !nzchar(spec$outcome) || !spec$outcome %in% names(data)) {
+    stop("invalid column names for outcome")
+  }
+  if (!is.character(spec$final_mask) || length(spec$final_mask) != 1L || is.na(spec$final_mask) ||
+      !nzchar(spec$final_mask) || !spec$final_mask %in% names(data)) {
+    stop("invalid column names for masks")
+  }
+  if (spec$outcome %in% shared_role_cols || spec$final_mask %in% shared_role_cols ||
+      identical(spec$outcome, spec$final_mask)) {
+    stop("duplicate roles or reserved covariate names")
+  }
+  fm_raw <- data[[spec$final_mask]]
+  if (!(is.logical(fm_raw) || is.numeric(fm_raw)) || !is.null(dim(fm_raw)) || !all(fm_raw %in% c(0, 1))) {
+    stop("expected complete 0/1 masks in ", spec$final_mask)
+  }
+  fm <- as.logical(fm_raw)
+  if (any(fm & !last_shared_mask)) stop("observation masks must be monotone")
+  y <- data[[spec$outcome]]
+  if (!is.numeric(y) || !is.null(dim(y)) || any(is.infinite(y) | is.nan(y))) {
+    stop("expected finite numeric values or NA in ", spec$outcome)
+  }
+  if (any(!is.na(y[!fm]))) stop("outcome present on a row with R", waves + 1L, " = 0")
+  if (anyNA(y[fm])) stop("missing reached value in Y")
+  if (spec$outcome_kind == "binary" && !all(y[fm] %in% c(0, 1))) {
+    stop("observed binary outcomes must be 0 or 1")
+  }
+  final_reason <- if (is.null(spec$final_observation_reason)) {
+    .margot_rs_reasons(last_shared_mask, fm)
+  } else {
+    spec$final_observation_reason
+  }
+  if (!is.character(final_reason) || length(final_reason) != nrow(data) || !all(final_reason %in% valid_reasons) ||
+      any((final_reason == "not_reached") != !last_shared_mask) ||
+      any((final_reason == "observed") != fm)) {
+    stop("invalid observation_reason at occasion ", waves)
+  }
+  y_miss <- if (is.null(spec$outcome_original_missingness)) {
+    ifelse(is.na(y), "unknown", "recorded")
+  } else {
+    spec$outcome_original_missingness
+  }
+  if (!is.character(y_miss) || length(y_miss) != nrow(data) || !all(y_miss %in% valid_miss) ||
+      any(y_miss[fm] != "recorded")) {
+    stop("invalid original_missingness for Y")
+  }
+  endpoint <- list(name = name, outcome_kind = spec$outcome_kind, outcome = I(y),
+                   final_mask = I(fm), final_observation_reason = I(final_reason),
+                   outcome_original_missingness = I(y_miss))
+  endpoint$request_risk_ratio <- spec$request_risk_ratio
+  if (!is.null(spec$terminal)) {
+    endpoint$terminal <- .margot_rs_check_library(spec$terminal, "terminal", spec$outcome_kind)
+  } else {
+    .margot_rs_check_library(config$terminal, "terminal", spec$outcome_kind)
+  }
+  for (role in c("stage_one", "observation_final")) {
+    if (!is.null(spec[[role]])) endpoint[[role]] <- .margot_rs_check_library(spec[[role]], role, spec$outcome_kind)
+  }
+  endpoint
 }
 
 .margot_rs_integer_levels <- function(x) {
@@ -511,8 +522,9 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
   if (!.margot_rs_integer_levels(exposure_domain) || anyDuplicated(exposure_domain) ||
       (outcome_free && length(exposure_domain) < 2L)) stop("expected distinct integer exposure levels")
   if (!outcome_free) {
-    natural_images <- .margot_rs_prepare_policy(natural, exposure_domain, waves)
-    shift_images <- .margot_rs_prepare_policy(shift, exposure_domain, waves)
+    tag_policy <- identical(schema_version, 2L)
+    natural_images <- .margot_rs_prepare_policy(natural, exposure_domain, waves, tagged = tag_policy)
+    shift_images <- .margot_rs_prepare_policy(shift, exposure_domain, waves, tagged = tag_policy)
   }
   exposure <- unname(lapply(exposures, numeric_column))
   for (x in exposure) if (!all(x[!is.na(x)] %in% exposure_domain)) stop("exposure outside declared domain")
@@ -979,9 +991,15 @@ margot_rs_read_tables <- function(result) {
   }
   if (cursor <= n) pieces[[length(pieces) + 1L]] <- raw_bytes[cursor:n]
   out_bytes <- do.call(c, pieces)
-  con <- file(path, open = "wb")
-  on.exit(close(con), add = TRUE)
-  writeBin(out_bytes, con)
+  tmp_path <- tempfile(pattern = ".margot-patch-", tmpdir = dirname(path))
+  on.exit(unlink(tmp_path), add = TRUE)
+  con <- file(tmp_path, open = "wb")
+  tryCatch({
+    writeBin(out_bytes, con)
+  }, finally = close(con))
+  if (!file.rename(tmp_path, path)) {
+    stop("failed to atomically replace staged batch report at ", path)
+  }
   invisible(merged_failed)
 }
 

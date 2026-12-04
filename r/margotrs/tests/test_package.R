@@ -9,7 +9,7 @@ expect_error <- function(expr, text) {
 
 test_presets <- function(root) {
   path <- file.path(root, "preset.json")
-  controls <- '{"penalty":0.1,"tolerance":1e-12,"max_iterations":150}'
+  controls <- '{"penalty":0.0001,"tolerance":1e-12,"max_iterations":150,"standardize":true}'
   regression_json <- function(name) sprintf('{"algorithm":"%s","controls":%s}', name, controls)
   golden <- c(mean = '{"algorithm":"mean"}',
               ridge = regression_json("ridge"), logistic = regression_json("logistic"),
@@ -80,6 +80,15 @@ test_presets <- function(root) {
     for (bad in list(-1, Inf, NaN, NA_real_, "1", c(1, 2), matrix(1))) {
       expect_error(do.call(margot_rs_library, c(args, setNames(list(bad), name))), name)
     }
+  }
+  custom_glm <- margot_rs_library("linear", "continuous", glm_penalty = 0.01, glm_standardize = FALSE)
+  stopifnot(identical(custom_glm[[2L]]$controls$penalty, 0.01),
+            identical(custom_glm[[2L]]$controls$standardize, FALSE))
+  for (bad in list(-1, Inf, NaN, NA_real_, "0.01", c(0.1, 0.2), matrix(0.1))) {
+    expect_error(margot_rs_library("linear", "continuous", glm_penalty = bad), "glm_penalty")
+  }
+  for (bad in list(NA, 1, "true", c(TRUE, FALSE), matrix(TRUE))) {
+    expect_error(margot_rs_library("linear", "continuous", glm_standardize = bad), "glm_standardize")
   }
 }
 

@@ -72,6 +72,67 @@ impl CategoricalModel {
             }
         }
     }
+
+    pub(super) fn predict_batch_slices(
+        &self,
+        features: &crate::DesignMatrix,
+        mut emit: impl FnMut(usize, &[f64]) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        const BLOCK: usize = 256;
+        let n = features.rows();
+        match &self.0 {
+            Ensemble::SoftmaxBoost {
+                base_margins,
+                learning_rate,
+                trees,
+            } => {
+                let k = base_margins.len();
+                let mut margins = vec![0.0_f64; BLOCK * k];
+                let mut probs = vec![0.0_f64; k];
+                for start in (0..n).step_by(BLOCK) {
+                    let len = (n - start).min(BLOCK);
+                    for row in 0..len {
+                        margins[row * k..(row + 1) * k].copy_from_slice(base_margins);
+                    }
+                    for round in trees.chunks_exact(k) {
+                        for (c, tree) in round.iter().enumerate() {
+                            for row in 0..len {
+                                margins[row * k + c] += learning_rate
+                                    .increment(tree.predict(features.row(start + row))?);
+                            }
+                        }
+                    }
+                    for row in 0..len {
+                        link::softmax(&margins[row * k..(row + 1) * k], &mut probs)?;
+                        emit(start + row, &probs)?;
+                    }
+                }
+                Ok(())
+            }
+            Ensemble::ProbabilityForest { classes, trees } => {
+                let k = *classes;
+                let mut sums = vec![0.0_f64; BLOCK * k];
+                for start in (0..n).step_by(BLOCK) {
+                    let len = (n - start).min(BLOCK);
+                    sums[..len * k].fill(0.0);
+                    for tree in trees {
+                        for row in 0..len {
+                            let p = tree.probabilities(features.row(start + row), k)?;
+                            for (dst, &v) in sums[row * k..(row + 1) * k].iter_mut().zip(p) {
+                                *dst += v;
+                            }
+                        }
+                    }
+                    for row in 0..len {
+                        let out = &mut sums[row * k..(row + 1) * k];
+                        link::normalise(out)?;
+                        emit(start + row, out)?;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 impl TreeTraining<'_> {

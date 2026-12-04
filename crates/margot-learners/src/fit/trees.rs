@@ -211,6 +211,7 @@ pub(crate) struct TreeEnsemble {
     trees: Vec<FlatTree>,
 }
 impl TreeEnsemble {
+    #[cfg(test)]
     pub(crate) fn predict(&self, x: &[f64]) -> Result<f64, Failure> {
         let sum_trees = || -> Result<f64, Failure> {
             self.trees
@@ -272,6 +273,7 @@ pub(crate) enum TreeModel {
 }
 
 impl TreeModel {
+    #[cfg(test)]
     pub(crate) fn predict_into(
         &self,
         x: &[f64],
@@ -285,6 +287,126 @@ impl TreeModel {
                 Ok(())
             }
             Self::Categorical(model) => model.predict_into(x, scratch, out),
+        }
+    }
+
+    /// Predict in tree-major 256-row blocks so each tree stays L1d-resident while
+    /// preserving the exact 0..n_trees floating-point accumulation order per row.
+    pub(crate) fn predict_batch_slices(
+        &self,
+        features: &crate::DesignMatrix,
+        mut emit: impl FnMut(usize, &[f64]) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        const BLOCK: usize = 256;
+        let n = features.rows();
+        match self {
+            Self::Scalar(model) => match model.aggregation {
+                Aggregation::Average => {
+                    if model.trees.is_empty() {
+                        return Err(Failure::NumericalFailure);
+                    }
+                    let inv_count = model.trees.len() as f64;
+                    let mut sums = [0.0_f64; BLOCK];
+                    for start in (0..n).step_by(BLOCK) {
+                        let len = (n - start).min(BLOCK);
+                        sums[..len].fill(0.0);
+                        for tree in &model.trees {
+                            for (offset, dst) in sums[..len].iter_mut().enumerate() {
+                                *dst += tree.predict(features.row(start + offset))?;
+                            }
+                        }
+                        for (offset, &sum) in sums[..len].iter().enumerate() {
+                            let pred = sum / inv_count;
+                            super::finite(&[pred])?;
+                            emit(start + offset, &[pred])?;
+                        }
+                    }
+                    Ok(())
+                }
+                Aggregation::Boost {
+                    initial,
+                    rate,
+                    logistic,
+                } => {
+                    let mut scores = [0.0_f64; BLOCK];
+                    for start in (0..n).step_by(BLOCK) {
+                        let len = (n - start).min(BLOCK);
+                        scores[..len].fill(initial);
+                        for tree in &model.trees {
+                            for (offset, dst) in scores[..len].iter_mut().enumerate() {
+                                *dst += rate.increment(tree.predict(features.row(start + offset))?);
+                            }
+                        }
+                        for (offset, &score) in scores[..len].iter().enumerate() {
+                            super::finite(&[score])?;
+                            let pred = if logistic {
+                                link::probabilities(score).0
+                            } else {
+                                score
+                            };
+                            super::finite(&[pred])?;
+                            emit(start + offset, &[pred])?;
+                        }
+                    }
+                    Ok(())
+                }
+                Aggregation::Posterior {
+                    centre,
+                    scale,
+                    sweeps,
+                    n_trees,
+                    logistic,
+                } => {
+                    if sweeps == 0
+                        || sweeps.checked_mul(n_trees) != Some(model.trees.len())
+                        || (n_trees == 0 && (logistic || scale != 0.0))
+                    {
+                        return Err(Failure::NumericalFailure);
+                    }
+                    if logistic {
+                        let mut prob_sum = [0.0_f64; BLOCK];
+                        let mut logits = [0.0_f64; BLOCK];
+                        for start in (0..n).step_by(BLOCK) {
+                            let len = (n - start).min(BLOCK);
+                            prob_sum[..len].fill(0.0);
+                            for sweep in model.trees.chunks_exact(n_trees) {
+                                logits[..len].fill(centre);
+                                for tree in sweep {
+                                    for (offset, dst) in logits[..len].iter_mut().enumerate() {
+                                        *dst += tree.predict(features.row(start + offset))?;
+                                    }
+                                }
+                                for (p, &logit) in prob_sum[..len].iter_mut().zip(&logits[..len]) {
+                                    *p += link::probabilities(logit).0;
+                                }
+                            }
+                            for (offset, &p) in prob_sum[..len].iter().enumerate() {
+                                let pred = p / sweeps as f64;
+                                super::finite(&[pred])?;
+                                emit(start + offset, &[pred])?;
+                            }
+                        }
+                    } else {
+                        let mut sums = [0.0_f64; BLOCK];
+                        for start in (0..n).step_by(BLOCK) {
+                            let len = (n - start).min(BLOCK);
+                            sums[..len].fill(0.0);
+                            for tree in &model.trees {
+                                for (offset, dst) in sums[..len].iter_mut().enumerate() {
+                                    *dst += tree.predict(features.row(start + offset))?;
+                                }
+                            }
+                            for (offset, &sum) in sums[..len].iter().enumerate() {
+                                let pred = centre + scale * (sum / sweeps as f64);
+                                super::finite(&[pred])?;
+                                emit(start + offset, &[pred])?;
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            },
+            Self::Categorical(model) => model.predict_batch_slices(features, emit),
         }
     }
 }
@@ -754,6 +876,108 @@ mod tests {
                     .collect(),
             };
             assert_eq!(model.predict(&[]), Err(Failure::NumericalFailure));
+        }
+    }
+
+    #[test]
+    fn tree_major_batch_prediction_matches_row_major_bit_for_bit() {
+        let n = 300;
+        let p = 6;
+        let mut data = Vec::with_capacity(n * p);
+        let mut y_real = Vec::with_capacity(n);
+        let mut y_bin = Vec::with_capacity(n);
+        let mut y_cat = Vec::with_capacity(n);
+        let mut w = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut s = 0.0;
+            for j in 0..p {
+                let v = ((i * (j + 5) * 17 + j * 13) % 101) as f64 / 101.0 - 0.5;
+                data.push(v);
+                s += (j as f64 + 1.0) * v;
+            }
+            y_real.push(s);
+            y_bin.push(if s > 0.0 { 1.0 } else { 0.0 });
+            y_cat.push(if s < -1.0 {
+                0.0
+            } else if s < 1.0 {
+                1.0
+            } else {
+                2.0
+            });
+            w.push(1.0 + (i % 3) as f64 * 0.5);
+        }
+        let x = crate::DesignMatrix::new(
+            (0..n).map(|i| i.to_string()).collect(),
+            (0..p).map(|j| format!("x{j}")).collect(),
+            data,
+        )
+        .unwrap();
+        let cat = ResponseKind::Categorical(vec![0, 1, 2]);
+        let f_real = WeightedForestLearner {
+            config: ForestConfig {
+                n_trees: 8,
+                max_depth: 6,
+                ..Default::default()
+            },
+        };
+        let g_bin = WeightedHistGbmLearner {
+            config: HistGbmConfig {
+                n_rounds: 8,
+                max_depth: 3,
+                ..Default::default()
+            },
+        };
+        let xb_bin = WeightedXbartLearner {
+            config: XbartConfig {
+                n_trees: 5,
+                burn_in: 2,
+                n_sweeps: 4,
+                ..Default::default()
+            },
+        };
+        let f_cat = WeightedForestLearner {
+            config: ForestConfig {
+                n_trees: 8,
+                max_depth: 5,
+                ..Default::default()
+            },
+        };
+        let g_cat = WeightedHistGbmLearner {
+            config: HistGbmConfig {
+                n_rounds: 6,
+                max_depth: 3,
+                ..Default::default()
+            },
+        };
+        let learners: Vec<(&dyn crate::Learner, &ResponseKind, &[f64])> = vec![
+            (&f_real, &ResponseKind::Real, &y_real),
+            (&g_bin, &ResponseKind::Binary, &y_bin),
+            (&xb_bin, &ResponseKind::Binary, &y_bin),
+            (&f_cat, &cat, &y_cat),
+            (&g_cat, &cat, &y_cat),
+        ];
+        for (learner, kind, y) in learners {
+            let req = FitRequest::unchecked_for_benchmark("parity", kind, &x, y, &w);
+            let fitted = learner.fit(req).unwrap();
+            let crate::ModelForm::Trees(ref tree_model) = fitted.form else {
+                panic!("expected tree model");
+            };
+            let mut batch_rows = Vec::with_capacity(n);
+            tree_model
+                .predict_batch_slices(&x, |_, row| {
+                    batch_rows.push(row.to_vec());
+                    Ok(())
+                })
+                .unwrap();
+            let mut scratch = Vec::new();
+            let mut row_out = Vec::new();
+            assert_eq!(batch_rows.len(), n);
+            for (i, batch_row) in batch_rows.iter().enumerate() {
+                tree_model
+                    .predict_into(x.row(i), &mut scratch, &mut row_out)
+                    .unwrap();
+                assert_eq!(batch_row, &row_out, "row {i} mismatch");
+            }
         }
     }
 }

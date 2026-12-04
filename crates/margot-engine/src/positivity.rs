@@ -438,6 +438,7 @@ fn fit_fold(
                     FitOptions {
                         detail: config.report_detail,
                         threads,
+                        budget: None,
                     },
                     &mut |p, _, score| {
                         Ok(Views {

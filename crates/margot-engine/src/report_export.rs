@@ -73,9 +73,13 @@ struct RunView<T> {
     interval_unavailable_reasons: Vec<String>,
     natural_factors: Factors,
     shift_factors: Factors,
+    #[serde(default)]
+    learning_libraries: Vec<Vec<crate::ensemble::Candidate>>,
     learning: Vec<Learning>,
     #[serde(default)]
     degraded_exposure_laws: Vec<crate::ensemble::DegradedExposureLaw>,
+    #[serde(default)]
+    degraded_nuisance_laws: Vec<crate::ensemble::DegradedExposureLaw>,
     timings: Option<T>,
 }
 
@@ -118,7 +122,10 @@ struct Learning {
     task: String,
     #[serde(default, deserialize_with = "skipped_task")]
     skipped_identity_exposure_law: bool,
-    library: Vec<crate::ensemble::Candidate>,
+    #[serde(default)]
+    library: Option<Vec<crate::ensemble::Candidate>>,
+    #[serde(default)]
+    library_id: Option<usize>,
     candidates: Vec<CandidateScore>,
 }
 
@@ -211,7 +218,10 @@ fn estimate(
     })
 }
 
-fn learning_rows(records: &[Learning]) -> io::Result<Vec<Value>> {
+fn learning_rows(
+    records: &[Learning],
+    libraries: &[Vec<crate::ensemble::Candidate>],
+) -> io::Result<Vec<Value>> {
     let mut rows = Vec::new();
     for record in records {
         let path = record
@@ -225,13 +235,25 @@ fn learning_rows(records: &[Learning]) -> io::Result<Vec<Value>> {
             Some((role, arm @ ("natural" | "shift"))) => (role, arm),
             _ => (role.strip_prefix("m1/").unwrap_or(role), "shared"),
         };
-        if record.library.len() != record.candidates.len() {
+        let library = match (&record.library, record.library_id) {
+            (Some(lib), None) => lib.as_slice(),
+            (None, Some(id)) => libraries.get(id).map(Vec::as_slice).ok_or_else(|| {
+                io::Error::other(format!("library_id {id} out of range for {}", record.task))
+            })?,
+            _ => {
+                return Err(io::Error::other(format!(
+                    "expected exactly one of library or library_id for {}",
+                    record.task
+                )));
+            }
+        };
+        if library.len() != record.candidates.len() {
             return Err(io::Error::other(format!(
                 "candidate count differs from library for {}",
                 record.task
             )));
         }
-        for (index, (spec, score)) in record.library.iter().zip(&record.candidates).enumerate() {
+        for (index, (spec, score)) in library.iter().zip(&record.candidates).enumerate() {
             let algorithm = serde_json::to_value(spec.algorithm)?;
             let name = algorithm
                 .as_str()
@@ -400,8 +422,9 @@ impl<T: Serialize> RunView<T> {
             "risk_ratio": self.risk_ratio,
             "risk_ratio_absence_reason": ratio_absence,
             "support": support,
-            "learning": learning_rows(&self.learning)?,
+            "learning": learning_rows(&self.learning, &self.learning_libraries)?,
             "degraded_exposure_laws": self.degraded_exposure_laws,
+            "degraded_nuisance_laws": self.degraded_nuisance_laws,
             "timings": self.timings,
         });
         if self.schema_version == 2 {
@@ -523,7 +546,7 @@ impl PositivityView {
             "fold_digest": self.fold_digest, "domain": self.domain, "baseline": self.baseline,
             "exposure_law_digests": self.exposure_law_digests,
             "exposure_laws": self.exposure_laws, "observation_laws": self.observation_laws,
-            "policies": self.policies, "learning": learning_rows(&self.learning)?, "timings": self.timings,
+            "policies": self.policies, "learning": learning_rows(&self.learning, &[])?, "timings": self.timings,
         }))
     }
 }
@@ -1097,6 +1120,17 @@ pub(crate) fn save_private_json(
     value: &impl Serialize,
 ) -> io::Result<()> {
     save_json_with_access(path, overwrite, value, FileAccess::Private)
+}
+
+pub(crate) fn save_private_bytes(path: &Path, overwrite: bool, bytes: &[u8]) -> io::Result<()> {
+    let parent = report_parent(path)?;
+    let staged = Staged::new(path, FileAccess::Private, |out| out.write_all(bytes))?;
+    if overwrite {
+        check_file(path, true)?;
+    }
+    staged.publish(path, overwrite, FileAccess::Private)?;
+    drop(staged);
+    sync_directory(parent)
 }
 
 fn save_json_with_access(

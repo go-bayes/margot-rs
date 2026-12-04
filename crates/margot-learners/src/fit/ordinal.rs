@@ -39,10 +39,15 @@ fn initial_memory(
     w: &Weights,
     mass: &[f64],
     theta: &[f64],
+    stdz: Option<&FeatureStandardizer>,
 ) -> Result<Lbfgs, Failure> {
     let m = mass.len() - 1;
     let cuts = cutpoints(theta, m)?;
-    let (means, squares) = column_moments(r, w)?;
+    let (means, squares) = if let Some(s) = stdz {
+        (vec![0.0; r.features.names().len()], s.scaled_squares())
+    } else {
+        column_moments(r, w)?
+    };
     let total: f64 = mass.iter().sum();
     let mut inverse_diag = vec![0.0; m];
     // Fisher diagonal at the marginal cutpoints. Moving the location moves every cut.
@@ -107,9 +112,11 @@ pub(super) fn solve(
         theta[j] = if j == 0 { cut } else { (cut - previous).ln() };
         previous = cut;
     }
+    let stdz = FeatureStandardizer::from_request(r, w)?;
     let memory = limited
-        .then(|| initial_memory(r, w, &classes.mass, &theta))
+        .then(|| initial_memory(r, w, &classes.mass, &theta, stdz.as_ref()))
         .transpose()?;
+    let p_cov = r.features.names().len();
     let mut solution = minimise(r, theta, memory, true, |params, dense| {
         let cuts = cutpoints(params, m)?;
         let gaps: Vec<_> = params[..m]
@@ -121,13 +128,20 @@ pub(super) fn solve(
         let mut scale = vec![0.0; d];
         let mut hess = vec![0.0; if dense { d * d } else { 0 }];
         let mut jac = vec![0.0; d];
+        let mut scaled = vec![0.0; if stdz.is_some() { p_cov } else { 0 }];
         let mut loss = 0.0;
         let mut correction = 0.0;
         for (i, &wi) in w.values.iter().enumerate().filter(|(_, v)| **v > 0.0) {
             if i.is_multiple_of(256) {
                 r.active()?;
             }
-            let x = r.features.row(i);
+            let raw = r.features.row(i);
+            let x = if let Some(s) = &stdz {
+                s.scale_row(raw, &mut scaled);
+                scaled.as_slice()
+            } else {
+                raw
+            };
             let eta = inner(&params[m..], x);
             let c = classes.labels[i];
             let mut nll = 0.0;
@@ -193,6 +207,9 @@ pub(super) fn solve(
     })?;
     let cuts = cutpoints(&solution.coefficients, m)?;
     solution.coefficients[..m].copy_from_slice(&cuts);
+    if let Some(s) = &stdz {
+        s.unscale_ordinal(&mut solution.coefficients, m);
+    }
     Ok(solution)
 }
 

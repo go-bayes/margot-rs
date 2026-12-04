@@ -4,7 +4,8 @@ margot_rs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart
                               outcome_kind = NULL, n_trees = 80L,
                               n_rounds = 80L, xbart_trees = 25L, xbart_burn_in = 6L,
                               xbart_sweeps = 12L, xbart_prior_beta = 1.25,
-                              xbart_leaf_prior_scale = NULL) {
+                              xbart_leaf_prior_scale = NULL,
+                              glm_penalty = 1e-4, glm_standardize = TRUE) {
   # reject ambiguous or abbreviated selectors in a saved analysis specification
   if (missing(preset)) preset <- preset[[1L]]
   if (!is.character(preset) || length(preset) != 1L || !is.null(dim(preset)) || is.na(preset)) stop("expected a preset name")
@@ -32,7 +33,16 @@ margot_rs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart
               xbart_leaf_prior_scale = !has_xbart && !missing(xbart_leaf_prior_scale))
   if (any(unused)) stop("unused tuning arguments for ", preset, ": ", paste(names(unused)[unused], collapse = ", "))
 
-  controls <- list(penalty = 0.1, tolerance = 1e-12, max_iterations = 150L)
+  if (!is.numeric(glm_penalty) || length(glm_penalty) != 1L || !is.null(dim(glm_penalty)) ||
+      !is.finite(glm_penalty) || glm_penalty < 0) {
+    stop("glm_penalty must be a single finite non-negative number")
+  }
+  if (!is.logical(glm_standardize) || length(glm_standardize) != 1L || !is.null(dim(glm_standardize)) ||
+      is.na(glm_standardize)) {
+    stop("glm_standardize must be TRUE or FALSE")
+  }
+  controls <- list(penalty = as.numeric(glm_penalty), tolerance = 1e-12,
+                   max_iterations = 150L, standardize = isTRUE(glm_standardize))
   candidates <- list(list(algorithm = "mean"), list(algorithm = regression, controls = controls))
   if (linear) return(candidates)
 

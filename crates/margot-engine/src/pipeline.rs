@@ -1,9 +1,9 @@
 //! M7 partition-local recursion. Both arms consume the same fitted observed laws.
 use crate::checkpoint::{label, Checkpoints, ReportLabel};
 use crate::ensemble::{
-    degraded_exposure_laws, fit_ensemble_budgeted, fit_with, map_ordered, prediction_batches,
-    AllZeroPolicy, Candidate, Combiner, DegradedExposureLaw, Ensemble, EnsembleSpec, FitOptions,
-    LearningRecord, Prepare, Views,
+    degraded_exposure_laws, degraded_nuisance_laws, fit_ensemble_budgeted, fit_with, map_ordered,
+    prediction_batches, AllZeroPolicy, Candidate, Combiner, DegradedExposureLaw, Ensemble,
+    EnsembleSpec, FitOptions, LearningRecord, Prepare, Views,
 };
 use crate::{EngineError, Result};
 use margot_core::{
@@ -354,6 +354,8 @@ pub struct LmtpRunReport {
     pub learning: Vec<LearningRecord>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub degraded_exposure_laws: Vec<DegradedExposureLaw>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_nuisance_laws: Vec<DegradedExposureLaw>,
     pub natural: Estimate,
     pub shift: Estimate,
     pub contrast: Estimate,
@@ -838,6 +840,7 @@ impl Runner<'_> {
         FitOptions {
             detail: self.config.report_detail,
             threads: self.threads,
+            budget: None,
         }
     }
 
@@ -874,7 +877,7 @@ impl Runner<'_> {
             .as_deref_mut()
             .filter(|_| matches!(role, Role::Exposure(_) | Role::Observation(Stage::First)));
         let fit = || {
-            let (model, record) = fit_ensemble_budgeted(part, role, spec, task, options)?;
+            let (model, record) = fit_ensemble_budgeted(part, role, spec, task, options.clone())?;
             let mut predictions: [LawPredictions; 2] = Default::default();
             for (s, side) in [Side::Training, Side::Validation]
                 .into_iter()
@@ -2036,6 +2039,7 @@ pub(crate) fn run_on_folds(
         }
     }
     let degraded = degraded_exposure_laws(&learning);
+    let degraded_nuisance = degraded_nuisance_laws(&learning);
     if config.fail_on_degraded_exposure_law && !degraded.is_empty() {
         let tasks: Vec<_> = degraded.iter().map(|d| d.task.as_str()).collect();
         return Err(EngineError::Invalid(format!(
@@ -2077,6 +2081,7 @@ pub(crate) fn run_on_folds(
         training_factors,
         learning,
         degraded_exposure_laws: degraded,
+        degraded_nuisance_laws: degraded_nuisance,
         natural: Estimate::from_sdr(result.natural),
         shift: Estimate::from_sdr(result.shifted),
         contrast: Estimate::from_sdr(result.contrast),

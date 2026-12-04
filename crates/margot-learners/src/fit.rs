@@ -267,7 +267,17 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
             })
             .and_then(|v| v.checked_add(d.checked_mul(14)?))
     };
+    let std_words = if r.controls.standardize
+        && matches!(
+            method,
+            Method::Ridge | Method::Logistic | Method::Multinomial | Method::Ordinal
+        ) {
+        p.checked_mul(3)
+    } else {
+        Some(0)
+    };
     let bound = solver_words
+        .and_then(|v| v.checked_add(std_words?))
         .and_then(|v| v.checked_add(n.checked_mul(3)?))
         .and_then(|v| v.checked_add(k.checked_mul(16)?))
         .and_then(|v| v.checked_mul(8))
@@ -300,15 +310,7 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
             start,
         } => elastic::solve(&r, &weights, alpha, standardize, start)?,
         Method::Ridge => ridge(&r, &weights)?,
-        _ => Classification {
-            r: &r,
-            w: &weights,
-            classes: &classes,
-            p,
-            k,
-            d,
-        }
-        .solve(limited_memory)?,
+        _ => Classification::new(&r, &weights, &classes, p, k, d)?.solve(limited_memory)?,
     };
     finite(&solution.coefficients)?;
     finite(&[solution.loss, solution.gradient, solution.relative_gradient])?;
@@ -398,15 +400,92 @@ fn predictor(x: &[f64], j: usize) -> f64 {
         x[j - 1]
     }
 }
+pub(super) struct FeatureStandardizer {
+    means: Vec<f64>,
+    inv_scales: Vec<f64>,
+}
+
+impl FeatureStandardizer {
+    pub(super) fn from_request(r: &FitRequest<'_>, w: &Weights) -> Result<Option<Self>, Failure> {
+        if !r.controls.standardize {
+            return Ok(None);
+        }
+        let (means, squares) = column_moments(r, w)?;
+        finite(&means)?;
+        finite(&squares)?;
+        let inv_scales = squares
+            .into_iter()
+            .map(|v| {
+                let s = v.sqrt();
+                if s > 0.0 {
+                    s.recip()
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        Ok(Some(Self { means, inv_scales }))
+    }
+
+    pub(super) fn scale_row(&self, raw: &[f64], out: &mut [f64]) {
+        for (((dst, &x), &m), &inv) in out
+            .iter_mut()
+            .zip(raw)
+            .zip(&self.means)
+            .zip(&self.inv_scales)
+        {
+            *dst = (x - m) * inv;
+        }
+    }
+
+    pub(super) fn scaled_squares(&self) -> Vec<f64> {
+        self.inv_scales
+            .iter()
+            .map(|&inv| if inv > 0.0 { 1.0 } else { 0.0 })
+            .collect()
+    }
+
+    pub(super) fn unscale_linear_blocks(&self, beta: &mut [f64], p: usize) {
+        for block in beta.chunks_exact_mut(p) {
+            let mut shift = 0.0;
+            for ((slope, &m), &inv) in block[1..].iter_mut().zip(&self.means).zip(&self.inv_scales)
+            {
+                *slope *= inv;
+                shift += m * *slope;
+            }
+            block[0] -= shift;
+        }
+    }
+
+    pub(super) fn unscale_ordinal(&self, theta: &mut [f64], m: usize) {
+        let mut shift = 0.0;
+        for ((slope, &mean), &inv) in theta[m..].iter_mut().zip(&self.means).zip(&self.inv_scales) {
+            *slope *= inv;
+            shift += mean * *slope;
+        }
+        for cut in &mut theta[..m] {
+            *cut += shift;
+        }
+    }
+}
+
 fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
+    let stdz = FeatureStandardizer::from_request(r, w)?;
     let p = r.features.names.len() + 1;
     let mut gram = vec![0.0; p * p];
     let mut rhs = vec![0.0; p];
+    let mut scaled = vec![0.0; if stdz.is_some() { p - 1 } else { 0 }];
     for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
         if i.is_multiple_of(256) {
             r.active()?;
         }
-        let x = r.features.row(i);
+        let raw = r.features.row(i);
+        let x = if let Some(s) = &stdz {
+            s.scale_row(raw, &mut scaled);
+            scaled.as_slice()
+        } else {
+            raw
+        };
         for j in 0..p {
             let wx = weight * predictor(x, j);
             rhs[j] += wx * r.response[i];
@@ -425,11 +504,18 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
         gradient[0] = 0.0;
         let mut scales: Vec<_> = gradient.iter().map(|g| g.abs()).collect();
         let mut loss = 0.5 * r.controls.penalty * inner(&beta[1..], &beta[1..]);
+        let mut scaled_eval = vec![0.0; if stdz.is_some() { p - 1 } else { 0 }];
         for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
             if i.is_multiple_of(256) {
                 r.active()?;
             }
-            let x = r.features.row(i);
+            let raw = r.features.row(i);
+            let x = if let Some(s) = &stdz {
+                s.scale_row(raw, &mut scaled_eval);
+                scaled_eval.as_slice()
+            } else {
+                raw
+            };
             let residual = dot(beta, x) - r.response[i];
             loss += 0.5 * weight * residual * residual;
             for j in 0..p {
@@ -449,6 +535,9 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
     let (g, loss, relative_gradient) = evaluate(&beta)?;
     if relative_gradient > r.controls.tolerance {
         return Err(Failure::DidNotConverge);
+    }
+    if let Some(s) = &stdz {
+        s.unscale_linear_blocks(&mut beta, p);
     }
     Ok(Solution {
         coefficients: beta,
@@ -470,6 +559,7 @@ struct Classification<'a> {
     p: usize,
     k: usize,
     d: usize,
+    stdz: Option<FeatureStandardizer>,
 }
 struct Evaluation {
     loss: f64,
@@ -477,27 +567,52 @@ struct Evaluation {
     relative_gradient: f64,
     hessian: Vec<f64>,
 }
-impl Classification<'_> {
-    fn evaluate(&self, beta: &[f64], with_hessian: bool) -> Result<Evaluation, Failure> {
-        let Self {
+impl<'a> Classification<'a> {
+    fn new(
+        r: &'a FitRequest<'a>,
+        w: &'a Weights,
+        classes: &'a Classes,
+        p: usize,
+        k: usize,
+        d: usize,
+    ) -> Result<Self, Failure> {
+        let stdz = FeatureStandardizer::from_request(r, w)?;
+        Ok(Self {
             r,
             w,
             classes,
             p,
             k,
             d,
-        } = *self;
+            stdz,
+        })
+    }
+
+    fn evaluate(&self, beta: &[f64], with_hessian: bool) -> Result<Evaluation, Failure> {
+        let r = self.r;
+        let w = self.w;
+        let classes = self.classes;
+        let p = self.p;
+        let k = self.k;
+        let d = self.d;
         let mut loss = 0.0;
         let mut rounding = 0.0;
         let mut gradient = vec![0.0; d];
         let mut scales = vec![0.0; d];
         let mut hessian = vec![0.0; if with_hessian { d * d } else { 0 }];
         let mut logits = vec![0.0; k];
+        let mut scaled = vec![0.0; if self.stdz.is_some() { p - 1 } else { 0 }];
         for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
             if i.is_multiple_of(256) {
                 r.active()?;
             }
-            let x = r.features.row(i);
+            let raw = r.features.row(i);
+            let x = if let Some(s) = &self.stdz {
+                s.scale_row(raw, &mut scaled);
+                scaled.as_slice()
+            } else {
+                raw
+            };
             for (v, block) in logits.iter_mut().zip(beta.chunks_exact(p)) {
                 *v = dot(block, x);
             }
@@ -599,7 +714,11 @@ impl Classification<'_> {
         } else {
             None
         };
-        minimise(self.r, beta, lbfgs, false, |b, h| self.evaluate(b, h))
+        let mut solution = minimise(self.r, beta, lbfgs, false, |b, h| self.evaluate(b, h))?;
+        if let Some(s) = &self.stdz {
+            s.unscale_linear_blocks(&mut solution.coefficients, self.p);
+        }
+        Ok(solution)
     }
 }
 
@@ -754,7 +873,11 @@ fn inverse_curvature(diagonal: f64) -> f64 {
 impl Lbfgs {
     fn new(model: &Classification<'_>) -> Result<Self, Failure> {
         let total = model.classes.mass.iter().sum::<f64>();
-        let (means, squares) = column_moments(model.r, model.w)?;
+        let (means, squares) = if let Some(s) = &model.stdz {
+            (vec![0.0; model.p - 1], s.scaled_squares())
+        } else {
+            column_moments(model.r, model.w)?
+        };
         let penalty = if matches!(model.r.response_kind, ResponseKind::Binary) {
             model.r.controls.penalty
         } else {
@@ -882,6 +1005,10 @@ mod tests {
         let labels: Vec<_> = (0..n).map(|i| (i % k) as f64).collect();
         let kind = ResponseKind::Categorical((0..k as i32).collect());
         let r = FitRequest::unchecked_for_benchmark("comparison", &kind, &x, &labels, &w)
+            .with_controls(Controls {
+                penalty: 0.1,
+                ..Controls::default()
+            })
             .with_workspace_bytes(8 * (d * (2 * HISTORY + 18) + p + 3 * n + 16 * k));
         assert!(r.workspace_bytes < 8 * d * d);
         let model = WeightedMultinomialRidgeLearner.fit(r).unwrap();
@@ -895,6 +1022,7 @@ mod tests {
             p,
             k,
             d,
+            stdz: None,
         };
         let reference = problem.solve(false).unwrap();
         let at_fit = problem.evaluate(model.coefficients(), false).unwrap();

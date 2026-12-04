@@ -49,6 +49,8 @@ pub(crate) fn report_label<'de, D: serde::Deserializer<'de>>(
             crate::pipeline::INFERENCE_CONVENTION,
             crate::pipeline::LEGACY_RECURSION,
             "full",
+            "partial",
+            "none",
             "capped_in_sample",
             "indexed_backward_sdr_v2",
         ],
@@ -218,6 +220,7 @@ impl Checkpoints {
             "weight_mechanism",
             "request_risk_ratio",
             "skip_identity_exposure_laws",
+            "fail_on_degraded_exposure_law",
         ] {
             settings.remove(field);
         }

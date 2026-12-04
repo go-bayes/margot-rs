@@ -34,6 +34,21 @@ pub enum Algorithm {
     ElasticNet { alpha: f64, standardize: bool },
 }
 impl Algorithm {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Mean => "mean",
+            Self::Ridge => "ridge",
+            Self::Logistic => "logistic",
+            Self::Multinomial => "multinomial",
+            Self::ProportionalOdds => "proportional_odds",
+            Self::Forest(_) => "forest",
+            Self::HistGbm(_) => "hist_gbm",
+            Self::Xbart(_) => "xbart",
+            Self::Lasso { .. } => "lasso",
+            Self::ElasticNet { .. } => "elastic_net",
+        }
+    }
+
     fn elastic(self) -> Option<WeightedElasticNetLearner> {
         match self {
             Self::Lasso { standardize } => Some(WeightedElasticNetLearner {
@@ -196,6 +211,65 @@ pub struct LearningRecord {
     pub all_zero_fallback_reason: Option<ReportLabel>,
     #[serde(deserialize_with = "validation_metric")]
     pub validation_metric: ReportLabel,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DegradedExposureLaw {
+    pub task: String,
+    pub failed_candidates: Vec<String>,
+    pub failure_reasons: Vec<String>,
+    pub surviving_candidates: Vec<String>,
+}
+
+/// Flag unskipped exposure laws where candidate failures collapsed the ensemble to mean-only.
+/// Legitimate selection of `mean` when non-mean candidates succeeded is not flagged.
+pub(crate) fn degraded_exposure_laws(learning: &[LearningRecord]) -> Vec<DegradedExposureLaw> {
+    let mut degraded = Vec::new();
+    for record in learning {
+        if !matches!(record.response_kind, ResponseKind::Categorical(_)) {
+            continue;
+        }
+        let mut failed_candidates = Vec::new();
+        let mut failure_reasons = Vec::new();
+        let mut surviving_candidates = Vec::new();
+        let mut has_non_mean_failure = false;
+        let mut has_non_mean_survivor = false;
+        let mut has_mean_positive_weight = false;
+
+        for (index, (candidate, score)) in record
+            .library
+            .iter()
+            .zip(record.candidates.iter())
+            .enumerate()
+        {
+            let label = format!("{index}/{}", candidate.algorithm.name());
+            if let Some(reason) = &score.failure {
+                failed_candidates.push(label);
+                failure_reasons.push(reason.clone());
+                if !matches!(candidate.algorithm, Algorithm::Mean) {
+                    has_non_mean_failure = true;
+                }
+            } else {
+                surviving_candidates.push(label);
+                if matches!(candidate.algorithm, Algorithm::Mean) {
+                    if score.weight > 0.0 {
+                        has_mean_positive_weight = true;
+                    }
+                } else {
+                    has_non_mean_survivor = true;
+                }
+            }
+        }
+        if has_non_mean_failure && !has_non_mean_survivor && has_mean_positive_weight {
+            degraded.push(DegradedExposureLaw {
+                task: record.task.clone(),
+                failed_candidates,
+                failure_reasons,
+                surviving_candidates,
+            });
+        }
+    }
+    degraded
 }
 fn validation_metric<'de, D: serde::Deserializer<'de>>(
     de: D,

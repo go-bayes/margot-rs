@@ -1963,3 +1963,63 @@ fn seven_class_exposure_trees_stack_and_resume_with_binary_risk_ratios() {
         );
     }
 }
+
+#[test]
+fn v1_tagged_identity_occasion_skips_and_degraded_exposure_law_surfaces() {
+    let make_tagged = |skip| {
+        let mut x = population(false);
+        x.config.trim = Trim::try_from(0.99).unwrap();
+        x.natural = serde_json::from_value(
+            serde_json::json!({"kind": "deterministic_map", "images": [0, 1]}),
+        )
+        .unwrap();
+        x.shift = serde_json::from_value(
+            serde_json::json!({"kind": "deterministic_map", "by_occasion": [[0, 1], [1, 1]]}),
+        )
+        .unwrap();
+        x.config.skip_identity_exposure_laws = skip;
+        x
+    };
+    let skipped = make_tagged(true).run().unwrap();
+    assert!(skipped.shift_factors.support[0].skipped_identity_exposure_law);
+    assert!(!skipped.shift_factors.support[1].skipped_identity_exposure_law);
+    assert!(skipped.learning.iter().all(|r| !r.task.ends_with("/g1")));
+    let unskipped = make_tagged(false).run().unwrap();
+    assert_eq!(skipped.natural.point, unskipped.natural.point);
+    assert_eq!(skipped.shift.point, unskipped.shift.point);
+    assert_eq!(skipped.contrast.point, unskipped.contrast.point);
+
+    // Trigger exposure candidate failure collapse to mean on an unskipped wave in schema v1.
+    let make_degraded = |fail| {
+        let mut degraded = population(false);
+        degraded.cohort.exposure_domain = vec![0, 1, 2];
+        degraded.natural = PolicyImages::Shared(vec![0, 1, 2]);
+        degraded.shift = PolicyImages::ByOccasion([vec![0, 1, 2], vec![1, 1, 1]]);
+        degraded.config.skip_identity_exposure_laws = true;
+        degraded.config.fail_on_degraded_exposure_law = fail;
+        degraded.config.exposure = vec![
+            candidate(Algorithm::Mean),
+            candidate(Algorithm::ProportionalOdds),
+        ];
+        degraded
+    };
+    let report = make_degraded(false).run().unwrap();
+    assert!(!report.degraded_exposure_laws.is_empty());
+    assert!(report.degraded_exposure_laws.iter().all(|d| {
+        d.failed_candidates == vec!["1/proportional_odds".to_owned()]
+            && d.surviving_candidates == vec!["0/mean".to_owned()]
+    }));
+    let bytes = serde_json::to_vec(&report).unwrap();
+    let summary = margot_engine::report_export::summary(&bytes).unwrap();
+    let mut text = Vec::new();
+    margot_engine::report_export::write_text(&mut text, &summary).unwrap();
+    assert!(String::from_utf8(text)
+        .unwrap()
+        .contains("exposure law(s) degraded to mean-only after candidate failure"));
+
+    assert!(matches!(
+        make_degraded(true).run(),
+        Err(margot_engine::EngineError::Invalid(message))
+            if message.contains("exposure law degraded to mean-only after candidate failure")
+    ));
+}

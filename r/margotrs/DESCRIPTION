@@ -1,6 +1,6 @@
 Package: margotrs
 Title: Command-Line Client for the Pure-Rust 'Margot' LMTP Engine
-Version: 0.1.0
+Version: 0.2.1.9000
 Authors@R: person("Joseph A", "Bulbulia", role = c("aut", "cre"), email = "joseph.bulbulia@gmail.com")
 Description: Prepare data and learner libraries for longitudinal modified
     treatment policy analyses. Run a separately installed 'margot' executable

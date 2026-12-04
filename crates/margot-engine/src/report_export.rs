@@ -74,6 +74,8 @@ struct RunView<T> {
     natural_factors: Factors,
     shift_factors: Factors,
     learning: Vec<Learning>,
+    #[serde(default)]
+    degraded_exposure_laws: Vec<crate::ensemble::DegradedExposureLaw>,
     timings: Option<T>,
 }
 
@@ -399,6 +401,7 @@ impl<T: Serialize> RunView<T> {
             "risk_ratio_absence_reason": ratio_absence,
             "support": support,
             "learning": learning_rows(&self.learning)?,
+            "degraded_exposure_laws": self.degraded_exposure_laws,
             "timings": self.timings,
         });
         if self.schema_version == 2 {
@@ -600,6 +603,50 @@ fn table_text(out: &mut impl Write, rows: &Value, columns: &[&str]) -> io::Resul
     Ok(())
 }
 
+fn write_degraded_exposure_laws(
+    out: &mut impl Write,
+    degraded: &[Value],
+    outcome_label: Option<&str>,
+) -> io::Result<()> {
+    if degraded.is_empty() {
+        return Ok(());
+    }
+    match outcome_label {
+        Some(label) => writeln!(
+            out,
+            "Warning ({label}): {} exposure law(s) degraded to mean-only after candidate failure:",
+            degraded.len()
+        )?,
+        None => writeln!(
+            out,
+            "Warning: {} exposure law(s) degraded to mean-only after candidate failure:",
+            degraded.len()
+        )?,
+    }
+    for item in degraded {
+        let failed: Vec<_> = item["failed_candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let surviving: Vec<_> = item["surviving_candidates"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        writeln!(
+            out,
+            "  {} (failed: {}; surviving: {})",
+            field(&item["task"]),
+            failed.join(", "),
+            surviving.join(", ")
+        )?;
+    }
+    Ok(())
+}
+
 pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> {
     writeln!(
         out,
@@ -651,6 +698,9 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                     field(&row["estimand"]),
                     show(row, "point")
                 )?;
+            }
+            if let Some(degraded) = run["degraded_exposure_laws"].as_array() {
+                write_degraded_exposure_laws(out, degraded, Some(&label))?;
             }
         }
         let timings = &s["batch_timings"];
@@ -788,6 +838,9 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
         }
         if s["risk_ratio"].is_null() {
             writeln!(out, "Ratio: {}", field(&s["risk_ratio_absence_reason"]))?;
+        }
+        if let Some(degraded) = s["degraded_exposure_laws"].as_array() {
+            write_degraded_exposure_laws(out, degraded, None)?;
         }
         writeln!(out, "Support by arm and occasion (outside [0.1, 10])")?;
         for row in s["support"].as_array().expect("support rows") {

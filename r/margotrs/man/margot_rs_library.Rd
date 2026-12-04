@@ -7,7 +7,8 @@ margot_rs_library(preset = c("linear", "trees_4fam", "five_fam_xbart",
   "exposure_linear", "exposure_nonlinear", "observation_linear",
   "observation_nonlinear"), outcome_kind = NULL,
   n_trees = 80L, n_rounds = 80L, xbart_trees = 25L, xbart_burn_in = 6L,
-  xbart_sweeps = 12L)
+  xbart_sweeps = 12L, xbart_prior_beta = 1.25,
+  xbart_leaf_prior_scale = NULL)
 }
 \arguments{
 \item{preset}{Exact preset name. For outcomes, \code{linear} supplies the average and regression, \code{trees_4fam} adds the two tree learners and \code{five_fam_xbart} also adds XBART. The exposure presets use proportional odds for ordered exposure levels. The observation presets use logistic regression for binary masks. In both roles, the \code{_nonlinear} preset adds the two tree learners.}
@@ -15,6 +16,8 @@ margot_rs_library(preset = c("linear", "trees_4fam", "five_fam_xbart",
 \item{n_trees, n_rounds}{Positive integer counts of forest trees and boosting rounds, respectively. Supply these arguments only for presets that include the forest and boosting learners.}
 \item{xbart_trees, xbart_sweeps}{Positive integer numbers of trees per ensemble and retained sweeps for XBART.}
 \item{xbart_burn_in}{Non-negative integer number of XBART sweeps to discard before retaining draws.}
+\item{xbart_prior_beta}{Non-negative depth-penalty exponent for the XBART tree split prior (default \code{1.25}).}
+\item{xbart_leaf_prior_scale}{Positive ensemble prior variance for XBART leaves. When \code{NULL} (default), resolves to \code{0.50} for \code{"continuous"} (standardised response scale) and \code{2.0} for \code{"binary"} (unscaled logit scale).}
 }
 \details{The defaults follow the Phase 3 and 4 synthetic benchmark presets for \code{margot-rs}. Ridge, logistic and proportional-odds regression start with a fixed penalty of 0.1, a tolerance of \code{1e-12} and up to 150 iterations. To select the regularisation penalty by cross-validation within each training fold, supply a custom candidate list with a \code{penalty_grid} specifying \code{folds} and \code{penalties}.
 

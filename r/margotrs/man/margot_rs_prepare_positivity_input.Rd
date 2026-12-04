@@ -3,7 +3,7 @@
 \title{Prepare outcome-free exposure data for a positivity audit}
 \usage{
 margot_rs_prepare_positivity_input(
-  data, id, weight, exposures, covariates_by_occasion, exposure_domain,
+  data, id, weight = NULL, exposures, covariates_by_occasion, exposure_domain,
   observation_masks, config, policies = list(), cluster = NULL,
   weight_dependencies = character(), original_missingness = NULL,
   observation_reason = NULL
@@ -11,7 +11,7 @@ margot_rs_prepare_positivity_input(
 }
 \arguments{
 \item{data}{A data frame with a row for each participant.}
-\item{id, weight, cluster}{Column names for participant ID, positive baseline weight and optional independent cluster ID.}
+\item{id, weight, cluster}{Column names for participant ID, optional positive baseline weight (defaults to unit weights when \code{NULL}), and optional independent cluster ID.}
 \item{exposures}{Column names for 1 to 64 discrete exposure occasions in time order.}
 \item{covariates_by_occasion}{A list with a vector of newly available covariates for each occasion. Each history retains earlier covariates and exposures.}
 \item{exposure_domain}{Distinct levels of the exposure, given as integers in the intended order. Give at least two levels.}

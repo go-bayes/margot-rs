@@ -24,7 +24,7 @@ use std::{
     sync::Arc,
 };
 
-const LAW_STORE_SCHEMA: u32 = 1;
+const LAW_STORE_SCHEMA: u32 = 2;
 const LAW_DIRECTORY: &str = "laws";
 
 pub(crate) struct LawStore {

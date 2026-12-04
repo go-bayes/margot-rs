@@ -121,6 +121,15 @@ margot_rs_prepare_multi_wave_input <- function(data, id, weight = NULL, exposure
   ifelse(!reached, "not_reached", ifelse(observed, "observed", "unknown"))
 }
 
+.margot_rs_validate_outcome_name <- function(name) {
+  if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name) ||
+      grepl("^\\p{White_Space}|\\p{White_Space}$|\\p{Cc}", enc2utf8(name), perl = TRUE)) {
+    stop("batch outcome names must be nonempty, trimmed and free of control characters")
+  }
+  if (name == "__batch__") stop("reserved batch outcome name __batch__")
+  invisible(name)
+}
+
 # masks name the shared R2 through RT columns; each endpoint names its own final mask
 margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, exposures, covariates_by_occasion,
                                                      outcomes, cluster = NULL, masks, exposure_domain, natural,
@@ -164,11 +173,7 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, ex
       stop("outcome_kind must be continuous or binary for batch outcome at index ", i)
     }
     name <- spec$name
-    if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name) || trimws(name) != name ||
-        grepl("\\p{Cc}", enc2utf8(name), perl = TRUE)) {
-      stop("batch outcome names must be nonempty, trimmed and free of control characters")
-    }
-    if (name == "__batch__") stop("reserved batch outcome name __batch__")
+    .margot_rs_validate_outcome_name(name)
     outcome_names[[i]] <- name
     if (anyDuplicated(outcome_names[seq_len(i)])) stop("batch outcome names must be unique")
     if (!is.null(spec$request_risk_ratio)) .margot_rs_flag(spec$request_risk_ratio, "request_risk_ratio")

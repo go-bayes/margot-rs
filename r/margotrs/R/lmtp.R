@@ -4,6 +4,13 @@
 
 .margot_rs_is_true_vec <- function(x) !is.na(x) & as.logical(x)
 
+.margot_rs_is_regular_file <- function(path) {
+  if (.Platform$OS.type == "unix" && nzchar(Sys.which("test"))) {
+    return(identical(suppressWarnings(system2("test", c("-f", shQuote(path)))), 0L))
+  }
+  file_test("-f", path)
+}
+
 .margot_rs_paths_nest <- function(a, b) {
   split_norm <- function(p) {
     parts <- strsplit(gsub("\\\\", "/", p), "/", fixed = TRUE)[[1L]]
@@ -308,11 +315,7 @@ margot_rs_lmtp <- function(
   for (y in outcomes) {
     fm_col <- resolved_final_masks[[y]]
     err <- tryCatch({
-      if (!is.character(y) || length(y) != 1L || is.na(y) || !nzchar(y) || trimws(y) != y ||
-          grepl("\\p{Cc}", enc2utf8(y), perl = TRUE)) {
-        stop("batch outcome names must be nonempty, trimmed and free of control characters")
-      }
-      if (y == "__batch__") stop("reserved batch outcome name __batch__")
+      .margot_rs_validate_outcome_name(y)
       if (y %in% shared_role_cols || fm_col %in% shared_role_cols || identical(y, fm_col)) {
         stop("duplicate roles or reserved covariate names")
       }
@@ -394,11 +397,15 @@ margot_rs_lmtp <- function(
       .margot_rs_table_paths(shift_table_dirs[[nm]], all_tab_names)
     )
     if (any(.margot_rs_link(candidates) | dir.exists(candidates))) {
-      stop("output path is a symbolic link or directory")
+      stop("output path is not a regular file (symbolic link, directory or special file)")
     }
-    if (!overwrite) {
-      existing <- candidates[file.exists(candidates)]
-      if (length(existing)) stop("output exists: ", existing[[1L]])
+    existing <- candidates[file.exists(candidates)]
+    if (length(existing)) {
+      non_regular <- existing[!vapply(existing, .margot_rs_is_regular_file, logical(1L))]
+      if (length(non_regular)) {
+        stop("output path is not a regular file (symbolic link, directory or special file)")
+      }
+      if (!overwrite) stop("output exists: ", existing[[1L]])
     }
   }
 
@@ -663,6 +670,10 @@ print.margot_rs_lmtp_result <- function(x, ...) {
 }
 
 .margot_rs_fit_signature <- function(fit) {
+  arm_eif <- function(arm) {
+    if (is.null(arm)) return(NULL)
+    if (length(arm$unit_d) > 0L) arm$unit_d else arm$participant_d
+  }
   list(
     cohort_digest = fit$cohort_digest,
     fold_digest = fit$fold_digest,
@@ -671,12 +682,10 @@ print.margot_rs_lmtp_result <- function(x, ...) {
     policy_images = fit$policy_images,
     natural_point = if (!is.null(fit$natural)) fit$natural$point else NULL,
     natural_se = if (!is.null(fit$natural)) fit$natural$standard_error else NULL,
-    natural_unit_d = if (!is.null(fit$natural)) fit$natural$unit_d else NULL,
-    natural_participant_d = if (!is.null(fit$natural)) fit$natural$participant_d else NULL,
+    natural_eif = arm_eif(fit$natural),
     shift_point = if (!is.null(fit$shift)) fit$shift$point else NULL,
     shift_se = if (!is.null(fit$shift)) fit$shift$standard_error else NULL,
-    shift_unit_d = if (!is.null(fit$shift)) fit$shift$unit_d else NULL,
-    shift_participant_d = if (!is.null(fit$shift)) fit$shift$participant_d else NULL,
+    shift_eif = arm_eif(fit$shift),
     contrast_point = if (!is.null(fit$contrast)) fit$contrast$point else NULL,
     contrast_se = if (!is.null(fit$contrast)) fit$contrast$standard_error else NULL
   )

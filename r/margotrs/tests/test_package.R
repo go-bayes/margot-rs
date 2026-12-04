@@ -874,11 +874,16 @@ test_lmtp_workflow_and_adapters <- function(root) {
       risk_ratio = if (length(rr_reasons)) list(interval_unavailable_reasons = as.list(rr_reasons)) else NULL
     ), class = "margot_rs_result")
   }
-  # Same-fit additive contrast preserves paired precision without 1e16 cancellation.
+  # Same-fit additive contrast preserves paired precision without 1e16 cancellation,
+  # including when pairing an eif report with a full report of the same fit.
   hi_fit <- make_synth_fit(p_nat = 1e16, p_shift = 1e16, contrast_pt = 1.0, contrast_se = 0.5)
+  hi_full <- hi_fit
+  hi_full$natural$participant_d <- list(p1 = -0.1, p2 = 0.1)
+  hi_full$shift$participant_d <- list(p1 = 0.2, p2 = -0.2)
   stopifnot(identical(margot_rs_contrast(hi_fit, type = "additive")$estimates$estimate, 1.0),
             identical(margot_rs_contrast(hi_fit, type = "additive", arm_x = "natural", arm_ref = "shift")$estimates$estimate, -1.0),
-            identical(margot_rs_contrast(hi_fit, type = "additive", arm_x = "s", arm_ref = "n")$estimates$estimate, 1.0))
+            identical(margot_rs_contrast(hi_fit, type = "additive", arm_x = "s", arm_ref = "n")$estimates$estimate, 1.0),
+            identical(margot_rs_contrast(hi_full, ref = hi_fit, type = "additive")$estimates$estimate, 1.0))
   # Cross-fit contrasts between distinct standalone fits must never borrow the other fit's stored contrast or RR reason.
   fit_x <- make_synth_fit(p_nat = 0.4, p_shift = 0.6, contrast_pt = 0.2, rr_reasons = "risk_ratio_interval_out_of_range")
   fit_r <- make_synth_fit(p_nat = 0.5, p_shift = 0.8, contrast_pt = 0.3)
@@ -946,14 +951,25 @@ test_lmtp_workflow_and_adapters <- function(root) {
                           class = "margot_rs_lmtp_result")
   expect_error(margot_rs_as_margot_lmtp(trail_lmtp, include_pairwise = TRUE), "ambiguous margot contrast lookup")
 
-  # A directory at a later shift's CSV path must be rejected before fitting even when overwrite = TRUE.
+  # A directory or FIFO at a later shift's CSV path must be rejected before fitting even when overwrite = TRUE.
   bad_dest_out <- file.path(root, "bad_dest_out")
   dir.create(file.path(bad_dest_out, "shift_down", "tables", "estimates.csv"), recursive = TRUE)
   expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
                               outcome_kinds = "continuous", baseline = "l0", time_varying = list("l1", "l2"),
                               censoring = c("r2", "r3", "r4"), shifts = shifts, exposure_domain = 0:1,
                               seed = 1L, out_dir = bad_dest_out, overwrite = TRUE, bin = ""),
-               "symbolic link or directory")
+               "not a regular file")
+  if (.Platform$OS.type != "windows" && nzchar(Sys.which("mkfifo"))) {
+    fifo_out <- file.path(root, "fifo_dest_out")
+    dir.create(file.path(fifo_out, "shift_down", "tables"), recursive = TRUE)
+    if (system2("mkfifo", shQuote(file.path(fifo_out, "shift_down", "tables", "estimates.csv"))) == 0L) {
+      expect_error(margot_rs_lmtp(d, "pid", c("a1", "a2", "a3"), "y_cont",
+                                  outcome_kinds = "continuous", baseline = "l0", time_varying = list("l1", "l2"),
+                                  censoring = c("r2", "r3", "r4"), shifts = shifts, exposure_domain = 0:1,
+                                  seed = 1L, out_dir = fifo_out, overwrite = TRUE, bin = ""),
+                   "not a regular file")
+    }
+  }
 
   # Symlinked shared tables/ destinations across distinct shift directories are rejected before fitting.
   if (.Platform$OS.type != "windows") {
@@ -1204,17 +1220,23 @@ test_lmtp_workflow_and_adapters <- function(root) {
   d_iso$y_nonmono <- d_iso$y_cont
   d_iso$y_nonmono[[dropped_idx]] <- 1.0
   d_iso[["__batch__"]] <- d_iso$y_cont
+  nbsp_name <- "bad\u00a0"
+  d_iso[[nbsp_name]] <- d_iso$y_cont
   iso_warn <- character()
   fit_iso <- withCallingHandlers(
     margot_rs_lmtp(
       data = d_iso, id = "pid", exposures = c("a1", "a2", "a3"),
-      outcomes = c("y_bad_bin", "y_nonmono", "l0", "__batch__", "y_cont"),
-      outcome_kinds = c(y_bad_bin = "binary", y_nonmono = "continuous", l0 = "continuous",
-                        "__batch__" = "continuous", y_cont = "continuous"),
+      outcomes = c("y_bad_bin", "y_nonmono", "l0", "__batch__", nbsp_name, "y_cont"),
+      outcome_kinds = stats::setNames(
+        c("binary", "continuous", "continuous", "continuous", "continuous", "continuous"),
+        c("y_bad_bin", "y_nonmono", "l0", "__batch__", nbsp_name, "y_cont")
+      ),
       baseline = "l0", time_varying = list("l1", "l2"),
       censoring = c("r2", "r3"),
-      final_masks = c(y_bad_bin = "r4", y_nonmono = "r4_nonmono", l0 = "r4",
-                      "__batch__" = "r4", y_cont = "r4"),
+      final_masks = stats::setNames(
+        c("r4", "r4_nonmono", "r4", "r4", "r4", "r4"),
+        c("y_bad_bin", "y_nonmono", "l0", "__batch__", nbsp_name, "y_cont")
+      ),
       shifts = list(up = c(1L, 1L)), exposure_domain = 0:1,
       weight = "wt", weight_mechanism = "known_baseline_rule", weight_dependencies = character(0),
       cluster = "cl", preset = "linear", exposure_preset = "exposure_linear",
@@ -1228,8 +1250,9 @@ test_lmtp_workflow_and_adapters <- function(root) {
       invokeRestart("muffleWarning")
     }
   )
+  expected_failed <- c("y_bad_bin", "y_nonmono", "l0", "__batch__", nbsp_name)
   stopifnot(identical(names(fit_iso$shifts$up$outcomes), "y_cont"),
-            setequal(fit_iso$failed_outcomes$outcome, c("y_bad_bin", "y_nonmono", "l0", "__batch__")),
+            setequal(fit_iso$failed_outcomes$outcome, expected_failed),
             identical(fit_iso$shifts$up$status, "partial"),
             length(iso_warn) >= 1L)
   expect_error(margot_rs_effects(fit_iso), "allow_partial = TRUE")
@@ -1239,7 +1262,7 @@ test_lmtp_workflow_and_adapters <- function(root) {
   stopifnot(nrow(margot_rs_effects(iso_dir, allow_partial = TRUE)) > 0L)
   iso_inspected <- margot_rs_inspect(fit_iso$shifts$up$paths$report, format = "json", bin = bin)
   stopifnot(identical(iso_inspected$status, "partial"),
-            setequal(names(iso_inspected$failed_outcomes), c("y_bad_bin", "y_nonmono", "l0", "__batch__")))
+            setequal(names(iso_inspected$failed_outcomes), expected_failed))
 
   # Overwriting an output directory on disk must not mutate an existing in-memory result object's effects.
   eff_before <- margot_rs_effects(fit)

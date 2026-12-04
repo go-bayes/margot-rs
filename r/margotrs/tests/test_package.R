@@ -508,8 +508,9 @@ test_client_inputs <- function(root) {
     bad_w$config["weight_mechanism"] <- list(bad_mech)
     expect_error(do.call(margot_rs_prepare_input, bad_w), "interval_required with a weight column")
   }
-  # named or attributed character scalars (including jsonlite::unbox) must not bypass or falsely trip the weight guard
-  for (wrap in list(function(s) c(tag = s), function(s) structure(s, label = "attr"), jsonlite::unbox)) {
+  # named or attributed character scalars (including jsonlite::unbox and S3 classes) must not bypass or falsely trip the weight guard
+  s3_wrap <- function(s) structure(s, class = "enum_label", label = "attr")
+  for (wrap in list(function(s) c(tag = s), function(s) structure(s, label = "attr"), jsonlite::unbox, s3_wrap)) {
     attr_bad <- c(two, list(outcome = "score2"))
     attr_bad$config$inference <- wrap("interval_required")
     attr_bad$config$weight_mechanism <- wrap("unknown")

@@ -1,0 +1,63 @@
+---
+title: "CLI, Schema v2 & R Reference"
+subtitle: "Concise lookup tables for margot-rs v0.3.0 commands, exit codes, report tiers, and R functions"
+---
+
+Use this page as a compact reference for `margot-rs v0.3.0` commands, options, exported tables and R helpers. In R, run `?margot_rs_lmtp`, `?margot_rs_library` or `?margot_rs_contrast` for full argument documentation.
+
+## 1. CLI subcommands
+
+All subcommands accept `-` for standard input and print JSON to standard output unless `--out FILE` is supplied.
+
+| Subcommand | Purpose | Main options |
+|---|---|---|
+| `plan` | Validate two-occasion planning metadata (schema v1 or v2), nested fit counts and memory bounds | `--out FILE`, `--overwrite` |
+| `positivity` | Audit exposure and observation support across 1 to 64 occasions without outcomes | `--threads N`, `--law-store-dir DIR`, `--checkpoint-dir DIR`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
+| `run` | Fit a single outcome (schema v1 or v2) | `--threads N`, `--report-detail full\|compact\|eif`, `--checkpoint-dir DIR`, `--law-store-dir DIR`, `--out FILE`, `--overwrite` |
+| `run-batch` | Fit multiple outcomes on a shared cohort (schema v1 or v2) | `--threads N`, `--report-detail full\|compact\|eif`, `--checkpoint-dir DIR`, `--law-store-dir DIR`, `--continue-on-outcome-error`, `--preflight-failures-json FILE`, `--out FILE`, `--overwrite` |
+| `inspect` | Stream-summarise any plan, positivity, run or batch report in constant memory | `--format text\|json`, `--include-eif` |
+| `export` | Stream-write aggregate CSV tables omitting individual identifiers | `--out-dir DIR` (required), `--overwrite` |
+| `prune-law-store` | Remove legacy pre-v3 or stale-build `laws/v3/` files while preserving corrupt frames | `DIR`, `--dry-run`, `--stale-builds` |
+
+### Exit codes
+
+| Code | Meaning |
+|---:|---|
+| `0` | Success. |
+| `2` | Invalid request, schema error, degraded-law gate, checkpoint mismatch or fatal worker failure (structured JSON emitted). |
+| `3` | Partial batch completion under `run-batch --continue-on-outcome-error` (`status = "partial"`; completed outcomes are valid and exportable, failed endpoints listed in `failed_outcomes`). |
+
+## 2. Report detail tiers (`--report-detail` / `report_detail`)
+
+| Tier | Contains unit influence functions (`unit_d`)? | Contains fold-level predictions? | Typical size ($N = 40{,}000$, 40 outcomes) | Best use |
+|---|---|---|---|---|
+| `"eif"` | Yes | No | ~20 MB | Recommended default for applied R studies, contrasts and `lmtp`/`margot` handoff |
+| `"compact"` | No | No | ~10 MB | Lightweight CSV export when cross-shift contrasts are not needed |
+| `"full"` | Yes | Yes | Multi-GB (streamed in O(1) RAM) | Deep fold-level audit and debugging |
+
+## 3. Exported CSV tables (`margot-rs export`)
+
+| File | Contents |
+|---|---|
+| `estimates.csv` | Natural average, shifted average, additive contrast (`shifted - natural`), ratios (`risk_ratio`/`log_risk_ratio` or `mean_ratio`/`log_mean_ratio`), SEs, 95% CIs, `interval_status` and `interval_unavailable_reasons`. |
+| `support.csv` | Arm-by-occasion reached/observed counts, zero-mass destinations, extreme-factor fractions outside `[0.1, 10]`, `ESS`, retained factor mass, trimming summaries and identity-law skips. |
+| `learning.csv` | Fold-by-role learner weights, validation losses, candidate failure reasons and skipped-law indicators. |
+| `timings.csv` | Wall durations and recovered law/outcome counts (header only when `record_timings = false`). |
+
+Batch exports prepend an `outcome` column sorted by name, and `timings.csv` adds `__batch__` summary rows.
+
+## 4. Exported R functions (`margotrs`)
+
+| Function | Role |
+|---|---|
+| `margot_rs_lmtp()` | High-level multi-wave, multi-outcome, multi-shift LMTP workflow with shared law store and CSV export. |
+| `margot_rs_library()` | Build validated learner libraries (`"linear"`, `"trees_4fam"`, `"five_fam_xbart"`, `"exposure_*"`, `"observation_*"`). |
+| `margot_rs_positivity()` / `margot_rs_prepare_positivity_input()` | Outcome-free support auditing across 1 to 64 occasions, populating a reusable `law_store_dir`. |
+| `margot_rs_effects()` | Extract tidy estimate tables (`estimand = "all"`, `"contrast"`, `"natural"`, `"shift"`, `"ratio"`) with `interval_status`. |
+| `margot_rs_diagnostics()` | Summarise exposure/nuisance degradation, candidate failures, combiner fallbacks, support minima and learner weights across all outcomes. |
+| `margot_rs_contrast()` | Compute additive or risk-ratio contrasts between any two shifts or arms, preserving `interval_status` and degradation warnings. |
+| `margot_rs_as_lmtp()` | Convert a fitted arm into an `lmtp`/`ife` object reproducing `margot-rs` SEs to machine precision (`< 3e-17`). |
+| `margot_rs_as_margot_lmtp()` | Convert a `margot_rs_lmtp` fit into `margot`-compatible summary tables (`individual_tables`, `combined_tables`, `unavailable_contrasts`). |
+| `margot_rs_plan()`, `margot_rs_run()`, `margot_rs_run_batch()` | Low-level wrappers matching the CLI commands directly. |
+| `margot_rs_inspect()`, `margot_rs_export()`, `margot_rs_read_tables()` | Inspect reports, export CSV tables and read exported CSVs into R. |
+| `margot_rs_locate_bin()` | Resolve the `margot-rs` binary from `MARGOT_RS_BIN`, option `margot_rs.bin` or `PATH`. |

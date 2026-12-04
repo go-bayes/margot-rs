@@ -7,3 +7,5 @@ margotrs.Rcheck/
 *.tar.gz
 .Rhistory
 .Rproj.user/
+/site/_site/
+/site/.quarto/

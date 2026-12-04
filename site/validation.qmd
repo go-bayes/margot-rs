@@ -1,0 +1,78 @@
+---
+title: "Technical Appendix: Validation, Performance & Development"
+subtitle: "Independent parity checks, 1,000-replicate Monte Carlo coverage, streaming memory profiles, and development disclosure for v0.3.0"
+---
+
+This appendix documents the empirical checks conducted for `margot-rs v0.3.0`. All throughput and memory figures were measured on Apple Silicon (`arm64` macOS, Rust `1.94`–`1.96`, R `4.6.2`, `lmtp >= 1.5.0`, `ife >= 0.2.0`) using 16-core (16 threads) and 10-core (10 threads) workstations. The same pure safe Rust codebase (`#![forbid(unsafe_code)]`, 21 locked `crates.io` dependencies) compiles portably on x86-64 Linux; native x86-64 throughput qualification remains future work.
+
+## 1. Independent estimator parity
+
+To verify the sequentially doubly robust (SDR) recursion and finite-cluster variance formulas independently of `margot-rs`, we compared `margot-rs` against independent R reference implementations and against `lmtp::lmtp_contrast()`:
+
+| Check | Design | Max point difference | Max SE difference |
+|---|---|---:|---:|
+| Independent 6-wave R SDR (continuous) | Clustered, weighted, 5-wave censored, fixed nuisance | $\le 7.96 \times 10^{-13}$ | $\le 8.88 \times 10^{-16}$ |
+| Independent 6-wave R SDR (binary, RD & log-RR) | Clustered, weighted, 5-wave censored, fixed nuisance | $\le 5.55 \times 10^{-16}$ | $\le 2.22 \times 10^{-16}$ |
+| `lmtp::lmtp_contrast()` via `margot_rs_as_lmtp()` | 120 fits ($N = 40{,}024$, 40 outcomes × 3 shifts) | $0.00 \times 10^{0}$ | $1.91 \times 10^{-17}$ |
+| Disk-backed 4.09 GB R API vs Rust (`margot_rs_contrast()`) | $N = 40{,}024$, 2,000 clusters | $0.00 \times 10^{0}$ | $0.00 \times 10^{0}$ (`lmtp` SE $1.04 \times 10^{-17}$) |
+
+## 2. Monte Carlo calibration (1,000 replicates)
+
+We evaluated finite-sample bias, variance calibration and 95% confidence-interval coverage across 1,000 synthetic replicates per scenario using the shipped `v0.3.0` defaults (`glm_penalty = 1e-4`, `glm_standardize = TRUE`, `trim = 0.999` unless varied). Every cell below completed with **zero errors, zero degraded laws, zero failed candidates and zero combiner fallbacks**.
+
+| Scenario | Replicates | Mean \|Bias\| / SD | SE / SD | 95% coverage (±MC SE) | `interval_status` |
+|---|---:|---:|---:|---:|---|
+| 3-wave continuous nonlinear + unequal weights (`trees_4fam`) | 1,000 | 0.033 | 0.989 | 94.8% (±0.7%) | `nominal` |
+| 3-wave continuous nonlinear + unequal weights (`five_fam_xbart`) | 333 | 0.011 | 0.994 | 95.2% (±1.2%) | `nominal` |
+| 3-wave rare binary RD (~4.5% → 8.2%) | 1,000 | 0.031 | 1.017 | 95.1% (±0.7%) | `nominal` |
+| 3-wave rare binary log-RR (~4.5% → 8.2%) | 1,000 | 0.034 | 1.007 | 95.3% (±0.7%) | `nominal` |
+| 5-wave longitudinal continuous (`depth = 1`) | 1,000 | 0.032 | 1.026 | 95.7% (±0.6%) | `nominal` |
+| 6-wave longitudinal continuous (`depth = 1`) | 1,000 | 0.023 | 1.019 | 95.3% (±0.7%) | `nominal` |
+| Risk-ratio IPSI ($\delta = 2$, exact oracle) | 1,000 | 0.015 | 1.014 | 94.5% (±0.7%) | `nominal` |
+| Pure baseline null (continuous) | 1,000 | 0.013 | 0.976 | 95.9% (±0.6%) | `nominal` |
+
+In a 6-wave scaling check comparing $N = 1{,}500$ with $N = 6{,}000$, finite-sample bias shrank by 5.8× while empirical coverage remained nominal (94.8% at $N = 1{,}500$; 96.4% at $N = 6{,}000$).
+
+### Trimming stress calibration (1,000 replicates)
+
+To test interval honesty under severe positivity stress, we evaluated a high-weight-concentration regime across four trim thresholds (`trees_4fam` plus a well-specified linear library at `trim = 0.95`):
+
+| Trim threshold | Share of positive weights capped | Empirical 95% coverage | `interval_status` emitted |
+|---|---:|---:|---|
+| `trim = 1.00` (untrimmed) | 0.0% | 94.9% | `nominal` (1,000 / 1,000) |
+| `trim = 0.999` (default) | 0.54% | 94.4% | `nominal` (1,000 / 1,000) |
+| `trim = 0.99` | 4.39% | 90.7% | `approximate_binding_trim` (1,000 / 1,000) |
+| `trim = 0.95` (`trees_4fam` / well-specified linear) | 16.93% | 83.3% / 83.6% | `approximate_binding_trim` (1,000 / 1,000) |
+
+These results motivate the `v0.3.0` warning policy: default `trim = 0.999` preserves nominal coverage when at most 1% of positive weights hit the cap, whereas binding trimming (`> 1%` capped) visibly undercovers and is stamped `approximate_binding_trim` across every CSV, CLI summary and R contrast.
+
+## 3. Numerical invariance and outlier resistance
+
+We tested response rescaling, response translation, extreme covariate offsets and pathological ensemble candidates across linear, tree, XBART and combiner solvers:
+
+- **Scale invariance ($10^{-8} Y$ to $10^{8} Y$):** Across 1,000 default-CLI Monte Carlo replicates, rescaling outcomes by $10^{-8}$ or $10^{8}$ changed rescaled point estimates by at most $3.33 \times 10^{-16}$ and standard errors by at most $4.16 \times 10^{-17}$. On a multi-learner `five_fam_xbart` stress fixture, rescaled estimates agreed to $0.00 \times 10^{0}$ (`SE` difference $6.94 \times 10^{-18}$).
+- **Translation invariance ($10^{7} + Y$ and $10^{12} + Y$):** Shifting outcomes by $+10^7$ across 1,000 replicates produced a maximum pairwise difference of $1.68 \times 10^{-10}$ with zero degraded laws and zero combiner fallbacks. Continuous XBART loss matches rescoring bit for bit on a $10^{12}$-origin fixture, and ridge/elastic-net weights agree within $4.44 \times 10^{-16}$.
+- **Covariate stress and outlier candidates:** Combined stress fixtures with $10^{16} + X$ offsets, $10^{-100} X$ scales, exact collinearity, constant columns and skewed weights completed with zero degraded laws. Both `SimplexCombiner` and `NormalisedNnlsCombiner` select exact predictors over $10^7$ outlier candidates regardless of candidate column order.
+
+## 4. Throughput, scaling and constant-memory streaming
+
+| Workload | Hardware & threads | Wall time | Peak RSS | Key artefact / parity |
+|---|---|---:|---:|---|
+| Outcome-wide batch ($N = 40{,}024$, 40 outcomes × 3 shifts = 120 10-fold fits, `trees_4fam`, `eif`) | 16-core arm64, 16 threads | ~34 min (warm shifts ~11–12 s/outcome) | ~2.5 GB | ~20 MB `report.json` per shift; `lmtp` SE diff $1.91 \times 10^{-17}$ |
+| Paired 3-wave 6-outcome × 2-shift cohort ($N = 19{,}758$, 1,000 clusters, 5/3 folds, `trees_4fam`) | 10-core arm64, 10 threads | 33.88 s median (3 repeats: 33.88 / 34.25 / 33.32 s) | ~530 MB | Exact cross-repeat determinism; `deg = 0`, `fc = 0` |
+| Same cohort with `five_fam_xbart` | 10-core arm64, 10 threads | 47.57 s | ~534 MB | XBART mean outcome weight `0.379`; `deg = 0` |
+| Wide-design stress ($p = 500$ predictors, $N = 20{,}000$) | 16-core arm64, 16 threads | 80.16 s | 2,373 MB | Chunked inner folds keep RSS bounded |
+| Streaming `Full` report export (4.09 GB / 8.17 GB JSON, 4 vs 8 outcomes at $N = 40{,}024$) | 16-core arm64 | 3.72 s / 7.38 s | 15.4 MB / 26.4 MB | O(1) RAM independent of file size |
+| Streaming `inspect --format json --include-eif` (4.09 GB JSON) | 16-core arm64 | 3.67 s (`1.11 GB/s`) | 3.7 MB | Preserves `unit_d` and legacy `participant_d` |
+| Changed-thread `16 → 4` 100% resume on 4.09 GB `Full` report | 16-core arm64, 4 threads | 22.07 s | 31.8 MB | Exact CSV SHA-256 parity across cold, partial and resumed runs |
+| Disk-backed R API on 4.09 GB `Full` report (2,000 clusters: `print`, `effects`, `diagnostics`, `as_lmtp`, `contrast`) | 16-core arm64 | 4.48 s | 152.6 MB (R process) | `0.0` contrast/SE diff vs Rust |
+
+### Crash recovery and determinism
+
+Live `SIGKILL` tests across four interruption boundaries (pre-publish backup, partial CSV retirement during `publishing`, post-`committed` cleanup and fresh `overwrite = FALSE` runs) plus mid-batch Rust checkpoint interruptions reproduced bit-identical estimates and CSV digests on resume. `margot-rs prune-law-store --stale-builds` verified full frame SHA-256 digests and preserved truncated or checksum-damaged files while removing valid stale-build frames.
+
+## 5. Development and AI-assisted engineering disclosure
+
+`margot-rs` was conceived and directed by Joseph Bulbulia to make outcome-wide longitudinal causal inference practical on local research workstations without compromising Robins–Hernán identification rules or `lmtp` interoperability.
+
+The Rust engine, R client and test suites were developed and refined through an iterative multi-model engineering workflow combining frontier models from Google (Gemini), Anthropic (Claude) and OpenAI (GPT / Codex families). Across multiple structured review iterations, independent model reviewers audited source code, numerical stability, concurrency, crash recovery and benchmark evidence, and proposed targeted simplifications to remove unnecessary complexity before tagging `v0.3.0`. Every methodological, numerical and performance claim reported in this documentation rests on executable Rust and R regression suites, independent reference implementations and Monte Carlo simulations.

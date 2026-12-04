@@ -1,0 +1,62 @@
+---
+title: "Statistical Contract, Trimming & Diagnostics"
+subtitle: "Causal and statistical estimands, outcome-free positivity audits, honest interval labels, and degradation checks"
+---
+
+Fast estimation only helps causal inference when the causal estimand, identification assumptions and finite-sample support limitations stay visible. `margot-rs` enforces explicit contracts for causal and statistical estimands, positivity support, weight trimming and nuisance-model failures across every output surface.
+
+## Causal and statistical estimands
+
+Every analysis compares two treatment regimes on the same baseline cohort across $T$ chronological exposure occasions ($2 \le T \le 64$). Let $W$ denote baseline covariates, $L_t$ time-varying covariates measured before exposure $A_t$, $R_{t+1} \in \{0, 1\}$ the monotone observation indicator at the right edge of wave $t$, and $Y$ the final outcome measured when $R_{T+1} = 1$.
+
+Consider a concrete example. Suppose we track a cohort across three annual waves ($A_1, A_2, A_3 \in \{0, 1, 2, 3\}$) and ask what the population average outcome would be if every participant's exposure at each wave were shifted up by one level where possible—mapping $0 \mapsto 1$, $1 \mapsto 2$, $2 \mapsto 3$ and $3 \mapsto 3$—and censoring were prevented ($R_2 = R_3 = R_4 = 1$), compared with the natural-course exposure distribution under prevented censoring.
+
+Under standard sequential exchangeability, consistency and positivity assumptions (Díaz, Williams, Hoffman and Schenck, 2023), the causal estimand $\theta_d = \mathbb{E}\{Y(\bar{d})\}$ for a modified treatment policy $d = (d_1, \dots, d_T)$ is identified by the sequential G-computation recursion:
+
+$$
+m_{T+1} = Y, \qquad m_t(h_t) = \mathbb{E}\!\left\{\sum_{a \in \mathcal{A}} d_t(a \mid A_t, h_t)\, m_{t+1}(h_t, a, L_{t+1}) \,\middle|\, H_t = h_t,\, R_{t+1} = 1\right\},
+$$
+
+for $t = T, \dots, 1$, with target functional $\theta_d = \mathbb{E}\{m_1(W)\}$. `margot-rs` supports deterministic shift maps $d_t(a_t)$, exogenous row-stochastic transition matrices $K_t(a \mid a_t)$ and Díaz and Williams's risk-ratio incremental propensity score interventions (`risk_ratio_ipsi`).
+
+### Sequentially doubly robust (SDR) estimation
+
+For each arm (natural course and shifted regime), `margot-rs` computes cross-fitted nuisance estimates within cluster-respecting outer folds:
+
+1. **Joint density-ratio and censoring factors:** At each occasion $t$, the exposure law $g_t(a \mid H_t)$ and observation law $q_t(H_t) = P(R_{t+1} = 1 \mid H_t)$ form the step factor linking the observed distribution to the target regime. Cumulative products across occasions enter the orthogonal score.
+2. **Backward sequential outcome regressions:** Starting at $m_T$ on observed terminal rows ($R_{T+1} = 1$), `margot-rs` evaluates the shifted pseudo-outcome and regresses backwards through $m_{T-1}, \dots, m_1$. Within each outer training fold, inner cross-fitting constructs out-of-sample training targets up to `nesting_depth_limit` (default `min(T - 1, 1)`, reported as `"full"` for two waves and `"partial"` for three or more waves; configurable from `0` to $T - 1$ up to 1,024 regression chains per outer fold). Outer validation units stay strictly held out at every depth.
+3. **Paired finite-cluster inference:** Combining the orthogonal scores across outer validation folds yields arm averages ($\hat{\theta}_{\text{nat}}, \hat{\theta}_{\text{shift}}$), the additive contrast ($\hat{\theta}_{\text{shift}} - \hat{\theta}_{\text{nat}}$) and, for binary outcomes (or continuous outcomes with `request_risk_ratio = true`), the ratio ($\hat{\theta}_{\text{shift}} / \hat{\theta}_{\text{nat}}$) with standard errors that account for paired covariance between both arms on the same sampling units and clusters.
+
+## Outcome-free positivity auditing
+
+Checking empirical positivity *before* inspecting outcomes protects study design from outcome-driven revision. `margot_rs_positivity()` (and `margot-rs positivity`) fits only the exposure and pre-outcome observation laws across 1 to 64 occasions, evaluates one or more candidate shift policies on held-out folds, and reports:
+
+- observed versus policy-implied exposure prevalence at every occasion;
+- zero-mass destination counts (instances where a policy assigns an exposure level with zero fitted support);
+- minimum fitted exposure probability (`min_exposure_prob`), minimum policy-destination probability (`min_policy_destination_prob`) and minimum observation probability (`min_observation_prob`);
+- effective sample size (`ESS`), extreme factor fractions outside `[0.1, 10]` and retained factor mass under the chosen `trim` threshold.
+
+When `positivity` writes to `--law-store-dir`, subsequent estimation runs reuse those exact verified exposure and observation fits automatically.
+
+## Trimming and honest interval labels (`interval_status`)
+
+Extreme cumulative density ratios destabilise inverse-probability-weighted terms in longitudinal regimes. Setting `trim` to a probability in $(0, 1]$ caps cumulative step factors at their pooled type-7 quantile across occasions (`trim = 1.0` applies no cap; R helpers default to `trim = 0.999`).
+
+Heavy trimming changes the finite-sample sampling distribution and can cause plug-in Wald intervals to undercover the untrimmed causal estimand. In 1,000-replicate Monte Carlo simulations under strong positivity stress (see the [Technical Appendix](validation.qmd)), empirical 95% coverage remains nominal at `trim = 1.0` (94.9%) and at the default `trim = 0.999` (94.4%), but drops to 90.7% at `trim = 0.99` (4.4% capped) and 83.3% at `trim = 0.95` (16.9% capped).
+
+`margot-rs v0.3.0` stamps every estimate, CSV row, CLI summary, `margot_rs_effects()` table, `margot_rs_contrast()` result and `margot_rs_as_margot_lmtp()` table with an explicit `interval_status`:
+
+| `interval_status` | Condition | Interpretation |
+|---|---|---|
+| `"nominal"` | `trim = 1.0`, or trimmed with $\le 1\%$ of positive weights capped (`trim_binding_warning = false`) | Standard cross-fitted influence-function Wald interval (assuming known baseline weight rule and $\ge 2$ independent units). |
+| `"approximate_binding_trim"` | Trimmed with $> 1\%$ of positive weights capped (`trim_binding_warning = true`) | Fixed-cap plug-in approximation holding fitted nuisances and empirical cap thresholds fixed. Can undercover; inspect `max_fraction_positive_above_cap` and `untrimmed_correction_shift` before reporting, and always disclose the binding trim. |
+| `"unavailable"` | Estimated or unknown baseline weights, $< 2$ independent units, or non-positive arm estimates for log ratios | Point estimate only; inspect `interval_unavailable_reasons`. |
+
+## Reading `margot_rs_diagnostics()`
+
+Before interpreting any causal contrast, inspect `margot_rs_diagnostics(fit)` (or `margot-rs inspect report.json`):
+
+- **`degraded_exposure_laws` and `degraded_nuisance_laws`:** Separate lists distinguishing failure-driven fallback to `mean` (where every non-`mean` candidate failed, for example due to `MissingClasses` in a fold) from legitimate ensemble selection of `mean`. Enable `fail_on_degraded_exposure_law = TRUE` or `fail_on_degraded_nuisance_law = TRUE` to halt automatically whenever degradation occurs.
+- **`failed_candidate_count` and `combiner_fallback_count`:** Counts individual learner failures inside cross-fitted ensembles and post-solve simplex guard activations. Healthy runs report zero for both counters.
+- **Support and concentration summaries:** `min_exposure_prob`, `min_policy_destination_prob`, `min_observation_prob`, `max_fraction_positive_above_cap`, retained factor mass by occasion, the top 1% of independent units' share of contrast variance (`top_one_percent_variance_share`), and the zero-refit `untrimmed_correction_shift` with its standard error.
+- **Learner weights:** Fold-averaged ensemble weights by role (`exposure`, `observation`, `terminal`, `stage_one`) showing which learners contributed to each nuisance model.

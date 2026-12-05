@@ -255,6 +255,7 @@ pub enum Failure {
     NumericalFailure,
     SingularSystem,
     DidNotConverge,
+    LineSearchStalled,
     InvalidProbability,
     MissingClasses {
         domain: Vec<i32>,
@@ -333,6 +334,7 @@ pub struct FittedModel {
     raw_coefficients_overflowed: bool,
     standardized: Option<fit::StandardizedPrediction>,
     linear_origin: Option<(f64, f64, f64)>,
+    active_classes: Option<Vec<usize>>,
     pub diagnostics: FitDiagnostics,
 }
 impl FittedModel {
@@ -423,6 +425,7 @@ impl FittedModel {
         }
         let mut buf = Vec::with_capacity(width.max(2));
         let mut scratch = Vec::with_capacity(width.max(2));
+        let mut expanded = vec![0.0; if self.active_classes.is_some() { width } else { 0 }];
         let mut scaled_x = vec![
             0.0;
             if self.standardized.is_some() {
@@ -439,7 +442,7 @@ impl FittedModel {
             } else {
                 (&self.coefficients, raw_x)
             };
-            let slice: &[f64] = match &self.form {
+            let raw_slice: &[f64] = match &self.form {
                 ModelForm::Trees(_) => unreachable!(),
                 ModelForm::Constant => &self.coefficients,
                 ModelForm::Linear => {
@@ -473,6 +476,15 @@ impl FittedModel {
                         &scratch
                     }
                 }
+            };
+            let slice = if let Some(active) = &self.active_classes {
+                expanded.fill(0.0);
+                for (&index, &prob) in active.iter().zip(raw_slice) {
+                    expanded[index] = prob;
+                }
+                expanded.as_slice()
+            } else {
+                raw_slice
             };
             validate(slice)?;
             emit(&req.features.ids[i], slice)?;

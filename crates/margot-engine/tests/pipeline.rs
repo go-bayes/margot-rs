@@ -1995,15 +1995,15 @@ fn v1_tagged_identity_occasion_skips_and_degraded_exposure_law_surfaces() {
     // Trigger exposure candidate failure collapse to mean on an unskipped wave in schema v1.
     let make_degraded = |fail| {
         let mut degraded = population(false);
-        degraded.cohort.exposure_domain = vec![0, 1, 2];
-        degraded.natural = PolicyImages::Shared(vec![0, 1, 2]);
-        degraded.shift = PolicyImages::ByOccasion([vec![0, 1, 2], vec![1, 1, 1]]);
+        degraded.natural = PolicyImages::Shared(vec![0, 1]);
+        degraded.shift = PolicyImages::ByOccasion([vec![0, 1], vec![1, 1]]);
         degraded.config.skip_identity_exposure_laws = true;
         degraded.config.fail_on_degraded_exposure_law = fail;
-        degraded.config.exposure = vec![
-            candidate(Algorithm::Mean),
-            candidate(Algorithm::ProportionalOdds),
-        ];
+        let mut stalled_po = candidate(Algorithm::ProportionalOdds);
+        stalled_po.controls.penalty = 1e-12;
+        stalled_po.controls.max_iterations = 1;
+        stalled_po.controls.tolerance = 1e-300;
+        degraded.config.exposure = vec![candidate(Algorithm::Mean), stalled_po];
         degraded
     };
     let report = make_degraded(false).run().unwrap();
@@ -2025,4 +2025,55 @@ fn v1_tagged_identity_occasion_skips_and_degraded_exposure_law_surfaces() {
         Err(margot_engine::EngineError::Invalid(message))
             if message.contains("exposure law degraded to mean-only after candidate failure")
     ));
+}
+
+#[test]
+fn absent_non_destination_level_fits_active_classes_without_degrading() {
+    let make_input = |shift_wave2: Vec<i32>| {
+        let mut x = population(false);
+        x.cohort.exposure_domain = vec![0, 1, 2];
+        x.natural = serde_json::from_value(
+            serde_json::json!({"kind": "deterministic_map", "images": [0, 1, 2]}),
+        )
+        .unwrap();
+        x.shift = serde_json::from_value(
+            serde_json::json!({"kind": "deterministic_map", "by_occasion": [[0, 1, 2], shift_wave2]}),
+        )
+        .unwrap();
+        x.config.skip_identity_exposure_laws = true;
+        x.config.fail_on_degraded_exposure_law = true;
+        x.config.exposure = vec![
+            candidate(Algorithm::Mean),
+            candidate(Algorithm::ProportionalOdds),
+            candidate(Algorithm::Multinomial),
+            candidate(Algorithm::Forest(margot_learners::ForestConfig {
+                n_trees: 8,
+                min_node_size: 2,
+                max_depth: 4,
+                max_bins: 16,
+                mtry: None,
+                sample_fraction: 1.0,
+            })),
+            candidate(Algorithm::HistGbm(margot_learners::HistGbmConfig {
+                n_rounds: 8,
+                learning_rate: 0.1,
+                max_depth: 3,
+                max_bins: 16,
+                l2_leaf: 1.0,
+                min_child_weight: 0.01,
+                min_split_gain: 0.0,
+            })),
+        ];
+        x
+    };
+    // Level 2 is absent in the data and receives no shifted mass under [0, 1, 1].
+    let report = make_input(vec![0, 1, 1]).run().unwrap();
+    assert!(report.degraded_exposure_laws.is_empty());
+
+    // A tagged policy that shifts observed mass into the absent level 2 must still fail closed.
+    let err = make_input(vec![1, 2, 2]).run().unwrap_err();
+    assert!(
+        err.to_string().contains("zero fitted mass"),
+        "expected zero fitted mass failure, got: {err:?}"
+    );
 }

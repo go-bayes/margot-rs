@@ -985,15 +985,12 @@ fn default_nesting_labels_and_legacy_capped_in_sample_deserialise() {
 fn degraded_exposure_law_surfaces_in_reports_and_fails_when_requested() {
     let make_degraded = |detail, fail| {
         let mut x = input(2, false, 8);
-        x.cohort.exposure_domain = vec![0, 1, 2];
-        x.natural = MultiWavePolicyImages::Shared(vec![0, 1, 2]);
-        x.shift = MultiWavePolicyImages::ByOccasion(vec![vec![0, 1, 2], vec![1, 1, 1]]);
         x.config.fitting.skip_identity_exposure_laws = true;
         x.config.fitting.report_detail = detail;
         x.config.fitting.fail_on_degraded_exposure_law = fail;
         x.config.fitting.exposure = serde_json::from_value(json!([
             {"algorithm": "mean"},
-            {"algorithm": "proportional_odds"}
+            {"algorithm": "proportional_odds", "controls": {"penalty": 1e-12, "tolerance": 1e-300, "max_iterations": 1}}
         ]))
         .unwrap();
         x

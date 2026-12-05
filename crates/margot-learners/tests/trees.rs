@@ -1237,18 +1237,25 @@ fn multiclass_bins_weights_support_and_workspace_follow_the_training_partition()
     let bins = BinnedFeatures::with_bin_counts(&r, &[3, 4]).unwrap();
     let missing = [1., 0., 1., 1., 0., 1., 0.];
     let unsupported = FitRequest::unchecked_for_benchmark("missing", &kind, &x, &y, &missing);
-    let expected = WeightedMultinomialRidgeLearner
-        .fit(unsupported)
-        .unwrap_err()
-        .failure;
-    assert_eq!(
-        expected,
-        Failure::MissingClasses {
-            domain: vec![2, 0, 1],
-            counts: vec![2, 2, 0],
-            missing: vec![1],
+    // Two observed classes plus one absent level fit on the active subset and emit exact zero
+    // probability for the absent class while recording missing_classes in diagnostics.
+    for solver in [
+        &forest as &dyn Learner,
+        &boost,
+        &WeightedMultinomialRidgeLearner,
+        &WeightedProportionalOddsLearner,
+    ] {
+        let model = solver.fit(unsupported).unwrap();
+        assert_eq!(model.diagnostics.class_domain, vec![2, 0, 1]);
+        assert_eq!(model.diagnostics.class_counts, vec![2, 2, 0]);
+        assert_eq!(model.diagnostics.missing_classes, vec![1]);
+        let pred = model.predict(PredictRequest { features: &x }).unwrap();
+        for probs in &pred.values {
+            assert_eq!(probs.len(), 3);
+            assert_eq!(probs[2], 0.0);
+            assert!((probs[0] + probs[1] - 1.0).abs() < 1e-12);
         }
-    );
+    }
     for solver in [
         &forest as &dyn Learner,
         &boost,
@@ -1264,6 +1271,7 @@ fn multiclass_bins_weights_support_and_workspace_follow_the_training_partition()
                 .failure,
             Failure::WorkspaceExceeded
         );
+        // Fewer than two observed classes still fails closed with MissingClasses before workspace rejection.
         let absent = [0., 1., 0., 0., 1., 0., 0.];
         let subset = FitRequest::unchecked_for_benchmark("two missing", &kind, &x, &y, &absent);
         assert_eq!(
@@ -1293,7 +1301,7 @@ fn multiclass_bins_weights_support_and_workspace_follow_the_training_partition()
                 .fit(unsupported.with_workspace_bytes(1))
                 .unwrap_err()
                 .failure,
-            expected
+            Failure::WorkspaceExceeded
         );
         for domain in [vec![], vec![0], vec![0, 1, 1]] {
             let kind = ResponseKind::Categorical(domain);
@@ -1326,7 +1334,17 @@ fn multiclass_bins_weights_support_and_workspace_follow_the_training_partition()
             };
             assert_eq!(bits(&model), bits(&shared));
         }
-        assert_eq!(solver.fit(unsupported).unwrap_err().failure, expected);
+        let absent_full = [0., 1., 0., 0., 1., 0., 0.];
+        let single_class =
+            FitRequest::unchecked_for_benchmark("single class", &kind, &x, &y, &absent_full);
+        assert_eq!(
+            solver.fit(single_class).unwrap_err().failure,
+            Failure::MissingClasses {
+                domain: vec![2, 0, 1],
+                counts: vec![0, 0, 2],
+                missing: vec![2, 0]
+            }
+        );
         let bound = model.diagnostics.workspace_bound_bytes;
         assert_eq!(
             solver

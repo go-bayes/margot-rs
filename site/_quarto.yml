@@ -23,14 +23,18 @@ website:
         href: validation.qmd
       - text: "Reference"
         href: reference.qmd
+      - text: "Changelog"
+        href: changelog.qmd
     right:
+      - text: "v0.4.0 (Alpha)"
+        href: https://github.com/go-bayes/margot-rs/releases
       - text: "Agent Guide"
         href: https://raw.githubusercontent.com/go-bayes/margot-rs/main/skills/margot-rs/SKILL.md
       - icon: github
         href: https://github.com/go-bayes/margot-rs
   page-footer:
     left: "Built on the methodological foundations of Iván Díaz, Nicholas Williams and collaborators (`lmtp`)."
-    right: "MIT Licence · v0.3.0"
+    right: "MIT Licence · v0.4.0 (Alpha)"
 
 format:
   html:

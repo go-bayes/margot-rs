@@ -2,24 +2,29 @@ cff-version: 1.2.0
 title: "margot-rs: Pure-Rust Longitudinal Modified Treatment Policy (LMTP) Estimation Engine"
 message: "If you use this software, please cite it using the metadata in this file."
 type: software
-version: "0.3.0"
+version: "0.4.0"
 date-released: "2026-12-05"
 license: MIT
 repository-code: "https://github.com/go-bayes/margot-rs"
+url: "https://go-bayes.github.io/margot-rs/"
 abstract: >-
   Pure-Rust (#![forbid(unsafe_code)], zero-FFI) sequentially doubly robust
   estimation engine for longitudinal modified treatment policies (2 to 64
-  exposure occasions), including outcome-free positivity auditing, unified
-  exogenous transition kernels and risk-ratio incremental propensity score
-  interventions, configurable trimming with labelled plug-in intervals and
-  diagnostics, pure-Rust weighted linear, ordinal, random-forest, histogram
-  gradient boosting and XBART learners, atomic schema-v2 law checkpointing,
-  O(1)-memory streaming report assembly and export, and an installable zero-FFI
-  R client.
+  exposure occasions in paired mode, and 1 to 64 occasions in schema-v2
+  single-arm mode including one-occasion censoring-only AIPW and retained
+  stage predictions), including outcome-free positivity auditing, unified
+  exogenous transition kernels and binary risk-ratio incremental propensity
+  score interventions, configurable trimming with labelled plug-in intervals
+  and diagnostics, pure-Rust weighted linear, ordinal, random-forest,
+  histogram gradient boosting and XBART learners, atomic schema-v2 law
+  checkpointing, O(1)-memory streaming report assembly and export, and an
+  installable zero-FFI R client.
 authors:
   - given-names: "Joseph A."
     family-names: "Bulbulia"
     email: "joseph.bulbulia@gmail.com"
+    affiliation: "Victoria University of Wellington, New Zealand"
+    orcid: "https://orcid.org/0000-0002-5861-2056"
 keywords:
   - causal-inference
   - lmtp

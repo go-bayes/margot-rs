@@ -832,7 +832,7 @@ fn single_arm_wire_and_projection_reject_schema_v1_and_support_stage_predictions
         "estimation_mode": "single_arm",
         "report_format_version": 2,
         "status": "completed",
-        "engine_version": "0.3.0",
+        "engine_version": "0.4.0",
         "trim": 1.0,
         "regularisation_status": "untrimmed",
         "regularisation_note": null,

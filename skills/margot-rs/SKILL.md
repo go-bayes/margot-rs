@@ -3,7 +3,7 @@ name: margot-rs
 description: "Run, audit, and recover longitudinal modified treatment policy (LMTP) and schema-v2 single-arm policy average (1 to 64 occasions, including one-occasion AIPW) analyses with margot-rs (Rust CLI and margotrs R package). Use when preparing cohorts, auditing positivity without outcomes, running outcome-wide batches with shared law stores, reading retained stage predictions, inspecting diagnostics and trimming labels, or converting estimates for lmtp and margot."
 ---
 
-# `margot-rs` Agent Operating Guide (`v0.3.0`)
+# `margot-rs` Agent Operating Guide (`v0.4.0`)
 
 Use this guide whenever you run or audit a longitudinal modified treatment policy (LMTP) study with `margot-rs` or the `margotrs` R package.
 
@@ -14,13 +14,13 @@ Use this guide whenever you run or audit a longitudinal modified treatment polic
 
 ## 1. Choose the right tool
 
-- **Use `margot-rs` (`margotrs`)** for discrete longitudinal shift regimes, exogenous transition kernels, and binary incremental propensity score interventions on the risk-ratio scale, in paired mode across 2 to 64 exposure occasions or schema-v2 single-arm mode across 1 to 64 occasions (including one-occasion censoring-only *augmented inverse probability weighting (AIPW)* and retained stage predictions; single-arm mode requires an unreleased build past the `v0.3.0` tag). Reach for `margot-rs` first on multi-outcome or large-cohort studies where R's `lmtp` exhausts memory or runs for days.
+- **Use `margot-rs` (`margotrs`)** for discrete longitudinal shift regimes, exogenous transition kernels, and binary incremental propensity score interventions on the risk-ratio scale, in paired mode across 2 to 64 exposure occasions or schema-v2 single-arm mode across 1 to 64 occasions (including one-occasion censoring-only *augmented inverse probability weighting (AIPW)* and retained stage predictions, available since `v0.4.0`). Reach for `margot-rs` first on multi-outcome or large-cohort studies where R's `lmtp` exhausts memory or runs for days.
 - **Use R's `lmtp`** for continuous exposures or arbitrary R shift functions that dynamically depend on covariates outside discrete transition matrices or risk-ratio kernels.
 
 ## 2. Verify installation before running
 
 ```sh
-margot-rs --version   # expect: margot-rs 0.3.0 (schema 1)
+margot-rs --version   # expect: margot-rs 0.4.0 (schema 1)
 ```
 
 When `margot-rs` is absent from `PATH`, build it once from the repository root (`cargo build --release --locked --bin margot-rs`) and set `MARGOT_RS_BIN=/path/to/target/release/margot-rs`. Install the pure-R client with `R CMD INSTALL r/margotrs`.

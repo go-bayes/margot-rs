@@ -70,7 +70,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "margot-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -79,7 +79,7 @@ dependencies = [
 
 [[package]]
 name = "margot-data"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "margot-core",
  "serde",
@@ -87,7 +87,7 @@ dependencies = [
 
 [[package]]
 name = "margot-engine"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "margot-core",
  "margot-data",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "margot-learners"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "margot-data",
  "serde",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "margot-sdr"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "margot-core",
  "margot-data",

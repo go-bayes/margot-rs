@@ -1,0 +1,8 @@
+---
+title: "Release History"
+subtitle: "Versioned changes across the Rust engine, CLI, and margotrs R client"
+---
+
+For archived downloads and release tags, see [GitHub Releases](https://github.com/go-bayes/margot-rs/releases).
+
+{{< include ../CHANGELOG.md >}}

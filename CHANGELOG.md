@@ -4,10 +4,11 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-05
 
 ### Added
 - **Schema-v2 single-arm estimation (`T` in `1..=64`), censoring-only reconstruction, and held-out `stage_predictions`:** Added `MultiWaveSingleArmRunInput`, `MultiWaveSingleArmBatchRunInput`, `MultiWaveSingleArmRunConfig`, and `margot-sdr` single-arm evaluation (`evaluate_multi_wave_single_arm`, `evaluate_multi_wave_single_arm_with_detail`), supporting deterministic maps, transition kernels, and risk-ratio IPSI policies across `full`, `compact`, and `eif` report modes, streaming full-detail batches with bounded open checkpoint handles, checkpoint recovery, `--continue-on-outcome-error`, `margot-rs inspect` (`--include-eif`, `--include-stage-predictions`, `--outcome=NAME`), `margot-rs export`, and the `margotrs` R client (`policy = ...` on `margot_rs_prepare_multi_wave_input()` and `margot_rs_prepare_multi_wave_batch_input()`, `margot_rs_read_stage_predictions()`, two-object single-arm `margot_rs_contrast()`, and `margot_rs_as_lmtp()`). Single-arm mode supports $T = 1$ one-occasion estimation and one-level censoring-only identity domains with empty `exposure` and omitted `stage_one`, optional held-out `stage_predictions` (`retain_stage_predictions = true` in `full` detail), and `estimate_out_of_range = true` when a binary-outcome point estimate falls outside $[0, 1]$.
+- **Documentation site, public agent skill, and Zenodo/ORCID release metadata:** Published the Quarto documentation site (`Quick Start`, `R Workflow`, `CLI & Checkpoints`, `Methods & Diagnostics`, `Validation`, `Reference`, and `Changelog`), added `skills/margot-rs/SKILL.md` and `site/llms.txt`, added `.zenodo.json`, and recorded author ORCID metadata (`0000-0002-5861-2056`) in `CITATION.cff`, `.zenodo.json`, and `r/margotrs/DESCRIPTION`.
 
 ## [0.3.0] - 2026-12-05
 

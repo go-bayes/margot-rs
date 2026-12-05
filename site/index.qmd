@@ -3,6 +3,8 @@ title: "margot-rs"
 subtitle: "Pure-Rust longitudinal modified treatment policy estimation for outcome-wide causal studies"
 ---
 
+> **Current release:** [`v0.4.0` (Alpha, 5 December 2026)](https://github.com/go-bayes/margot-rs/releases) · [Release history](changelog.qmd) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets and R helpers may still evolve.
+
 `margot-rs` estimates causal effects under *longitudinal modified treatment policies (LMTPs)* in pure safe Rust (`#![forbid(unsafe_code)]`, zero FFI). The package builds directly on the methodological foundations and open-source design of Iván Díaz, Nicholas Williams and their collaborators in the [`lmtp`](https://github.com/nt-williams/lmtp) R package. For most applied studies, start with `lmtp`: it supports arbitrary custom shift functions and is well validated for standard cohort sizes.
 
 Reach for `margot-rs` when longitudinal or outcome-wide studies exhaust memory or take days to run in R. `margot-rs` compiles Díaz and Williams’s *sequentially doubly robust (SDR)* estimator together with weighted parametric and tree learners, cross-policy nuisance-law sharing and constant-memory streaming I/O into a pure-Rust executable. For example, on a 16-core Apple Silicon workstation, `margot-rs v0.3.0` completes 120 full 10-fold multi-wave fits (40,000 participants across 40 outcomes and 3 shifts) in roughly 34 minutes at 2.5 GB peak RAM, while reproducing `lmtp::lmtp_contrast()` standard errors to machine precision (`< 3e-17`) and achieving nominal 94%–96% coverage across 1,000-replicate Monte Carlo simulations.
@@ -40,7 +42,7 @@ Confirm that the binary is reachable:
 
 ```sh
 "$MARGOT_RS_BIN" --version
-# margot-rs 0.3.0 (schema 1)
+# margot-rs 0.4.0 (schema 1)
 ```
 
 Add `export MARGOT_RS_BIN="/path/to/margot-rs/target/release/margot-rs"` to your shell profile (or `MARGOT_RS_BIN=...` to `~/.Renviron`) so `margotrs` finds the executable automatically in every R session.

@@ -67,7 +67,7 @@ The `report_detail` argument controls how much per-participant output `margot-rs
 
 ## Single-arm estimation and retained stage predictions
 
-When a study needs the population average under one target policy without fitting a second arm—for example, a one-occasion censoring-only design ($T = 1$) estimating an attrition-adjusted average under `exposure_domain = 0L`, or a multi-wave run evaluating a standalone modified treatment policy across $1 \le T \le 64$ occasions—pass `policy` rather than `natural` and `shift` to `margot_rs_prepare_multi_wave_input()` or `margot_rs_prepare_multi_wave_batch_input()` (available on the unreleased development branch past `v0.3.0`).
+When a study needs the population average under one target policy without fitting a second arm—for example, a one-occasion censoring-only design ($T = 1$) estimating an attrition-adjusted average under `exposure_domain = 0L`, or a multi-wave run evaluating a standalone modified treatment policy across $1 \le T \le 64$ occasions—pass `policy` rather than `natural` and `shift` to `margot_rs_prepare_multi_wave_input()` or `margot_rs_prepare_multi_wave_batch_input()` (available since `v0.4.0`).
 
 ```r
 library(margotrs)

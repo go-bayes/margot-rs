@@ -3907,7 +3907,7 @@ mod fault_tests {
                 2,
                 Some("single_arm"),
                 "completed",
-                "0.3.0",
+                "0.4.0",
                 1.0,
                 RegularisationStatus::Untrimmed,
                 None,

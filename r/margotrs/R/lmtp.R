@@ -614,16 +614,19 @@ print.margot_rs_lmtp_result <- function(x, ...) {
 }
 
 .margot_rs_extract_single_fit <- function(x, outcome = NULL, shift = NULL) {
-  if (inherits(x, "margot_rs_result") ||
-      (is.list(x) && !inherits(x, c("margot_rs_batch_result", "margot_rs_lmtp_result")) &&
-       !is.null(x$natural) && !is.null(x$shift) && !is.null(x$contrast))) {
-    return(list(fit = x, outcome = .margot_rs_or(outcome, "outcome"), shift = .margot_rs_or(shift, "shift")))
+  is_plain_run <- is.list(x) && !inherits(x, c("margot_rs_batch_result", "margot_rs_lmtp_result")) &&
+    ((!is.null(x[["natural"]]) && !is.null(x[["shift"]]) && !is.null(x[["contrast"]])) ||
+       (identical(x[["estimation_mode"]], "single_arm") && !is.null(x[["policy"]])))
+  if (inherits(x, "margot_rs_result") || is_plain_run) {
+    default_shift <- if (identical(x[["estimation_mode"]], "single_arm")) "policy" else "shift"
+    return(list(fit = x, outcome = .margot_rs_or(outcome, "outcome"), shift = .margot_rs_or(shift, default_shift)))
   }
   if (inherits(x, "margot_rs_batch_result")) {
     if (is.null(outcome) || !is.character(outcome) || length(outcome) != 1L || !outcome %in% names(x$outcomes)) {
       stop("supply a single valid outcome name from: ", paste(names(x$outcomes), collapse = ", "))
     }
-    return(list(fit = x$outcomes[[outcome]], outcome = outcome, shift = .margot_rs_or(shift, "shift")))
+    default_shift <- if (identical(x[["estimation_mode"]], "single_arm")) "policy" else "shift"
+    return(list(fit = x$outcomes[[outcome]], outcome = outcome, shift = .margot_rs_or(shift, default_shift)))
   }
   if (inherits(x, "margot_rs_lmtp_result")) {
     if (is.null(shift)) {
@@ -643,7 +646,7 @@ print.margot_rs_lmtp_result <- function(x, ...) {
   stop("expected a margot_rs_result, margot_rs_batch_result, or margot_rs_lmtp_result")
 }
 
-.margot_rs_extract_unit_eif <- function(fit, arm = c("shift", "natural"), cluster = NULL, allow_degraded = FALSE) {
+.margot_rs_extract_unit_eif <- function(fit, arm = c("shift", "natural", "policy"), cluster = NULL, allow_degraded = FALSE) {
   arm <- match.arg(arm)
   .margot_rs_flag(allow_degraded, "allow_degraded")
   if (length(fit$degraded_exposure_laws) > 0L && !allow_degraded) {
@@ -707,28 +710,46 @@ print.margot_rs_lmtp_result <- function(x, ...) {
 .margot_rs_fit_signature <- function(fit) {
   arm_eif <- function(arm) {
     if (is.null(arm)) return(NULL)
-    if (length(arm$unit_d) > 0L) arm$unit_d else arm$participant_d
+    if (length(arm[["unit_d"]]) > 0L) arm[["unit_d"]] else arm[["participant_d"]]
   }
+  if (identical(fit[["estimation_mode"]], "single_arm")) {
+    pol <- fit[["policy"]]
+    return(list(
+      estimation_mode = "single_arm",
+      cohort_digest = fit[["cohort_digest"]],
+      fold_digest = fit[["fold_digest"]],
+      sampling_unit = fit[["sampling_unit"]],
+      trim = fit[["config"]][["trim"]],
+      policy_image = fit[["policy_image"]],
+      policy_point = if (!is.null(pol)) pol[["point"]] else NULL,
+      policy_se = if (!is.null(pol)) pol[["standard_error"]] else NULL,
+      policy_eif = arm_eif(pol)
+    ))
+  }
+  nat <- fit[["natural"]]
+  shf <- fit[["shift"]]
+  con <- fit[["contrast"]]
   list(
-    cohort_digest = fit$cohort_digest,
-    fold_digest = fit$fold_digest,
-    sampling_unit = fit$sampling_unit,
-    trim = fit$config$trim,
-    policy_images = fit$policy_images,
-    natural_point = if (!is.null(fit$natural)) fit$natural$point else NULL,
-    natural_se = if (!is.null(fit$natural)) fit$natural$standard_error else NULL,
-    natural_eif = arm_eif(fit$natural),
-    shift_point = if (!is.null(fit$shift)) fit$shift$point else NULL,
-    shift_se = if (!is.null(fit$shift)) fit$shift$standard_error else NULL,
-    shift_eif = arm_eif(fit$shift),
-    contrast_point = if (!is.null(fit$contrast)) fit$contrast$point else NULL,
-    contrast_se = if (!is.null(fit$contrast)) fit$contrast$standard_error else NULL
+    cohort_digest = fit[["cohort_digest"]],
+    fold_digest = fit[["fold_digest"]],
+    sampling_unit = fit[["sampling_unit"]],
+    trim = fit[["config"]][["trim"]],
+    policy_images = fit[["policy_images"]],
+    natural_point = if (!is.null(nat)) nat[["point"]] else NULL,
+    natural_se = if (!is.null(nat)) nat[["standard_error"]] else NULL,
+    natural_eif = arm_eif(nat),
+    shift_point = if (!is.null(shf)) shf[["point"]] else NULL,
+    shift_se = if (!is.null(shf)) shf[["standard_error"]] else NULL,
+    shift_eif = arm_eif(shf),
+    contrast_point = if (!is.null(con)) con[["point"]] else NULL,
+    contrast_se = if (!is.null(con)) con[["standard_error"]] else NULL
   )
 }
 
-margot_rs_as_lmtp <- function(x, arm = c("shift", "natural"), outcome = NULL, shift = NULL,
+margot_rs_as_lmtp <- function(x, arm = c("shift", "natural", "policy"), outcome = NULL, shift = NULL,
                               cluster = NULL, verify_se = TRUE, tol = 1e-10,
                               allow_degraded = FALSE) {
+  arm_missing <- missing(arm)
   arm <- match.arg(arm)
   .margot_rs_flag(verify_se, "verify_se")
   .margot_rs_flag(allow_degraded, "allow_degraded")
@@ -740,6 +761,9 @@ margot_rs_as_lmtp <- function(x, arm = c("shift", "natural"), outcome = NULL, sh
   }
   picked <- .margot_rs_extract_single_fit(x, outcome = outcome, shift = shift)
   fit <- picked$fit
+  if (arm_missing && identical(fit[["estimation_mode"]], "single_arm")) {
+    arm <- "policy"
+  }
   extracted <- .margot_rs_extract_unit_eif(fit, arm = arm, cluster = cluster, allow_degraded = allow_degraded)
   if (length(unique(extracted$id)) < 2L) {
     stop("at least two independent units are required for lmtp/ife inference")
@@ -760,7 +784,7 @@ margot_rs_as_lmtp <- function(x, arm = c("shift", "natural"), outcome = NULL, sh
   }
   outcome_kind <- .margot_rs_or(fit$config$outcome_kind, "continuous")
   outcome_type <- if (identical(outcome_kind, "binary")) "binomial" else "continuous"
-  shift_label <- if (arm == "natural") "natural" else as.character(picked$shift)
+  shift_label <- if (arm %in% c("natural", "policy")) arm else as.character(picked$shift)
   structure(
     list(
       estimator = "SDR",
@@ -818,8 +842,10 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
                                outcome = NULL, shift_x = NULL, shift_ref = NULL,
                                conf_level = 0.95, allow_degraded = FALSE) {
   type <- match.arg(type)
-  arm_x <- match.arg(arm_x, c("shift", "natural"))
-  arm_ref <- match.arg(arm_ref, c("shift", "natural"))
+  arm_x_missing <- missing(arm_x)
+  arm_ref_missing <- missing(arm_ref)
+  arm_x <- match.arg(arm_x, c("shift", "natural", "policy"))
+  arm_ref <- match.arg(arm_ref, c("shift", "natural", "policy"))
   .margot_rs_flag(allow_degraded, "allow_degraded")
   if (!is.numeric(conf_level) || length(conf_level) != 1L || !is.null(dim(conf_level)) ||
       !is.finite(conf_level) || conf_level <= 0 || conf_level >= 1) {
@@ -827,7 +853,7 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
   }
   z <- stats::qnorm(1 - (1 - conf_level) / 2)
 
-  extract_side <- function(obj, arm, shift_name) {
+  extract_side <- function(obj, arm, arm_missing, shift_name) {
     if (inherits(obj, "lmtp")) {
       meta <- attr(obj, "margot_rs")
       if (is.null(meta)) stop("lmtp object was not created by margot_rs_as_lmtp()")
@@ -858,6 +884,9 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
       ))
     }
     picked <- .margot_rs_extract_single_fit(obj, outcome = outcome, shift = shift_name)
+    if (arm_missing && identical(picked$fit[["estimation_mode"]], "single_arm")) {
+      arm <- "policy"
+    }
     ex <- .margot_rs_extract_unit_eif(picked$fit, arm = arm, allow_degraded = allow_degraded)
     list(
       point = ex$point,
@@ -889,11 +918,18 @@ margot_rs_contrast <- function(x, ref = NULL, type = c("additive", "rr"),
     if (!is.null(shift_ref)) {
       stop("supply ref (and arm_ref = 'shift' for shift-vs-shift contrasts) when shift_ref is specified")
     }
-    a <- extract_side(x, arm = arm_x, shift_name = shift_x)
-    b <- extract_side(x, arm = arm_ref, shift_name = shift_x)
+    picked_x <- .margot_rs_extract_single_fit(x, outcome = outcome, shift = shift_x)
+    if (identical(picked_x$fit[["estimation_mode"]], "single_arm")) {
+      stop("single-arm reports have no natural/shift pair; supply ref to compute a contrast")
+    }
+    if (identical(arm_x, "policy") || identical(arm_ref, "policy")) {
+      stop("arm 'policy' requires an explicit ref fit")
+    }
+    a <- extract_side(x, arm = arm_x, arm_missing = arm_x_missing, shift_name = shift_x)
+    b <- extract_side(x, arm = arm_ref, arm_missing = arm_ref_missing, shift_name = shift_x)
   } else {
-    a <- extract_side(x, arm = arm_x, shift_name = shift_x)
-    b <- extract_side(ref, arm = arm_ref, shift_name = shift_ref)
+    a <- extract_side(x, arm = arm_x, arm_missing = arm_x_missing, shift_name = shift_x)
+    b <- extract_side(ref, arm = arm_ref, arm_missing = arm_ref_missing, shift_name = shift_ref)
   }
 
   if (!identical(a$cohort_digest, b$cohort_digest) || !identical(a$fold_digest, b$fold_digest) ||
@@ -1009,6 +1045,9 @@ margot_rs_as_margot_lmtp <- function(x, contrast_scale = c("additive", "rr"),
     shifts <- x$shifts
   } else {
     stop("expected a margot_rs_lmtp_result or margot_rs_batch_result")
+  }
+  if (any(vapply(shifts, function(b) identical(b[["estimation_mode"]], "single_arm"), logical(1L)))) {
+    stop("margot_rs_as_margot_lmtp() requires paired two-arm batch results; single-arm reports have no natural/shift pair")
   }
   shift_names <- names(shifts)
   if (is.null(shift_names) || any(!nzchar(shift_names)) || anyDuplicated(tolower(shift_names)) ||
@@ -1373,21 +1412,25 @@ margot_rs_effects <- function(x, estimand = NULL, allow_partial = FALSE) {
     deg_n <- setNames(vapply(names(x$outcomes), function(y) length(x$outcomes[[y]]$degraded_nuisance_laws), integer(1L)),
                       names(x$outcomes))
     trim_bind <- .margot_rs_binding_trim_outcomes(x$outcomes)
-    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg, deg_n, trim_bind)
+    shift_label <- if (identical(x[["estimation_mode"]], "single_arm")) "policy" else "shift"
+    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, shift_label, deg, deg_n, trim_bind)
     .margot_rs_warn_binding_trim("batch", x$outcomes)
   } else if (inherits(x, "margot_rs_result")) {
     deg <- c(outcome = length(x$degraded_exposure_laws))
     deg_n <- c(outcome = length(x$degraded_nuisance_laws))
     trim_bind <- .margot_rs_binding_trim_outcomes(list(outcome = x))
-    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, "shift", deg, deg_n, trim_bind)
+    shift_label <- if (identical(x[["estimation_mode"]], "single_arm")) "policy" else "shift"
+    out <- .margot_rs_effects_from_tables(.margot_rs_object_tables(x)$estimates, shift_label, deg, deg_n, trim_bind)
     .margot_rs_warn_binding_trim("run", list(outcome = x))
   } else if (is.character(x) && length(x) == 1L && dir.exists(x)) {
     report_path <- file.path(x, "report.json")
     deg <- integer(0)
     deg_n <- integer(0)
     trim_bind <- character(0)
+    shift_label <- "shift"
     if (file_test("-f", report_path)) {
       rep <- .margot_rs_read_report(report_path)
+      if (identical(rep[["estimation_mode"]], "single_arm")) shift_label <- "policy"
       if ((identical(rep$status, "partial") || length(rep$failed_outcomes) > 0L) && !allow_partial) {
         stop("refusing partial batch without allow_partial = TRUE")
       }
@@ -1405,7 +1448,11 @@ margot_rs_effects <- function(x, estimand = NULL, allow_partial = FALSE) {
         .margot_rs_warn_binding_trim("run", list(outcome = rep))
       }
     }
-    out <- .margot_rs_effects_from_tables(margot_rs_read_tables(x)$estimates, "shift", deg, deg_n, trim_bind)
+    tabs_est <- margot_rs_read_tables(x)$estimates
+    if (shift_label == "shift" && nrow(tabs_est) && all(tabs_est$estimand == "policy")) {
+      shift_label <- "policy"
+    }
+    out <- .margot_rs_effects_from_tables(tabs_est, shift_label, deg, deg_n, trim_bind)
   } else {
     stop("expected a margot_rs_result, margot_rs_batch_result, margot_rs_lmtp_result, or output directory")
   }
@@ -1421,7 +1468,8 @@ margot_rs_diagnostics <- function(x) {
   if (inherits(x, "margot_rs_lmtp_result")) {
     shifts <- x$shifts
   } else if (inherits(x, c("margot_rs_batch_result", "margot_rs_result"))) {
-    shifts <- list(shift = x)
+    s_label <- if (identical(x[["estimation_mode"]], "single_arm")) "policy" else "shift"
+    shifts <- setNames(list(x), s_label)
   } else if (is.character(x) && length(x) == 1L && dir.exists(x)) {
     tabs <- margot_rs_read_tables(x)
     report_path <- file.path(x, "report.json")
@@ -1432,7 +1480,13 @@ margot_rs_diagnostics <- function(x) {
     } else {
       structure(list(), class = "margot_rs_result", margot_rs_tables = tabs)
     }
-    shifts <- list(shift = obj)
+    s_label <- if (identical(obj[["estimation_mode"]], "single_arm") ||
+                     (nrow(tabs$estimates) && all(tabs$estimates$estimand == "policy"))) {
+      "policy"
+    } else {
+      "shift"
+    }
+    shifts <- setNames(list(obj), s_label)
   } else {
     stop("expected a margot_rs_result, margot_rs_batch_result, margot_rs_lmtp_result, or output directory")
   }
@@ -1451,7 +1505,7 @@ margot_rs_diagnostics <- function(x) {
     if (!"outcome" %in% names(lrn)) lrn$outcome <- "outcome"
     sup$shift <- s
     # Pull arm/contrast concentration & untrimmed correction shift metrics from estimates.csv.
-    est_arm <- est[est$estimand %in% c("natural", "shift"),
+    est_arm <- est[est$estimand %in% c("natural", "shift", "policy"),
                    intersect(c("outcome", "estimand", "max_cumulative_weight_unweighted",
                                "max_cumulative_weight_weighted", "untrimmed_correction_shift",
                                "untrimmed_correction_shift_se"), names(est)),
@@ -1533,7 +1587,7 @@ margot_rs_diagnostics <- function(x) {
     summary_parts[[length(summary_parts) + 1L]] <- data.frame(
       shift = s,
       status = as.character(.margot_rs_or(obj$status, "completed")),
-      trim = as.numeric(.margot_rs_or(.margot_rs_or(obj$trim, first_outcome$config$trim), NA_real_)),
+      trim = as.numeric(.margot_rs_or(.margot_rs_or(obj[["trim"]], first_outcome[["config"]][["trim"]]), NA_real_)),
       regularisation_status = as.character(.margot_rs_or(.margot_rs_or(obj$regularisation_status, first_outcome$regularisation_status), NA_character_)),
       nesting_mode = as.character(.margot_rs_or(first_outcome$nesting_mode, NA_character_)),
       requested_nesting_depth = as.integer(.margot_rs_or(first_outcome$requested_nesting_depth, NA_integer_)),

@@ -1581,6 +1581,301 @@ test_lmtp_workflow_and_adapters <- function(root) {
             !isTRUE(margotrs:::.margot_rs_try_recover_stale_lock(file.path(lock_fresh, ".margot-client.lock"), lock_fresh)))
 }
 
+test_single_arm <- function(root) {
+  d <- expand.grid(unit = seq_len(8L), a = 0:1, b = 0:1, last = 0:2)
+  d$id <- seq_len(nrow(d))
+  d$w <- 1 + d$unit %% 2L
+  d$r2 <- d$last >= 1L
+  d$r3 <- d$last == 2L
+  d$b[!d$r2] <- NA_integer_
+  d$y_cont <- ifelse(d$r3, 2 + d$a + 1.5 * d$b, NA_real_)
+  d$y_bin <- ifelse(d$r3, as.integer(d$b == 1L), NA_integer_)
+  d$a0 <- 0L
+  d$y_one <- ifelse(d$r2, 3 + 0.5 * d$w, NA_real_)
+
+  average <- list(list(algorithm = "mean"))
+  cfg_two <- list(
+    outer_folds = 2L, inner_folds = 2L, root_seed = 42L,
+    combiner = "simplex", trim = 1, inference = "interval_required",
+    weight_mechanism = "known_baseline_rule", record_timings = FALSE,
+    skip_identity_exposure_laws = TRUE,
+    exposure = average, observation = average, terminal = average, stage_one = average
+  )
+
+  # 1-wave censoring-only single-arm with 1-level domain, empty exposure, omitted stage_one, retain_stage_predictions = TRUE
+  cfg_one <- cfg_two
+  cfg_one$exposure <- list()
+  cfg_one$stage_one <- NULL
+  cfg_one$retain_stage_predictions <- TRUE
+  one_in <- margot_rs_prepare_multi_wave_input(
+    data = d, id = "id", weight = "w", exposures = "a0",
+    covariates_by_occasion = list("w"), outcome = "y_one", cluster = "unit",
+    masks = "r2", exposure_domain = 0L, config = cfg_one,
+    weight_dependencies = "w", policy = 0L
+  )
+  stopifnot(
+    identical(one_in$schema_version, 2L),
+    is.null(one_in$natural),
+    is.null(one_in$shift),
+    identical(one_in$policy$kind, "deterministic_map"),
+    identical(one_in$config$stage_one, list()),
+    isTRUE(one_in$config$retain_stage_predictions),
+    !any(c("natural", "shift", "NA") %in% names(one_in))
+  )
+
+  # Hybrid / invalid argument rejections
+  expect_error(
+    margot_rs_prepare_multi_wave_input(
+      data = d, id = "id", weight = "w", exposures = c("a", "b"),
+      covariates_by_occasion = list("w", character()), outcome = "y_cont",
+      masks = c("r2", "r3"), exposure_domain = 0:1,
+      natural = 0:1, shift = c(1L, 1L), config = cfg_two,
+      weight_dependencies = "w", policy = c(1L, 1L)
+    ),
+    "supply either 'policy'"
+  )
+  expect_error(
+    margot_rs_prepare_multi_wave_input(
+      data = d, id = "id", weight = "w", exposures = c("a", "b"),
+      covariates_by_occasion = list("w", character()), outcome = "y_cont",
+      masks = c("r2", "r3"), exposure_domain = 0:1,
+      natural = 0:1, shift = c(1L, 1L),
+      config = c(cfg_two, list(retain_stage_predictions = TRUE)),
+      weight_dependencies = "w"
+    ),
+    "retain_stage_predictions"
+  )
+  expect_error(
+    margot_rs_prepare_multi_wave_input(
+      data = d, id = "id", weight = "w", exposures = c("a", "b"),
+      covariates_by_occasion = list("w", character()), outcome = "y_cont",
+      masks = c("r2", "r3"), exposure_domain = 0:1,
+      config = c(cfg_two, list(retain_stage_predictions = TRUE, report_detail = "compact")),
+      weight_dependencies = "w", policy = c(1L, 1L)
+    ),
+    "retain_stage_predictions requires report_detail"
+  )
+  expect_error(
+    margot_rs_prepare_multi_wave_input(
+      data = d, id = "id", weight = "w", exposures = c("a", "b"),
+      covariates_by_occasion = list("w", character()), outcome = "y_bin",
+      outcome_kind = "binary", masks = c("r2", "r3"), exposure_domain = 0:1,
+      config = c(cfg_two, list(request_risk_ratio = TRUE)),
+      weight_dependencies = "w", policy = c(1L, 1L)
+    ),
+    "request_risk_ratio requires two arms"
+  )
+
+  # 1-wave single-arm batch with empty masks = character(0)
+  batch_one <- margot_rs_prepare_multi_wave_batch_input(
+    data = d, id = "id", weight = "w", exposures = "a0",
+    covariates_by_occasion = list("w"),
+    outcomes = list(list(name = "one", outcome_kind = "continuous", outcome = "y_one", final_mask = "r2")),
+    cluster = "unit", masks = character(0), exposure_domain = 0L,
+    config = cfg_one, weight_dependencies = "w", policy = 0L
+  )
+  stopifnot(
+    identical(names(batch_one), c("schema_version", "policy", "config", "shared", "outcomes")),
+    !any(c("natural", "shift", "NA") %in% names(batch_one)),
+    length(batch_one$shared$observation_masks) == 1L,
+    length(batch_one$shared$observation_reason) == 0L
+  )
+
+  # Reject request_risk_ratio on single-arm batch endpoint
+  expect_error(
+    margot_rs_prepare_multi_wave_batch_input(
+      data = d, id = "id", weight = "w", exposures = c("a", "b"),
+      covariates_by_occasion = list("w", character()),
+      outcomes = list(list(name = "b", outcome_kind = "binary", outcome = "y_bin",
+                           final_mask = "r3", request_risk_ratio = TRUE)),
+      cluster = "unit", masks = "r2", exposure_domain = 0:1,
+      config = cfg_two, weight_dependencies = "w", policy = c(1L, 1L)
+    ),
+    "request_risk_ratio requires two arms"
+  )
+
+  # Print method checks (including $ partial-match safety on paired reports and out-of-range note)
+  paired_mock <- structure(list(
+    status = "completed_with_interval",
+    policy_images = list(0:1, c(1L, 1L)),
+    natural = list(point = 1, standard_error = 0.1, confidence_interval = list(0.8, 1.2)),
+    shift = list(point = 2, standard_error = 0.1, confidence_interval = list(1.8, 2.2)),
+    contrast = list(point = 1, standard_error = 0.1, confidence_interval = list(0.8, 1.2))
+  ), class = "margot_rs_result")
+  ptxt <- capture.output(print(paired_mock))
+  stopifnot(any(grepl("^contrast ", ptxt)), !any(grepl("single_arm", ptxt)))
+
+  sa_mock <- structure(list(
+    estimation_mode = "single_arm",
+    status = "completed_with_interval",
+    estimate_out_of_range = TRUE,
+    policy = list(point = 1.12, standard_error = 0.05, confidence_interval = list(1.02, 1.22))
+  ), class = "margot_rs_result")
+  stxt <- capture.output(print(sa_mock))
+  stopifnot(
+    any(grepl("margot single_arm completed_with_interval", stxt, fixed = TRUE)),
+    any(grepl("^policy ", stxt)),
+    any(grepl("outside [0, 1]", stxt, fixed = TRUE))
+  )
+
+  sa_batch_mock <- structure(list(
+    estimation_mode = "single_arm",
+    outcomes = list(
+      bin_oor = list(
+        estimate_out_of_range = TRUE,
+        policy = list(point = -0.05, standard_error = 0.02, confidence_interval = list(-0.09, -0.01))
+      )
+    )
+  ), class = "margot_rs_batch_result")
+  sbtxt <- capture.output(print(sa_batch_mock))
+  stopifnot(
+    any(grepl("margot single_arm batch (1 outcome)", sbtxt, fixed = TRUE)),
+    any(grepl("bin_oor  policy = ", sbtxt, fixed = TRUE)),
+    any(grepl("binary point outside [0, 1]", sbtxt, fixed = TRUE))
+  )
+
+  bin <- tryCatch(margot_rs_locate_bin(), error = function(e) NULL)
+  if (is.null(bin)) {
+    return(invisible(NULL))
+  }
+
+  # Live 1-wave censoring-only run with stage_predictions + tables + effects + diagnostics
+  one_fit <- margot_rs_run(one_in, file.path(root, "sa_one"), bin = bin)
+  stopifnot(
+    identical(one_fit$estimation_mode, "single_arm"),
+    length(one_fit$stage_predictions) == nrow(d),
+    length(one_fit$outer_membership) == nrow(d),
+    is.finite(one_fit$policy$point),
+    is.finite(one_fit$policy$standard_error)
+  )
+  one_tables <- margot_rs_read_tables(one_fit)
+  stopifnot(
+    identical(one_tables$estimates$estimand, "policy"),
+    identical(one_tables$support$arm, "policy"),
+    isTRUE(one_tables$support$skipped_identity_exposure_law)
+  )
+  eff <- margot_rs_effects(one_fit)
+  stopifnot(identical(eff$estimand, "policy"), identical(eff$shift, "policy"))
+  diag <- margot_rs_diagnostics(one_fit)
+  stopifnot(identical(diag$support$arm, "policy"), identical(diag$summary$shift, "policy"))
+  insp <- margot_rs_inspect(one_fit$paths$report, format = "json", bin = bin)
+  stopifnot(identical(insp$estimation_mode, "single_arm"), is.null(insp$stage_predictions))
+
+  # Binding trim on single-arm report must not partially match trim_binding_warning via $trim
+  fake_bind <- one_fit
+  fake_bind$config$trim <- 0.5
+  fake_bind$trim_binding_warning <- TRUE
+  fake_bind$regularisation_status <- "trimmed_empirical_quantile"
+  bind_txt <- paste(capture.output(print(fake_bind)), collapse = "\n")
+  stopifnot(grepl("Trim 0.5 \\(", bind_txt), !grepl("Trim TRUE", bind_txt, fixed = TRUE))
+  bind_diag <- margot_rs_diagnostics(fake_bind)
+  stopifnot(isTRUE(all.equal(bind_diag$summary$trim, 0.5)))
+
+  # Disk-backed read above threshold still recovers stage_predictions + outer_membership cleanly
+  old_opt <- options(margot_rs.disk_backed_full_threshold_bytes = 1)
+  on.exit(options(old_opt), add = TRUE)
+  one_fit_disk <- margot_rs_run(one_in, file.path(root, "sa_one_disk"), bin = bin)
+  options(old_opt)
+  stopifnot(
+    isTRUE(attr(one_fit_disk, "margot_rs_disk_backed_full")),
+    is.null(one_fit_disk[["stage_predictions"]])
+  )
+  sp_disk <- margot_rs_read_stage_predictions(one_fit_disk, bin = bin)
+  stopifnot(
+    identical(sp_disk$stage_predictions, one_fit$stage_predictions),
+    identical(sp_disk$outer_membership, one_fit$outer_membership)
+  )
+  sp_mem <- margot_rs_read_stage_predictions(one_fit)
+  stopifnot(identical(sp_mem, sp_disk))
+  # Overwriting report.json with a different fit must be detected by margot_rs_read_stage_predictions()
+  one_in_other <- one_in
+  one_in_other$cohort$outcome <- I(as.numeric(one_in$cohort$outcome) + 2.0)
+  margot_rs_run(one_in_other, file.path(root, "sa_one_disk"), overwrite = TRUE, bin = bin)
+  expect_error(margot_rs_read_stage_predictions(one_fit_disk, bin = bin), "no longer matches")
+
+  # Paired fit signature must keep exact 13-field backwards-compatible shape
+  paired_stub <- list(
+    cohort_digest = "c", fold_digest = "f", sampling_unit = "participant",
+    config = list(trim = 1), policy_images = list(0:1, c(1L, 1L)),
+    natural = list(point = 1, standard_error = 0.1, unit_d = list(a = 0.1)),
+    shift = list(point = 2, standard_error = 0.2, unit_d = list(a = 0.2)),
+    contrast = list(point = 1, standard_error = 0.15)
+  )
+  stopifnot(identical(
+    names(margotrs:::.margot_rs_fit_signature(paired_stub)),
+    c("cohort_digest", "fold_digest", "sampling_unit", "trim", "policy_images",
+      "natural_point", "natural_se", "natural_eif",
+      "shift_point", "shift_se", "shift_eif", "contrast_point", "contrast_se")
+  ))
+
+  # Two-object base-R contrast of single-arm fits on the same cohort (including unclassed JSON)
+  two_in_a <- margot_rs_prepare_multi_wave_input(
+    data = d, id = "id", weight = "w", exposures = c("a", "b"), outcome = "y_cont",
+    covariates_by_occasion = list("w", character()), cluster = "unit",
+    masks = c("r2", "r3"), exposure_domain = 0:1,
+    config = cfg_two, weight_dependencies = "w", policy = c(1L, 1L)
+  )
+  two_in_b <- margot_rs_prepare_multi_wave_input(
+    data = d, id = "id", weight = "w", exposures = c("a", "b"), outcome = "y_cont",
+    covariates_by_occasion = list("w", character()), cluster = "unit",
+    masks = c("r2", "r3"), exposure_domain = 0:1,
+    config = cfg_two, weight_dependencies = "w", policy = 0:1
+  )
+  sa_a <- margot_rs_run(two_in_a, file.path(root, "sa_two_a"), report_detail = "eif", bin = bin)
+  sa_b <- margot_rs_run(two_in_b, file.path(root, "sa_two_b"), report_detail = "eif", bin = bin)
+  ctr_auto <- margot_rs_contrast(sa_a, ref = sa_b)
+  ctr_explicit <- margot_rs_contrast(sa_a, ref = sa_b, arm_x = "policy", arm_ref = "policy")
+  raw_a <- jsonlite::read_json(sa_a$paths$report, simplifyVector = FALSE)
+  ctr_raw <- margot_rs_contrast(raw_a, ref = sa_b)
+  stopifnot(
+    isTRUE(all.equal(ctr_auto$estimates$estimate, sa_a$policy$point - sa_b$policy$point, tolerance = 1e-12)),
+    isTRUE(all.equal(ctr_explicit$estimates$estimate, ctr_auto$estimates$estimate)),
+    isTRUE(all.equal(ctr_explicit$estimates$std.error, ctr_auto$estimates$std.error)),
+    isTRUE(all.equal(ctr_raw$estimates$estimate, ctr_auto$estimates$estimate)),
+    isTRUE(all.equal(ctr_raw$estimates$std.error, ctr_auto$estimates$std.error))
+  )
+  expect_error(margot_rs_contrast(sa_a), "single-arm reports have no natural/shift pair")
+  # Fit signatures must distinguish different single-arm policies/estimates on the same cohort
+  sig1 <- margotrs:::.margot_rs_fit_signature(sa_a)
+  sig2 <- margotrs:::.margot_rs_fit_signature(sa_b)
+  stopifnot(!identical(sig1, sig2), identical(sig1$estimation_mode, "single_arm"))
+  if (requireNamespace("ife", quietly = TRUE)) {
+    lmtp_sa <- margot_rs_as_lmtp(sa_a)
+    stopifnot(identical(lmtp_sa$shift, "policy"), identical(attr(lmtp_sa, "margot_rs")$shift, "policy"))
+  }
+
+  # Live 2-wave mixed single-arm batch with checkpoint resume
+  sa_batch_in <- margot_rs_prepare_multi_wave_batch_input(
+    data = d, id = "id", weight = "w", exposures = c("a", "b"),
+    covariates_by_occasion = list("w", character()),
+    outcomes = list(
+      list(name = "cont", outcome_kind = "continuous", outcome = "y_cont", final_mask = "r3"),
+      list(name = "bin", outcome_kind = "binary", outcome = "y_bin", final_mask = "r3")
+    ),
+    cluster = "unit", masks = "r2", exposure_domain = 0:1,
+    config = cfg_two, weight_dependencies = "w", policy = c(1L, 1L)
+  )
+  cp <- file.path(root, "sa_cp")
+  b1 <- margot_rs_run_batch(sa_batch_in, file.path(root, "sa_b1"), checkpoint_dir = cp,
+                            report_detail = "eif", bin = bin)
+  stopifnot(
+    identical(b1$estimation_mode, "single_arm"),
+    length(b1$outcomes$cont$policy$unit_d) == 8L,
+    length(b1$outcomes$bin$policy$unit_d) == 8L
+  )
+  expect_error(margot_rs_as_margot_lmtp(b1), "requires paired two-arm batch results")
+  b1_tabs <- margot_rs_read_tables(b1)
+  stopifnot(all(b1_tabs$estimates$estimand == "policy"), all(b1_tabs$support$arm == "policy"))
+  # Resume after modifying only cont outcome
+  sa_batch_in$outcomes[[1L]]$outcome <- I(2 * as.numeric(sa_batch_in$outcomes[[1L]]$outcome))
+  b2 <- margot_rs_run_batch(sa_batch_in, file.path(root, "sa_b2"), checkpoint_dir = cp,
+                            report_detail = "eif", bin = bin)
+  stopifnot(
+    identical(b2$outcomes$bin, b1$outcomes$bin),
+    isTRUE(all.equal(b2$outcomes$cont$policy$point, 2 * b1$outcomes$cont$policy$point))
+  )
+}
+
 test_package <- function() {
   root <- tempfile("margotrs-")
   dir.create(root)
@@ -1593,6 +1888,7 @@ test_package <- function() {
   test_print_run_recovery()
   test_positivity(root)
   test_lmtp_workflow_and_adapters(root)
+  test_single_arm(root)
 }
 
 test_package()

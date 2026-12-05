@@ -441,6 +441,46 @@ test_ipsi_parity <- function() {
   cat("Multi-seed lmtp IPSI comparisons passed for both shift directions.\n")
 }
 
+test_single_arm_client <- function() {
+  bin <- margot_rs_locate_bin()
+  d <- expand.grid(unit = seq_len(8L), a1 = 0:1, a2 = 0:1, last = 0:2)
+  d$id <- sprintf("sa-%03d", seq_len(nrow(d)))
+  d$w <- 1 + d$unit %% 2L
+  d$r2 <- d$last >= 1L
+  d$r3 <- d$last == 2L
+  d$a2[!d$r2] <- NA_integer_
+  d$y <- ifelse(d$r3, 1 + 2 * d$a1 + 3 * d$a2, NA_real_)
+  average <- list(list(algorithm = "mean"))
+  cfg <- list(
+    outer_folds = 2L, inner_folds = 2L, root_seed = 19L,
+    combiner = "simplex", trim = 1, inference = "interval_required",
+    weight_mechanism = "known_baseline_rule", record_timings = FALSE,
+    skip_identity_exposure_laws = TRUE,
+    exposure = average, observation = average, terminal = average, stage_one = average
+  )
+  root <- tempfile("margot-sa-")
+  on.exit(unlink(root, recursive = TRUE))
+  paired_in <- margot_rs_prepare_multi_wave_input(
+    d, "id", "w", c("a1", "a2"), list("w", character()), "y",
+    cluster = "unit", masks = c("r2", "r3"), exposure_domain = 0:1,
+    natural = 0:1, shift = c(1L, 1L), config = cfg, weight_dependencies = "w"
+  )
+  single_in <- margot_rs_prepare_multi_wave_input(
+    d, "id", "w", c("a1", "a2"), list("w", character()), "y",
+    cluster = "unit", masks = c("r2", "r3"), exposure_domain = 0:1,
+    config = cfg, weight_dependencies = "w", policy = c(1L, 1L)
+  )
+  paired <- margot_rs_run(paired_in, file.path(root, "paired"), bin = bin)
+  single <- margot_rs_run(single_in, file.path(root, "single"), bin = bin)
+  stopifnot(
+    identical(single$estimation_mode, "single_arm"),
+    isTRUE(all.equal(single$policy$point, paired$shift$point, tolerance = 1e-12)),
+    isTRUE(all.equal(single$policy$standard_error, paired$shift$standard_error, tolerance = 1e-12))
+  )
+  cat("Single-arm R client parity passed.\n")
+}
+
 test_positivity_client()
 test_client()
 test_ipsi_parity()
+test_single_arm_client()

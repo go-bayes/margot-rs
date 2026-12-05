@@ -1,14 +1,14 @@
 # margot-rs (v0.3.0)
 
-> Pure-Rust (#![forbid(unsafe_code)], zero-FFI) sequentially doubly robust (SDR) estimation engine for longitudinal modified treatment policies (LMTPs, 2 to 64 exposure occasions), with an installable zero-FFI R client (`margotrs`). Built on the methodological foundations of Iván Díaz, Nicholas Williams and collaborators (`lmtp`).
+> Pure-Rust (#![forbid(unsafe_code)], zero-FFI) sequentially doubly robust (SDR) estimation engine for longitudinal modified treatment policies (LMTPs: 2 to 64 exposure occasions paired, 1 to 64 exposure or censoring-only occasions in schema-v2 single-arm mode), with an installable zero-FFI R client (`margotrs`). Built on the methodological foundations of Iván Díaz, Nicholas Williams and collaborators (`lmtp`).
 
 ## Agent Guide (Start Here for Automated Coding Agents)
 - [Agent Operating Manual (SKILL.md)](https://raw.githubusercontent.com/go-bayes/margot-rs/main/skills/margot-rs/SKILL.md): Speed/memory sizing, operational invariants, canonical R and CLI recipes, `interval_status` and degradation gates, exit codes (`0`/`2`/`3`), and checkpoint/law-store recovery rules.
 
 ## Documentation Pages (Plain Source Markdown / Quarto)
-- [Overview & Quick Start](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/index.qmd): Installation, core concepts, and runnable synthetic example.
-- [Applied R Workflow](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/r-workflow.qmd): `margot_rs_lmtp()`, learner presets (`margot_rs_library()`), `report_detail` tiers (`compact`/`eif`/`full`), contrasts, `lmtp`/`ife` interoperability, and `margot` plotting.
-- [CLI, Outcome-Wide Batches & Checkpoints](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/cli-and-checkpoints.qmd): Subcommands (`plan`, `positivity`, `run`, `run-batch`, `inspect`, `export`, `prune-law-store`), shared `laws/v3/` storage, thread-invariant resume, and crash recovery.
+- [Overview & Quick Start](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/index.qmd): Installation, core concepts, and three-occasion R example assuming `cohort_df`.
+- [Applied R Workflow](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/r-workflow.qmd): `margot_rs_lmtp()`, schema-v2 single-arm estimation (`policy = ...`, `retain_stage_predictions = TRUE`, `margot_rs_read_stage_predictions()`), learner presets (`margot_rs_library()`), `report_detail` tiers (`compact`/`eif`/`full`), contrasts, `lmtp`/`ife` interoperability, and `margot` plotting.
+- [CLI, Outcome-Wide Batches & Checkpoints](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/cli-and-checkpoints.qmd): Subcommands (`plan`, `positivity`, `run`, `run-batch`, `inspect` with `--include-eif` / `--include-stage-predictions` / `--outcome=NAME`, `export`, `prune-law-store`), shared `laws/v3/` storage, thread-invariant resume, and crash recovery.
 - [Statistical Contract, Trimming & Support Audits](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/methods-and-diagnostics.qmd): Target estimands, SDR recursion, outcome-free positivity audits, `interval_status` (`nominal` / `approximate_binding_trim` / `unavailable`), and diagnostics.
 - [Technical Appendix: Validation, Performance & Development](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/validation.qmd): 1,000-replicate Monte Carlo coverage, independent 6-wave R SDR and `lmtp` parity, scale/translation invariance, O(1)-memory streaming benchmarks, and development disclosure.
 - [CLI, Schema v2 & R Function Reference](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/reference.qmd): Structured tables of flags, exit codes, schema keys, and exported R functions.
@@ -18,4 +18,5 @@
 - [CHANGELOG](https://raw.githubusercontent.com/go-bayes/margot-rs/main/CHANGELOG.md)
 - [Mathematical Foundations](https://raw.githubusercontent.com/go-bayes/margot-rs/main/docs/foundations/README.md)
 - [Multi-Wave Design](https://raw.githubusercontent.com/go-bayes/margot-rs/main/docs/design/t-wave-generalisation.md)
+- [Single-Arm Estimation Design](https://raw.githubusercontent.com/go-bayes/margot-rs/main/docs/design/single-arm-estimation.md)
 - [Dependency Audit](https://raw.githubusercontent.com/go-bayes/margot-rs/main/docs/implementation/dependency-audit.md)

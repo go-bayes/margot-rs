@@ -12,7 +12,7 @@ Reach for `margot-rs` when longitudinal or outcome-wide studies exhaust memory o
 
 - **Outcome-wide speed in bounded RAM:** `run-batch` and `--law-store-dir` share verified exposure, observation and natural-arm stage-one regressions across outcomes and shift policies in a framed binary store (`laws/v3/`). On 40,000 participants across 40 outcomes, warm shifts average ~11–12 seconds per outcome.
 - **Constant-memory large reports and crash recovery:** `report_detail = "eif"` keeps reports compact (~20 MB for 40 outcomes) while retaining each independent unit's influence function for downstream contrasts. Even 4–8 GB `full` reports stream-assemble and export in ~4–7 seconds at ~15–26 MB RAM, and interrupted runs resume across thread counts with bit-identical results.
-- **Full longitudinal scope:** 2 to 64 exposure occasions with time-varying covariates, monotone censoring, baseline weights, clustered cross-fitting, exogenous transition kernels and incremental propensity score interventions on the risk-ratio scale.
+- **Full longitudinal scope:** 2 to 64 exposure occasions in paired two-arm mode and 1 to 64 occasions in schema-v2 single-arm mode (unreleased build past the `v0.3.0` tag; including one-occasion censoring-only *augmented inverse probability weighting (AIPW)* and retained stage predictions from held-out folds), with time-varying covariates, monotone censoring, baseline weights, clustered cross-fitting, exogenous transition kernels and incremental propensity score interventions on the risk-ratio scale.
 - **Built-in pure-Rust learners:** weighted average, standardised ridge, lasso, elastic net, logistic, multinomial, proportional odds, random forest, histogram gradient boosting and *accelerated Bayesian additive regression trees (XBART)*, invariant across extreme covariate offsets (`1e16`) and response scales (`1e-8` to `1e8`).
 - **Honest support and trimming labels:** outcome-free `positivity` audits, separate exposure and nuisance degradation counts, and explicit `interval_status` labels (`nominal`, `approximate_binding_trim`, `unavailable`) across CSV exports, CLI summaries and R contrasts.
 
@@ -53,6 +53,7 @@ fit <- margot_rs_lmtp(
   exposure_domain = 0:3,
   preset = "trees_4fam",
   report_detail = "eif",
+  seed = 2026L,
   threads = 8L,
   out_dir = tempfile("margot-run-"),
   allow_in_repo = FALSE

@@ -70,9 +70,22 @@ pub(crate) fn run_policy_summaries<'a, K: std::borrow::Borrow<TransitionKernel>>
     laws: impl Fn(&str, usize) -> Option<&'a Law>,
     membership: impl Iterator<Item = (&'a str, u16)>,
 ) -> Result<BTreeMap<String, RunPolicySummary>> {
+    run_policy_summaries_for_arms(["natural", "shift"], kernels, rows, laws, membership)
+}
+
+pub(crate) fn run_policy_summaries_for_arms<
+    'a,
+    K: std::borrow::Borrow<TransitionKernel>,
+    const A: usize,
+>(
+    arms: [&str; A],
+    kernels: [impl AsRef<[K]>; A],
+    rows: impl Iterator<Item = (&'a str, f64, &'a [Option<i32>])> + Clone,
+    laws: impl Fn(&str, usize) -> Option<&'a Law>,
+    membership: impl Iterator<Item = (&'a str, u16)>,
+) -> Result<BTreeMap<String, RunPolicySummary>> {
     let membership: BTreeMap<_, _> = membership.collect();
-    ["natural", "shift"]
-        .into_iter()
+    arms.into_iter()
         .zip(kernels)
         .map(|(arm, kernels)| {
             let kernels = kernels.as_ref();

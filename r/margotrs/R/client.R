@@ -78,16 +78,17 @@ margot_rs_prepare_input <- function(data, id, weight = NULL, exposures, baseline
 }
 
 margot_rs_prepare_multi_wave_input <- function(data, id, weight = NULL, exposures, covariates_by_occasion,
-                                               outcome, cluster = NULL, masks, exposure_domain, natural, shift,
+                                               outcome, cluster = NULL, masks, exposure_domain,
+                                               natural = NULL, shift = NULL,
                                                outcome_kind = c("continuous", "binary"), config,
                                                weight_dependencies = NULL, original_missingness = NULL,
-                                               observation_reason = NULL) {
+                                               observation_reason = NULL, policy = NULL) {
   if (!is.list(config)) stop("expected a named config list")
   if (missing(outcome_kind) && !is.null(config$outcome_kind)) outcome_kind <- config$outcome_kind
   outcome_kind <- match.arg(outcome_kind)
   .margot_rs_prepare(data, id, weight, exposures, covariates_by_occasion, outcome, cluster, masks,
                      exposure_domain, natural, shift, outcome_kind, config, weight_dependencies,
-                     original_missingness, observation_reason, 2L)
+                     original_missingness, observation_reason, 2L, policy = policy)
 }
 
 .margot_rs_check_library <- function(library, role, outcome_kind) {
@@ -143,10 +144,22 @@ margot_rs_prepare_multi_wave_input <- function(data, id, weight = NULL, exposure
 
 # masks name the shared R2 through RT columns; each endpoint names its own final mask
 margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, exposures, covariates_by_occasion,
-                                                     outcomes, cluster = NULL, masks, exposure_domain, natural,
-                                                     shift, config, weight_dependencies = NULL, original_missingness = NULL,
-                                                     observation_reason = NULL) {
+                                                     outcomes, cluster = NULL, masks, exposure_domain,
+                                                     natural = NULL, shift = NULL, config,
+                                                     weight_dependencies = NULL, original_missingness = NULL,
+                                                     observation_reason = NULL, policy = NULL) {
   if (!is.list(config) || is.null(names(config)) || anyDuplicated(names(config))) stop("expected a named config list")
+  single_arm <- !is.null(policy)
+  if (single_arm) {
+    if (!is.null(natural) || !is.null(shift)) {
+      stop("supply either 'policy' for single-arm estimation or both 'natural' and 'shift' for two-arm estimation")
+    }
+    if (isTRUE(config$request_risk_ratio)) {
+      stop("request_risk_ratio requires two arms")
+    }
+  } else if (is.null(natural) || is.null(shift)) {
+    stop("supply either 'policy' for single-arm estimation or both 'natural' and 'shift' for two-arm estimation")
+  }
   if (is.null(weight)) {
     if (!is.null(weight_dependencies) && length(weight_dependencies) > 0L) {
       stop("weight = NULL cannot be combined with non-empty weight_dependencies")
@@ -157,6 +170,7 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, ex
   }
   if (!is.list(outcomes) || !length(outcomes)) stop("batch requires at least one outcome")
   waves <- length(exposures)
+  .margot_rs_count(waves, "exposure occasions", if (single_arm) 1 else 2, 64)
   if (!is.character(masks) || length(masks) != waves - 1L || !all(masks %in% names(data))) {
     stop("masks must name the shared R2 through RT columns")
   }
@@ -190,7 +204,12 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, ex
     .margot_rs_validate_outcome_name(name)
     outcome_names[[i]] <- name
     if (anyDuplicated(outcome_names[seq_len(i)])) stop("batch outcome names must be unique")
-    if (!is.null(spec$request_risk_ratio)) .margot_rs_flag(spec$request_risk_ratio, "request_risk_ratio")
+    if (!is.null(spec$request_risk_ratio)) {
+      .margot_rs_flag(spec$request_risk_ratio, "request_risk_ratio")
+      if (single_arm && isTRUE(spec$request_risk_ratio)) {
+        stop("request_risk_ratio requires two arms")
+      }
+    }
     if (i == 1L) {
       reasons <- observation_reason
       if (!is.null(reasons) || !is.null(spec$final_observation_reason)) {
@@ -212,7 +231,8 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, ex
         data = data, id = id, weight = weight, exposures = exposures, covariates_by_occasion = covariates_by_occasion,
         outcome = spec$outcome, cluster = cluster, masks = c(masks, spec$final_mask), exposure_domain = exposure_domain,
         natural = natural, shift = shift, outcome_kind = spec$outcome_kind, config = local_config,
-        weight_dependencies = weight_dependencies, original_missingness = missingness, observation_reason = reasons
+        weight_dependencies = weight_dependencies, original_missingness = missingness, observation_reason = reasons,
+        policy = policy
       )
       cohort <- run$cohort
       endpoint <- list(name = name, outcome_kind = run$config$outcome_kind, outcome = cohort$outcome,
@@ -225,20 +245,26 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, ex
         shared_kind <- run$config$outcome_kind
       }
       for (role in c("stage_one", "observation_final")) {
-        if (!is.null(spec[[role]])) endpoint[[role]] <- .margot_rs_check_library(spec[[role]], role, spec$outcome_kind)
+        if (!is.null(spec[[role]])) {
+          if (role == "stage_one" && single_arm && waves == 1L && identical(spec[[role]], list())) {
+            endpoint[[role]] <- list()
+          } else {
+            endpoint[[role]] <- .margot_rs_check_library(spec[[role]], role, spec$outcome_kind)
+          }
+        }
       }
       endpoints[[i]] <- endpoint
       cohort$outcome <- NULL
       cohort$original_missingness$Y <- NULL
       cohort$observation_masks <- head(cohort$observation_masks, -1L)
       cohort$observation_reason <- head(cohort$observation_reason, -1L)
-      batch <- run[c("schema_version", "natural", "shift", "config")]
+      batch <- run[c("schema_version", if (single_arm) "policy" else c("natural", "shift"), "config")]
       batch$shared <- cohort
       last_shared_mask <- as.logical(cohort$observation_masks[[waves]])
     } else {
       endpoints[[i]] <- .margot_rs_validate_batch_endpoint(
         data, spec, name, waves, shared_role_cols, last_shared_mask,
-        valid_reasons, valid_miss, config
+        valid_reasons, valid_miss, config, single_arm = single_arm
       )
       if (is.null(spec$terminal) && is.null(shared_kind)) shared_kind <- spec$outcome_kind
     }
@@ -250,7 +276,7 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, ex
 }
 
 .margot_rs_validate_batch_endpoint <- function(data, spec, name, waves, shared_role_cols, last_shared_mask,
-                                               valid_reasons, valid_miss, config) {
+                                               valid_reasons, valid_miss, config, single_arm = FALSE) {
   if (!is.character(spec$outcome_kind) || length(spec$outcome_kind) != 1L || !is.null(dim(spec$outcome_kind)) ||
       !spec$outcome_kind %in% c("continuous", "binary")) {
     stop("outcome_kind must be \"continuous\" or \"binary\"")
@@ -311,7 +337,13 @@ margot_rs_prepare_multi_wave_batch_input <- function(data, id, weight = NULL, ex
     .margot_rs_check_library(config$terminal, "terminal", spec$outcome_kind)
   }
   for (role in c("stage_one", "observation_final")) {
-    if (!is.null(spec[[role]])) endpoint[[role]] <- .margot_rs_check_library(spec[[role]], role, spec$outcome_kind)
+    if (!is.null(spec[[role]])) {
+      if (role == "stage_one" && single_arm && waves == 1L && identical(spec[[role]], list())) {
+        endpoint[[role]] <- list()
+      } else {
+        endpoint[[role]] <- .margot_rs_check_library(spec[[role]], role, spec$outcome_kind)
+      }
+    }
   }
   endpoint
 }
@@ -417,7 +449,7 @@ margot_rs_policy_kernel <- function(matrix = NULL, by_occasion = NULL) {
     risk_ratio_ipsi = all(policy$delta == 1),
     kernel = {
       matrices <- if (is.null(policy$matrix)) policy$by_occasion else list(policy$matrix)
-      all(vapply(matrices, function(rows) all(do.call(rbind, rows) == diag(length(domain))), logical(1L)))
+      all(vapply(matrices, function(rows) all(do.call(rbind, rows) == diag(nrow = length(domain))), logical(1L)))
     },
     FALSE
   )
@@ -440,10 +472,23 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
 
 .margot_rs_prepare <- function(data, id, weight, exposures, covariates_by_occasion, outcome, cluster, masks,
                                exposure_domain, natural, shift, outcome_kind, config, weight_dependencies,
-                               original_missingness, observation_reason, schema_version, positivity_policies = NULL) {
+                               original_missingness, observation_reason, schema_version, positivity_policies = NULL,
+                               policy = NULL) {
   if (!is.data.frame(data) || !nrow(data) || anyDuplicated(names(data))) stop("expected a nonempty data.frame with unique column names")
   if (!is.list(config) || is.null(names(config)) || anyDuplicated(names(config))) stop("expected a named config list")
   outcome_free <- !is.null(positivity_policies)
+  single_arm <- !outcome_free && !is.null(policy)
+  if (single_arm && !identical(schema_version, 2L)) {
+    stop("single-arm estimation requires schema_version 2")
+  }
+  if (!outcome_free) {
+    if (single_arm && (!is.null(natural) || !is.null(shift))) {
+      stop("supply either 'policy' for single-arm estimation or both 'natural' and 'shift' for two-arm estimation")
+    }
+    if (!single_arm && (is.null(natural) || is.null(shift))) {
+      stop("supply either 'policy' for single-arm estimation or both 'natural' and 'shift' for two-arm estimation")
+    }
+  }
   if (outcome_free) {
     allowed <- c("outer_folds", "inner_folds", "root_seed", "combiner", "all_zero_policy",
                  "exposure", "observation", "trim", "max_threads", "record_timings", "report_detail")
@@ -459,7 +504,7 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
   }
   for (name in c("id", if (!is.null(weight)) "weight", if (!outcome_free) "outcome")) column_names(get(name), 1L, name)
   waves <- if (schema_version == 1L) 2L else length(exposures)
-  .margot_rs_count(waves, "exposure occasions", if (outcome_free) 1 else 2, 64)
+  .margot_rs_count(waves, "exposure occasions", if (outcome_free || single_arm) 1 else 2, 64)
   column_names(exposures, waves, "exposures")
   complete <- outcome_free && identical(masks, "complete")
   if (!complete) column_names(masks, waves, "masks")
@@ -523,8 +568,13 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
       (outcome_free && length(exposure_domain) < 2L)) stop("expected distinct integer exposure levels")
   if (!outcome_free) {
     tag_policy <- identical(schema_version, 2L)
-    natural_images <- .margot_rs_prepare_policy(natural, exposure_domain, waves, tagged = tag_policy)
-    shift_images <- .margot_rs_prepare_policy(shift, exposure_domain, waves, tagged = tag_policy)
+    if (single_arm) {
+      policy_images <- .margot_rs_prepare_policy(policy, exposure_domain, waves, tagged = tag_policy)
+    } else {
+      if (length(exposure_domain) < 2L) stop("expected at least two distinct integer exposure levels")
+      natural_images <- .margot_rs_prepare_policy(natural, exposure_domain, waves, tagged = tag_policy)
+      shift_images <- .margot_rs_prepare_policy(shift, exposure_domain, waves, tagged = tag_policy)
+    }
   }
   exposure <- unname(lapply(exposures, numeric_column))
   for (x in exposure) if (!all(x[!is.na(x)] %in% exposure_domain)) stop("exposure outside declared domain")
@@ -654,8 +704,28 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
     config$skip_identity_exposure_laws <- TRUE
   }
   for (name in intersect(names(config), c("skip_identity_exposure_laws", "record_timings",
-                                          "request_risk_ratio", "fail_on_degraded_exposure_law"))) {
+                                          "request_risk_ratio", "fail_on_degraded_exposure_law",
+                                          "fail_on_degraded_nuisance_law"))) {
     .margot_rs_flag(config[[name]], name)
+  }
+  if (!is.null(config$retain_stage_predictions)) {
+    if (!single_arm) {
+      stop("retain_stage_predictions is only supported for schema version 2 single-arm runs")
+    }
+    .margot_rs_flag(config$retain_stage_predictions, "retain_stage_predictions")
+    if (isTRUE(config$retain_stage_predictions) && !is.null(config$report_detail) &&
+        !identical(config$report_detail, "full")) {
+      stop("retain_stage_predictions requires report_detail = 'full'")
+    }
+  }
+  if (single_arm) {
+    if (isTRUE(config$request_risk_ratio)) {
+      stop("request_risk_ratio requires two arms")
+    }
+    if (length(exposure_domain) < 2L &&
+        !(isTRUE(config$skip_identity_exposure_laws) && .margot_rs_identity_policy(policy_images, exposure_domain))) {
+      stop("expected at least two distinct integer exposure levels unless all exposure laws are skipped")
+    }
   }
   roles <- if (outcome_free) c("exposure", if (!is.null(config$observation)) "observation") else
     c("exposure", "observation", "observation_r3", "terminal", "stage_one")
@@ -665,9 +735,16 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
   for (role in roles) {
     library <- config[[role]]
     if (role == "observation_r3" && is.null(library)) next
+    if (single_arm && waves == 1L && role == "stage_one" && (is.null(library) || identical(library, list()))) {
+      config$stage_one <- list()
+      next
+    }
     if (!outcome_free && schema_version == 2L && role == "exposure" && identical(library, list()) &&
-        isTRUE(config$skip_identity_exposure_laws) && .margot_rs_identity_policy(natural_images, exposure_domain) &&
-        .margot_rs_identity_policy(shift_images, exposure_domain)) next
+        isTRUE(config$skip_identity_exposure_laws)) {
+      if (single_arm && .margot_rs_identity_policy(policy_images, exposure_domain)) next
+      if (!single_arm && .margot_rs_identity_policy(natural_images, exposure_domain) &&
+          .margot_rs_identity_policy(shift_images, exposure_domain)) next
+    }
     config[[role]] <- .margot_rs_check_library(library, role, outcome_kind)
   }
   cohort <- list(participant_id = participant_id, cluster_id = if (!is.null(cluster)) ids(cluster),
@@ -685,6 +762,9 @@ margot_rs_prepare_positivity_input <- function(data, id, weight = NULL, exposure
     return(list(schema_version = 1L, cohort = cohort, policies = policies, config = config))
   }
   cohort$outcome <- I(y)
+  if (single_arm) {
+    return(list(schema_version = schema_version, cohort = cohort, policy = policy_images, config = config))
+  }
   list(schema_version = schema_version, cohort = cohort, natural = natural_images, shift = shift_images, config = config)
 }
 
@@ -1256,11 +1336,13 @@ margot_rs_read_tables <- function(result) {
 }
 
 .margot_rs_print_regularisation <- function(x) {
-  trim <- if (is.null(x$trim)) x$config$trim else x$trim
-  if (!is.null(trim) && !is.null(x$regularisation_status)) {
-    cat("Trim ", trim, " (", x$regularisation_status, ")\n", sep = "")
+  trim <- if (is.null(x[["trim"]])) x[["config"]][["trim"]] else x[["trim"]]
+  reg_status <- x[["regularisation_status"]]
+  if (!is.null(trim) && !is.null(reg_status)) {
+    cat("Trim ", trim, " (", reg_status, ")\n", sep = "")
   }
-  if (!is.null(x$regularisation_note)) cat(x$regularisation_note, "\n", sep = "")
+  reg_note <- x[["regularisation_note"]]
+  if (!is.null(reg_note)) cat(reg_note, "\n", sep = "")
 }
 
 .margot_rs_print_degraded_exposure_laws <- function(degraded, indent = "") {
@@ -1280,25 +1362,37 @@ print.margot_rs_batch_result <- function(x, ...) {
     badge <- if (identical(status, "approximate_binding_trim") || isTRUE(binding)) " [approximate_binding_trim]" else ""
     paste0("95% CI [", fmt(ci[[1L]]), ", ", fmt(ci[[2L]]), "]", badge)
   }
-  count <- length(x$outcomes)
-  failed <- length(x$failed_outcomes)
+  single_arm <- identical(x[["estimation_mode"]], "single_arm")
+  count <- length(x[["outcomes"]])
+  failed <- length(x[["failed_outcomes"]])
   suffix <- if (failed > 0L) paste0(", ", failed, " failed; partial") else ""
-  cat("margot batch (", count, if (count == 1L) " outcome" else " outcomes", suffix, ")\n", sep = "")
+  cat("margot ", if (single_arm) "single_arm " else "", "batch (",
+      count, if (count == 1L) " outcome" else " outcomes", suffix, ")\n", sep = "")
   .margot_rs_print_regularisation(x)
-  for (name in names(x$outcomes)) {
-    outcome <- x$outcomes[[name]]
-    contrast <- outcome$contrast
-    cat(name, "  shifted minus natural = ", fmt(contrast$point),
-        "  SE ", fmt(contrast$standard_error), "  ",
-        interval(contrast$confidence_interval, outcome$interval_unavailable_reasons,
-                 outcome$interval_status, outcome$trim_binding_warning), "\n", sep = "")
-    .margot_rs_print_degraded_exposure_laws(outcome$degraded_exposure_laws, indent = "  ")
+  for (name in names(x[["outcomes"]])) {
+    outcome <- x[["outcomes"]][[name]]
+    if (single_arm) {
+      arm <- outcome[["policy"]]
+      oor <- if (isTRUE(outcome[["estimate_out_of_range"]])) " [binary point outside [0, 1]]" else ""
+      cat(name, "  policy = ", fmt(arm[["point"]]),
+          "  SE ", fmt(arm[["standard_error"]]), "  ",
+          interval(arm[["confidence_interval"]], outcome[["interval_unavailable_reasons"]],
+                   outcome[["interval_status"]], outcome[["trim_binding_warning"]]),
+          oor, "\n", sep = "")
+    } else {
+      contrast <- outcome[["contrast"]]
+      cat(name, "  shifted minus natural = ", fmt(contrast[["point"]]),
+          "  SE ", fmt(contrast[["standard_error"]]), "  ",
+          interval(contrast[["confidence_interval"]], outcome[["interval_unavailable_reasons"]],
+                   outcome[["interval_status"]], outcome[["trim_binding_warning"]]), "\n", sep = "")
+    }
+    .margot_rs_print_degraded_exposure_laws(outcome[["degraded_exposure_laws"]], indent = "  ")
   }
   if (failed > 0L) {
     cat("Failed outcomes (", failed, "):\n", sep = "")
-    for (name in names(x$failed_outcomes)) {
-      entry <- x$failed_outcomes[[name]]
-      cat("  ", name, " [", entry$stage, "]: ", entry$error, "\n", sep = "")
+    for (name in names(x[["failed_outcomes"]])) {
+      entry <- x[["failed_outcomes"]][[name]]
+      cat("  ", name, " [", entry[["stage"]], "]: ", entry[["error"]], "\n", sep = "")
     }
   }
   invisible(x)
@@ -1311,38 +1405,49 @@ print.margot_rs_result <- function(x, ...) {
     badge <- if (identical(status, "approximate_binding_trim") || isTRUE(binding)) " [approximate_binding_trim]" else ""
     paste0("95% CI [", fmt(ci[[1L]]), ", ", fmt(ci[[2L]]), "]", badge)
   }
-  cat("margot ", x$status, "\n", sep = "")
+  single_arm <- identical(x[["estimation_mode"]], "single_arm")
+  cat("margot ", if (single_arm) "single_arm " else "", x[["status"]], "\n", sep = "")
   .margot_rs_print_regularisation(x)
-  .margot_rs_print_degraded_exposure_laws(x$degraded_exposure_laws)
-  for (name in c("natural", "shift", "contrast")) {
-    arm <- x[[name]]
-    cat(name, fmt(arm$point), " SE", fmt(arm$standard_error), " ",
-        interval(arm$confidence_interval, x$interval_unavailable_reasons,
-                 x$interval_status, x$trim_binding_warning), "\n")
+  .margot_rs_print_degraded_exposure_laws(x[["degraded_exposure_laws"]])
+  if (single_arm) {
+    arm <- x[["policy"]]
+    cat("policy", fmt(arm[["point"]]), " SE", fmt(arm[["standard_error"]]), " ",
+        interval(arm[["confidence_interval"]], x[["interval_unavailable_reasons"]],
+                 x[["interval_status"]], x[["trim_binding_warning"]]), "\n")
+    if (isTRUE(x[["estimate_out_of_range"]])) {
+      cat("Note: binary point estimate lies outside [0, 1] (retained unprojected)\n")
+    }
+  } else {
+    for (name in c("natural", "shift", "contrast")) {
+      arm <- x[[name]]
+      cat(name, fmt(arm[["point"]]), " SE", fmt(arm[["standard_error"]]), " ",
+          interval(arm[["confidence_interval"]], x[["interval_unavailable_reasons"]],
+                   x[["interval_status"]], x[["trim_binding_warning"]]), "\n")
+    }
+    rr <- x[["risk_ratio"]]
+    if (!is.null(rr)) {
+      label <- if (x[["config"]][["outcome_kind"]] == "binary") "Risk ratio" else "Mean ratio"
+      cat(label, fmt(rr[["ratio"]]), " log ratio", fmt(rr[["log_ratio"]]), " ",
+          interval(rr[["confidence_interval"]], rr[["interval_unavailable_reasons"]],
+                   x[["interval_status"]], x[["trim_binding_warning"]]), "\n")
+    }
   }
-  rr <- x$risk_ratio
-  if (!is.null(rr)) {
-    label <- if (x$config$outcome_kind == "binary") "Risk ratio" else "Mean ratio"
-    cat(label, fmt(rr$ratio), " log ratio", fmt(rr$log_ratio), " ",
-        interval(rr$confidence_interval, rr$interval_unavailable_reasons,
-                 x$interval_status, x$trim_binding_warning), "\n")
-  }
-  timings <- x$timings
+  timings <- x[["timings"]]
   if (is.null(timings)) {
     cat("Timings were not recorded.\n")
   } else {
-    recovery <- timings$law_recovery
-    if (is.null(recovery) && isTRUE(x$schema_version == 2L) && is.null(timings$resumed_components)) {
+    recovery <- timings[["law_recovery"]]
+    if (is.null(recovery) && isTRUE(x[["schema_version"]] == 2L) && is.null(timings[["resumed_components"]])) {
       recovery <- timings
     }
     if (is.null(recovery)) {
-      cat("Elapsed", fmt(timings$total_seconds), "seconds;", length(timings$resumed_components), "components resumed\n")
+      cat("Elapsed", fmt(timings[["total_seconds"]]), "seconds;", length(timings[["resumed_components"]]), "components resumed\n")
     } else {
-      cat("Elapsed", fmt(timings$total_seconds), "seconds\n")
-      if (!is.null(recovery$recovered_shared_laws)) {
-        cat("Recovered laws:", recovery$recovered_shared_laws, "shared,",
-            recovery$recovered_terminal_observation_laws, "terminal observation,",
-            recovery$recovered_terminal_outcome_laws, "terminal outcome\n")
+      cat("Elapsed", fmt(timings[["total_seconds"]]), "seconds\n")
+      if (!is.null(recovery[["recovered_shared_laws"]])) {
+        cat("Recovered laws:", recovery[["recovered_shared_laws"]], "shared,",
+            recovery[["recovered_terminal_observation_laws"]], "terminal observation,",
+            recovery[["recovered_terminal_outcome_laws"]], "terminal outcome\n")
       }
     }
   }
@@ -1359,4 +1464,118 @@ print.margot_rs_positivity_result <- function(x, ...) {
     cat(name, "(", policy$policy_kind, ")  Blocking reasons ", reasons, "\n", sep = "")
   }
   invisible(x)
+}
+
+margot_rs_read_stage_predictions <- function(x, outcome = NULL, bin = NULL) {
+  extract_one <- function(rep, label = NULL) {
+    sp <- rep[["stage_predictions"]]
+    om <- rep[["outer_membership"]]
+    if (is.null(sp) || !is.list(sp) || !length(sp)) {
+      prefix <- if (!is.null(label)) paste0("outcome '", label, "': ") else ""
+      stop(prefix, "report does not contain retained stage_predictions; re-run with report_detail = 'full' and retain_stage_predictions = TRUE",
+           call. = FALSE)
+    }
+    list(stage_predictions = sp, outer_membership = om)
+  }
+
+  read_from_disk <- function(report_path, filter_outcome = NULL) {
+    if (!is.character(report_path) || length(report_path) != 1L || !file_test("-f", report_path)) {
+      stop("saved report.json not found for stage_predictions extraction", call. = FALSE)
+    }
+    if (is.null(bin)) bin <- margot_rs_locate_bin()
+    if (!file.exists(bin)) {
+      stop("margot-rs binary is unavailable for reading stage_predictions: ", bin, call. = FALSE)
+    }
+    tmp_out <- tempfile(fileext = ".json")
+    tmp_err <- tempfile()
+    on.exit(unlink(c(tmp_out, tmp_err)), add = TRUE)
+    cli_args <- c("inspect", report_path, "--format", "json", "--include-stage-predictions")
+    if (!is.null(filter_outcome)) {
+      cli_args <- c(cli_args, paste0("--outcome=", filter_outcome))
+    }
+    st <- system2(bin, shQuote(cli_args), stdout = tmp_out, stderr = tmp_err)
+    if (!identical(st, 0L) || !file.exists(tmp_out) || isTRUE(file.info(tmp_out)$size == 0)) {
+      err_msg <- if (file.exists(tmp_err)) paste(readLines(tmp_err, warn = FALSE), collapse = "\n") else ""
+      out_msg <- if (file.exists(tmp_out) && isTRUE(file.info(tmp_out)$size < 16384)) {
+        paste(readLines(tmp_out, warn = FALSE), collapse = "\n")
+      } else {
+        ""
+      }
+      detail <- paste(c(err_msg, out_msg)[nzchar(c(err_msg, out_msg))], collapse = " | ")
+      stop("margot-rs inspect --format json --include-stage-predictions failed (exit ", st, ") for ",
+           report_path, if (nzchar(detail)) paste0(": ", detail), call. = FALSE)
+    }
+    jsonlite::read_json(tmp_out, simplifyVector = FALSE)
+  }
+
+  verify_disk_identity <- function(expected, loaded, filter_outcome = NULL) {
+    if (!identical(expected[["estimation_mode"]], loaded[["estimation_mode"]])) {
+      stop("saved report.json on disk no longer matches this in-memory result (estimation_mode changed)", call. = FALSE)
+    }
+    if (!is.null(expected[["outcomes"]])) {
+      if (is.null(loaded[["outcomes"]]) ||
+          !identical(expected[["shared_laws_digest"]], loaded[["shared_laws_digest"]])) {
+        stop("saved report.json on disk no longer matches this in-memory batch result (shared_laws_digest changed)", call. = FALSE)
+      }
+      if (is.null(filter_outcome) &&
+          !identical(sort(names(expected[["outcomes"]])), sort(names(loaded[["outcomes"]])))) {
+        stop("saved report.json on disk no longer matches this in-memory batch result (outcome set changed)", call. = FALSE)
+      }
+      check_names <- if (!is.null(filter_outcome)) filter_outcome else names(expected[["outcomes"]])
+      for (nm in check_names) {
+        exp_o <- expected[["outcomes"]][[nm]]
+        got_o <- loaded[["outcomes"]][[nm]]
+        if (is.null(got_o) ||
+            !identical(exp_o[["cohort_digest"]], got_o[["cohort_digest"]]) ||
+            !identical(exp_o[["fold_digest"]], got_o[["fold_digest"]]) ||
+            !identical(exp_o[["policy_image"]], got_o[["policy_image"]])) {
+          stop("saved report.json on disk no longer matches this in-memory batch result for outcome '", nm, "'", call. = FALSE)
+        }
+      }
+    } else if (!identical(expected[["cohort_digest"]], loaded[["cohort_digest"]]) ||
+               !identical(expected[["fold_digest"]], loaded[["fold_digest"]]) ||
+               !identical(expected[["policy_image"]], loaded[["policy_image"]])) {
+      stop("saved report.json on disk no longer matches this in-memory result (likely overwritten)", call. = FALSE)
+    }
+  }
+
+  if (!is.null(outcome) && (!is.character(outcome) || length(outcome) != 1L || !nzchar(outcome))) {
+    stop("outcome must be a single non-empty character string", call. = FALSE)
+  }
+
+  rep <- if (is.character(x) && length(x) == 1L) {
+    report_path <- if (dir.exists(x)) file.path(x, "report.json") else x
+    read_from_disk(report_path, filter_outcome = outcome)
+  } else if (inherits(x, c("margot_rs_result", "margot_rs_batch_result")) || is.list(x)) {
+    if (!is.null(outcome) && is.null(x[["outcomes"]])) {
+      stop("outcome argument is only valid for batch reports", call. = FALSE)
+    }
+    if (!is.null(outcome) && !outcome %in% names(x[["outcomes"]])) {
+      stop("supply a single valid outcome name from: ", paste(names(x[["outcomes"]]), collapse = ", "), call. = FALSE)
+    }
+    if (isTRUE(attr(x, "margot_rs_disk_backed_full"))) {
+      loaded <- read_from_disk(x[["paths"]][["report"]], filter_outcome = outcome)
+      verify_disk_identity(x, loaded, filter_outcome = outcome)
+      loaded
+    } else {
+      x
+    }
+  } else {
+    stop("expected a margot_rs_result, margot_rs_batch_result, report.json path, or output directory", call. = FALSE)
+  }
+
+  outcomes <- rep[["outcomes"]]
+  if (!is.null(outcomes) && is.list(outcomes)) {
+    if (!is.null(outcome)) {
+      if (!outcome %in% names(outcomes)) {
+        stop("outcome '", outcome, "' not found in report", call. = FALSE)
+      }
+      return(extract_one(outcomes[[outcome]], outcome))
+    }
+    return(setNames(lapply(names(outcomes), function(nm) extract_one(outcomes[[nm]], nm)), names(outcomes)))
+  }
+  if (!is.null(outcome)) {
+    stop("outcome argument is only valid for batch reports", call. = FALSE)
+  }
+  extract_one(rep)
 }

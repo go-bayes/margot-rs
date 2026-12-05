@@ -344,12 +344,12 @@ impl MultiWaveCohort {
     pub fn new(c: MultiWaveCohortColumns) -> Result<Self> {
         let waves = c.exposure.len();
         let n = c.participant_id.len();
-        if !(2..=MAX_OCCASIONS).contains(&waves)
+        if !(1..=MAX_OCCASIONS).contains(&waves)
             || c.history_map.len() != waves
             || c.observation_masks.len() != waves + 1
             || c.observation_reason.len() != waves
         {
-            return Err(DataError("expected 2 to 64 exposures, one history and reason per occasion, and one additional terminal mask"));
+            return Err(DataError("expected 1 to 64 exposures, one history and reason per occasion, and one additional terminal mask"));
         }
         let (canonical_rows, exposure_index) = c.prefix().validate(true)?;
         if c.outcome.len() != n {

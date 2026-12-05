@@ -5,8 +5,9 @@ use margot_core::{
 };
 use margot_engine::{
     prune_law_store_with_options, report_export, BatchOutcomeFailure, BatchRunInput, EngineError,
-    MultiWaveBatchRunInput, MultiWaveRunInput, PipelineOptions, PositivityInput, ReportDetail,
-    RunConfig, RunInput,
+    MultiWaveBatchRunInput, MultiWaveRunInput, MultiWaveSingleArmBatchRunInput,
+    MultiWaveSingleArmRunInput, PipelineOptions, PositivityInput, ReportDetail, RunConfig,
+    RunInput,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -23,7 +24,7 @@ margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threa
 margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--continue-on-outcome-error] [--preflight-failures-json FILE] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
 margot-rs positivity INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
 margot-rs prune-law-store DIR [--dry-run] [--stale-builds] [--out FILE] [--overwrite]
-margot-rs inspect REPORT.json|- [--format text|json] [--include-eif]
+margot-rs inspect REPORT.json|- [--format text|json] [--include-eif] [--include-stage-predictions] [--outcome NAME]
 margot-rs export REPORT.json|- --out-dir DIR [--overwrite]
 margot-rs --version | -V";
 
@@ -37,6 +38,8 @@ struct Options {
     dry_run: bool,
     stale_builds: bool,
     include_eif: bool,
+    include_stage_predictions: bool,
+    outcome: Option<String>,
     threads: Option<usize>,
     report_detail: Option<ReportDetail>,
     format: Option<String>,
@@ -120,6 +123,23 @@ impl Options {
                 ("inspect", "--include-eif") if !opts.include_eif => {
                     opts.include_eif = true;
                 }
+                ("inspect", "--include-stage-predictions") if !opts.include_stage_predictions => {
+                    opts.include_stage_predictions = true;
+                }
+                ("inspect", "--outcome") if opts.outcome.is_none() => {
+                    let raw = args
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| invalid("expected a value for --outcome"))?;
+                    opts.outcome = Some(raw);
+                }
+                ("inspect", arg) if arg.starts_with("--outcome=") && opts.outcome.is_none() => {
+                    let raw = &arg["--outcome=".len()..];
+                    if raw.is_empty() {
+                        return Err(invalid("expected a value for --outcome"));
+                    }
+                    opts.outcome = Some(raw.to_owned());
+                }
                 ("export", "--out-dir") if opts.out_dir.is_none() => {
                     opts.out_dir = Some(value()?.into())
                 }
@@ -130,8 +150,17 @@ impl Options {
                 }
             }
         }
-        if opts.include_eif && opts.format.as_deref() != Some("json") {
-            return Err(invalid("inspect --include-eif requires --format json"));
+        if (opts.include_eif || opts.include_stage_predictions)
+            && opts.format.as_deref() != Some("json")
+        {
+            return Err(invalid(
+                "inspect --include-eif and --include-stage-predictions require --format json",
+            ));
+        }
+        if opts.outcome.is_some() && !(opts.include_eif || opts.include_stage_predictions) {
+            return Err(invalid(
+                "inspect --outcome requires --include-eif or --include-stage-predictions",
+            ));
         }
         if command == "export" && opts.out_dir.is_none() {
             return Err(invalid("export requires --out-dir DIR"));
@@ -277,15 +306,38 @@ fn execute() -> Result<ExitCode, EngineError> {
             })?)?;
         }
         "run" | "run-batch" => {
+            fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+                serde::de::IgnoredAny::deserialize(de)?;
+                Ok(true)
+            }
             #[derive(Deserialize)]
             struct Version {
                 schema_version: u32,
+                #[serde(default, deserialize_with = "present")]
+                policy: bool,
+                #[serde(default, deserialize_with = "present")]
+                natural: bool,
+                #[serde(default, deserialize_with = "present")]
+                shift: bool,
             }
             let (spool, mut input) = open_run_input(&path).map_err(invalid)?;
-            let version = serde_json::from_reader::<_, Version>(&mut input)
-                .map_err(invalid)?
-                .schema_version;
+            let header = serde_json::from_reader::<_, Version>(&mut input).map_err(invalid)?;
             input.rewind().map_err(invalid)?;
+            if !matches!(header.schema_version, 1 | 2) {
+                return Err(invalid("unsupported run input schema"));
+            }
+            let single_arm = match (header.policy, header.natural, header.shift) {
+                (false, true, true) => false,
+                (true, false, false) => true,
+                _ => {
+                    return Err(invalid(
+                        "supply either 'policy' for single-arm estimation or both 'natural' and 'shift' for two-arm estimation",
+                    ));
+                }
+            };
+            if single_arm && header.schema_version != 2 {
+                return Err(invalid("single-arm estimation requires schema_version 2"));
+            }
             let preflight_failures: BTreeMap<String, BatchOutcomeFailure> =
                 if let Some(pf_path) = &opts.preflight_failures_json {
                     let bytes = fs::read(pf_path).map_err(invalid)?;
@@ -299,28 +351,35 @@ fn execute() -> Result<ExitCode, EngineError> {
                 continue_on_outcome_error: opts.continue_on_outcome_error,
                 preflight_failures,
             };
-            match (command.as_str(), version) {
-                ("run", 1) => {
+            match (command.as_str(), header.schema_version, single_arm) {
+                ("run", 1, false) => {
                     let mut input: RunInput = serde_json::from_reader(input).map_err(invalid)?;
                     drop(spool);
                     opts.configure_run(&mut input.config);
                     opts.emit(&input.run_with_options(&options)?)?;
                 }
-                ("run", 2) => {
+                ("run", 2, false) => {
                     let mut input: MultiWaveRunInput =
                         serde_json::from_reader(input).map_err(invalid)?;
                     drop(spool);
                     opts.configure_run(&mut input.config.fitting);
                     opts.emit(&input.run_with_options(&options)?)?;
                 }
-                ("run-batch", 1) => {
+                ("run", 2, true) => {
+                    let mut input: MultiWaveSingleArmRunInput =
+                        serde_json::from_reader(input).map_err(invalid)?;
+                    drop(spool);
+                    opts.configure_run(&mut input.config.base.fitting);
+                    opts.emit(&input.run_with_options(&options)?)?;
+                }
+                ("run-batch", 1, false) => {
                     let mut input: BatchRunInput =
                         serde_json::from_reader(input).map_err(invalid)?;
                     drop(spool);
                     opts.configure_run(&mut input.config);
                     opts.emit(&input.run_with_options(&options)?)?;
                 }
-                ("run-batch", 2) => {
+                ("run-batch", 2, false) => {
                     let mut input: MultiWaveBatchRunInput =
                         serde_json::from_reader(input).map_err(invalid)?;
                     drop(spool);
@@ -355,15 +414,56 @@ fn execute() -> Result<ExitCode, EngineError> {
                         }
                     }
                 }
+                ("run-batch", 2, true) => {
+                    let mut input: MultiWaveSingleArmBatchRunInput =
+                        serde_json::from_reader(input).map_err(invalid)?;
+                    drop(spool);
+                    opts.configure_run(&mut input.config.base.fitting);
+                    if input.config.base.fitting.report_detail == ReportDetail::Full
+                        && input.outcomes.len() > 1
+                    {
+                        let partial = if let Some(out_path) = &opts.out {
+                            let spill_parent = match out_path.parent() {
+                                Some(p) if !p.as_os_str().is_empty() => Some(p),
+                                Some(_) => Some(Path::new(".")),
+                                None => None,
+                            };
+                            report_export::save_streaming(out_path, opts.overwrite, |w| {
+                                input.run_streaming_to_writer_in(&options, spill_parent, w)
+                            })?
+                        } else {
+                            let mut out = BufWriter::new(io::stdout().lock());
+                            let partial = input.run_streaming_to_writer(&options, &mut out)?;
+                            writeln!(out).and_then(|()| out.flush()).map_err(invalid)?;
+                            partial
+                        };
+                        if partial {
+                            return Ok(ExitCode::from(3));
+                        }
+                    } else {
+                        let report = input.run_with_options(&options)?;
+                        let partial = report.status == "partial";
+                        opts.emit(&report)?;
+                        if partial {
+                            return Ok(ExitCode::from(3));
+                        }
+                    }
+                }
                 _ => return Err(invalid("unsupported run input schema")),
             }
         }
         _ => {
             let (spool, input) = open_run_input(&path).map_err(invalid)?;
-            if opts.include_eif {
+            if opts.include_eif || opts.include_stage_predictions {
                 let mut out = BufWriter::with_capacity(256 * 1024, io::stdout().lock());
-                report_export::write_eif_projection_from_reader(input, &mut out)
-                    .map_err(invalid)?;
+                report_export::write_projection_from_reader_for_outcome(
+                    input,
+                    &mut out,
+                    opts.include_eif,
+                    opts.include_stage_predictions,
+                    opts.outcome.as_deref(),
+                )
+                .map_err(invalid)?;
                 drop(spool);
             } else {
                 let summary = report_export::summary_from_reader(input).map_err(invalid)?;

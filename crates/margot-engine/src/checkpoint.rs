@@ -181,6 +181,64 @@ fn nofollow_flag() -> Result<i32> {
     Ok(flag)
 }
 
+#[cfg(unix)]
+fn nonblock_flag() -> Result<i32> {
+    use std::env::consts::{ARCH, OS};
+
+    // O_NONBLOCK prevents open(O_RDONLY) from blocking on a FIFO before metadata validation.
+    let flag = match OS {
+        "macos" | "ios" | "tvos" | "watchos" | "visionos" | "freebsd" | "openbsd" | "netbsd"
+        | "dragonfly" | "aix" => 0x0004,
+        "linux" | "android" | "l4re" => match ARCH {
+            "mips" | "mips64" | "mips32r6" | "mips64r6" => 0x0080,
+            "sparc" | "sparc64" => 0x4000,
+            "hppa" => 0x0020_0004,
+            "alpha" => 0x0004,
+            _ => 0x0800,
+        },
+        "solaris" | "illumos" | "haiku" | "nto" => 0x0080,
+        "emscripten" | "nuttx" => 0x0800,
+        "hurd" => 0x0008,
+        "cygwin" | "vita" | "rtems" => 0x4000,
+        "redox" => 0x0001_0000,
+        "fuchsia" => 0x0004_0000,
+        _ => return Err(failure(LOCK_NAME, "unknown O_NONBLOCK for this target")),
+    };
+    Ok(flag)
+}
+
+pub(crate) fn open_regular_readonly(path: &Path, component: &str) -> Result<Option<File>> {
+    #[cfg(not(unix))]
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failure(component, e)),
+        Ok(m) if !m.is_file() => {
+            return Err(failure(component, "expected a regular checkpoint file"));
+        }
+        _ => {}
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nofollow_flag()? | nonblock_flag()?);
+    }
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(failure(component, e)),
+    };
+    if !file
+        .metadata()
+        .map_err(|e| failure(component, e))?
+        .is_file()
+    {
+        return Err(failure(component, "expected a regular checkpoint file"));
+    }
+    Ok(Some(file))
+}
+
 fn lock_directory(dir: &Path) -> Result<File> {
     fs::create_dir_all(dir).map_err(|e| failure("checkpoint directory", e))?;
     let path = dir.join(LOCK_NAME);
@@ -402,6 +460,14 @@ impl MultiWaveRunConfig {
     }
 }
 
+impl crate::MultiWaveSingleArmRunConfig {
+    pub(crate) fn batch_checkpoint_config(&self) -> Value {
+        let mut config = self.base.batch_checkpoint_config();
+        config["retain_stage_predictions"] = json!(self.retain_stage_predictions);
+        config
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OutcomeBinding {
@@ -540,15 +606,11 @@ impl BatchCheckpoints {
 
     pub(crate) fn load<T: DeserializeOwned>(&self, file: &str) -> Result<Option<T>> {
         let path = self.dir.join(file);
-        match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(failure(file, e)),
-            Ok(m) if !m.is_file() => {
-                return Err(failure(file, "expected a regular checkpoint file"))
-            }
-            _ => {}
-        }
-        let bytes = fs::read(path).map_err(|e| failure(file, e))?;
+        let Some(mut f) = open_regular_readonly(&path, file)? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        f.read_to_end(&mut bytes).map_err(|e| failure(file, e))?;
         let envelope: BatchEnvelope<&RawValue> =
             serde_json::from_slice(&bytes).map_err(|e| failure(file, e))?;
         if ordered_digest(&(&self.binding, file, envelope.payload)) != envelope.checksum {
@@ -684,6 +746,7 @@ impl BatchCheckpoints {
             sync_directory(parent).map_err(|e| failure(file, e))?;
         }
         Ok(SavedOutcomeSlice {
+            path: dest,
             file: f,
             report_start,
             report_len,
@@ -694,20 +757,14 @@ impl BatchCheckpoints {
     /// in a single 256 KiB pass (O(1) RAM), extracting its verified metadata and keeping the
     /// verified open file handle for zero-copy streaming output. Returns `Ok(None)` if the file
     /// does not exist or uses a non-canonical envelope layout.
-    pub(crate) fn verify_outcome_checkpoint_streaming(
+    pub(crate) fn verify_outcome_checkpoint_streaming<C: serde::de::DeserializeOwned>(
         &self,
         file: &str,
-    ) -> Result<Option<StreamedOutcomeCheckpoint>> {
+    ) -> Result<Option<StreamedOutcomeCheckpoint<C>>> {
         let path = self.dir.join(file);
-        match fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(failure(file, e)),
-            Ok(m) if !m.is_file() => {
-                return Err(failure(file, "expected a regular checkpoint file"))
-            }
-            _ => {}
-        }
-        let mut f = File::open(&path).map_err(|e| failure(file, e))?;
+        let Some(mut f) = open_regular_readonly(&path, file)? else {
+            return Ok(None);
+        };
         let file_len = f.metadata().map_err(|e| failure(file, e))?.len();
         const PREFIX_PREFIX: &[u8] = b"{\"checksum\":\"";
         const PREFIX_MID: &[u8] = b"\",\"payload\":";
@@ -824,10 +881,13 @@ impl BatchCheckpoints {
         }
         let saved_hdr: SavedHeaderOnly =
             serde_json::from_slice(&prefix_json).map_err(|e| failure(file, e))?;
+        if sniffer.overflowed {
+            return Ok(None);
+        }
         let Some(config_bytes) = sniffer.config else {
             return Ok(None);
         };
-        let config: MultiWaveRunConfig =
+        let config: C =
             serde_json::from_slice(&config_bytes).map_err(|e| failure(file, e))?;
         let exposure_law_digests: Vec<String> = match sniffer.exposure_law_digests {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| failure(file, e))?,
@@ -838,6 +898,7 @@ impl BatchCheckpoints {
             None => BTreeMap::new(),
         };
         Ok(Some(StreamedOutcomeCheckpoint {
+            path,
             file: f,
             report_start,
             report_len: report_end - report_start,
@@ -851,18 +912,20 @@ impl BatchCheckpoints {
 }
 
 pub(crate) struct SavedOutcomeSlice {
+    pub(crate) path: PathBuf,
     pub(crate) file: File,
     pub(crate) report_start: u64,
     pub(crate) report_len: u64,
 }
 
-pub(crate) struct StreamedOutcomeCheckpoint {
+pub(crate) struct StreamedOutcomeCheckpoint<C = MultiWaveRunConfig> {
+    pub(crate) path: PathBuf,
     pub(crate) file: File,
     pub(crate) report_start: u64,
     pub(crate) report_len: u64,
     pub(crate) binding: OutcomeBinding,
     pub(crate) shared_laws_digest: String,
-    pub(crate) config: MultiWaveRunConfig,
+    pub(crate) config: C,
     pub(crate) exposure_law_digests: Vec<String>,
     pub(crate) policy_kind: BTreeMap<String, String>,
 }
@@ -873,6 +936,7 @@ pub(crate) struct StreamedOutcomeCheckpoint {
 struct ReportMetaSniffer {
     started: bool,
     done: bool,
+    overflowed: bool,
     depth: usize,
     in_str: bool,
     esc: bool,
@@ -892,6 +956,7 @@ impl ReportMetaSniffer {
         Self {
             started: false,
             done: false,
+            overflowed: false,
             depth: 0,
             in_str: false,
             esc: false,
@@ -947,9 +1012,12 @@ impl ReportMetaSniffer {
             }
             if self.capturing.is_some() {
                 if self.in_str {
-                    if self.capture_buf.len() < MAX_CAPTURE {
-                        self.capture_buf.push(b);
+                    if self.capture_buf.len() >= MAX_CAPTURE {
+                        self.overflowed = true;
+                        self.done = true;
+                        return;
                     }
+                    self.capture_buf.push(b);
                     if self.esc {
                         self.esc = false;
                     } else if b == b'\\' {
@@ -975,9 +1043,12 @@ impl ReportMetaSniffer {
                     }
                     continue;
                 }
-                if self.capture_buf.len() < MAX_CAPTURE {
-                    self.capture_buf.push(b);
+                if self.capture_buf.len() >= MAX_CAPTURE {
+                    self.overflowed = true;
+                    self.done = true;
+                    return;
                 }
+                self.capture_buf.push(b);
                 match b {
                     b'"' => self.in_str = true,
                     b'{' | b'[' => self.depth += 1,
@@ -1251,6 +1322,36 @@ mod tests {
         fs::write(&path, b"existing lock").unwrap();
         drop(lock_directory(&dir).unwrap());
         assert_eq!(fs::read(&path).unwrap(), b"existing lock");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn report_meta_sniffer_marks_overflow_for_large_config() {
+        let mut sniffer = ReportMetaSniffer::new();
+        let huge = "x".repeat(600 * 1024);
+        let doc = format!("{{\"config\":{{\"pad\":\"{huge}\"}},\"policy_kind\":{{}}}}");
+        sniffer.feed(doc.as_bytes());
+        assert!(sniffer.overflowed);
+        assert!(sniffer.is_complete());
+    }
+
+    #[test]
+    fn batch_checkpoint_readers_reject_symlinks() {
+        let dir = std::env::temp_dir().join(format!(
+            "margot-batch-cp-symlink-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let real = dir.join("real.json");
+        fs::write(&real, b"{}").unwrap();
+        let link = dir.join("link.json");
+        symlink(&real, &link).unwrap();
+        assert!(open_regular_readonly(&link, "link.json").is_err());
+        assert!(open_regular_readonly(&real, "real.json").unwrap().is_some());
+        assert!(open_regular_readonly(&dir.join("missing.json"), "missing.json")
+            .unwrap()
+            .is_none());
         fs::remove_dir_all(dir).unwrap();
     }
 }

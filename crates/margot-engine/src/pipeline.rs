@@ -101,6 +101,7 @@ pub struct PipelineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_r3: Option<Vec<Candidate>>,
     pub terminal: Vec<Candidate>,
+    #[serde(default)]
     pub stage_one: Vec<Candidate>,
     pub outcome_kind: OutcomeKind,
     pub combiner: Combiner,
@@ -262,6 +263,16 @@ pub(crate) fn arm_label<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> std::result::Result<ReportLabel, D::Error> {
     label(&String::deserialize(de)?, &ARMS)
+}
+pub(crate) fn single_arm_label<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<ReportLabel, D::Error> {
+    label(&String::deserialize(de)?, &["policy"])
+}
+pub(crate) fn single_arm_mode<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<ReportLabel, D::Error> {
+    label(&String::deserialize(de)?, &["single_arm"])
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Estimate {
@@ -1947,6 +1958,14 @@ pub(crate) fn validate_outcome(
     config: &PipelineConfig,
     observed: impl Iterator<Item = f64>,
 ) -> Result<()> {
+    validate_outcome_for_waves(config, true, observed)
+}
+
+pub(crate) fn validate_outcome_for_waves(
+    config: &PipelineConfig,
+    require_stage_one: bool,
+    observed: impl Iterator<Item = f64>,
+) -> Result<()> {
     if config.inference == InferenceRequest::IntervalRequired {
         let mut reasons = Vec::new();
         if config.weight_mechanism != Some(WeightMechanism::KnownBaselineRule) {
@@ -1957,7 +1976,7 @@ pub(crate) fn validate_outcome(
         }
     }
     if config.terminal.is_empty()
-        || config.stage_one.is_empty()
+        || (require_stage_one && config.stage_one.is_empty())
         || config.observation_r3.as_ref().is_some_and(Vec::is_empty)
     {
         return Err(DataError("empty outcome learner library").into());

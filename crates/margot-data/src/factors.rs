@@ -165,7 +165,7 @@ impl MultiWaveCap {
             return Ok(None);
         }
         let waves = rows.first().map_or(0, Vec::len);
-        if !(2..=crate::MAX_OCCASIONS).contains(&waves) {
+        if !(1..=crate::MAX_OCCASIONS).contains(&waves) {
             return Err(DataError("invalid cap pool width"));
         }
         let (threshold, counts) = pooled_threshold(arm, &scope, rows, waves, trim.value())?;
@@ -464,7 +464,7 @@ pub fn multi_wave_factor_window<'a>(
         FactorWindow::UncappedFrom(start) => (start, 1.0),
     };
     let waves = policies.len();
-    if !(2..=crate::MAX_OCCASIONS).contains(&waves)
+    if !(1..=crate::MAX_OCCASIONS).contains(&waves)
         || start >= waves
         || skip.len() != waves
         || rows.is_empty()

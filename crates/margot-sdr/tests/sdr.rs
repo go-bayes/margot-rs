@@ -1252,3 +1252,320 @@ fn unit_d_recovers_arm_contrast_and_log_rr_se_and_is_omitted_when_point_only() {
     assert!(point_only.shifted.unit_d.is_empty());
     assert!(point_only.natural.unit_d.is_empty());
 }
+
+#[test]
+fn single_arm_one_wave_aipw_matches_hand_arithmetic_and_unit_d() {
+    let spec = SingleArmSpecification {
+        arm: "policy",
+        trim: Trim::try_from(1.0).unwrap(),
+        sampling_unit: SamplingUnit::Cluster,
+        weight_mechanism: WeightMechanism::KnownBaselineRule,
+    };
+    let rows = vec![
+        MultiWaveSingleArmParticipant {
+            id: "p1",
+            cluster: Some("c1"),
+            baseline_population_weight: 2.0,
+            observed: vec![true, true],
+            outcome: Some(10.0),
+            policy: MultiWaveArmPredictions {
+                factors: vec![StepFactor::Uncapped(
+                    RawJointStepFactor::from_observed_value("policy", &FINAL, 2.0).unwrap(),
+                )],
+                m_natural: vec![Some(4.0)],
+                m_shifted: vec![Some(5.0)],
+            },
+        },
+        MultiWaveSingleArmParticipant {
+            id: "p2",
+            cluster: Some("c1"),
+            baseline_population_weight: 1.0,
+            observed: vec![true, false],
+            outcome: None,
+            policy: MultiWaveArmPredictions {
+                factors: vec![StepFactor::Uncapped(RawJointStepFactor::censored(
+                    "policy", &FINAL,
+                ))],
+                m_natural: vec![Some(999.0)], // unused on censored row
+                m_shifted: vec![Some(3.0)],
+            },
+        },
+        MultiWaveSingleArmParticipant {
+            id: "p3",
+            cluster: Some("c2"),
+            baseline_population_weight: 3.0,
+            observed: vec![true, true],
+            outcome: Some(6.0),
+            policy: MultiWaveArmPredictions {
+                factors: vec![StepFactor::Uncapped(
+                    RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(),
+                )],
+                m_natural: vec![Some(999.0)], // unused when policy factor is 0
+                m_shifted: vec![Some(2.0)],
+            },
+        },
+        MultiWaveSingleArmParticipant {
+            id: "p4",
+            cluster: Some("c2"),
+            baseline_population_weight: 2.0,
+            observed: vec![true, true],
+            outcome: Some(8.0),
+            policy: MultiWaveArmPredictions {
+                factors: vec![StepFactor::Uncapped(
+                    RawJointStepFactor::from_observed_value("policy", &FINAL, 1.5).unwrap(),
+                )],
+                m_natural: vec![Some(6.0)],
+                m_shifted: vec![Some(7.0)],
+            },
+        },
+    ];
+    // Hand phis:
+    // p1: 5 + 2*(10 - 4) = 17, w=2 -> 34
+    // p2: 3 (censored), w=1 -> 3
+    // p3: 2 (policy zero), w=3 -> 6
+    // p4: 7 + 1.5*(8 - 6) = 10, w=2 -> 20
+    // Total weight Sw = 8, theta = 63 / 8 = 7.875
+    // Cluster totals U_c = sum_{i in c} w_i * (phi_i - theta):
+    // U_c1 = 2*(17 - 7.875) + 1*(3 - 7.875) = 18.25 - 4.875 = 13.375
+    // U_c2 = 3*(2 - 7.875) + 2*(10 - 7.875) = -17.625 + 4.25 = -13.375
+    // Var = (2/1) * (13.375^2 + (-13.375)^2) / 64 = 4 * 13.375^2 / 64 = (13.375 / 4)^2
+    // SE = 13.375 / 4 = 3.34375
+    let fit = evaluate_multi_wave_single_arm(
+        spec,
+        &rows,
+        InferenceRequest::IntervalRequired,
+        OutcomeScale::Continuous,
+        true,
+    )
+    .unwrap();
+    close(fit.estimate.point, 7.875);
+    close(fit.estimate.standard_error.unwrap(), 3.34375);
+    assert_eq!(fit.independent_units, 2);
+    assert!(fit.interval_unavailable_reasons.is_empty());
+    let expected_phis = [17.0, 3.0, 2.0, 10.0];
+    for (c, exp) in fit.estimate.contributions.iter().zip(expected_phis) {
+        close(c.phi, exp);
+    }
+    assert_eq!(fit.estimate.unit_d.len(), 2);
+    let eif_only = evaluate_multi_wave_single_arm_with_detail(
+        spec,
+        &rows,
+        InferenceRequest::PointAllowed,
+        OutcomeScale::Continuous,
+        false,
+        true,
+    )
+    .unwrap();
+    assert!(eif_only.estimate.contributions.is_empty());
+    assert_eq!(eif_only.estimate.unit_d, fit.estimate.unit_d);
+}
+
+#[test]
+fn single_arm_matches_paired_arms_bit_for_bit_across_waves_and_trims() {
+    let rows = example();
+    let convert = |p: ArmPredictions<'static>| MultiWaveArmPredictions {
+        factors: p.factors.to_vec(),
+        m_shifted: vec![Some(p.m1_shift), p.m2_shift],
+        m_natural: vec![p.m1_nat, p.m2_nat],
+    };
+    let paired_rows: Vec<_> = rows
+        .iter()
+        .map(|r| MultiWaveParticipant {
+            id: r.id,
+            cluster: r.cluster,
+            baseline_population_weight: r.baseline_population_weight,
+            observed: r.observed.to_vec(),
+            outcome: r.outcome,
+            shifted: convert(r.shifted),
+            natural: convert(r.natural),
+        })
+        .collect();
+    let paired = evaluate_multi_wave(
+        SPEC,
+        &paired_rows,
+        InferenceRequest::IntervalRequired,
+        OutcomeScale::Continuous,
+        false,
+        true,
+    )
+    .unwrap();
+    for (arm_name, expected, extract) in [
+        (
+            "lower",
+            &paired.shifted,
+            Box::new(|r: &Participant<'static>| convert(r.shifted))
+                as Box<dyn Fn(&Participant<'static>) -> MultiWaveArmPredictions<'static>>,
+        ),
+        (
+            "natural",
+            &paired.natural,
+            Box::new(|r: &Participant<'static>| convert(r.natural)),
+        ),
+    ] {
+        let single_rows: Vec<_> = rows
+            .iter()
+            .map(|r| MultiWaveSingleArmParticipant {
+                id: r.id,
+                cluster: r.cluster,
+                baseline_population_weight: r.baseline_population_weight,
+                observed: r.observed.to_vec(),
+                outcome: r.outcome,
+                policy: extract(r),
+            })
+            .collect();
+        let single = evaluate_multi_wave_single_arm(
+            SingleArmSpecification {
+                arm: arm_name,
+                trim: SPEC.trim,
+                sampling_unit: SPEC.sampling_unit,
+                weight_mechanism: SPEC.weight_mechanism,
+            },
+            &single_rows,
+            InferenceRequest::IntervalRequired,
+            OutcomeScale::Continuous,
+            true,
+        )
+        .unwrap();
+        assert_eq!(single.estimate.point.to_bits(), expected.point.to_bits());
+        assert_eq!(
+            single.estimate.standard_error.map(f64::to_bits),
+            expected.standard_error.map(f64::to_bits)
+        );
+        assert_eq!(
+            single.estimate.confidence_interval.map(|v| v.map(f64::to_bits)),
+            expected.confidence_interval.map(|v| v.map(f64::to_bits))
+        );
+        assert_eq!(single.estimate.unit_totals, expected.unit_totals);
+        assert_eq!(single.estimate.unit_d, expected.unit_d);
+    }
+}
+
+#[test]
+fn single_arm_uncapped_sequential_robustness_oracle_all_four_cases() {
+    // Exact 2-wave finite population (4 strata with equal probability 1/4):
+    // True E[Y^{d, R=1}] under d_1(a)=1, d_2(a)=1 is 0.5 * (4.0 + 6.0) = 5.0.
+    // Strata: (A1, R2, A2, R3, Y)
+    // Exact true laws: P(A1=1)=0.5, P(R2=1|A1=1)=0.5, P(A2=1|A1=1,R2=1)=0.5, P(R3=1|A1=1,A2=1)=1.0.
+    // Exact m2(A1=1, A2=1) = 5.0, m1(A1=1) = 5.0.
+    let truth = 5.0;
+    let cases = [
+        // (h1_correct, h2_correct, m1_correct, m2_correct)
+        (true, true, true, true),     // both correct
+        (false, false, true, true),   // regressions only
+        (true, true, false, false),   // mechanisms only
+        (true, false, false, true),   // mixed: wave-1 mechanism + wave-2 regression
+        (false, true, true, false),   // mixed: wave-1 regression + wave-2 mechanism
+    ];
+    for (h1_ok, h2_ok, m1_ok, m2_ok) in cases {
+        let h1_val = if h1_ok { 4.0 } else { 1.3 }; // 1 / (0.5 * 0.5)
+        let h2_val = if h2_ok { 2.0 } else { 0.7 }; // 1 / (0.5 * 1.0)
+        let m1_val = if m1_ok { truth } else { 1.25 };
+        let m2_val = if m2_ok { truth } else { 8.5 };
+        // 8 rows representing exact probability cells:
+        // 4 rows with A1=0 (policy zero at wave 1)
+        // 2 rows with A1=1, R2=0 (censored at wave 1)
+        // 1 row with A1=1, R2=1, A2=0 (policy zero at wave 2)
+        // 1 row with A1=1, R2=1, A2=1, R3=1, Y=5.0
+        let mk_row = |id: &'static str, obs: [bool; 3], f1: RawJointStepFactor<'static>, f2: RawJointStepFactor<'static>, y: Option<f64>| {
+            MultiWaveSingleArmParticipant {
+                id,
+                cluster: None,
+                baseline_population_weight: 1.0,
+                observed: obs.to_vec(),
+                outcome: y,
+                policy: MultiWaveArmPredictions {
+                    factors: vec![StepFactor::Uncapped(f1), StepFactor::Uncapped(f2)],
+                    m_natural: vec![Some(m1_val), obs[1].then_some(m2_val)],
+                    m_shifted: vec![Some(m1_val), obs[1].then_some(m2_val)],
+                },
+            }
+        };
+        let rows = vec![
+            mk_row("r0", [true, false, false], RawJointStepFactor::censored("policy", &FINAL), RawJointStepFactor::unreached("policy", &FINAL), None),
+            mk_row("r1", [true, false, false], RawJointStepFactor::censored("policy", &FINAL), RawJointStepFactor::unreached("policy", &FINAL), None),
+            mk_row("r2", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), Some(1.0)),
+            mk_row("r3", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), Some(2.0)),
+            mk_row("r4", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), Some(3.0)),
+            mk_row("r5", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), Some(4.0)),
+            mk_row("r6", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, h1_val).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), Some(2.0)),
+            mk_row("r7", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, h1_val).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, h2_val).unwrap(), Some(truth)),
+        ];
+        let fit = evaluate_multi_wave_single_arm(
+            SingleArmSpecification {
+                arm: "policy",
+                trim: Trim::try_from(1.0).unwrap(),
+                sampling_unit: SamplingUnit::Participant,
+                weight_mechanism: WeightMechanism::KnownBaselineRule,
+            },
+            &rows,
+            InferenceRequest::PointAllowed,
+            OutcomeScale::Continuous,
+            false,
+        )
+        .unwrap();
+        close(fit.estimate.point, truth);
+    }
+}
+
+#[test]
+fn single_arm_binary_out_of_range_and_interval_gates() {
+    let rows = vec![
+        MultiWaveSingleArmParticipant {
+            id: "a",
+            cluster: Some("only"),
+            baseline_population_weight: 1.0,
+            observed: vec![true, true],
+            outcome: Some(1.0),
+            policy: MultiWaveArmPredictions {
+                factors: vec![StepFactor::Uncapped(
+                    RawJointStepFactor::from_observed_value("policy", &FINAL, 3.0).unwrap(),
+                )],
+                m_natural: vec![Some(0.2)],
+                m_shifted: vec![Some(0.6)],
+            },
+        },
+        MultiWaveSingleArmParticipant {
+            id: "b",
+            cluster: Some("only"),
+            baseline_population_weight: 1.0,
+            observed: vec![true, true],
+            outcome: Some(1.0),
+            policy: MultiWaveArmPredictions {
+                factors: vec![StepFactor::Uncapped(
+                    RawJointStepFactor::from_observed_value("policy", &FINAL, 3.0).unwrap(),
+                )],
+                m_natural: vec![Some(0.2)],
+                m_shifted: vec![Some(0.6)],
+            },
+        },
+    ];
+    let spec = SingleArmSpecification {
+        arm: "policy",
+        trim: Trim::try_from(1.0).unwrap(),
+        sampling_unit: SamplingUnit::Cluster,
+        weight_mechanism: WeightMechanism::KnownBaselineRule,
+    };
+    // phi = 0.6 + 3*(1.0 - 0.2) = 3.0 > 1.0, retained unprojected!
+    let fit = evaluate_multi_wave_single_arm(
+        spec,
+        &rows,
+        InferenceRequest::PointAllowed,
+        OutcomeScale::Binary,
+        false,
+    )
+    .unwrap();
+    close(fit.estimate.point, 3.0);
+    assert!(fit.estimate.standard_error.is_none());
+    assert_eq!(
+        fit.interval_unavailable_reasons,
+        ["causal_interval_unavailable_too_few_units"]
+    );
+    assert!(evaluate_multi_wave_single_arm(
+        spec,
+        &rows,
+        InferenceRequest::IntervalRequired,
+        OutcomeScale::Binary,
+        false,
+    )
+    .is_err());
+}

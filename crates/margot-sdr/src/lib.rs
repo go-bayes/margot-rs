@@ -97,6 +97,14 @@ pub struct Specification<'a> {
     pub weight_mechanism: WeightMechanism,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct SingleArmSpecification<'a> {
+    pub arm: &'a str,
+    pub trim: Trim,
+    pub sampling_unit: SamplingUnit,
+    pub weight_mechanism: WeightMechanism,
+}
+
 #[derive(Debug)]
 pub struct Contribution<'a> {
     pub participant_id: &'a str,
@@ -178,6 +186,15 @@ pub struct PairedSdrEstimate<'a> {
     pub interval_unavailable_reasons: Vec<&'static str>,
     pub shifted_threshold: Option<f64>,
     pub natural_threshold: Option<f64>,
+}
+
+#[derive(Debug)]
+pub struct SingleArmSdrEstimate<'a> {
+    pub specification: SingleArmSpecification<'a>,
+    pub estimate: Estimate<'a>,
+    pub independent_units: usize,
+    pub interval_unavailable_reasons: Vec<&'static str>,
+    pub threshold: Option<f64>,
 }
 
 fn finite(value: f64) -> Result<f64> {
@@ -673,6 +690,57 @@ pub fn estimate_paired_with_contributions<'a>(
     )
 }
 
+fn inference_reasons(
+    weight_mechanism: WeightMechanism,
+    independent_units: usize,
+    inference: InferenceRequest,
+) -> Result<Vec<&'static str>> {
+    let mut reasons = Vec::new();
+    if weight_mechanism != WeightMechanism::KnownBaselineRule {
+        reasons.push("causal_interval_unavailable_weight_mechanism");
+    }
+    if independent_units < 2 {
+        reasons.push("causal_interval_unavailable_too_few_units");
+    }
+    if inference == InferenceRequest::PointOnly {
+        reasons.push("point_only_requested");
+    }
+    if inference == InferenceRequest::IntervalRequired && !reasons.is_empty() {
+        return Err(DataError("required causal interval unavailable"));
+    }
+    Ok(reasons)
+}
+
+fn attach_interval(scored: &mut ScoredEstimate<'_>) -> Result<()> {
+    let se = finite(standard_error(&scored.centred_unit_totals))?;
+    let estimate = &mut scored.estimate;
+    estimate.standard_error = Some(se);
+    estimate.confidence_interval = Some([
+        finite(estimate.point - NORMAL_975 * se)?,
+        finite(estimate.point + NORMAL_975 * se)?,
+    ]);
+    Ok(())
+}
+
+fn attach_unit_d<'a>(scored: &mut ScoredEstimate<'a>, independent_units: usize) -> Result<()> {
+    let units = independent_units as f64;
+    for (&id, &centred) in scored.unit_ids.iter().zip(&scored.centred_unit_totals) {
+        scored.estimate.unit_d.insert(id, finite(units * centred)?);
+    }
+    Ok(())
+}
+
+fn attach_arm_diagnostics(
+    cohort: &Baseline<'_>,
+    estimate: &mut Estimate<'_>,
+    scores: &ArmScores,
+    emit_shift_se: bool,
+) {
+    estimate.diagnostics.max_cumulative_weight_unweighted = scores.max_unweighted;
+    estimate.diagnostics.max_cumulative_weight_weighted = scores.max_weighted;
+    cohort.report_correction_shift(estimate, scores.correction_shift.as_deref(), emit_shift_se);
+}
+
 fn finish_paired<'a>(
     spec: Specification<'a>,
     cohort: Baseline<'a>,
@@ -694,19 +762,7 @@ fn finish_paired<'a>(
     let mut contrast = cohort.estimate(&difference, retain_contributions)?;
     drop(difference);
     let independent_units = contrast.centred_unit_totals.len();
-    let mut reasons = Vec::new();
-    if spec.weight_mechanism != WeightMechanism::KnownBaselineRule {
-        reasons.push("causal_interval_unavailable_weight_mechanism");
-    }
-    if independent_units < 2 {
-        reasons.push("causal_interval_unavailable_too_few_units");
-    }
-    if inference == InferenceRequest::PointOnly {
-        reasons.push("point_only_requested");
-    }
-    if inference == InferenceRequest::IntervalRequired && !reasons.is_empty() {
-        return Err(DataError("required causal interval unavailable"));
-    }
+    let reasons = inference_reasons(spec.weight_mechanism, independent_units, inference)?;
     let mut arm_covariance = None;
     if reasons.is_empty() {
         arm_covariance = Some(covariance(
@@ -714,20 +770,11 @@ fn finish_paired<'a>(
             &natural.centred_unit_totals,
         )?);
         for scored in [&mut shifted, &mut natural, &mut contrast] {
-            let se = finite(standard_error(&scored.centred_unit_totals))?;
-            let estimate = &mut scored.estimate;
-            estimate.standard_error = Some(se);
-            estimate.confidence_interval = Some([
-                finite(estimate.point - NORMAL_975 * se)?,
-                finite(estimate.point + NORMAL_975 * se)?,
-            ]);
+            attach_interval(scored)?;
         }
         if retain_unit_d {
-            let units = independent_units as f64;
             for scored in [&mut shifted, &mut natural] {
-                for (&id, &centred) in scored.unit_ids.iter().zip(&scored.centred_unit_totals) {
-                    scored.estimate.unit_d.insert(id, finite(units * centred)?);
-                }
+                attach_unit_d(scored, independent_units)?;
             }
         }
     }
@@ -745,9 +792,7 @@ fn finish_paired<'a>(
         (&mut shifted.estimate, &shifted_scores),
         (&mut natural.estimate, &natural_scores),
     ] {
-        estimate.diagnostics.max_cumulative_weight_unweighted = scores.max_unweighted;
-        estimate.diagnostics.max_cumulative_weight_weighted = scores.max_weighted;
-        cohort.report_correction_shift(estimate, scores.correction_shift.as_deref(), emit_shift_se);
+        attach_arm_diagnostics(&cohort, estimate, scores, emit_shift_se);
     }
     contrast
         .estimate
@@ -774,6 +819,33 @@ fn finish_paired<'a>(
     })
 }
 
+fn finish_single_arm<'a>(
+    spec: SingleArmSpecification<'a>,
+    cohort: Baseline<'a>,
+    scores: ArmScores,
+    inference: InferenceRequest,
+    retain_contributions: bool,
+    retain_unit_d: bool,
+) -> Result<SingleArmSdrEstimate<'a>> {
+    let mut policy = cohort.estimate(&scores.augmented, retain_contributions)?;
+    let independent_units = policy.centred_unit_totals.len();
+    let reasons = inference_reasons(spec.weight_mechanism, independent_units, inference)?;
+    if reasons.is_empty() {
+        attach_interval(&mut policy)?;
+        if retain_unit_d {
+            attach_unit_d(&mut policy, independent_units)?;
+        }
+    }
+    attach_arm_diagnostics(&cohort, &mut policy.estimate, &scores, reasons.is_empty());
+    Ok(SingleArmSdrEstimate {
+        specification: spec,
+        estimate: policy.estimate,
+        independent_units,
+        interval_unavailable_reasons: reasons,
+        threshold: scores.threshold,
+    })
+}
+
 /// One participant's predictions from models fitted outside the participant's outer fold.
 pub struct MultiWaveArmPredictions<'a> {
     pub factors: Vec<StepFactor<'a>>,
@@ -791,6 +863,15 @@ pub struct MultiWaveParticipant<'a> {
     pub natural: MultiWaveArmPredictions<'a>,
 }
 
+pub struct MultiWaveSingleArmParticipant<'a> {
+    pub id: &'a str,
+    pub cluster: Option<&'a str>,
+    pub baseline_population_weight: f64,
+    pub observed: Vec<bool>,
+    pub outcome: Option<f64>,
+    pub policy: MultiWaveArmPredictions<'a>,
+}
+
 /// Shared backward step for split-local target construction and the final SDR.
 pub fn backward_step(
     shifted: Option<f64>,
@@ -802,6 +883,78 @@ pub fn backward_step(
         return Err(DataError("invalid recursion factor"));
     }
     augmented(required(shifted)?, h, next, natural)
+}
+
+fn validate_multi_wave_row(
+    waves: usize,
+    observed: &[bool],
+    outcome: Option<f64>,
+    outcome_scale: OutcomeScale,
+) -> Result<()> {
+    if observed.len() != waves + 1
+        || !observed[0]
+        || observed.windows(2).any(|w| !w[0] && w[1])
+    {
+        return Err(DataError("invalid observation masks"));
+    }
+    if outcome.is_some() != observed[waves]
+        || outcome.is_some_and(|y| {
+            !y.is_finite() || outcome_scale == OutcomeScale::Binary && y != 0.0 && y != 1.0
+        })
+    {
+        return Err(DataError("invalid terminal outcome"));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_multi_wave_arm(
+    waves: usize,
+    observed: &[bool],
+    outcome: Option<f64>,
+    weight: f64,
+    arm: &str,
+    trim: Trim,
+    p: &MultiWaveArmPredictions<'_>,
+    factors: &mut [f64],
+    arm_scores: &mut ArmScores,
+) -> Result<()> {
+    if [p.factors.len(), p.m_shifted.len(), p.m_natural.len()]
+        .iter()
+        .any(|&n| n != waves)
+    {
+        return Err(DataError("predictions must cover every occasion"));
+    }
+    for (t, h) in factors.iter_mut().enumerate() {
+        let state = if !observed[t] {
+            ObservationState::Unreached
+        } else if observed[t + 1] {
+            ObservationState::TransitionObserved
+        } else {
+            ObservationState::ReachedCensored
+        };
+        *h = p.factors[t].checked(arm, trim, state, &mut arm_scores.threshold)?;
+    }
+    arm_scores.record(&p.factors, weight, |t| {
+        let next = if t + 1 == waves {
+            outcome
+        } else {
+            p.m_shifted[t + 1]
+        };
+        Ok(required(next)? - required(p.m_natural[t])?)
+    });
+    // The first zero step discards the response from all subsequent occasions.
+    let last = factors.iter().position(|&h| h == 0.0).unwrap_or(waves - 1);
+    let mut next = outcome;
+    for t in (0..=last).rev() {
+        next = Some(if observed[t] {
+            backward_step(p.m_shifted[t], factors[t], next, p.m_natural[t])?
+        } else {
+            0.0
+        });
+    }
+    arm_scores.augmented.push(required(next)?);
+    Ok(())
 }
 
 pub fn evaluate_multi_wave<'a>(
@@ -851,19 +1004,7 @@ pub fn evaluate_multi_wave_with_detail<'a>(
     let mut scores = std::array::from_fn(|_| ArmScores::new(rows.len(), spec.trim));
     let mut factors = vec![0.0; waves];
     for row in rows {
-        if row.observed.len() != waves + 1
-            || !row.observed[0]
-            || row.observed.windows(2).any(|w| !w[0] && w[1])
-        {
-            return Err(DataError("invalid observation masks"));
-        }
-        if row.outcome.is_some() != row.observed[waves]
-            || row.outcome.is_some_and(|y| {
-                !y.is_finite() || outcome_scale == OutcomeScale::Binary && y != 0.0 && y != 1.0
-            })
-        {
-            return Err(DataError("invalid terminal outcome"));
-        }
+        validate_multi_wave_row(waves, &row.observed, row.outcome, outcome_scale)?;
         ids.push(WeightedId {
             id: row.id,
             cluster: row.cluster,
@@ -876,42 +1017,17 @@ pub fn evaluate_multi_wave_with_detail<'a>(
         .into_iter()
         .enumerate()
         {
-            let arm_scores = &mut scores[a];
-            if [p.factors.len(), p.m_shifted.len(), p.m_natural.len()]
-                .iter()
-                .any(|&n| n != waves)
-            {
-                return Err(DataError("predictions must cover every occasion"));
-            }
-            for (t, h) in factors.iter_mut().enumerate() {
-                let state = if !row.observed[t] {
-                    ObservationState::Unreached
-                } else if row.observed[t + 1] {
-                    ObservationState::TransitionObserved
-                } else {
-                    ObservationState::ReachedCensored
-                };
-                *h = p.factors[t].checked(arm, spec.trim, state, &mut arm_scores.threshold)?;
-            }
-            arm_scores.record(&p.factors, row.baseline_population_weight, |t| {
-                let next = if t + 1 == waves {
-                    row.outcome
-                } else {
-                    p.m_shifted[t + 1]
-                };
-                Ok(required(next)? - required(p.m_natural[t])?)
-            });
-            // The first zero step discards the response from all subsequent occasions.
-            let last = factors.iter().position(|&h| h == 0.0).unwrap_or(waves - 1);
-            let mut next = row.outcome;
-            for t in (0..=last).rev() {
-                next = Some(if row.observed[t] {
-                    backward_step(p.m_shifted[t], factors[t], next, p.m_natural[t])?
-                } else {
-                    0.0
-                });
-            }
-            arm_scores.augmented.push(required(next)?);
+            eval_multi_wave_arm(
+                waves,
+                &row.observed,
+                row.outcome,
+                row.baseline_population_weight,
+                arm,
+                spec.trim,
+                p,
+                &mut factors,
+                &mut scores[a],
+            )?;
         }
     }
     finish_paired(
@@ -920,6 +1036,75 @@ pub fn evaluate_multi_wave_with_detail<'a>(
         scores,
         inference,
         outcome_scale == OutcomeScale::Binary || request_risk_ratio,
+        retain_contributions,
+        retain_unit_d,
+    )
+}
+
+pub fn evaluate_multi_wave_single_arm<'a>(
+    spec: SingleArmSpecification<'a>,
+    rows: &[MultiWaveSingleArmParticipant<'a>],
+    inference: InferenceRequest,
+    outcome_scale: OutcomeScale,
+    retain_contributions: bool,
+) -> Result<SingleArmSdrEstimate<'a>> {
+    evaluate_multi_wave_single_arm_with_detail(
+        spec,
+        rows,
+        inference,
+        outcome_scale,
+        retain_contributions,
+        retain_contributions,
+    )
+}
+
+pub fn evaluate_multi_wave_single_arm_with_detail<'a>(
+    spec: SingleArmSpecification<'a>,
+    rows: &[MultiWaveSingleArmParticipant<'a>],
+    inference: InferenceRequest,
+    outcome_scale: OutcomeScale,
+    retain_contributions: bool,
+    retain_unit_d: bool,
+) -> Result<SingleArmSdrEstimate<'a>> {
+    if spec.arm.is_empty() {
+        return Err(DataError("nonempty arm identity required"));
+    }
+    let waves = rows
+        .first()
+        .ok_or(DataError("empty baseline cohort"))?
+        .policy
+        .factors
+        .len();
+    if !(1..=margot_data::MAX_OCCASIONS).contains(&waves) {
+        return Err(DataError("invalid occasion count"));
+    }
+    let mut ids = Vec::with_capacity(rows.len());
+    let mut scores = ArmScores::new(rows.len(), spec.trim);
+    let mut factors = vec![0.0; waves];
+    for row in rows {
+        validate_multi_wave_row(waves, &row.observed, row.outcome, outcome_scale)?;
+        ids.push(WeightedId {
+            id: row.id,
+            cluster: row.cluster,
+            baseline_population_weight: row.baseline_population_weight,
+        });
+        eval_multi_wave_arm(
+            waves,
+            &row.observed,
+            row.outcome,
+            row.baseline_population_weight,
+            spec.arm,
+            spec.trim,
+            &row.policy,
+            &mut factors,
+            &mut scores,
+        )?;
+    }
+    finish_single_arm(
+        spec,
+        Baseline::new(ids, spec.sampling_unit)?,
+        scores,
+        inference,
         retain_contributions,
         retain_unit_d,
     )

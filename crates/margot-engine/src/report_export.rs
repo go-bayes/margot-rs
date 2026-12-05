@@ -1,7 +1,8 @@
 //! Projections of planning, individual and batch reports. Participant records and fitted models are skipped
 //! during deserialisation. Inspection and export use only quantities saved by the engine.
 use crate::{
-    pipeline::RUN_SCHEMA, BatchTimings, MultiWavePolicyImages, MultiWaveTimings, Support, Timings,
+    pipeline::RUN_SCHEMA, BatchTimings, MultiWavePolicyImages, MultiWaveSingleArmTimings,
+    MultiWaveTimings, Support, Timings,
 };
 use margot_core::{
     resources::ResourcePlan, Axis, Diagnostic, InferenceStatus, OutcomeKind, OverallStatus,
@@ -19,9 +20,31 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(de)?;
+    Ok(true)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ModeField {
+    #[default]
+    Absent,
+    SingleArm,
+    Invalid,
+}
+
+fn estimation_mode_field<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ModeField, D::Error> {
+    match Value::deserialize(de)? {
+        Value::String(s) if s == "single_arm" => Ok(ModeField::SingleArm),
+        _ => Ok(ModeField::Invalid),
+    }
+}
+
 #[derive(Deserialize)]
 struct Header {
     schema_version: u32,
+    #[serde(default, deserialize_with = "estimation_mode_field")]
+    estimation_mode: ModeField,
     report_type: Option<String>,
     planner_version: Option<String>,
     outcomes: Option<serde::de::IgnoredAny>,
@@ -30,6 +53,8 @@ struct Header {
 
 #[derive(Deserialize)]
 struct PlanView {
+    #[serde(default, deserialize_with = "estimation_mode_field")]
+    estimation_mode: ModeField,
     status: OverallStatus,
     request_digest: Option<String>,
     trim: Option<f64>,
@@ -52,6 +77,8 @@ struct PlanGraph {
 #[derive(Deserialize)]
 struct RunView<T> {
     schema_version: u32,
+    #[serde(default, deserialize_with = "estimation_mode_field")]
+    estimation_mode: ModeField,
     occasions: Option<usize>,
     nesting_mode: Option<String>,
     #[serde(default)]
@@ -104,6 +131,87 @@ struct RunView<T> {
     #[serde(default)]
     interval_status: Option<String>,
     timings: Option<T>,
+    // Cross-mode presence sentinels (must be absent on paired reports).
+    #[serde(default, deserialize_with = "present")]
+    policy: bool,
+    #[serde(default, deserialize_with = "present")]
+    policy_image: bool,
+    #[serde(default, deserialize_with = "present")]
+    policy_factors: bool,
+    #[serde(default, deserialize_with = "present")]
+    stage_predictions: bool,
+}
+
+#[derive(Deserialize)]
+struct SingleArmRunView<T> {
+    schema_version: u32,
+    #[serde(default, deserialize_with = "estimation_mode_field")]
+    estimation_mode: ModeField,
+    occasions: Option<usize>,
+    nesting_mode: Option<String>,
+    #[serde(default)]
+    requested_nesting_depth: Option<usize>,
+    effective_nesting_depth: Option<usize>,
+    #[serde(default)]
+    chain_bound: Option<usize>,
+    status: String,
+    config: OutcomeConfig,
+    regularisation_status: Option<RegularisationStatus>,
+    regularisation_note: Option<String>,
+    policy_image: MultiWavePolicyImages,
+    #[serde(default)]
+    policy_kind: Value,
+    #[serde(default)]
+    resolved_policies: Value,
+    #[serde(default)]
+    exposure_law_digests: Vec<String>,
+    domain: Vec<i32>,
+    policy: Point,
+    interval_unavailable_reasons: Vec<String>,
+    policy_factors: Factors,
+    #[serde(default)]
+    learning_libraries: Vec<Vec<crate::ensemble::Candidate>>,
+    learning: Vec<Learning>,
+    #[serde(default)]
+    degraded_exposure_laws: Vec<crate::ensemble::DegradedExposureLaw>,
+    #[serde(default)]
+    degraded_nuisance_laws: Vec<crate::ensemble::DegradedExposureLaw>,
+    #[serde(default)]
+    nuisance_audit_performed: bool,
+    #[serde(default)]
+    failed_candidate_count: usize,
+    #[serde(default)]
+    combiner_fallback_count: usize,
+    #[serde(default)]
+    min_exposure_prob: Option<f64>,
+    #[serde(default)]
+    min_policy_destination_prob: Option<f64>,
+    #[serde(default)]
+    min_observation_prob: Option<f64>,
+    #[serde(default)]
+    max_fraction_positive_above_cap: Option<f64>,
+    #[serde(default)]
+    trim_binding_warning: bool,
+    #[serde(default)]
+    interval_status: Option<String>,
+    timings: Option<T>,
+    // Cross-mode presence sentinels (must be absent on single-arm reports).
+    #[serde(default, deserialize_with = "present")]
+    natural: bool,
+    #[serde(default, deserialize_with = "present")]
+    shift: bool,
+    #[serde(default, deserialize_with = "present")]
+    contrast: bool,
+    #[serde(default, deserialize_with = "present")]
+    arm_covariance: bool,
+    #[serde(default, deserialize_with = "present")]
+    risk_ratio: bool,
+    #[serde(default, deserialize_with = "present")]
+    policy_images: bool,
+    #[serde(default, deserialize_with = "present")]
+    natural_factors: bool,
+    #[serde(default, deserialize_with = "present")]
+    shift_factors: bool,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +219,8 @@ struct OutcomeConfig {
     outcome_kind: OutcomeKind,
     #[serde(default)]
     request_risk_ratio: bool,
+    #[serde(default, deserialize_with = "present")]
+    retain_stage_predictions: bool,
     #[serde(flatten)]
     trim: Trim,
 }
@@ -242,9 +352,17 @@ fn estimate(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LearningMode {
+    Paired,
+    SingleArm,
+    SharedOnly,
+}
+
 fn learning_rows(
     records: &[Learning],
     libraries: &[Vec<crate::ensemble::Candidate>],
+    mode: LearningMode,
 ) -> io::Result<Vec<Value>> {
     let mut rows = Vec::new();
     for record in records {
@@ -256,7 +374,24 @@ fn learning_rows(
             .and_then(|(f, r)| Some((f.parse::<u16>().ok()?, r)))
             .ok_or_else(|| io::Error::other(format!("invalid learning task {}", record.task)))?;
         let (role, arm) = match role.rsplit_once('/') {
-            Some((role, arm @ ("natural" | "shift"))) => (role, arm),
+            Some((role, arm @ ("natural" | "shift"))) => {
+                if mode != LearningMode::Paired {
+                    return Err(io::Error::other(format!(
+                        "paired arm suffix {arm:?} in non-paired learning task {}",
+                        record.task
+                    )));
+                }
+                (role, arm)
+            }
+            Some((role, arm @ "policy")) => {
+                if mode != LearningMode::SingleArm {
+                    return Err(io::Error::other(format!(
+                        "single-arm suffix {arm:?} in non-single-arm learning task {}",
+                        record.task
+                    )));
+                }
+                (role, arm)
+            }
             _ => (role.strip_prefix("m1/").unwrap_or(role), "shared"),
         };
         let library = match (&record.library, record.library_id) {
@@ -305,6 +440,21 @@ impl<T: Serialize> RunView<T> {
     }
 
     fn summary_with_shared(&self, shared_learning_rows: &[Value]) -> io::Result<Value> {
+        if self.estimation_mode != ModeField::Absent {
+            return Err(io::Error::other(
+                "paired report must not declare estimation_mode",
+            ));
+        }
+        if self.policy
+            || self.policy_image
+            || self.policy_factors
+            || self.stage_predictions
+            || self.config.retain_stage_predictions
+        {
+            return Err(io::Error::other(
+                "paired report contains single-arm fields",
+            ));
+        }
         let trim = self.config.trim;
         let status = self.regularisation_status.unwrap_or_else(|| trim.status());
         let note = self.regularisation_note.as_deref().or_else(|| {
@@ -452,7 +602,11 @@ impl<T: Serialize> RunView<T> {
             ));
         }
         let mut learning = shared_learning_rows.to_vec();
-        learning.extend(learning_rows(&self.learning, &self.learning_libraries)?);
+        learning.extend(learning_rows(
+            &self.learning,
+            &self.learning_libraries,
+            LearningMode::Paired,
+        )?);
         let mut summary = json!({
             "report_type": "run",
             "schema_version": self.schema_version,
@@ -501,8 +655,180 @@ impl<T: Serialize> RunView<T> {
     }
 }
 
+impl<T: Serialize> SingleArmRunView<T> {
+    fn summary(&self) -> io::Result<Value> {
+        self.summary_with_shared(&[])
+    }
+
+    fn summary_with_shared(&self, shared_learning_rows: &[Value]) -> io::Result<Value> {
+        if self.estimation_mode != ModeField::SingleArm {
+            return Err(io::Error::other(
+                "single-arm report requires estimation_mode = single_arm",
+            ));
+        }
+        if self.schema_version != 2 {
+            return Err(io::Error::other(
+                "single-arm report requires schema_version = 2",
+            ));
+        }
+        if self.natural
+            || self.shift
+            || self.contrast
+            || self.arm_covariance
+            || self.risk_ratio
+            || self.policy_images
+            || self.natural_factors
+            || self.shift_factors
+        {
+            return Err(io::Error::other(
+                "single-arm report contains paired fields",
+            ));
+        }
+        if self.config.request_risk_ratio {
+            return Err(io::Error::other(
+                "single-arm report cannot set request_risk_ratio = true",
+            ));
+        }
+        let waves = self
+            .occasions
+            .filter(|t| (1..=margot_data::MAX_OCCASIONS).contains(t))
+            .ok_or_else(|| io::Error::other("invalid single-arm report occasion count"))?;
+        if self.policy_factors.support.len() != waves
+            || matches!(&self.policy_image, MultiWavePolicyImages::ByOccasion(v) if v.len() != waves)
+        {
+            return Err(io::Error::other(
+                "occasion count differs from single-arm report dimensions",
+            ));
+        }
+        let trim = self.config.trim;
+        let status = self.regularisation_status.unwrap_or_else(|| trim.status());
+        let note = self.regularisation_note.as_deref().or_else(|| {
+            self.regularisation_status
+                .and_then(RegularisationStatus::note)
+        });
+        let scale = match self.config.outcome_kind {
+            OutcomeKind::Binary => "risk",
+            OutcomeKind::Continuous => "outcome",
+        };
+        let mut row = estimate(
+            "policy",
+            Some(self.policy.point),
+            self.policy.standard_error,
+            self.policy.confidence_interval,
+            scale,
+            &self.interval_unavailable_reasons,
+        );
+        let interval_status = self.interval_status.as_deref().unwrap_or_else(|| {
+            if self.policy.standard_error.is_none() {
+                "unavailable"
+            } else if self.trim_binding_warning {
+                "approximate_binding_trim"
+            } else {
+                "nominal"
+            }
+        });
+        row["trim"] = json!(trim.value());
+        row["regularisation_status"] = json!(status);
+        row["regularisation_note"] = json!(note);
+        let row_interval_status = if row["interval_available"].as_bool() != Some(true) {
+            "unavailable"
+        } else if interval_status == "approximate_binding_trim" || self.trim_binding_warning {
+            "approximate_binding_trim"
+        } else {
+            "nominal"
+        };
+        row["interval_status"] = json!(row_interval_status);
+        let Value::Object(fields) = serde_json::to_value(&self.policy.diagnostics)? else {
+            unreachable!("estimate diagnostics serialise as an object");
+        };
+        row.as_object_mut()
+            .expect("estimate row object")
+            .extend(fields);
+        let estimates = vec![row];
+        let mut support = Vec::with_capacity(waves);
+        for (i, s) in self.policy_factors.support.iter().enumerate() {
+            support.push(json!({
+                "arm": "policy",
+                "occasion": i + 1,
+                "reached": s.reached,
+                "observed": s.observed,
+                "zero_observed_mass": s.zero_observed_mass,
+                "positive_above_cap": s.positive_above_cap,
+                "unreached": s.unreached,
+                "reached_censored": s.reached_censored,
+                "policy_zero": s.policy_zero_on_observed,
+                "positive": s.positive,
+                "exposure_outside_fraction": s.exposure_ratio_outside_fraction,
+                "raw_joint_outside_fraction": s.raw_joint_outside_fraction,
+                "effective_sample_size": s.effective_sample_size,
+                "cap_threshold": s.cap_threshold.or(self.policy_factors.threshold),
+                "fraction_positive_above_cap": s.fraction_positive_above_cap,
+                "retained_factor_mass_fraction": s.retained_factor_mass_fraction.or(
+                    (!trim.is_trimmed() && s.positive > 0).then_some(1.0)
+                ),
+                "skipped_identity_exposure_law": s.skipped_identity_exposure_law,
+            }));
+        }
+        let mut learning = shared_learning_rows.to_vec();
+        learning.extend(learning_rows(
+            &self.learning,
+            &self.learning_libraries,
+            LearningMode::SingleArm,
+        )?);
+        let estimate_out_of_range = self.config.outcome_kind == OutcomeKind::Binary
+            && !(0.0..=1.0).contains(&self.policy.point);
+        let depth = self.effective_nesting_depth.ok_or_else(|| {
+            io::Error::other("schema-v2 single-arm run report requires effective_nesting_depth")
+        })?;
+        let mut summary = json!({
+            "report_type": "run",
+            "schema_version": self.schema_version,
+            "estimation_mode": "single_arm",
+            "status": self.status,
+            "trim": trim.value(),
+            "regularisation_status": status,
+            "regularisation_note": note,
+            "domain": self.domain,
+            "policy_image": self.policy_image,
+            "policy_kind": self.policy_kind,
+            "resolved_policies": self.resolved_policies,
+            "exposure_law_digests": self.exposure_law_digests,
+            "estimate_out_of_range": estimate_out_of_range,
+            "estimates": estimates,
+            "risk_ratio": Value::Null,
+            "risk_ratio_absence_reason": "single_arm_no_comparator",
+            "support": support,
+            "learning": learning,
+            "degraded_exposure_laws": self.degraded_exposure_laws,
+            "degraded_nuisance_laws": self.degraded_nuisance_laws,
+            "nuisance_audit_performed": self.nuisance_audit_performed,
+            "failed_candidate_count": self.failed_candidate_count,
+            "combiner_fallback_count": self.combiner_fallback_count,
+            "min_exposure_prob": self.min_exposure_prob,
+            "min_policy_destination_prob": self.min_policy_destination_prob,
+            "min_observation_prob": self.min_observation_prob,
+            "max_fraction_positive_above_cap": self.max_fraction_positive_above_cap,
+            "trim_binding_warning": self.trim_binding_warning,
+            "interval_status": interval_status,
+            "timings": self.timings,
+            "occasions": waves,
+            "nesting_mode": self.nesting_mode,
+            "effective_nesting_depth": depth,
+        });
+        if let Some(req) = self.requested_nesting_depth {
+            summary["requested_nesting_depth"] = json!(req);
+        }
+        if let Some(bound) = self.chain_bound {
+            summary["chain_bound"] = json!(bound);
+        }
+        Ok(summary)
+    }
+}
+
 #[derive(Deserialize)]
 struct BatchView<T> {
+    #[serde(default, deserialize_with = "estimation_mode_field")]
+    estimation_mode: ModeField,
     shared_laws_digest: String,
     #[serde(default)]
     exposure_law_digests: Vec<String>,
@@ -526,6 +852,11 @@ struct BatchView<T> {
 
 impl<T: Serialize> BatchView<T> {
     fn summary(self, version: u32) -> io::Result<Value> {
+        if self.estimation_mode != ModeField::Absent {
+            return Err(io::Error::other(
+                "paired batch report must not declare estimation_mode",
+            ));
+        }
         let waves = if version == 1 {
             2
         } else {
@@ -545,7 +876,11 @@ impl<T: Serialize> BatchView<T> {
             self.regularisation_status
                 .and_then(RegularisationStatus::note)
         });
-        let shared_rows = learning_rows(&self.shared_learning, &self.shared_learning_libraries)?;
+        let shared_rows = learning_rows(
+            &self.shared_learning,
+            &self.shared_learning_libraries,
+            LearningMode::Paired,
+        )?;
         let mut outcomes = BTreeMap::new();
         for (name, run) in self.outcomes {
             if run.schema_version != version || (version == 2 && run.occasions != Some(waves)) {
@@ -567,6 +902,93 @@ impl<T: Serialize> BatchView<T> {
         };
         Ok(json!({
             "report_type": "batch", "status": batch_status, "schema_version": version, "waves": waves,
+            "trim": trim, "regularisation_status": status, "regularisation_note": note,
+            "shared_laws_digest": self.shared_laws_digest, "outcomes": outcomes,
+            "failed_outcomes": self.failed_outcomes, "batch_timings": self.batch_timings,
+            "exposure_law_digests": self.exposure_law_digests, "policy_kind": self.policy_kind,
+        }))
+    }
+}
+
+#[derive(Deserialize)]
+struct SingleArmBatchView<T> {
+    #[serde(default, deserialize_with = "estimation_mode_field")]
+    estimation_mode: ModeField,
+    shared_laws_digest: String,
+    #[serde(default)]
+    exposure_law_digests: Vec<String>,
+    #[serde(default)]
+    policy_kind: Value,
+    waves: Option<usize>,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    shared_learning_libraries: Vec<Vec<crate::ensemble::Candidate>>,
+    #[serde(default)]
+    shared_learning: Vec<Learning>,
+    outcomes: BTreeMap<String, SingleArmRunView<T>>,
+    #[serde(default)]
+    failed_outcomes: BTreeMap<String, crate::BatchOutcomeFailure>,
+    batch_timings: Option<BatchTimings>,
+    trim: Option<f64>,
+    regularisation_status: Option<RegularisationStatus>,
+    regularisation_note: Option<String>,
+}
+
+impl<T: Serialize> SingleArmBatchView<T> {
+    fn summary(self, version: u32) -> io::Result<Value> {
+        if self.estimation_mode != ModeField::SingleArm || version != 2 {
+            return Err(io::Error::other(
+                "single-arm batch report requires schema_version = 2 and estimation_mode = single_arm",
+            ));
+        }
+        let waves = self
+            .waves
+            .filter(|w| (1..=margot_data::MAX_OCCASIONS).contains(w))
+            .ok_or_else(|| io::Error::other("invalid single-arm batch wave count"))?;
+        let first = self
+            .outcomes
+            .first_key_value()
+            .ok_or_else(|| io::Error::other("batch has no outcomes"))?
+            .1;
+        let trim = self.trim.unwrap_or_else(|| first.config.trim.value());
+        let status = self
+            .regularisation_status
+            .unwrap_or_else(|| first.config.trim.status());
+        let note = self.regularisation_note.as_deref().or_else(|| {
+            self.regularisation_status
+                .and_then(RegularisationStatus::note)
+        });
+        let shared_rows = learning_rows(
+            &self.shared_learning,
+            &self.shared_learning_libraries,
+            LearningMode::SingleArm,
+        )?;
+        let mut outcomes = BTreeMap::new();
+        for (name, run) in self.outcomes {
+            if run.schema_version != version
+                || run.estimation_mode != ModeField::SingleArm
+                || run.occasions != Some(waves)
+            {
+                return Err(io::Error::other(format!(
+                    "inconsistent single-arm report dimensions for {name:?}"
+                )));
+            }
+            outcomes.insert(name, run.summary_with_shared(&shared_rows)?);
+        }
+        let batch_status = match self.status.as_deref() {
+            Some("partial") => "partial",
+            Some("completed") | None if self.failed_outcomes.is_empty() => "completed",
+            Some("completed") | None => "partial",
+            Some(other) => {
+                return Err(io::Error::other(format!(
+                    "unknown batch report status {other:?}"
+                )))
+            }
+        };
+        Ok(json!({
+            "report_type": "batch", "estimation_mode": "single_arm", "status": batch_status,
+            "schema_version": version, "waves": waves,
             "trim": trim, "regularisation_status": status, "regularisation_note": note,
             "shared_laws_digest": self.shared_laws_digest, "outcomes": outcomes,
             "failed_outcomes": self.failed_outcomes, "batch_timings": self.batch_timings,
@@ -613,7 +1035,7 @@ impl PositivityView {
             "fold_digest": self.fold_digest, "domain": self.domain, "baseline": self.baseline,
             "exposure_law_digests": self.exposure_law_digests,
             "exposure_laws": self.exposure_laws, "observation_laws": self.observation_laws,
-            "policies": self.policies, "learning": learning_rows(&self.learning, &[])?, "timings": self.timings,
+            "policies": self.policies, "learning": learning_rows(&self.learning, &[], LearningMode::SharedOnly)?, "timings": self.timings,
         }))
     }
 }
@@ -622,6 +1044,7 @@ pub fn summary(bytes: &[u8]) -> io::Result<Summary> {
     summary_from_reader(io::Cursor::new(bytes))
 }
 
+#[derive(Clone, Copy)]
 enum SniffedKind {
     Positivity(u32),
     Plan(u32),
@@ -629,9 +1052,15 @@ enum SniffedKind {
     Run(u32),
 }
 
+#[derive(Clone, Copy)]
+struct SniffedHeader {
+    kind: SniffedKind,
+    estimation_mode: ModeField,
+}
+
 /// Sniff top-level header keys from the first 16 KiB of a JSON report so multi-GB Full-detail
 /// batch reports are parsed in a single streaming pass without a full-file Header pre-scan.
-fn sniff_report_header(prefix: &[u8]) -> Option<SniffedKind> {
+fn sniff_report_header(prefix: &[u8]) -> Option<SniffedHeader> {
     let mut i = 0usize;
     let len = prefix.len();
     let skip_ws = |idx: &mut usize| {
@@ -723,6 +1152,7 @@ fn sniff_report_header(prefix: &[u8]) -> Option<SniffedKind> {
     i += 1;
     let mut schema_version: Option<u32> = None;
     let mut report_type: Option<String> = None;
+    let mut estimation_mode = ModeField::Absent;
     let mut has_planner = false;
     let mut has_engine = false;
     let mut has_outcomes = false;
@@ -736,6 +1166,9 @@ fn sniff_report_header(prefix: &[u8]) -> Option<SniffedKind> {
         let Some(key) = read_string(&mut i) else {
             break;
         };
+        if key.contains('\\') {
+            return None;
+        }
         skip_ws(&mut i);
         if i >= len || prefix[i] != b':' {
             break;
@@ -755,6 +1188,17 @@ fn sniff_report_header(prefix: &[u8]) -> Option<SniffedKind> {
             }
             "report_type" => {
                 report_type = read_string(&mut i);
+            }
+            "estimation_mode" => {
+                let s = read_string(&mut i)?;
+                if s.contains('\\') {
+                    return None;
+                }
+                estimation_mode = if s == "single_arm" {
+                    ModeField::SingleArm
+                } else {
+                    ModeField::Invalid
+                };
             }
             "planner_version" => {
                 has_planner = true;
@@ -793,20 +1237,65 @@ fn sniff_report_header(prefix: &[u8]) -> Option<SniffedKind> {
 
     let version = schema_version?;
     if report_type.as_deref() == Some("positivity") {
-        return Some(SniffedKind::Positivity(version));
+        return Some(SniffedHeader {
+            kind: SniffedKind::Positivity(version),
+            estimation_mode,
+        });
     }
     if has_planner && !has_engine {
-        return Some(SniffedKind::Plan(version));
+        return Some(SniffedHeader {
+            kind: SniffedKind::Plan(version),
+            estimation_mode,
+        });
     }
     if has_engine && !has_planner {
         if has_outcomes {
-            return Some(SniffedKind::Batch(version));
+            return Some(SniffedHeader {
+                kind: SniffedKind::Batch(version),
+                estimation_mode,
+            });
         }
         if has_single_marker {
-            return Some(SniffedKind::Run(version));
+            return Some(SniffedHeader {
+                kind: SniffedKind::Run(version),
+                estimation_mode,
+            });
         }
     }
     None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FilterOptions<'a> {
+    include_eif: bool,
+    include_stage_predictions: bool,
+    header_only: bool,
+    validate_root_mode: bool,
+    allow_single_arm: bool,
+    require_single_arm: bool,
+    only_outcome: Option<&'a str>,
+}
+
+impl FilterOptions<'static> {
+    const COMPACT: Self = Self {
+        include_eif: false,
+        include_stage_predictions: false,
+        header_only: false,
+        validate_root_mode: false,
+        allow_single_arm: true,
+        require_single_arm: false,
+        only_outcome: None,
+    };
+
+    const HEADER_ONLY: Self = Self {
+        include_eif: false,
+        include_stage_predictions: false,
+        header_only: true,
+        validate_root_mode: false,
+        allow_single_arm: true,
+        require_single_arm: false,
+        only_outcome: None,
+    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -823,36 +1312,87 @@ enum FilterContainer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FilterAction {
     Skip,
+    ReplaceTrue,
     Copy,
     DescendObject(FilterContainer),
     DescendArray(FilterContainer),
 }
 
-fn filter_field_action(container: FilterContainer, key: &str, include_eif: bool) -> FilterAction {
+fn filter_field_action(
+    container: FilterContainer,
+    key: &str,
+    opts: FilterOptions,
+) -> FilterAction {
+    let keep_stage = opts.include_stage_predictions;
+    let is_projection = opts.include_eif || opts.include_stage_predictions;
     match container {
+        FilterContainer::Root if opts.header_only => match key {
+            "schema_version" | "report_type" | "planner_version" | "engine_version"
+            | "estimation_mode" => FilterAction::Copy,
+            "outcomes" => FilterAction::ReplaceTrue,
+            _ => FilterAction::Skip,
+        },
         FilterContainer::Root => match key {
-            "cross_fitted_laws" | "outer_membership" | "training_factors" => FilterAction::Skip,
+            "cross_fitted_laws" | "training_factors" => FilterAction::Skip,
+            "outer_membership" => {
+                if keep_stage {
+                    FilterAction::Copy
+                } else {
+                    FilterAction::Skip
+                }
+            }
+            "stage_predictions" => {
+                if keep_stage {
+                    FilterAction::Copy
+                } else if is_projection {
+                    FilterAction::Skip
+                } else {
+                    FilterAction::ReplaceTrue
+                }
+            }
             "outcomes" => FilterAction::DescendObject(FilterContainer::OutcomesMap),
-            "natural_factors" | "shift_factors" => {
+            "natural_factors" | "shift_factors" | "policy_factors" => {
                 FilterAction::DescendObject(FilterContainer::FactorsObj)
             }
             "learning" | "shared_learning" => {
                 FilterAction::DescendArray(FilterContainer::LearningObj)
             }
-            "natural" | "shift" | "contrast" => {
+            "natural" | "shift" | "contrast" | "policy" => {
                 FilterAction::DescendObject(FilterContainer::EstimateObj)
             }
             _ => FilterAction::Copy,
         },
-        // Keys in `outcomes` are arbitrary user outcome labels: never skip them.
-        FilterContainer::OutcomesMap => FilterAction::DescendObject(FilterContainer::RunObj),
+        // Keys in `outcomes` are arbitrary user outcome labels: never skip them unless filtered by --outcome.
+        FilterContainer::OutcomesMap => {
+            if opts.only_outcome.is_some_and(|want| key != want) {
+                FilterAction::Skip
+            } else {
+                FilterAction::DescendObject(FilterContainer::RunObj)
+            }
+        }
         FilterContainer::RunObj => match key {
-            "cross_fitted_laws" | "outer_membership" | "training_factors" => FilterAction::Skip,
-            "natural_factors" | "shift_factors" => {
+            "cross_fitted_laws" | "training_factors" => FilterAction::Skip,
+            "outer_membership" => {
+                if keep_stage {
+                    FilterAction::Copy
+                } else {
+                    FilterAction::Skip
+                }
+            }
+            "stage_predictions" => {
+                if keep_stage {
+                    FilterAction::Copy
+                } else if is_projection {
+                    FilterAction::Skip
+                } else {
+                    FilterAction::ReplaceTrue
+                }
+            }
+            "natural_factors" | "shift_factors" | "policy_factors" => {
                 FilterAction::DescendObject(FilterContainer::FactorsObj)
             }
             "learning" => FilterAction::DescendArray(FilterContainer::LearningObj),
-            "natural" | "shift" | "contrast" => {
+            "natural" | "shift" | "contrast" | "policy" => {
                 FilterAction::DescendObject(FilterContainer::EstimateObj)
             }
             _ => FilterAction::Copy,
@@ -872,7 +1412,7 @@ fn filter_field_action(container: FilterContainer, key: &str, include_eif: bool)
         },
         FilterContainer::EstimateObj => match key {
             "augmented_outcome" => FilterAction::Skip,
-            "participant_d" | "unit_d" | "unit_u" if !include_eif => FilterAction::Skip,
+            "participant_d" | "unit_d" | "unit_u" if !opts.include_eif => FilterAction::Skip,
             _ => FilterAction::Copy,
         },
     }
@@ -1093,7 +1633,7 @@ fn filter_array<R: BufRead, W: Write>(
     r: &mut R,
     w: &mut W,
     elem_kind: FilterContainer,
-    include_eif: bool,
+    opts: FilterOptions<'_>,
 ) -> io::Result<()> {
     expect_byte(r, b'[')?;
     w.write_all(b"[")?;
@@ -1111,7 +1651,7 @@ fn filter_array<R: BufRead, W: Write>(
         first = false;
         skip_ws(r)?;
         if peek_byte(r)? == Some(b'{') {
-            filter_object(r, w, elem_kind, include_eif)?;
+            filter_object(r, w, elem_kind, opts)?;
         } else {
             copy_value(r, w)?;
         }
@@ -1139,16 +1679,28 @@ fn filter_object<R: BufRead, W: Write>(
     r: &mut R,
     w: &mut W,
     container: FilterContainer,
-    include_eif: bool,
+    opts: FilterOptions<'_>,
 ) -> io::Result<()> {
     expect_byte(r, b'{')?;
     w.write_all(b"{")?;
     skip_ws(r)?;
     if peek_byte(r)? == Some(b'}') {
         r.consume(1);
+        if opts.validate_root_mode
+            && container == FilterContainer::RunObj
+            && opts.require_single_arm
+        {
+            return Err(io::Error::other(
+                "single-arm batch outcome must declare estimation_mode = single_arm",
+            ));
+        }
         w.write_all(b"}")?;
         return Ok(());
     }
+    let validate_mode =
+        opts.validate_root_mode && matches!(container, FilterContainer::Root | FilterContainer::RunObj);
+    let mut seen_schema: Option<u32> = None;
+    let mut seen_mode = ModeField::Absent;
     let mut emitted_any = false;
     let mut key_buf = Vec::with_capacity(64);
     loop {
@@ -1167,43 +1719,87 @@ fn filter_object<R: BufRead, W: Write>(
         };
         expect_byte(r, b':')?;
         skip_ws(r)?;
-        match filter_field_action(container, key.as_ref(), include_eif) {
-            FilterAction::Skip => {
-                skip_value(r)?;
+        if validate_mode && key.as_ref() == "schema_version" {
+            let mut val_buf = Vec::with_capacity(16);
+            copy_value(r, &mut val_buf)?;
+            seen_schema = serde_json::from_slice::<u32>(&val_buf).ok();
+            if emitted_any {
+                w.write_all(b",")?;
             }
-            FilterAction::Copy => {
-                if emitted_any {
-                    w.write_all(b",")?;
-                }
-                emitted_any = true;
-                w.write_all(&key_buf)?;
-                w.write_all(b":")?;
-                copy_value(r, w)?;
+            emitted_any = true;
+            w.write_all(&key_buf)?;
+            w.write_all(b":")?;
+            w.write_all(&val_buf)?;
+        } else if validate_mode && key.as_ref() == "estimation_mode" {
+            let mut val_buf = Vec::with_capacity(32);
+            copy_value(r, &mut val_buf)?;
+            let parsed: Result<String, _> = serde_json::from_slice(&val_buf);
+            if !matches!(parsed.as_deref(), Ok("single_arm")) {
+                return Err(io::Error::other("unsupported estimation_mode in report"));
             }
-            FilterAction::DescendObject(child) => {
-                if emitted_any {
-                    w.write_all(b",")?;
+            if !opts.allow_single_arm {
+                return Err(io::Error::other(
+                    "single-arm report requires schema_version 2",
+                ));
+            }
+            seen_mode = ModeField::SingleArm;
+            if emitted_any {
+                w.write_all(b",")?;
+            }
+            emitted_any = true;
+            w.write_all(&key_buf)?;
+            w.write_all(b":")?;
+            w.write_all(&val_buf)?;
+        } else {
+            match filter_field_action(container, key.as_ref(), opts) {
+                FilterAction::Skip => {
+                    skip_value(r)?;
                 }
-                emitted_any = true;
-                w.write_all(&key_buf)?;
-                w.write_all(b":")?;
-                if peek_byte(r)? == Some(b'{') {
-                    filter_object(r, w, child, include_eif)?;
-                } else {
+                FilterAction::ReplaceTrue => {
+                    if emitted_any {
+                        w.write_all(b",")?;
+                    }
+                    emitted_any = true;
+                    w.write_all(&key_buf)?;
+                    w.write_all(b":true")?;
+                    skip_value(r)?;
+                }
+                FilterAction::Copy => {
+                    if emitted_any {
+                        w.write_all(b",")?;
+                    }
+                    emitted_any = true;
+                    w.write_all(&key_buf)?;
+                    w.write_all(b":")?;
                     copy_value(r, w)?;
                 }
-            }
-            FilterAction::DescendArray(elem) => {
-                if emitted_any {
-                    w.write_all(b",")?;
+                FilterAction::DescendObject(child) => {
+                    if emitted_any {
+                        w.write_all(b",")?;
+                    }
+                    emitted_any = true;
+                    w.write_all(&key_buf)?;
+                    w.write_all(b":")?;
+                    if peek_byte(r)? == Some(b'{') {
+                        filter_object(r, w, child, opts)?;
+                    } else if opts.validate_root_mode && child == FilterContainer::RunObj {
+                        return Err(json_invalid("expected outcome report object"));
+                    } else {
+                        copy_value(r, w)?;
+                    }
                 }
-                emitted_any = true;
-                w.write_all(&key_buf)?;
-                w.write_all(b":")?;
-                if peek_byte(r)? == Some(b'[') {
-                    filter_array(r, w, elem, include_eif)?;
-                } else {
-                    copy_value(r, w)?;
+                FilterAction::DescendArray(elem) => {
+                    if emitted_any {
+                        w.write_all(b",")?;
+                    }
+                    emitted_any = true;
+                    w.write_all(&key_buf)?;
+                    w.write_all(b":")?;
+                    if peek_byte(r)? == Some(b'[') {
+                        filter_array(r, w, elem, opts)?;
+                    } else {
+                        copy_value(r, w)?;
+                    }
                 }
             }
         }
@@ -1218,6 +1814,20 @@ fn filter_object<R: BufRead, W: Write>(
             }
             Some(b'}') => {
                 r.consume(1);
+                if validate_mode {
+                    if seen_mode == ModeField::SingleArm && seen_schema != Some(2) {
+                        return Err(io::Error::other(
+                            "single-arm report requires schema_version 2",
+                        ));
+                    }
+                    if container == FilterContainer::RunObj
+                        && (seen_mode == ModeField::SingleArm) != opts.require_single_arm
+                    {
+                        return Err(io::Error::other(
+                            "batch outcome estimation_mode does not match batch header",
+                        ));
+                    }
+                }
                 w.write_all(b"}")?;
                 return Ok(());
             }
@@ -1230,10 +1840,10 @@ fn filter_object<R: BufRead, W: Write>(
 fn filter_report_json<R: BufRead, W: Write>(
     r: &mut R,
     w: &mut W,
-    include_eif: bool,
+    opts: FilterOptions<'_>,
 ) -> io::Result<()> {
     skip_ws(r)?;
-    filter_object(r, w, FilterContainer::Root, include_eif)?;
+    filter_object(r, w, FilterContainer::Root, opts)?;
     skip_ws(r)?;
     if peek_byte(r)?.is_some() {
         return Err(json_invalid("trailing content after JSON report"));
@@ -1243,7 +1853,7 @@ fn filter_report_json<R: BufRead, W: Write>(
 
 fn read_prefix_and_sniff<R: io::Read + io::Seek>(
     reader: &mut R,
-) -> io::Result<Option<SniffedKind>> {
+) -> io::Result<Option<SniffedHeader>> {
     let mut prefix = [0u8; 16 * 1024];
     let mut filled = 0usize;
     while filled < prefix.len() {
@@ -1257,14 +1867,45 @@ fn read_prefix_and_sniff<R: io::Read + io::Seek>(
     Ok(sniff_report_header(&prefix[..filled]))
 }
 
+fn validate_projection_header(kind: SniffedKind, mode: ModeField) -> io::Result<(bool, bool)> {
+    if mode == ModeField::Invalid {
+        return Err(io::Error::other("unsupported estimation_mode in report"));
+    }
+    match (kind, mode) {
+        (SniffedKind::Positivity(1), ModeField::Absent)
+        | (SniffedKind::Plan(margot_core::SCHEMA_VERSION | 2), ModeField::Absent)
+        | (SniffedKind::Batch(RUN_SCHEMA), ModeField::Absent)
+        | (SniffedKind::Run(RUN_SCHEMA), ModeField::Absent) => Ok((false, false)),
+        (SniffedKind::Batch(2) | SniffedKind::Run(2), ModeField::Absent) => Ok((true, false)),
+        (SniffedKind::Batch(2) | SniffedKind::Run(2), ModeField::SingleArm) => Ok((true, true)),
+        (SniffedKind::Positivity(_), ModeField::SingleArm) => Err(io::Error::other(
+            "positivity report must not declare estimation_mode",
+        )),
+        (SniffedKind::Plan(_), ModeField::SingleArm) => Err(io::Error::other(
+            "plan report must not declare estimation_mode",
+        )),
+        (SniffedKind::Batch(_) | SniffedKind::Run(_), ModeField::SingleArm) => Err(io::Error::other(
+            "single-arm report requires schema_version 2",
+        )),
+        _ => Err(io::Error::other(
+            "expected a version-1 or version-2 plan, positivity, or run report",
+        )),
+    }
+}
+
 impl PlanView {
-    fn into_summary(self, version: u32) -> Value {
+    fn into_summary(self, version: u32) -> io::Result<Value> {
+        if self.estimation_mode != ModeField::Absent {
+            return Err(io::Error::other(
+                "plan report must not declare estimation_mode",
+            ));
+        }
         let legacy = serde_json::from_value::<Trim>(self.canonical_request["study"].clone()).ok();
         let trim = self.trim.or_else(|| legacy.map(Trim::value));
         let status = self
             .regularisation_status
             .or_else(|| legacy.map(Trim::status));
-        json!({
+        Ok(json!({
             "report_type": "plan",
             "schema_version": version,
             "status": self.status,
@@ -1277,7 +1918,7 @@ impl PlanView {
             "task_counts": self.graph.map(|g| g.ledger),
             "memory_envelope": self.resources,
             "diagnostics": self.diagnostics,
-        })
+        }))
     }
 }
 
@@ -1285,76 +1926,61 @@ impl PlanView {
 /// stripping multi-GB Full-detail audit payloads while preserving named `natural`/`shift`/`contrast`
 /// estimates, unit influence curves (`unit_d`/`unit_u`), `config`, digests, and diagnostics.
 pub fn write_eif_projection_from_reader<R: io::Read + io::Seek, W: io::Write>(
-    mut reader: R,
+    reader: R,
     out: &mut W,
 ) -> io::Result<()> {
-    let sniffed = read_prefix_and_sniff(&mut reader)?;
-    if let Some(kind) = sniffed {
-        match kind {
-            SniffedKind::Positivity(1)
-            | SniffedKind::Plan(margot_core::SCHEMA_VERSION | 2)
-            | SniffedKind::Batch(RUN_SCHEMA | 2)
-            | SniffedKind::Run(RUN_SCHEMA | 2) => {}
-            _ => {
-                return Err(io::Error::other(
-                    "expected a version-1 or version-2 plan, positivity, or run report",
-                ));
-            }
-        }
-    } else {
-        // Unknown key order: validate header via filtered compact copy first (bounded memory).
-        let mut compact = Vec::with_capacity(256 * 1024);
-        {
-            let mut br = BufReader::with_capacity(512 * 1024, &mut reader);
-            filter_report_json(&mut br, &mut compact, false)?;
-        }
-        let header: Header = serde_json::from_slice(&compact)?;
-        let valid = if header.report_type.as_deref() == Some("positivity") {
-            header.schema_version == 1
-        } else {
-            matches!(
-                (
-                    header.planner_version.is_some(),
-                    header.engine_version.is_some(),
-                    header.schema_version
-                ),
-                (true, false, margot_core::SCHEMA_VERSION | 2) | (false, true, RUN_SCHEMA | 2)
-            )
-        };
-        if !valid {
-            return Err(io::Error::other(
-                "expected a version-1 or version-2 plan, positivity, or run report",
-            ));
-        }
-        reader.rewind()?;
-    }
-    let mut br = BufReader::with_capacity(512 * 1024, &mut reader);
-    filter_report_json(&mut br, out, true)?;
-    out.write_all(b"\n")?;
-    out.flush()
+    write_projection_from_reader(reader, out, true, false)
 }
 
-pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<Summary> {
+/// Stream a bounded projection of a report JSON directly to `out` in O(1) memory, optionally
+/// retaining unit influence functions (`include_eif`) and/or retained single-arm
+/// `stage_predictions` + `outer_membership` (`include_stage_predictions`), while stripping
+/// multi-GB Full-detail nuisance-law audit payloads.
+pub fn write_projection_from_reader<R: io::Read + io::Seek, W: io::Write>(
+    reader: R,
+    out: &mut W,
+    include_eif: bool,
+    include_stage_predictions: bool,
+) -> io::Result<()> {
+    write_projection_from_reader_for_outcome(
+        reader,
+        out,
+        include_eif,
+        include_stage_predictions,
+        None,
+    )
+}
+
+/// Same as [`write_projection_from_reader`], optionally restricting a batch report's `outcomes`
+/// map to a single outcome name in O(1) memory.
+pub fn write_projection_from_reader_for_outcome<R: io::Read + io::Seek, W: io::Write>(
+    mut reader: R,
+    out: &mut W,
+    include_eif: bool,
+    include_stage_predictions: bool,
+    only_outcome: Option<&str>,
+) -> io::Result<()> {
     let sniffed = read_prefix_and_sniff(&mut reader)?;
-    if let Some(SniffedKind::Plan(version)) = sniffed {
-        if !matches!(version, margot_core::SCHEMA_VERSION | 2) {
-            return Err(io::Error::other(
-                "expected a version-1 or version-2 plan or run report",
-            ));
+    let (allow_single_arm, require_single_arm) = if let Some(hdr) = sniffed {
+        let (allow, req) = validate_projection_header(hdr.kind, hdr.estimation_mode)?;
+        // If a schema-v2 batch header did not declare estimation_mode before `outcomes`,
+        // forbid a late root `estimation_mode` after `outcomes` unless fallback resolves it;
+        // fallback is O(1) memory via HEADER_ONLY when keys are non-canonical.
+        if matches!(hdr.kind, SniffedKind::Batch(2)) && !req {
+            (false, false)
+        } else {
+            (allow, req)
         }
-        let p: PlanView = serde_json::from_reader(&mut reader)?;
-        return Ok(Summary(p.into_summary(version)));
-    }
-    let mut filtered = Vec::with_capacity(256 * 1024);
-    {
-        let mut br = BufReader::with_capacity(512 * 1024, &mut reader);
-        filter_report_json(&mut br, &mut filtered, false)?;
-    }
-    let kind = if let Some(s) = sniffed {
-        s
     } else {
-        let header: Header = serde_json::from_slice(&filtered)?;
-        if header.report_type.as_deref() == Some("positivity") {
+        // Unknown key order or escaped keys: scan top-level header fields in O(1) memory,
+        // skipping all outcome payloads.
+        let mut header_bytes = Vec::with_capacity(4 * 1024);
+        {
+            let mut br = BufReader::with_capacity(512 * 1024, &mut reader);
+            filter_report_json(&mut br, &mut header_bytes, FilterOptions::HEADER_ONLY)?;
+        }
+        let header: Header = serde_json::from_slice(&header_bytes)?;
+        let kind = if header.report_type.as_deref() == Some("positivity") {
             SniffedKind::Positivity(header.schema_version)
         } else {
             match (header.planner_version, header.engine_version) {
@@ -1365,14 +1991,78 @@ pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<
                 (None, Some(_)) => SniffedKind::Run(header.schema_version),
                 _ => {
                     return Err(io::Error::other(
-                        "expected a version-1 or version-2 plan or run report",
-                    ))
+                        "expected a version-1 or version-2 plan, positivity, or run report",
+                    ));
                 }
+            }
+        };
+        let flags = validate_projection_header(kind, header.estimation_mode)?;
+        reader.rewind()?;
+        flags
+    };
+    let mut br = BufReader::with_capacity(512 * 1024, &mut reader);
+    filter_report_json(
+        &mut br,
+        out,
+        FilterOptions {
+            include_eif,
+            include_stage_predictions,
+            header_only: false,
+            validate_root_mode: true,
+            allow_single_arm,
+            require_single_arm,
+            only_outcome,
+        },
+    )?;
+    out.write_all(b"\n")?;
+    out.flush()
+}
+
+pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<Summary> {
+    let sniffed = read_prefix_and_sniff(&mut reader)?;
+    if let Some(SniffedHeader {
+        kind: SniffedKind::Plan(version),
+        ..
+    }) = sniffed
+    {
+        if !matches!(version, margot_core::SCHEMA_VERSION | 2) {
+            return Err(io::Error::other(
+                "expected a version-1 or version-2 plan or run report",
+            ));
+        }
+        let p: PlanView = serde_json::from_reader(&mut reader)?;
+        return Ok(Summary(p.into_summary(version)?));
+    }
+    let mut filtered = Vec::with_capacity(256 * 1024);
+    {
+        let mut br = BufReader::with_capacity(512 * 1024, &mut reader);
+        filter_report_json(&mut br, &mut filtered, FilterOptions::COMPACT)?;
+    }
+    let header: Header = serde_json::from_slice(&filtered)?;
+    if header.estimation_mode == ModeField::Invalid {
+        return Err(io::Error::other("unsupported estimation_mode in report"));
+    }
+    let kind = if let Some(s) = sniffed {
+        s.kind
+    } else if header.report_type.as_deref() == Some("positivity") {
+        SniffedKind::Positivity(header.schema_version)
+    } else {
+        match (header.planner_version, header.engine_version) {
+            (Some(_), None) => SniffedKind::Plan(header.schema_version),
+            (None, Some(_)) if header.outcomes.is_some() => {
+                SniffedKind::Batch(header.schema_version)
+            }
+            (None, Some(_)) => SniffedKind::Run(header.schema_version),
+            _ => {
+                return Err(io::Error::other(
+                    "expected a version-1 or version-2 plan or run report",
+                ))
             }
         }
     };
-    match kind {
-        SniffedKind::Positivity(version) => {
+    let single_arm = header.estimation_mode == ModeField::SingleArm;
+    match (kind, single_arm) {
+        (SniffedKind::Positivity(version), false) => {
             if version != 1 {
                 return Err(io::Error::other(format!(
                     "unsupported positivity report schema version {version}"
@@ -1380,22 +2070,36 @@ pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<
             }
             serde_json::from_slice::<PositivityView>(&filtered)?.summary()
         }
-        SniffedKind::Plan(version) if matches!(version, margot_core::SCHEMA_VERSION | 2) => {
+        (SniffedKind::Positivity(_), true) => Err(io::Error::other(
+            "positivity report must not declare estimation_mode",
+        )),
+        (SniffedKind::Plan(version), _) if matches!(version, margot_core::SCHEMA_VERSION | 2) => {
             let p: PlanView = serde_json::from_slice(&filtered)?;
-            Ok(p.into_summary(version))
+            p.into_summary(version)
         }
-        SniffedKind::Batch(RUN_SCHEMA) => {
+        (SniffedKind::Batch(RUN_SCHEMA), false) => {
             serde_json::from_slice::<BatchView<Timings>>(&filtered)?.summary(RUN_SCHEMA)
         }
-        SniffedKind::Batch(2) => {
+        (SniffedKind::Batch(2), false) => {
             serde_json::from_slice::<BatchView<MultiWaveTimings>>(&filtered)?.summary(2)
         }
-        SniffedKind::Run(RUN_SCHEMA) => {
+        (SniffedKind::Batch(2), true) => {
+            serde_json::from_slice::<SingleArmBatchView<MultiWaveSingleArmTimings>>(&filtered)?
+                .summary(2)
+        }
+        (SniffedKind::Run(RUN_SCHEMA), false) => {
             serde_json::from_slice::<RunView<Timings>>(&filtered)?.summary()
         }
-        SniffedKind::Run(2) => {
+        (SniffedKind::Run(2), false) => {
             serde_json::from_slice::<RunView<MultiWaveTimings>>(&filtered)?.summary()
         }
+        (SniffedKind::Run(2), true) => {
+            serde_json::from_slice::<SingleArmRunView<MultiWaveSingleArmTimings>>(&filtered)?
+                .summary()
+        }
+        (_, true) => Err(io::Error::other(
+            "single-arm estimation reports require schema version 2",
+        )),
         _ => Err(io::Error::other(
             "expected a version-1 or version-2 plan or run report",
         )),
@@ -1518,7 +2222,7 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
             };
             for row in run["estimates"].as_array().expect("estimates") {
                 let se = match row["estimand"].as_str() {
-                    Some("contrast") => show(row, "standard_error"),
+                    Some("contrast" | "policy") => show(row, "standard_error"),
                     Some("risk_ratio" | "mean_ratio") => {
                         show(&run["risk_ratio"], "log_standard_error")
                     }
@@ -1539,9 +2243,16 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                 } else {
                     show(row, "unavailable_reasons")
                 };
+                let oor = if row["estimand"].as_str() == Some("policy")
+                    && run["estimate_out_of_range"].as_bool() == Some(true)
+                {
+                    " [binary point outside [0, 1]]"
+                } else {
+                    ""
+                };
                 writeln!(
                     out,
-                    "{label}  {}  {}  {se}  {ci}",
+                    "{label}  {}  {}  {se}  {ci}{oor}",
                     field(&row["estimand"]),
                     show(row, "point")
                 )?;
@@ -1644,11 +2355,20 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
             )?;
         }
     } else {
-        writeln!(
-            out,
-            "Exposure domain: {}\nPolicy images (natural, shift): {}",
-            s["domain"], s["policy_images"]
-        )?;
+        let single_arm = s["estimation_mode"].as_str() == Some("single_arm");
+        if single_arm {
+            writeln!(
+                out,
+                "Estimation mode: single_arm\nExposure domain: {}\nPolicy image: {}",
+                s["domain"], s["policy_image"]
+            )?;
+        } else {
+            writeln!(
+                out,
+                "Exposure domain: {}\nPolicy images (natural, shift): {}",
+                s["domain"], s["policy_images"]
+            )?;
+        }
         if s["schema_version"] == 2 {
             writeln!(
                 out,
@@ -1687,6 +2407,12 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                     field(&row["unavailable_reasons"])
                 )?;
             }
+            if single_arm && s["estimate_out_of_range"].as_bool() == Some(true) {
+                writeln!(
+                    out,
+                    "    Note: binary point estimate lies outside [0, 1] (retained unprojected)"
+                )?;
+            }
             if !row["max_cumulative_weight_unweighted"].is_null()
                 || !row["max_cumulative_weight_weighted"].is_null()
             {
@@ -1713,7 +2439,7 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                 )?;
             }
         }
-        if s["risk_ratio"].is_null() {
+        if !single_arm && s["risk_ratio"].is_null() {
             writeln!(out, "Ratio: {}", field(&s["risk_ratio_absence_reason"]))?;
         }
         if let Some(degraded) = s["degraded_exposure_laws"].as_array() {
@@ -1735,9 +2461,9 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
         table_text(out, &s["learning"], LEARNING)?;
         if let Some(t) = s["timings"].as_object() {
             writeln!(out, "Timings (seconds)")?;
-            let (recovery, phases): (Vec<_>, Vec<_>) = t
-                .iter()
-                .partition(|(name, _)| name.starts_with("recovered_"));
+            let (recovery, phases): (Vec<_>, Vec<_>) = t.iter().partition(|(name, _)| {
+                name.starts_with("recovered_") || name.as_str() == "skipped_oversized_saves"
+            });
             for (name, value) in phases {
                 writeln!(out, "  {name}: {value}")?;
             }
@@ -2050,7 +2776,7 @@ fn timing_rows(timings: &Value) -> Vec<Value> {
     if let Some(t) = timings.as_object() {
         for (phase, seconds) in t {
             // The existing run and positivity CSVs have no count column.
-            if phase.starts_with("recovered_") {
+            if phase.starts_with("recovered_") || phase == "skipped_oversized_saves" {
                 continue;
             }
             if let Some(components) = seconds.as_array() {

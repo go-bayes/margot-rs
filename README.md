@@ -1,6 +1,6 @@
 # `margot-rs`
 
-> **Release `v0.4.0` (Alpha):** Pure-Rust (`#![forbid(unsafe_code)]`, zero-FFI) longitudinal modified treatment policy (LMTP) estimation engine and R client (`margotrs`). Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Input schemas, CLI options, learner presets and R helpers may still evolve before `1.0.0`.
+> **Release `v0.4.0` (Alpha):** Pure-Rust (`#![forbid(unsafe_code)]`, zero-FFI) longitudinal modified treatment policy (LMTP) estimation engine and R client (`margotrs`). Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)) · [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24764991.svg)](https://doi.org/10.5281/zenodo.24764991). Input schemas, CLI options, learner presets and R helpers may still evolve before `1.0.0`.
 
 `margot-rs` is a pure-Rust engine for estimating causal effects under *longitudinal modified treatment policies (LMTPs)*, built directly on the methodological foundations and open-source design of Iván Díaz, Nicholas Williams and their collaborators in the [`lmtp`](https://github.com/nt-williams/lmtp) R package. For most studies, start with `lmtp`: it is flexible, well validated and fast enough for typical analyses.
 

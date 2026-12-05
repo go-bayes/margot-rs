@@ -7,6 +7,15 @@ subtitle: "Pure-Rust longitudinal modified treatment policy estimation for outco
 
 Reach for `margot-rs` when longitudinal or outcome-wide studies exhaust memory or take days to run in R. `margot-rs` compiles Díaz and Williams’s *sequentially doubly robust (SDR)* estimator together with weighted parametric and tree learners, cross-policy nuisance-law sharing and constant-memory streaming I/O into a pure-Rust executable. For example, on a 16-core Apple Silicon workstation, `margot-rs v0.3.0` completes 120 full 10-fold multi-wave fits (40,000 participants across 40 outcomes and 3 shifts) in roughly 34 minutes at 2.5 GB peak RAM, while reproducing `lmtp::lmtp_contrast()` standard errors to machine precision (`< 3e-17`) and achieving nominal 94%–96% coverage across 1,000-replicate Monte Carlo simulations.
 
+::: {.callout-note title="Workstation footprint at a glance"}
+With `margot-rs`, large outcome-wide longitudinal studies run on a standard laptop in minutes at a few gigabytes of RAM:
+
+- **120 full 10-fold fits ($N = 40{,}024$, 40 outcomes × 3 shifts, `trees_4fam`):** ~34 minutes total at ~2.5 GB peak RAM on a 16-core Apple Silicon workstation, with warm shifts averaging 11 to 12 seconds per outcome.
+- **12 paired 3-wave fits ($N = 19{,}758$, 6 outcomes × 2 shifts, 10 threads):** 33.9 seconds with `trees_4fam` (~530 MB peak RAM) or 47.6 seconds with `five_fam_xbart` (~534 MB peak RAM).
+- **Large audit reports (4.09 GB `full` JSON):** stream-exported in 3.7 seconds at 15.4 MB Rust RAM and queried in R at ~153 MB peak RAM.
+- **Parity and calibration:** reproduces `lmtp::lmtp_contrast()` standard errors to `< 3e-17` and achieves nominal 94.5% to 95.9% empirical coverage across 1,000-replicate Monte Carlo simulations (full details in the [Technical Appendix](validation.qmd)).
+:::
+
 ## Why `margot-rs` is fast and memory-bounded
 
 Three design choices account for the speed and memory profile of `margot-rs`:
@@ -80,7 +89,7 @@ Every call to `margot_rs_lmtp()` enforces three safeguards by default. First, it
 
 ## Where to go next
 
-- **[Applied R Workflow](r-workflow.qmd):** preparing wide-format longitudinal data, choosing learner presets (`trees_4fam` vs `five_fam_xbart`), choosing `report_detail`, computing cross-shift contrasts, and plotting with `margot` and `lmtp`.
+- **[Applied R Workflow](r-workflow.qmd):** preparing wide-format longitudinal data, choosing learner presets (`trees_4fam` vs `five_fam_xbart`), choosing `report_detail`, running schema-v2 single-arm estimation across 1 to 64 occasions (including one-occasion censoring-only *augmented inverse probability weighting*, AIPW, and retained stage predictions), computing cross-shift contrasts, and plotting with `margot` and `lmtp`.
 - **[CLI, Batches & Checkpoints](cli-and-checkpoints.qmd):** running `plan`, `positivity`, `run-batch`, `inspect`, `export`, and `prune-law-store`, resuming across thread counts, and handling crash recovery.
 - **[Statistical Contract & Support Audits](methods-and-diagnostics.qmd):** causal and statistical estimands, SDR recursion, outcome-free positivity audits, trimming labels and degradation counts.
 - **[Technical Appendix: Validation & Performance](validation.qmd):** 1,000-replicate Monte Carlo coverage, 6-wave independent parity, streaming memory profiles and multi-model development disclosure.

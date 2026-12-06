@@ -4,6 +4,17 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
+## [0.4.1] - 2026-12-06
+
+### Changed
+- **Propensity and binary-outcome iterative GLM defaults (`r/margotrs`):** `margot_rs_library()` now uses `tolerance = 1e-6` and `max_iterations = 400L` for iterative GLMs (`logistic` and `proportional_odds`, including binary-outcome presets), while keeping closed-form continuous `ridge` unchanged at `penalty = 1e-4`, `tolerance = 1e-12`, and `max_iterations = 150L`. Exposure and observation presets default `glm_penalty = NULL` to `1e-2` and append strictly stronger standardised safeguard tiers from `c(0.1, 1.0)` above any explicit `glm_penalty` (yielding the three-tier ladder `c(0.01, 0.1, 1.0)` by default), eliminating high-dimensional L-BFGS convergence stalls without sacrificing held-out log-loss.
+- **Active-class categorical fitting for sparse discrete folds (`margot-learners`):** When a categorical training fold contains at least two observed classes alongside one or more absent domain levels, `proportional_odds`, `multinomial`, `forest`, and `hist_gbm` now fit on the active class subset, emit exact `0.0` probability for absent levels in declared domain order, and record `missing_classes` in `FitDiagnostics`. Training splits with fewer than two observed classes still fail closed with `Failure::MissingClasses`, tagged policies demanding positive mass at an absent destination still fail closed with `"zero fitted mass at policy-demanded destination"`, and full-support fits remain bit-for-bit unchanged.
+- **Planner `inner_folds` limit (`margot-core`):** Aligned `execution.tuning.inner_folds` validation to `2..=16` (matching `outer_folds`) so 10-fold inner CV validates cleanly in `margot-plan`.
+
+### Added
+- **Line-search stall diagnostic (`margot-learners`, `margot-engine`):** Added `Failure::LineSearchStalled` to distinguish backtracking line-search stalls from iteration-limit exhaustion (`Failure::DidNotConverge`), handled symmetrically during penalty-grid CV selection.
+- **R package `NEWS.md` (`r/margotrs`):** Added `r/margotrs/NEWS.md` so `news(package = "margotrs")` surfaces release notes directly in R.
+
 ## [0.4.0] - 2026-12-05
 
 ### Added

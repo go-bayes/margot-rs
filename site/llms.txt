@@ -1,4 +1,4 @@
-# margot-rs (v0.4.0)
+# margot-rs (v0.4.1)
 
 > Pure-Rust (#![forbid(unsafe_code)], zero-FFI) sequentially doubly robust (SDR) estimation engine for longitudinal modified treatment policies (LMTPs: 2 to 64 exposure occasions paired, 1 to 64 exposure or censoring-only occasions in schema-v2 single-arm mode), with an installable zero-FFI R client (`margotrs`). Built on the methodological foundations of Iván Díaz, Nicholas Williams and collaborators (`lmtp`).
 
@@ -12,7 +12,7 @@
 - [Statistical Contract, Trimming & Support Audits](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/methods-and-diagnostics.qmd): Target estimands, SDR recursion, outcome-free positivity audits, `interval_status` (`nominal` / `approximate_binding_trim` / `unavailable`), and diagnostics.
 - [Technical Appendix: Validation, Performance & Development](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/validation.qmd): 1,000-replicate Monte Carlo coverage, independent 6-wave R SDR and `lmtp` parity, scale/translation invariance, O(1)-memory streaming benchmarks, and development disclosure.
 - [CLI, Schema v2 & R Function Reference](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/reference.qmd): Structured tables of flags, exit codes, schema keys, and exported R functions.
-- [Release History (Changelog)](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/changelog.qmd): Versioned changes from `v0.1.0-alpha.1` through `v0.4.0`.
+- [Release History (Changelog)](https://raw.githubusercontent.com/go-bayes/margot-rs/main/site/changelog.qmd): Versioned changes from `v0.1.0-alpha.1` through `v0.4.1`.
 
 ## Repository Specifications & Release Notes
 - [README](https://raw.githubusercontent.com/go-bayes/margot-rs/main/README.md)

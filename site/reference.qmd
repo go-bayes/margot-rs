@@ -1,9 +1,9 @@
 ---
 title: "CLI, Schema v2 & R Reference"
-subtitle: "Concise lookup tables for margot-rs v0.4.0 commands, exit codes, report tiers, and R functions"
+subtitle: "Concise lookup tables for margot-rs v0.4.1 commands, exit codes, report tiers, and R functions"
 ---
 
-Use this page as a compact reference for `margot-rs v0.4.0` commands, options, exported tables and R helpers. In R, run `?margot_rs_lmtp`, `?margot_rs_library` or `?margot_rs_contrast` for full argument documentation.
+Use this page as a compact reference for `margot-rs v0.4.1` commands, options, exported tables and R helpers. In R, run `?margot_rs_lmtp`, `?margot_rs_library` or `?margot_rs_contrast` for full argument documentation.
 
 ## 1. CLI subcommands
 

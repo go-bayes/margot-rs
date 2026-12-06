@@ -27,7 +27,7 @@ margot-rs --version   # expect: margot-rs 0.5.0 (schema 1)
 margotrs::margotrs_version()
 ```
 
-When `margot-rs` is absent from `PATH`, download a prebuilt binary from GitHub Releases or build from source (Rust 1.89+, `cargo build --release --locked --bin margot-rs`) and set `MARGOT_RS_BIN=/path/to/target/release/margot-rs`. Install the pure-R client with `R CMD INSTALL r/margotrs`.
+When `margot-rs` is absent from `PATH`, download a prebuilt release binary from GitHub Releases once published, or build `v0.5.0` from source (Rust 1.89+, `cargo build --release --locked --bin margot-rs`) and set `MARGOT_RS_BIN=/path/to/target/release/margot-rs`. Install the pure-R client with `R CMD INSTALL r/margotrs`.
 
 ## 3. Non-negotiable operational invariants
 
@@ -36,14 +36,14 @@ Follow all eight rules before writing code, launching a run, or reporting estima
 1. **Keep outputs outside Git repositories.** Leave `allow_in_repo = FALSE` on real study data; write `out_dir`, `checkpoint_dir`, and `law_store_dir` to dedicated scratch or study output directories.
 2. **Default to `report_detail = "eif"`.** `eif` produces compact reports (~0.5 MB per outcome at $N = 40{,}000$) while keeping centred unit influence functions (`unit_d`) needed by `margotrs_eif()`, cross-policy `margotrs_contrast()`, `margotrs_as_lmtp()`, and `margotrs_as_lmtp_contrast()`. Use `"compact"` only when no cross-policy EIF contrasts are needed, and `"full"` only when auditing fold-level predictions or setting `retain_stage_predictions = TRUE` on `margotrs_lmtp_policy_mean()`.
 3. **Audit positivity before touching outcomes.** Build one outcome-free `spec <- margotrs_lmtp_spec(...)` (`censoring` strictly `R2..RT` or `NULL`), run `margotrs_lmtp_positivity()` with a shared `law_store_dir`, then pass the same `spec`, `learners`, and `law_store_dir` (plus optional separate `outcome_data`) to estimation.
-4. **Honestly declare baseline weight mechanics.** When supplying `weight` under `inference = "interval_required"`, set `weight_mechanism = "known_baseline_rule"` only for weights from a known baseline design rule, and list every baseline covariate used to form those weights in `weight_dependencies` (or `character(0)` if independent). Unknown or estimated weights require `inference = "point_only"`.
+4. **Honestly declare baseline weight mechanics.** When supplying `weight` under `inference = "interval_required"`, set `weight_mechanism = "known_baseline_rule"` only for weights from a known baseline design rule, and list every baseline covariate used to form those weights in `weight_dependencies` (or `character(0)` if independent). Unknown or estimated weights cannot use `inference = "interval_required"`; set `inference = "point_allowed"` or `"point_only"`.
 5. **Inspect `interval_status` before quoting confidence intervals.** Read `interval_status` from `margotrs_effects()`, `margotrs_contrast()`, or `estimates.csv`:
    - `"nominal"` — untrimmed (`trim = 1.0`) or default trimming (`trim = 0.999`) where at most 1% of positive weights hit the cap.
    - `"approximate_binding_trim"` — more than 1% of positive weights hit the empirical cap; the reported interval is a fixed-cap plug-in approximation that can undercover. State that label beside every reported confidence interval.
    - `"unavailable"` — report the point estimate only and surface `unavailable_reasons`.
 6. **Respect fail-fast degradation gates.** Both `fail_on_degraded_exposure_law` and `fail_on_degraded_nuisance_law` default to `TRUE` across all three workflows (paired with `continue_on_outcome_error = TRUE` in batches). Shared exposure or pre-terminal observation degradation aborts fatally with top-level `degraded_laws` candidate failure diagnostics; outcome-specific nuisance degradation isolates into `fit$status$failed_outcomes`. Never silently pass `allow_degraded = TRUE` to `margotrs_effects()` or `margotrs_eif()` without investigating why non-intercept candidates failed.
 7. **Keep checkpoints and law stores isolated per engine version.** Law store v3 (`laws/v3/`) and outcome checkpoints bind the engine build stamp and configuration digest. Start a fresh directory after upgrading `margot-rs`, or clean obsolete files with `margotrs_prune_law_store(dir, stale_builds = TRUE, dry_run = TRUE)` before pruning.
-8. **Respect directory layout rules.** `--law-store-dir` may match `--checkpoint-dir` or sit beside it as a sibling directory; keep the two paths non-nested and under exclusive write control.
+8. **Respect directory layout rules.** In CLI `run-batch`, `--law-store-dir` may match `--checkpoint-dir` or sit beside it as a sibling directory (never nested). In CLI `run` / `positivity` and R `margotrs_lmtp_positivity()`, pass either one or the same path rather than two distinct directories; in R `margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`, per-policy checkpoint subdirectories require `law_store_dir` and `checkpoint_dir` to be distinct sibling directories. Keep both paths under exclusive write control.
 
 ## 4. Canonical R workflow (`margotrs 0.5.0`)
 
@@ -97,15 +97,12 @@ fit <- margotrs_lmtp_paired(
   law_store_dir = law_store
 )
 
-# 4. reopen losslessly from disk, inspect diagnostics, tidy effects, contrasts & adapters
+# 4. reopen losslessly from disk, inspect diagnostics, tidy effects, contrasts & lazy EIF
 fit  <- margotrs_read(file.path(study_out, "paired"))
 diag <- margotrs_diagnostics(fit)
 eff  <- margotrs_effects(fit)
 ctr  <- margotrs_contrast(fit, policy = "shift_up", reference = "shift_down", scale = "difference")
 eif  <- margotrs_eif(fit, outcome = "y_cont", policy = "shift_up", arm = "shift")
-# lmtp interop:
-lmtp_up <- margotrs_as_lmtp(fit, outcome = "y_cont", policy = "shift_up", arm = "shift")
-ctr_obj <- margotrs_as_lmtp_contrast(fit, scale = "difference", outcome = "y_cont", policy = "shift_up")
 
 # 5. T = 1 censoring-only AIPW with retained stage predictions (no dummy exposure needed)
 co_spec <- margotrs_lmtp_spec(
@@ -123,6 +120,11 @@ co_fit <- margotrs_lmtp_policy_mean(
 )
 sp <- margotrs_stage_predictions(co_fit, outcome = "y_cont")
 # two-policy single-arm contrast: margotrs_contrast(sa_a, ref = sa_b, scale = "difference")
+
+# 6. optional lmtp / ife adapters (requires Suggests packages ife for margotrs_as_lmtp(),
+#    lmtp for lmtp::lmtp_contrast())
+# lmtp_up <- margotrs_as_lmtp(fit, outcome = "y_cont", policy = "shift_up", arm = "shift")
+# ctr_obj <- margotrs_as_lmtp_contrast(fit, scale = "difference", outcome = "y_cont", policy = "shift_up")
 ```
 
 ## 5. Canonical CLI workflow
@@ -166,8 +168,8 @@ margot-rs prune-law-store "$WORK/law_store" --stale-builds
 | Exit code | Meaning | Action |
 |---|---|---|
 | `0` | Completed cleanly | Inspect diagnostics and `interval_status` before reporting. |
-| `2` | Invalid request, schema error, degraded-law gate (`degraded_laws` emitted beside `error`), all batch outcomes failed (`AllBatchOutcomesFailed`), checkpoint mismatch, or fatal worker error | Inspect structured JSON error and `degraded_laws` payload before retrying. |
-| `3` | Partial batch under `--continue-on-outcome-error` (`status = "partial"`) | Completed outcomes are valid and exported; inspect `failed_outcomes` (including `degraded_laws` when `stage = "degraded_nuisance"`), repair failing endpoints, and re-run with the same `--checkpoint-dir` to retry only failed outcomes. |
+| `2` | Invalid request, schema error, degraded-law gate (emits top-level `degraded_laws` beside `error` when a degradation gate triggers), all batch outcomes failed (`AllBatchOutcomesFailed`), checkpoint mismatch, or fatal worker error | Inspect structured JSON `error` (and `degraded_laws` when present) before retrying. |
+| `3` | Partial batch under `run-batch --continue-on-outcome-error` (`status = "partial"`) | `run-batch` writes a valid partial `report.json` (run `margot-rs export` for CSVs; `margotrs` exports automatically); inspect `failed_outcomes` (including `degraded_laws` when `stage = "degraded_nuisance"`), repair failing endpoints, and re-run with the same `--checkpoint-dir` to retry only failed outcomes. |
 
 - **Thread-invariant resume:** You may change `--threads` when resuming a batch from `--checkpoint-dir`. With `record_timings = false` (the `v0.5.0` R default), resumed reports are byte-identical across thread counts, and toggling `fail_on_degraded_*_law` preserves checkpoint compatibility digests while enforcing the current run's gates on restore.
-- **Interrupted R recovery guard:** When an R client process dies mid-run, the next call on the same `out_dir` automatically recovers `.margot-run.lock` / `.margot-client.lock`. When a recovery process itself dies mid-rollback, a sibling `.recovering` guard file remains to block concurrent writes—confirm that the PID recorded in that file is no longer running, remove the `.recovering` file, and retry.
+- **Interrupted R recovery guard:** When an R client process dies mid-run, the next call on the same `out_dir` automatically recovers stale `.margot-run.lock` / `.margot-client.lock` files; if a prior `manifest.json` or completed policy subdirectory already exists on disk from before the interruption, pass `overwrite = TRUE` (with `checkpoint_dir` and `law_store_dir` to reuse completed work) or write to a fresh `out_dir`. When a recovery process itself dies mid-rollback, a sibling `.margot-run.lock.recovering` or `.margot-client.lock.recovering` guard file remains to block concurrent writes—confirm that the PID recorded in that file is no longer running, remove that file, and retry.

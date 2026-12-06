@@ -18,7 +18,7 @@ To verify the sequentially doubly robust (SDR) recursion and finite-cluster vari
 
 ## 2. Monte Carlo calibration (1,000 replicates)
 
-We evaluated finite-sample bias, variance calibration and 95% confidence-interval coverage across 1,000 synthetic replicates per scenario using the shipped `v0.3.0` defaults (`glm_penalty = 1e-4`, `glm_standardize = TRUE`, `trim = 0.999` unless varied). Every cell below completed with **zero errors, zero degraded laws, zero failed candidates and zero combiner fallbacks**.
+We evaluated finite-sample bias, variance calibration and 95% confidence-interval coverage across 1,000 synthetic replicates per scenario using the shipped `v0.3.0` defaults (`glm_penalty = 1e-4`, `glm_standardize = TRUE`, `trim = 0.999` unless varied). These Monte Carlo calibration tables have not yet been rerun under the `v0.4.1`/`v0.5.0` propensity-ladder defaults. Every cell below completed with **zero errors, zero degraded laws, zero failed candidates and zero combiner fallbacks**.
 
 | Scenario | Replicates | Mean \|Bias\| / SD | SE / SD | 95% coverage (±MC SE) | `interval_status` |
 |---|---:|---:|---:|---:|---|

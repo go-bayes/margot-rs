@@ -18,7 +18,7 @@ Reach for `margot-rs` when longitudinal or outcome-wide studies exhaust memory o
 
 ## Install
 
-Download a prebuilt binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases) (or build from source with Rust 1.89 or later), then install the pure-R `margotrs` package (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
+Download a prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases) once published, or build `v0.5.0` from source with Rust 1.89 or later, then install the pure-R `margotrs` package (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
 
 ```sh
 cargo build --release --locked --bin margot-rs

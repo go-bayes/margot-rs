@@ -29,7 +29,7 @@ To enforce strict outcome blinding in pre-registered pipelines, pass a cohort da
 
 Five explicit constructors build `"margotrs_lmtp_policy"` objects, each supporting optional `waves` subset scheduling (leaving unshifted occasions at the identity map so the engine skips redundant exposure laws automatically):
 
-1. **`margotrs_lmtp_policy_shift(delta, waves = NULL)`:** additive integer shift by `delta` clamped to the endpoints of `exposure_domain` (fails closed on gapped domains).
+1. **`margotrs_lmtp_policy_shift(delta, waves = NULL)`:** additive integer shift by `delta` clamped to the endpoints of `exposure_domain` (fails closed if any clamped shifted level falls outside `exposure_domain`).
 2. **`margotrs_lmtp_policy_static(level, waves = NULL)`:** sets exposure to a single target integer `level` in `exposure_domain`.
 3. **`margotrs_lmtp_policy_map(images = NULL, by_occasion = NULL, waves = NULL)`:** arbitrary deterministic map over `exposure_domain`, either shared across occasions (`images`) or varying by occasion (`by_occasion`).
 4. **`margotrs_lmtp_policy_kernel(matrix = NULL, by_occasion = NULL, waves = NULL)`:** exogenous row-stochastic transition matrix over `exposure_domain`.
@@ -112,7 +112,7 @@ fit <- margotrs_lmtp_paired(
 )
 ```
 
-Both `fail_on_degraded_exposure_law` and `fail_on_degraded_nuisance_law` default to `TRUE`, paired with `continue_on_outcome_error = TRUE` in batches so outcome-specific nuisance degradation isolates cleanly into `fit$status$failed_outcomes` (with structured `degraded_laws` records) while shared exposure or pre-terminal observation degradation aborts fatally. `record_timings` and `retain_input_json` both default to `FALSE` for thread-invariant checkpoint resume and low disk usage.
+Both `fail_on_degraded_exposure_law` and `fail_on_degraded_nuisance_law` default to `TRUE`, paired with `continue_on_outcome_error = TRUE` in batches so outcome-specific nuisance degradation isolates cleanly into `fit$status$failed_outcomes` (a flat `data.frame` with columns `policy`, `outcome`, `stage`, `error`, and `degraded_tasks`, while full nested `degraded_laws` candidate records live in each policy's `report.json` and on fatal `margotrs_engine_error` conditions) while shared exposure or pre-terminal observation degradation aborts fatally. `record_timings` and `retain_input_json` both default to `FALSE` for thread-invariant checkpoint resume and low disk usage.
 
 ## Single-arm estimation (`margotrs_lmtp_policy_mean()`) and `T = 1` censoring-only AIPW
 
@@ -172,7 +172,8 @@ diag <- margotrs_diagnostics(fit)
 # 4. lazy per-outcome atomic EIF extraction
 eif_up <- margotrs_eif(fit, outcome = "y_cont", policy = "shift_up", arm = "shift")
 
-# 5. explicit lmtp / ife adapters (reproducing margot-rs SEs to < 3e-17)
+# 5. explicit lmtp / ife adapters (optional Suggests packages: ife for margotrs_as_lmtp(),
+#    lmtp for lmtp::lmtp_contrast(); reproduces margot-rs SEs to < 3e-17)
 lmtp_up   <- margotrs_as_lmtp(fit, outcome = "y_cont", policy = "shift_up", arm = "shift")
 lmtp_down <- margotrs_as_lmtp(fit, outcome = "y_cont", policy = "shift_down", arm = "shift")
 lmtp::lmtp_contrast(lmtp_up, ref = lmtp_down)

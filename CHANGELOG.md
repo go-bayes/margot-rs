@@ -4,7 +4,7 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
-## [Unreleased]
+## [0.5.0] - 2026-12-06
 
 ### Added
 - **Structured degraded-law diagnostics (`margot-engine`):** `EngineError::DegradedExposureLaw`, `EngineError::DegradedNuisanceLaw`, `EngineError::AllBatchOutcomesFailed`, exit-2 top-level `degraded_laws`, and `BatchOutcomeFailure::degraded_laws` (with `stage = "degraded_nuisance"`) now preserve `failed_candidates`, `failure_reasons`, and `surviving_candidates` in both JSON and text outputs.
@@ -98,5 +98,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Outcome-wide batch estimation (`run-batch`) sharing cross-fitted exposure and pre-outcome observation laws across outcomes, with checkpoint recovery and deterministic multithreading (`--threads N`).
 - Pure-R companion package `r/margotrs` (`NeedsCompilation: no`) providing input builders, validated learner presets, execution wrappers and CSV table importers.
 
-[Unreleased]: https://github.com/go-bayes/margot-rs/compare/v0.1.0-alpha.1...HEAD
+[0.4.1]: https://github.com/go-bayes/margot-rs/releases/tag/v0.4.1
+[0.4.0]: https://github.com/go-bayes/margot-rs/releases/tag/v0.4.0
+[0.3.0]: https://github.com/go-bayes/margot-rs/releases/tag/v0.3.0
+[0.2.2-alpha.1]: https://github.com/go-bayes/margot-rs/releases/tag/v0.2.2-alpha.1
+[0.2.0-alpha.1]: https://github.com/go-bayes/margot-rs/releases/tag/v0.2.0-alpha.1
 [0.1.0-alpha.1]: https://github.com/go-bayes/margot-rs/releases/tag/v0.1.0-alpha.1

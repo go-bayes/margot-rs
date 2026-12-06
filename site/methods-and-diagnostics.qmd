@@ -29,12 +29,12 @@ For each arm (natural course and shifted regime in paired mode, or the target po
 
 ## Outcome-free positivity auditing
 
-Checking empirical positivity *before* inspecting outcomes protects study design from outcome-driven revision. `margotrs_lmtp_positivity()` (and `margot-rs positivity`) shares the exact same outcome-free `margotrs_lmtp_spec()` object as estimation, audits exposure support across 1 to 64 occasions (fitting pre-outcome observation models whenever explicit `censoring` masks are supplied across at least two occasions), enforces fail-fast exposure and nuisance degradation gates by default, evaluates one or more candidate shift policies on held-out folds, and reports:
+Checking empirical positivity *before* inspecting outcomes protects study design from outcome-driven revision. `margotrs_lmtp_positivity()` (and `margot-rs positivity`) shares the exact same outcome-free `margotrs_lmtp_spec()` object as estimation, audits exposure support across 1 to 64 occasions (fitting pre-outcome observation models whenever explicit `censoring` masks are supplied across at least two occasions), evaluates one or more candidate shift policies on held-out folds, and enforces fail-fast exposure and nuisance degradation gates by default in R (`margotrs_lmtp_positivity()` sets both `fail_on_degraded_exposure_law` and `fail_on_degraded_nuisance_law` to `TRUE`; raw CLI `PositivityConfig` JSON defaults both optional flags to `false` when omitted). Positivity reports surface:
 
 - observed versus policy-implied exposure prevalence at every occasion;
-- zero-mass destination counts (instances where a policy assigns an exposure level with zero fitted support);
-- minimum fitted exposure probability (`min_exposure_prob`), minimum policy-destination probability (`min_policy_destination_prob`) and minimum observation probability (`min_observation_prob`);
-- effective sample size (`ESS`), extreme factor fractions outside `[0.1, 10]` and retained factor mass under the chosen `trim` threshold.
+- zero-mass destination counts (`zero_fitted_destination_mass_count`, instances where a policy assigns an exposure level with zero fitted support);
+- minimum positive fitted probabilities on observed rows (`min_positive_observed_mass` for exposure laws and `min_positive_q_on_observed` for pre-outcome observation laws) plus `degraded_exposure_laws` and `degraded_nuisance_laws`;
+- effective sample size (`exposure_only.ess`, `pre_outcome_retention_adjusted.ess`, and `capped_ess`), extreme ratio fractions (`upper_tail_gt_10_fraction`, `lower_tail_lt_0_1_fraction`) and preview retained factor mass (`retained_factor_mass_fraction`) under the chosen `trim` threshold.
 
 When `positivity` writes to `--law-store-dir`, subsequent estimation runs automatically reuse those verified exposure and observation fits.
 

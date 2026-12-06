@@ -2166,9 +2166,8 @@ pub(crate) fn run_on_folds(
                                 None => p,
                             });
                             let kernel = policies[1][t];
-                            for d in 0..domain.len() {
+                            for (d, &pd) in law.g.iter().enumerate().take(domain.len()) {
                                 if kernel.probability(idx, d) > 0.0 {
-                                    let pd = law.g[d];
                                     min_policy_destination_prob =
                                         Some(match min_policy_destination_prob {
                                             Some(cur) => cur.min(pd),

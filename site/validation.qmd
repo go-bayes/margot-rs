@@ -1,9 +1,9 @@
 ---
 title: "Technical Appendix: Validation, Performance & Development"
-subtitle: "Independent parity checks, 1,000-replicate Monte Carlo coverage, streaming memory profiles, and development disclosure for v0.3.0"
+subtitle: "Independent parity checks, Monte Carlo calibration, streaming memory profiles, head-to-head R lmtp 1.5.4 benchmarks, and development disclosure (v0.3.0–v0.5.0)"
 ---
 
-This appendix documents the empirical checks conducted for `margot-rs v0.3.0`. All throughput and memory figures were measured on Apple Silicon (`arm64` macOS, Rust `1.94`–`1.96`, R `4.6.2`, `lmtp >= 1.5.0`, `ife >= 0.2.0`) using 16-core (16 threads) and 10-core (10 threads) workstations. The same pure safe Rust codebase (`#![forbid(unsafe_code)]`, 21 locked `crates.io` dependencies) compiles portably on x86-64 Linux; native x86-64 throughput qualification remains future work.
+This appendix documents the empirical checks conducted for `margot-rs` (`v0.3.0` through `v0.5.0`). All throughput and memory figures were measured on Apple Silicon (`arm64` macOS, Rust `1.94`–`1.96`, R `4.6.2`, `lmtp >= 1.5.0`, `ife >= 0.2.0`) using 16-core and 10-core workstations. The same pure safe Rust codebase (`#![forbid(unsafe_code)]`, 21 locked `crates.io` dependencies) compiles portably on x86-64 Linux; native x86-64 throughput qualification remains future work.
 
 ## 1. Independent estimator parity
 
@@ -72,7 +72,50 @@ We tested response rescaling, response translation, extreme covariate offsets an
 
 Live `SIGKILL` tests across four interruption boundaries (pre-publish backup, partial CSV retirement during `publishing`, post-`committed` cleanup and fresh `overwrite = FALSE` runs) plus mid-batch Rust checkpoint interruptions reproduced bit-identical estimates and CSV digests on resume. `margot-rs prune-law-store --stale-builds` verified full frame SHA-256 digests and preserved truncated or checksum-damaged files while removing valid stale-build frames.
 
-## 5. Development and AI-assisted engineering disclosure
+## 5. Head-to-head comparison with R `lmtp 1.5.4` (`v0.5.0`)
+
+To give R users a direct comparison on identical synthetic data, we benchmarked `margotrs 0.5.0` (`margot-rs 0.5.0`, `exposure_nonlinear` + `observation_nonlinear`, both `trees_4fam` and `five_fam_xbart`) against R `lmtp 1.5.4` (`SuperLearner 2.0.42` with `SL.mean`, `SL.glmnet 5.2`, `SL.ranger 0.18.0`, and `SL.xgboost 3.2.1.1`) under R `4.6.2` on Apple Silicon (`arm64` macOS). Both engines ran 5 outer cross-fitting folds, 5 inner SuperLearner folds, and untrimmed weights (`trim = 1.0`). R `lmtp` ran with 5 `future::multisession` outer-fold workers and single-threaded nuisance learners (`R_RANGER_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`, `MKL_NUM_THREADS=1`, `RCPP_PARALLEL_NUM_THREADS=1`). Full reproducible code and raw CSVs live in [`go-bayes/lmtp-bench` Experiment 049](https://github.com/go-bayes/lmtp-bench/tree/main/experiments/049-margotrs-v05-vs-lmtp).
+
+### Accuracy and coverage under nonlinear confounding (100 identical cohorts, $N = 2{,}000$)
+
+On a two-wave longitudinal shift ($d(a) = \min(a + 1, 7)$ vs natural course on a 7-level ordinal exposure) with nonlinear exposure, censoring, and outcome laws, unequal baseline weights, and exact analytically enumerated oracle truth, both engines ran at matched concurrency (5 workers vs 5 Rust threads) across 100 identical cohorts with zero errors and zero degraded laws:
+
+| Outcome & estimand (exact truth) | Engine | Bias | Policy RMSE (±MC SE) | SE / SD | 95% coverage | Median wall (s) |
+|:--|:--|---:|---:|---:|---:|---:|
+| Continuous difference (`0.2076`) | R `lmtp 1.5.4` (SL 4-fam) | `+0.0202` | `0.0253` (`±0.0016`) | `0.821` | `59.0%` | `32.09` |
+| Continuous difference (`0.2076`) | `margotrs` `trees_4fam` | `+0.0335` | `0.0373` (`±0.0015`) | `0.889` | `37.0%` | `1.15` |
+| Continuous difference (`0.2076`) | `margotrs` `five_fam_xbart` | **`+0.0089`** | **`0.0180`** (`±0.0012`) | `0.871` | **`84.0%`** | `1.39` |
+| Binary risk difference (`0.0501`) | R `lmtp 1.5.4` (SL 4-fam) | `+0.0106` | `0.0148` (`±0.0010`) | `0.947` | `79.0%` | `32.09` |
+| Binary risk difference (`0.0501`) | `margotrs` `trees_4fam` | `+0.0114` | `0.0157` (`±0.0010`) | `1.053` | `85.0%` | `1.15` |
+| Binary risk difference (`0.0501`) | `margotrs` `five_fam_xbart` | **`+0.0095`** | **`0.0144`** (`±0.0010`) | `1.044` | **`87.0%`** | `1.39` |
+| Binary log risk ratio (`0.1338`) | R `lmtp 1.5.4` (SL 4-fam) | `+0.0275` | `0.0375` (`±0.0022`) | `0.941` | `76.0%` | `32.09` |
+| Binary log risk ratio (`0.1338`) | `margotrs` `trees_4fam` | `+0.0291` | `0.0395` (`±0.0024`) | `1.029` | `81.0%` | `1.15` |
+| Binary log risk ratio (`0.1338`) | `margotrs` `five_fam_xbart` | **`+0.0238`** | **`0.0359`** (`±0.0024`) | `1.027` | **`85.0%`** | `1.39` |
+
+Under severe nonlinear confounding at $N = 2{,}000$, adding XBART (`five_fam_xbart`) makes a decisive difference: it reduced continuous-outcome policy RMSE by **28.9%** relative to R `lmtp 1.5.4` (`0.0180` vs `0.0253`; paired difference `+0.0073`, 95% MC CI `[+0.0052, +0.0094]`) and achieved the lowest bias and highest 95% coverage on all three estimands at **22.9× the speed** (`1.39 s` vs `32.09 s`). Without XBART, `trees_4fam` ran slightly faster (`1.15 s`) and matched R `lmtp` closely on the binary outcome, but trailed R `lmtp` on the hard nonlinear continuous outcome. For applied studies with nonlinear confounding, `five_fam_xbart` is therefore the recommended primary outcome preset, with `trees_4fam` reserved for fast exploratory checks.
+
+![Nonlinear two-wave LMTP accuracy and 95% coverage: margotrs 0.5.0 vs R lmtp 1.5.4](assets/fig1_accuracy_coverage.png)
+
+### Scaling of wall time and peak memory ($p = 51$ covariates)
+
+On a 16-core Apple Silicon workstation (`128 GiB` unified memory), we measured wall time and peak resident memory summed across each process group (including every R `multisession` worker and the Rust executable) across sample sizes $N \in \{1{,}000, 5{,}000, 20{,}000, 40{,}000\}$ ($M = 1$ outcome) and outcome-wide batches $M \in \{1, 5, 10\}$ ($N = 5{,}000$):
+
+| Workload ($p = 51$) | R `lmtp 1.5.4` (5 workers) | `margotrs` `trees_4fam` (5 / 14 thr) | `margotrs` `five_fam_xbart` (5 / 14 thr) | Speedup (5 / 14 thr) | Peak RAM reduction (5 / 14 thr) |
+|:--|:--|:--|:--|---:|---:|
+| $N = 1{,}000, M = 1$ | `74.8 s` · `3.98 GiB` | `5.1 s` (`0.15 GiB`) / `4.1 s` (`0.16 GiB`) | `7.1 s` (`0.15 GiB`) / `4.6 s` (`0.15 GiB`) | `11×–15×` / `16×–18×` | `27×` / `26×` |
+| $N = 5{,}000, M = 1$ | `349.7 s` (`5.8 m`) · `12.76 GiB` | `12.3 s` (`0.28 GiB`) / `7.5 s` (`0.29 GiB`) | `15.3 s` (`0.29 GiB`) / `10.4 s` (`0.31 GiB`) | `23×–29×` / `34×–47×` | `44×–46×` / `41×–44×` |
+| $N = 20{,}000, M = 1$ | `1,828.9 s` (`30.5 m`) · `25.18 GiB` | `32.1 s` (`0.53 GiB`) / `21.2 s` (`0.61 GiB`) | `38.8 s` (`0.53 GiB`) / `24.3 s` (`0.62 GiB`) | `47×–57×` / `75×–86×` | `47×–48×` / `41×–42×` |
+| $N = 40{,}000, M = 1$ | `4,338.2 s` (`72.3 m`) · `42.46 GiB` | `56.7 s` (`0.83 GiB`) / `35.7 s` (`1.06 GiB`) | `69.1 s` (`0.81 GiB`) / `49.3 s` (`1.11 GiB`) | `63×–77×` / `88×–122×` | `51×–53×` / `38×–40×` |
+| $N = 5{,}000, M = 5$ | `1,738.1 s` (`29.0 m`) · `14.66 GiB` | `20.3 s` (`0.29 GiB`) / `11.0 s` (`0.37 GiB`) | `35.0 s` (`0.30 GiB`) / `17.9 s` (`0.40 GiB`) | `50×–86×` / `97×–159×` | `48×–50×` / `37×–39×` |
+| $N = 5{,}000, M = 10$ | `3,474.4 s` (`57.9 m`) · `15.51 GiB` | `31.1 s` (`0.31 GiB`) / `15.2 s` (`0.39 GiB`) | `59.7 s` (`0.32 GiB`) / `27.4 s` (`0.41 GiB`) | `58×–112×` / `127×–228×` | `48×–50×` / `37×–39×` |
+
+Two structural differences explain the gap. First, parallel `multisession` workers in R `lmtp` duplicate large data frames and SuperLearner fits across five R processes, pushing peak RAM to `42.5 GiB` at $N = 40{,}000$ (beyond a 16–32 GiB laptop). By contrast, `margot-rs` keeps one cohort in memory and finishes the same panel in `36–69 s` at `0.81–1.11 GiB`. Second, for outcome-wide studies ($M = 5, 10$), `margot-rs` caches exposure and observation laws in `law_store_dir` and reuses them across every outcome, raising the 10-outcome speedup to **127× (`five_fam_xbart`)** and **228× (`trees_4fam`)** at 14 threads.
+
+![Wall time and peak RAM scaling: margotrs 0.5.0 vs R lmtp 1.5.4](assets/fig3_scaling_speed_memory.png)
+
+![Speedup and memory reduction factors of margotrs 0.5.0 over R lmtp 1.5.4](assets/fig4_speedup_memory_ratios.png)
+
+## 6. Development and AI-assisted engineering disclosure
 
 `margot-rs` was conceived and directed by Joseph Bulbulia to make outcome-wide longitudinal causal inference practical on local research workstations without compromising Robins–Hernán identification rules or `lmtp` interoperability.
 

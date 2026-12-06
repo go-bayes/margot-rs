@@ -16,7 +16,8 @@ With `margot-rs`, large outcome-wide longitudinal studies run on a standard lapt
 - **12 paired 3-wave fits ($N = 19{,}758$, 6 outcomes × 2 shifts, 10 threads):** 33.9 seconds with `trees_4fam` (~530 MB peak RAM) or 47.6 seconds with `five_fam_xbart` (~534 MB peak RAM).
 - **Bounded R-to-Rust streaming transport ($N = 47{,}224 \times 512$ covariates):** `margotrs_lmtp_spec()` runs in 0.06 s (+0.3 MB R heap), column-by-column streaming writes the shared cohort once in ~12 s (+73 MiB peak Vcells), and splicing four policies adds ~0.4 s total.
 - **Large audit reports (4.09 GB `full` JSON):** stream-exported in 3.7 seconds at 15.4 MB Rust RAM; `margotrs_fit` objects remain under 5 MB via disk-backed `inspect --format json` summaries and lazy per-outcome atomic EIF loading.
-- **Parity and calibration:** reproduces `lmtp::lmtp_contrast()` standard errors to `< 3e-17` and achieves nominal 94.5% to 95.9% empirical coverage across 1,000-replicate Monte Carlo simulations (full details in the [Technical Appendix](validation.qmd)).
+- **Parity and calibration:** reproduces `lmtp::lmtp_contrast()` standard errors to `< 3e-17` and achieves nominal 94.5% to 95.9% empirical coverage across 1,000-replicate Monte Carlo simulations.
+- **Head-to-head vs R `lmtp 1.5.4` (`v0.5.0`, `p = 51`):** at $N = 40{,}000$ ($M = 1$), `margotrs` completes in 36–49 s at ~1.1 GiB vs 72 min at 42.5 GiB for R `lmtp` (**88×–122× faster**, **38×–40× less RAM**); across $M = 10$ outcomes at $N = 5{,}000$, shared law storage delivers **127×–228× speedup** (`15–27 s` at `0.4 GiB` vs `58 min` at `15.5 GiB`), while `five_fam_xbart` achieves lower policy RMSE and higher 95% coverage than R `lmtp` under severe nonlinear confounding (full tables and plots in the [Technical Appendix](validation.qmd#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0)).
 :::
 
 ## Why `margot-rs` is fast and memory-bounded

@@ -398,24 +398,37 @@
   )
 }
 
+.margotrs_run_state <- new.env(parent = emptyenv())
+.margotrs_run_state$seq <- 0L
+
+.margotrs_new_run_id <- function() {
+  .margotrs_run_state$seq <- .margotrs_run_state$seq + 1L
+  sprintf("%s-%d-%d", format(Sys.time(), "%Y%m%dT%H%M%OS6Z", tz = "UTC"), Sys.getpid(), .margotrs_run_state$seq)
+}
+
+.margotrs_try_recover_stale_root_lock <- function(lock, out_dir) {
+  this_host <- as.character(Sys.info()[["nodename"]])
+  recover_lock <- paste0(lock, ".recovering")
+  if (!.margotrs_acquire_recovery_guard(recover_lock, this_host)) return(FALSE)
+  on.exit(unlink(recover_lock, expand = FALSE), add = TRUE)
+  if (!dir.exists(lock)) return(FALSE)
+  owner_path <- file.path(lock, "owner.json")
+  if (!file.exists(owner_path)) return(FALSE)
+  owner <- tryCatch(jsonlite::read_json(owner_path, simplifyVector = FALSE), error = function(e) NULL)
+  if (is.null(owner) || is.null(owner$pid) || is.null(owner$host)) return(FALSE)
+  if (!identical(as.character(owner$host), this_host)) return(FALSE)
+  if (.margotrs_pid_alive(as.numeric(owner$pid))) return(FALSE)
+  if (.margotrs_worker_alive_for_dir(lock, out_dir)) return(FALSE)
+  if (unlink(lock, recursive = TRUE, expand = FALSE) != 0L) return(FALSE)
+  message("recovered stale margot-rs run lock from dead PID ", owner$pid, " in ", out_dir)
+  TRUE
+}
+
 .margotrs_acquire_root_lock <- function(out_dir) {
   lock <- file.path(out_dir, ".margot-run.lock")
   if (!dir.create(lock, showWarnings = FALSE)) {
     if (dir.exists(lock)) {
-      owner_path <- file.path(lock, "owner.json")
-      owner <- if (file.exists(owner_path)) {
-        tryCatch(jsonlite::read_json(owner_path, simplifyVector = FALSE), error = function(e) NULL)
-      } else {
-        NULL
-      }
-      this_host <- as.character(Sys.info()[["nodename"]])
-      if (!is.null(owner) && identical(as.character(owner$host), this_host) &&
-          !.margotrs_pid_alive(as.numeric(owner$pid)) &&
-          !.margotrs_worker_alive_for_dir(lock, out_dir) &&
-          unlink(lock, recursive = TRUE, expand = FALSE) == 0L &&
-          dir.create(lock, showWarnings = FALSE)) {
-        message("recovered stale margot-rs run lock from dead PID ", owner$pid, " in ", out_dir)
-      } else {
+      if (!.margotrs_try_recover_stale_root_lock(lock, out_dir) || !dir.create(lock, showWarnings = FALSE)) {
         stop("output directory is locked by another margotrs workflow: ", out_dir, call. = FALSE)
       }
     } else {

@@ -795,11 +795,14 @@
 
   kind <- if (single_arm) "lmtp_policy_mean" else "lmtp_paired"
   estimation_mode <- if (single_arm) "single_arm" else "paired"
+  run_id <- .margotrs_new_run_id()
   metadata <- list(
+    run_id = run_id,
     engine_version = ver_info$engine_version,
     package_version = .margotrs_pkg_version(),
     estimation_mode = estimation_mode,
     waves = spec$waves,
+    outer_folds = as.integer(folds),
     n_participants = spec$n_participants,
     independent_units = spec$independent_units,
     sampling_unit = spec$sampling_unit,
@@ -833,6 +836,7 @@
 
   manifest <- list(
     contract_version = "0.5.0",
+    run_id = run_id,
     kind = kind,
     estimation_mode = estimation_mode,
     status = fit$status$overall,
@@ -1042,10 +1046,13 @@ margotrs_lmtp_positivity <- function(
     bin = bin_path
   )
 
+  run_id <- .margotrs_new_run_id()
   metadata <- list(
+    run_id = run_id,
     engine_version = ver_info$engine_version,
     package_version = .margotrs_pkg_version(),
     waves = spec$waves,
+    outer_folds = as.integer(folds),
     n_participants = spec$n_participants,
     independent_units = spec$independent_units,
     sampling_unit = spec$sampling_unit,
@@ -1062,6 +1069,7 @@ margotrs_lmtp_positivity <- function(
   res <- .margotrs_assemble_positivity(run, metadata = metadata, paths = paths)
   .margotrs_write_manifest(list(
     contract_version = "0.5.0",
+    run_id = run_id,
     kind = "lmtp_positivity",
     status = res$status$overall,
     metadata = metadata,

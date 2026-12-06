@@ -319,6 +319,18 @@ margotrs_eif.character <- function(x, ..., bin = NULL) {
   pmeta <- x$diagnostics$per_policy[[policy]]
   rpath <- x$paths$policies[[policy]]$report
   if (!file_test("-f", rpath)) stop("saved report.json not found: ", rpath, call. = FALSE)
+  # O(1) run-generation check via manifest.json catches any overwrite even when file size & estimates match
+  expected_run_id <- x$metadata$run_id
+  mpath <- x$paths$manifest
+  if (!is.null(expected_run_id) && nzchar(as.character(expected_run_id)) && !is.null(mpath)) {
+    if (!file_test("-f", mpath)) {
+      stop("manifest.json on disk is missing; saved run was overwritten or interrupted", call. = FALSE)
+    }
+    cur_man <- tryCatch(.margotrs_read_json(mpath), error = function(e) NULL)
+    if (is.null(cur_man) || !identical(as.character(.margotrs_or(cur_man$run_id, "")), as.character(expected_run_id))) {
+      stop("saved run on disk no longer matches this margotrs_fit (manifest run_id changed)", call. = FALSE)
+    }
+  }
   if (!is.null(pmeta$report_size) && is.finite(pmeta$report_size)) {
     cur_sz <- as.numeric(file.info(rpath)$size)
     if (!is.finite(cur_sz) || !identical(cur_sz, pmeta$report_size)) {
@@ -742,7 +754,25 @@ margotrs_contrast.margotrs_fit <- function(
     }
 
     # ratio on stored paired fit: reuse engine rows where available, lazily compute via EIF only where absent
-    parts <- list()
+    # check coarse compatibility before any EIF-unavailable ratio fallback can mask incompatible fits
+  if (!is.null(ref)) {
+    mx <- x$metadata
+    mr <- ref_obj$metadata
+    check_meta_eq <- function(field) {
+      vx <- mx[[field]]
+      vr <- mr[[field]]
+      if (is.null(vx) || is.null(vr) || is.na(vx) || is.na(vr)) return(TRUE)
+      if (is.numeric(vx) && is.numeric(vr)) return(identical(as.numeric(vx), as.numeric(vr)))
+      identical(as.character(vx), as.character(vr))
+    }
+    if (!check_meta_eq("trim") || !check_meta_eq("sampling_unit") ||
+        !check_meta_eq("independent_units") || !check_meta_eq("n_participants") ||
+        !check_meta_eq("outer_folds") || !check_meta_eq("seed")) {
+      stop("cannot contrast fits from different cohorts, folds, sampling units, or trim settings", call. = FALSE)
+    }
+  }
+
+  parts <- list()
     for (p in pols) {
       p_outcomes <- x$diagnostics$per_policy[[p]]$outcomes
       for (y in outs) {
@@ -880,6 +910,24 @@ margotrs_contrast.margotrs_fit <- function(
       independent_units = as.integer(.margotrs_or(x$metadata$independent_units, NA_integer_)),
       source = "eif", stringsAsFactors = FALSE
     )
+  }
+
+  # check coarse compatibility before any EIF-unavailable ratio fallback can mask incompatible fits
+  if (!is.null(ref)) {
+    mx <- x$metadata
+    mr <- ref_obj$metadata
+    check_meta_eq <- function(field) {
+      vx <- mx[[field]]
+      vr <- mr[[field]]
+      if (is.null(vx) || is.null(vr) || is.na(vx) || is.na(vr)) return(TRUE)
+      if (is.numeric(vx) && is.numeric(vr)) return(identical(as.numeric(vx), as.numeric(vr)))
+      identical(as.character(vx), as.character(vr))
+    }
+    if (!check_meta_eq("trim") || !check_meta_eq("sampling_unit") ||
+        !check_meta_eq("independent_units") || !check_meta_eq("n_participants") ||
+        !check_meta_eq("outer_folds") || !check_meta_eq("seed")) {
+      stop("cannot contrast fits from different cohorts, folds, sampling units, or trim settings", call. = FALSE)
+    }
   }
 
   parts <- list()

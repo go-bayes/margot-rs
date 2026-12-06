@@ -203,6 +203,12 @@ test_external_dir_and_lock_recovery <- function(root) {
   expect_error(margotrs:::.margotrs_assert_external_dir(file.path(repo, "out")), "Git checkout")
   stopifnot(nzchar(margotrs:::.margotrs_assert_external_dir(file.path(repo, "out"), allow_in_repo = TRUE)))
 
+  # SemVer 2.0 comparison including hyphenated pre-release and +build metadata
+  stopifnot(isTRUE(margotrs:::.margotrs_version_at_least("0.5.0+local", "0.5.0")),
+            isTRUE(margotrs:::.margotrs_version_at_least("0.5.1-rc-1", "0.5.0")),
+            !isTRUE(margotrs:::.margotrs_version_at_least("0.5.0-rc.1", "0.5.0")),
+            !isTRUE(margotrs:::.margotrs_version_at_least("0.4.1", "0.5.0")))
+
   # committed stale lock cleanup must preserve committed outputs
   out_dir <- file.path(root, "committed_run")
   dir.create(file.path(out_dir, "tables"), recursive = TRUE)
@@ -562,6 +568,16 @@ test_live_workflows <- function(root) {
   )
   cr <- margotrs_contrast(c1, ref = c2, scale = "ratio", bin = bin)
   stopifnot(nrow(cr) == 1L, identical(cr$interval_status, "unavailable"))
+  # incompatible outer_folds on compact fits must still error (never hidden by unavailable fallback)
+  c2_f3 <- margotrs_lmtp_policy_mean(
+    spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+    policies = list(natural = margotrs_lmtp_policy_map(images = 0:1)),
+    outcome_data = out_df, final_masks = "r3_y", learners = fast_lrn,
+    folds = 3L, inner_folds = 2L, trim = 1, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "compact_2_f3"), law_store_dir = law_store,
+    report_detail = "compact", bin = bin
+  )
+  expect_error(margotrs_contrast(c1, ref = c2_f3, scale = "ratio", bin = bin), "cannot contrast fits")
 
   # 12. Law store dry-run prune
   pruned <- margotrs_prune_law_store(law_store, dry_run = TRUE, bin = bin)

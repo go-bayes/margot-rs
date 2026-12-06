@@ -3,8 +3,9 @@
 .margotrs_min_engine_version <- "0.5.0"
 
 .margotrs_version_at_least <- function(actual, minimum) {
-  core <- sub("-.*$", "", actual)
-  is_pre <- grepl("-", actual, fixed = TRUE)
+  no_build <- sub("\\+.*$", "", actual)
+  core <- sub("-.*$", "", no_build)
+  is_pre <- grepl("-", no_build, fixed = TRUE)
   v_act <- numeric_version(core)
   v_min <- numeric_version(minimum)
   if (v_act > v_min) return(TRUE)
@@ -49,7 +50,7 @@
     stop("margot-rs --version exited ", st, " at ", bin_path, ": ", paste(out, collapse = "\n"), call. = FALSE)
   }
   line <- paste(trimws(out), collapse = " ")
-  m <- regexec("margot-rs\\s+([0-9]+\\.[0-9]+\\.[0-9]+(?:-[A-Za-z0-9.]+)?)\\s+\\(schema\\s+([0-9]+)\\)", line, perl = TRUE)
+  m <- regexec("margot-rs\\s+([0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?)\\s+\\(schema\\s+([0-9]+)\\)", line, perl = TRUE)
   hit <- regmatches(line, m)[[1L]]
   if (length(hit) < 3L) {
     stop("unexpected margot-rs --version output at ", bin_path, ": ", line, call. = FALSE)

@@ -451,9 +451,7 @@ impl<T: Serialize> RunView<T> {
             || self.stage_predictions
             || self.config.retain_stage_predictions
         {
-            return Err(io::Error::other(
-                "paired report contains single-arm fields",
-            ));
+            return Err(io::Error::other("paired report contains single-arm fields"));
         }
         let trim = self.config.trim;
         let status = self.regularisation_status.unwrap_or_else(|| trim.status());
@@ -680,9 +678,7 @@ impl<T: Serialize> SingleArmRunView<T> {
             || self.natural_factors
             || self.shift_factors
         {
-            return Err(io::Error::other(
-                "single-arm report contains paired fields",
-            ));
+            return Err(io::Error::other("single-arm report contains paired fields"));
         }
         if self.config.request_risk_ratio {
             return Err(io::Error::other(
@@ -1014,6 +1010,10 @@ struct PositivityView {
     exposure_laws: Vec<Value>,
     observation_laws: Option<Vec<Value>>,
     policies: BTreeMap<String, PositivityPolicyView>,
+    #[serde(default)]
+    degraded_exposure_laws: Vec<crate::ensemble::DegradedExposureLaw>,
+    #[serde(default)]
+    degraded_nuisance_laws: Vec<crate::ensemble::DegradedExposureLaw>,
     learning: Vec<Learning>,
     timings: Option<Value>,
 }
@@ -1035,7 +1035,10 @@ impl PositivityView {
             "fold_digest": self.fold_digest, "domain": self.domain, "baseline": self.baseline,
             "exposure_law_digests": self.exposure_law_digests,
             "exposure_laws": self.exposure_laws, "observation_laws": self.observation_laws,
-            "policies": self.policies, "learning": learning_rows(&self.learning, &[], LearningMode::SharedOnly)?, "timings": self.timings,
+            "policies": self.policies,
+            "degraded_exposure_laws": self.degraded_exposure_laws,
+            "degraded_nuisance_laws": self.degraded_nuisance_laws,
+            "learning": learning_rows(&self.learning, &[], LearningMode::SharedOnly)?, "timings": self.timings,
         }))
     }
 }
@@ -1318,11 +1321,7 @@ enum FilterAction {
     DescendArray(FilterContainer),
 }
 
-fn filter_field_action(
-    container: FilterContainer,
-    key: &str,
-    opts: FilterOptions,
-) -> FilterAction {
+fn filter_field_action(container: FilterContainer, key: &str, opts: FilterOptions) -> FilterAction {
     let keep_stage = opts.include_stage_predictions;
     let is_projection = opts.include_eif || opts.include_stage_predictions;
     match container {
@@ -1697,8 +1696,8 @@ fn filter_object<R: BufRead, W: Write>(
         w.write_all(b"}")?;
         return Ok(());
     }
-    let validate_mode =
-        opts.validate_root_mode && matches!(container, FilterContainer::Root | FilterContainer::RunObj);
+    let validate_mode = opts.validate_root_mode
+        && matches!(container, FilterContainer::Root | FilterContainer::RunObj);
     let mut seen_schema: Option<u32> = None;
     let mut seen_mode = ModeField::Absent;
     let mut emitted_any = false;
@@ -1884,9 +1883,9 @@ fn validate_projection_header(kind: SniffedKind, mode: ModeField) -> io::Result<
         (SniffedKind::Plan(_), ModeField::SingleArm) => Err(io::Error::other(
             "plan report must not declare estimation_mode",
         )),
-        (SniffedKind::Batch(_) | SniffedKind::Run(_), ModeField::SingleArm) => Err(io::Error::other(
-            "single-arm report requires schema_version 2",
-        )),
+        (SniffedKind::Batch(_) | SniffedKind::Run(_), ModeField::SingleArm) => Err(
+            io::Error::other("single-arm report requires schema_version 2"),
+        ),
         _ => Err(io::Error::other(
             "expected a version-1 or version-2 plan, positivity, or run report",
         )),
@@ -2144,9 +2143,34 @@ fn table_text(out: &mut impl Write, rows: &Value, columns: &[&str]) -> io::Resul
     Ok(())
 }
 
-fn write_degraded_exposure_laws(
+fn format_failed_candidates(item: &Value) -> String {
+    let reasons: Vec<_> = item["failure_reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    item["failed_candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .enumerate()
+        .map(|(i, cand)| {
+            if let Some(reason) = reasons.get(i) {
+                format!("{cand} ({reason})")
+            } else {
+                cand.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn write_degraded_laws(
     out: &mut impl Write,
     degraded: &[Value],
+    kind_label: &str,
     outcome_label: Option<&str>,
 ) -> io::Result<()> {
     if degraded.is_empty() {
@@ -2155,22 +2179,17 @@ fn write_degraded_exposure_laws(
     match outcome_label {
         Some(label) => writeln!(
             out,
-            "Warning ({label}): {} exposure law(s) degraded to mean-only after candidate failure:",
+            "Warning ({label}): {} {kind_label} law(s) degraded to mean-only after candidate failure:",
             degraded.len()
         )?,
         None => writeln!(
             out,
-            "Warning: {} exposure law(s) degraded to mean-only after candidate failure:",
+            "Warning: {} {kind_label} law(s) degraded to mean-only after candidate failure:",
             degraded.len()
         )?,
     }
     for item in degraded {
-        let failed: Vec<_> = item["failed_candidates"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+        let failed = format_failed_candidates(item);
         let surviving: Vec<_> = item["surviving_candidates"]
             .as_array()
             .into_iter()
@@ -2181,7 +2200,7 @@ fn write_degraded_exposure_laws(
             out,
             "  {} (failed: {}; surviving: {})",
             field(&item["task"]),
-            failed.join(", "),
+            failed,
             surviving.join(", ")
         )?;
     }
@@ -2258,7 +2277,10 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                 )?;
             }
             if let Some(degraded) = run["degraded_exposure_laws"].as_array() {
-                write_degraded_exposure_laws(out, degraded, Some(&label))?;
+                write_degraded_laws(out, degraded, "exposure", Some(&label))?;
+            }
+            if let Some(degraded) = run["degraded_nuisance_laws"].as_array() {
+                write_degraded_laws(out, degraded, "observation/nuisance", Some(&label))?;
             }
         }
         if let Some(failed) = s["failed_outcomes"]
@@ -2443,7 +2465,10 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
             writeln!(out, "Ratio: {}", field(&s["risk_ratio_absence_reason"]))?;
         }
         if let Some(degraded) = s["degraded_exposure_laws"].as_array() {
-            write_degraded_exposure_laws(out, degraded, None)?;
+            write_degraded_laws(out, degraded, "exposure", None)?;
+        }
+        if let Some(degraded) = s["degraded_nuisance_laws"].as_array() {
+            write_degraded_laws(out, degraded, "observation/nuisance", None)?;
         }
         writeln!(out, "Support by arm and occasion (outside [0.1, 10])")?;
         for row in s["support"].as_array().expect("support rows") {
@@ -2836,6 +2861,12 @@ fn write_positivity_text(out: &mut impl Write, s: &Value) -> io::Result<()> {
         field(&baseline["baseline_ess"]),
         field(&baseline["censoring_mode"])
     )?;
+    if let Some(degraded) = s["degraded_exposure_laws"].as_array() {
+        write_degraded_laws(out, degraded, "exposure", None)?;
+    }
+    if let Some(degraded) = s["degraded_nuisance_laws"].as_array() {
+        write_degraded_laws(out, degraded, "observation/nuisance", None)?;
+    }
     table_text(
         out,
         &s["exposure_laws"],

@@ -2022,8 +2022,14 @@ fn v1_tagged_identity_occasion_skips_and_degraded_exposure_law_surfaces() {
 
     assert!(matches!(
         make_degraded(true).run(),
-        Err(margot_engine::EngineError::Invalid(message))
-            if message.contains("exposure law degraded to mean-only after candidate failure")
+        Err(margot_engine::EngineError::DegradedExposureLaw { ref tasks, ref records })
+            if !tasks.is_empty()
+                && records.len() == tasks.len()
+                && records.iter().all(|d| {
+                    d.failed_candidates == vec!["1/proportional_odds".to_owned()]
+                        && !d.failure_reasons.is_empty()
+                        && d.surviving_candidates == vec!["0/mean".to_owned()]
+                })
     ));
 }
 

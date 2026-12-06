@@ -5,8 +5,8 @@ use crate::checkpoint::{
 };
 use crate::ensemble::{
     degraded_exposure_laws, degraded_nuisance_laws, fallback_reason, fit_fixed_target, fit_with,
-    map_ordered_budgeted, map_ordered_with_tail_budget, penalty_losses, validation_metric,
-    Candidate, CandidateRecord, Combiner, CompactFoldMap, CompactPredictionMap,
+    is_shared_observation_task, map_ordered_budgeted, map_ordered_with_tail_budget, penalty_losses,
+    validation_metric, Candidate, CandidateRecord, Combiner, CompactFoldMap, CompactPredictionMap,
     DegradedExposureLaw, Ensemble, EnsembleCombination, EnsembleSpec, FailedPenalty, FitOptions,
     FitRecord, LearningRecord, PenaltySelection, ThreadBudget, Views,
 };
@@ -970,7 +970,11 @@ impl TryFrom<SingleArmReportWire> for MultiWaveSingleArmRunReport {
             }
             map
         } else {
-            if wire.stage_predictions.as_ref().is_some_and(|m| !m.is_empty()) {
+            if wire
+                .stage_predictions
+                .as_ref()
+                .is_some_and(|m| !m.is_empty())
+            {
                 return Err(serde::de::Error::custom(
                     "stage_predictions must be absent or empty when retain_stage_predictions is false",
                 ));
@@ -2549,7 +2553,10 @@ impl MultiWaveSingleArmRunInput {
         self.run_with_options(&PipelineOptions::default())
     }
 
-    pub fn run_with_options(self, options: &PipelineOptions) -> Result<MultiWaveSingleArmRunReport> {
+    pub fn run_with_options(
+        self,
+        options: &PipelineOptions,
+    ) -> Result<MultiWaveSingleArmRunReport> {
         if self.schema_version != 2 {
             return Err(DataError("unsupported multi-wave schema").into());
         }
@@ -2974,17 +2981,28 @@ fn merge_folds<const A: usize>(
     let degraded_nuisance = degraded_nuisance_laws(&learning);
     let failed_candidates = crate::ensemble::failed_candidate_count(&learning);
     if config.fail_on_degraded_exposure_law && !degraded.is_empty() {
-        let tasks: Vec<_> = degraded.iter().map(|d| d.task.as_str()).collect();
-        return Err(EngineError::SharedLaw(Box::new(EngineError::Invalid(
-            format!(
-                "exposure law degraded to mean-only after candidate failure: {}",
-                tasks.join(", ")
-            ),
-        ))));
+        let tasks: Vec<_> = degraded.iter().map(|d| d.task.clone()).collect();
+        return Err(EngineError::SharedLaw(Box::new(
+            EngineError::DegradedExposureLaw {
+                tasks,
+                records: degraded,
+            },
+        )));
     }
     if config.fail_on_degraded_nuisance_law && !degraded_nuisance.is_empty() {
+        let has_shared_obs = is_batch
+            && degraded_nuisance
+                .iter()
+                .any(|d| is_shared_observation_task(&d.task, waves));
         let tasks: Vec<_> = degraded_nuisance.iter().map(|d| d.task.clone()).collect();
-        return Err(EngineError::DegradedNuisanceLaw { tasks });
+        let err = EngineError::DegradedNuisanceLaw {
+            tasks,
+            records: degraded_nuisance,
+        };
+        if has_shared_obs {
+            return Err(EngineError::SharedLaw(Box::new(err)));
+        }
+        return Err(err);
     }
     let combiner_fallback_count: usize = learning
         .iter()
@@ -3132,7 +3150,15 @@ impl MultiWaveRunConfig {
         let domain = cohort.exposure_domain();
         let config = &self.fitting;
         let baseline: Vec<_> = cohort.baseline_rows().collect();
-        let merged = merge_folds(config, &baseline, domain, plan, folds, fold_outputs, is_batch)?;
+        let merged = merge_folds(
+            config,
+            &baseline,
+            domain,
+            plan,
+            folds,
+            fold_outputs,
+            is_batch,
+        )?;
         let scope = CapScope::FinalCohort;
         let factors = |a: usize| {
             compute_multi_wave_factors(
@@ -3215,8 +3241,7 @@ impl MultiWaveRunConfig {
         }
         drop(participants);
         drop(merged.predictions);
-        let [natural_factors, shift_factors] =
-            raw.map(|f| factor_report(f, &baseline, detail));
+        let [natural_factors, shift_factors] = raw.map(|f| factor_report(f, &baseline, detail));
         let timings = config.record_timings.then(|| MultiWaveTimings {
             fitting_seconds: fitted.duration_since(started).as_secs_f64(),
             paired_sdr_seconds: fitted.elapsed().as_secs_f64(),
@@ -3413,7 +3438,15 @@ impl MultiWaveSingleArmRunConfig {
         let domain = cohort.exposure_domain();
         let config = &self.base.fitting;
         let baseline: Vec<_> = cohort.baseline_rows().collect();
-        let merged = merge_folds(config, &baseline, domain, plan, folds, fold_outputs, is_batch)?;
+        let merged = merge_folds(
+            config,
+            &baseline,
+            domain,
+            plan,
+            folds,
+            fold_outputs,
+            is_batch,
+        )?;
         let scope = CapScope::FinalCohort;
         let raw = compute_multi_wave_factors(
             &baseline,

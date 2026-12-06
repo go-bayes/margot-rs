@@ -2259,15 +2259,18 @@ pub(crate) fn run_on_folds(
     let degraded_nuisance = degraded_nuisance_laws(&learning);
     let failed_candidates = crate::ensemble::failed_candidate_count(&learning);
     if config.fail_on_degraded_exposure_law && !degraded.is_empty() {
-        let tasks: Vec<_> = degraded.iter().map(|d| d.task.as_str()).collect();
-        return Err(EngineError::Invalid(format!(
-            "exposure law degraded to mean-only after candidate failure: {}",
-            tasks.join(", ")
-        )));
+        let tasks: Vec<_> = degraded.iter().map(|d| d.task.clone()).collect();
+        return Err(EngineError::DegradedExposureLaw {
+            tasks,
+            records: degraded,
+        });
     }
     if config.fail_on_degraded_nuisance_law && !degraded_nuisance.is_empty() {
         let tasks: Vec<_> = degraded_nuisance.iter().map(|d| d.task.clone()).collect();
-        return Err(EngineError::DegradedNuisanceLaw { tasks });
+        return Err(EngineError::DegradedNuisanceLaw {
+            tasks,
+            records: degraded_nuisance,
+        });
     }
     let combiner_fallback_count: usize = learning
         .iter()

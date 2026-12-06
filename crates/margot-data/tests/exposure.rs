@@ -66,3 +66,30 @@ fn exposure_complete_and_all_true_explicit_have_the_same_prefix_digest() {
     missing.exposure[1][0] = None;
     assert!(ExposureCohort::new(missing).is_err());
 }
+
+#[test]
+fn omitted_missingness_and_observation_reason_match_explicit_defaults_bit_for_bit() {
+    let mut explicit = complete(2);
+    explicit.observation_masks = ObservationMasks::Explicit {
+        masks: vec![vec![true; 4], vec![true, false, true, true]],
+    };
+    explicit.exposure[1][1] = None;
+    explicit.original_missingness.get_mut("A2").unwrap()[1] = Missingness::Unknown;
+    explicit.observation_reason = vec![vec![
+        ObservationReason::Observed,
+        ObservationReason::Unknown,
+        ObservationReason::Observed,
+        ObservationReason::Observed,
+    ]];
+    let expected = ExposureCohort::new(explicit.clone())
+        .unwrap()
+        .content_digest();
+
+    let mut omitted = explicit;
+    omitted.original_missingness = BTreeMap::new();
+    omitted.observation_reason = Vec::new();
+    assert_eq!(
+        ExposureCohort::new(omitted).unwrap().content_digest(),
+        expected
+    );
+}

@@ -1170,3 +1170,306 @@ fn post_preflight_worker_fold_failure_and_eif_parity_and_nuisance_degradation() 
         assert_eq!(eif_outcome.shift.unit_d, full_outcome.shift.unit_d);
     }
 }
+
+#[test]
+fn degraded_nuisance_diagnostics_shared_obs_escalation_checkpoint_toggle_and_omitted_defaults() {
+    let (mut base, _) = fixture::three_wave();
+    base.config.fitting.record_timings = false;
+
+    // 1. Outcome-specific terminal degradation isolates cleanly with stage="degraded_nuisance"
+    // and full structured degraded_laws records under continue_on_outcome_error.
+    let mut partial_in = base.clone();
+    partial_in.config.fitting.fail_on_degraded_nuisance_law = true;
+    partial_in.outcomes[0].terminal = Some(
+        serde_json::from_value(json!([
+            {"algorithm": "mean"},
+            {"algorithm": "logistic", "controls": {"penalty": 1e-4, "tolerance": 1e-12, "max_iterations": 0, "standardize": true}}
+        ]))
+        .unwrap(),
+    );
+    let partial = partial_in
+        .run_with_options(&margot_engine::PipelineOptions {
+            continue_on_outcome_error: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(partial.status, "partial");
+    let failed_name = &base.outcomes[0].name;
+    let fail = &partial.failed_outcomes[failed_name];
+    assert_eq!(fail.stage, "degraded_nuisance");
+    assert!(!fail.degraded_laws.is_empty());
+    assert!(fail.degraded_laws.iter().all(|d| {
+        !d.failed_candidates.is_empty()
+            && !d.failure_reasons.is_empty()
+            && d.surviving_candidates.contains(&"0/mean".to_owned())
+    }));
+    assert!(
+        fail.error.contains("failed:") && fail.error.contains("surviving: 0/mean"),
+        "expected formatted candidate details in error: {}",
+        fail.error
+    );
+
+    // 2. Shared pre-terminal observation degradation (q/1..q/(T-1)) escalates to fatal SharedLaw
+    // even when continue_on_outcome_error = true.
+    let mut shared_obs_in = base.clone();
+    shared_obs_in.config.fitting.fail_on_degraded_nuisance_law = true;
+    shared_obs_in.config.fitting.observation = serde_json::from_value(json!([
+        {"algorithm": "mean"},
+        {"algorithm": "logistic", "controls": {"penalty": 1e-4, "tolerance": 1e-12, "max_iterations": 0, "standardize": true}}
+    ]))
+    .unwrap();
+    let shared_err = shared_obs_in
+        .run_with_options(&margot_engine::PipelineOptions {
+            continue_on_outcome_error: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            &shared_err,
+            EngineError::SharedLaw(inner)
+                if matches!(
+                    inner.as_ref(),
+                    EngineError::DegradedNuisanceLaw { records, .. } if !records.is_empty()
+                )
+        ),
+        "expected fatal SharedLaw(DegradedNuisanceLaw), got: {shared_err:?}"
+    );
+
+    // 3. Toggling fail_on_degraded_exposure_law / fail_on_degraded_nuisance_law preserves
+    // batch checkpoint compatibility.
+    let cp_dir = std::env::temp_dir().join(format!(
+        "margot-rs-cp-toggle-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cp_first = base.clone();
+    cp_first.config.fitting.record_timings = true;
+    cp_first.config.fitting.fail_on_degraded_exposure_law = false;
+    cp_first.config.fitting.fail_on_degraded_nuisance_law = false;
+    let first_rep = cp_first
+        .clone()
+        .run_with_options(&margot_engine::PipelineOptions {
+            checkpoint_dir: Some(cp_dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut cp_second = cp_first.clone();
+    cp_second.config.fitting.fail_on_degraded_exposure_law = true;
+    cp_second.config.fitting.fail_on_degraded_nuisance_law = true;
+    let resumed_rep = cp_second
+        .run_with_options(&margot_engine::PipelineOptions {
+            checkpoint_dir: Some(cp_dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&cp_dir);
+    assert_eq!(resumed_rep.shared_laws_digest, first_rep.shared_laws_digest);
+    assert_eq!(
+        resumed_rep
+            .batch_timings
+            .as_ref()
+            .unwrap()
+            .resumed_outcomes
+            .len(),
+        base.outcomes.len()
+    );
+
+    // 3b. Resuming a checkpoint saved with fail = false that ACTUALLY had degraded laws must
+    // still enforce fail = true (both non-streaming and streaming Full detail).
+    let deg_cp_dir = std::env::temp_dir().join(format!(
+        "margot-rs-cp-deg-gate-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut deg_save = base.clone();
+    deg_save.config.fitting.report_detail = margot_engine::ReportDetail::Full;
+    deg_save.config.fitting.fail_on_degraded_nuisance_law = false;
+    deg_save.outcomes[0].terminal = Some(
+        serde_json::from_value(json!([
+            {"algorithm": "mean"},
+            {"algorithm": "logistic", "controls": {"penalty": 1e-4, "tolerance": 1e-12, "max_iterations": 0, "standardize": true}}
+        ]))
+        .unwrap(),
+    );
+    let saved_permissive = deg_save
+        .clone()
+        .run_with_options(&margot_engine::PipelineOptions {
+            checkpoint_dir: Some(deg_cp_dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let deg_outcome_name = base.outcomes[0].name.clone();
+    assert!(
+        !saved_permissive.outcomes[&deg_outcome_name]
+            .degraded_nuisance_laws
+            .is_empty(),
+        "permissive save must actually record degraded_nuisance_laws before testing strict resume"
+    );
+
+    // Non-streaming strict resume rejects the degraded outcome (fatal without continue, isolated with continue).
+    let mut strict_resume = deg_save.clone();
+    strict_resume.config.fitting.fail_on_degraded_nuisance_law = true;
+    let strict_err = strict_resume
+        .clone()
+        .run_with_options(&margot_engine::PipelineOptions {
+            checkpoint_dir: Some(deg_cp_dir.clone()),
+            continue_on_outcome_error: false,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(
+        &strict_err,
+        EngineError::BatchOutcome { name, cause }
+            if name == &deg_outcome_name
+                && matches!(cause.as_ref(), EngineError::DegradedNuisanceLaw { records, .. } if !records.is_empty())
+    ));
+    let strict_partial = strict_resume
+        .clone()
+        .run_with_options(&margot_engine::PipelineOptions {
+            checkpoint_dir: Some(deg_cp_dir.clone()),
+            continue_on_outcome_error: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(strict_partial.status, "partial");
+    assert!(!strict_partial.outcomes.contains_key(&deg_outcome_name));
+    assert_eq!(
+        strict_partial.failed_outcomes[&deg_outcome_name].stage,
+        "degraded_nuisance"
+    );
+    assert!(!strict_partial.failed_outcomes[&deg_outcome_name]
+        .degraded_laws
+        .is_empty());
+
+    // Streaming Full-detail strict resume also blocks the degraded slice.
+    let stream_out = deg_cp_dir.join("streamed-partial.json");
+    let mut stream_file = std::fs::File::create(&stream_out).unwrap();
+    let is_partial = strict_resume
+        .run_streaming_to_writer_in(
+            &margot_engine::PipelineOptions {
+                checkpoint_dir: Some(deg_cp_dir.clone()),
+                continue_on_outcome_error: true,
+                ..Default::default()
+            },
+            Some(deg_cp_dir.as_path()),
+            &mut stream_file,
+        )
+        .unwrap();
+    assert!(is_partial);
+    let stream_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&stream_out).unwrap()).unwrap();
+    assert!(stream_json["outcomes"].get(&deg_outcome_name).is_none());
+    assert_eq!(
+        stream_json["failed_outcomes"][&deg_outcome_name]["stage"],
+        json!("degraded_nuisance")
+    );
+    assert!(
+        stream_json["failed_outcomes"][&deg_outcome_name]["degraded_laws"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    let _ = std::fs::remove_dir_all(&deg_cp_dir);
+
+    // 3c. One-outcome batch where all outcomes fail under continue_on_outcome_error preserves
+    // structured failed_outcomes (including degraded_laws) in AllBatchOutcomesFailed.
+    let mut single_fail = base.clone();
+    single_fail.outcomes.truncate(1);
+    single_fail.config.fitting.fail_on_degraded_nuisance_law = true;
+    single_fail.outcomes[0].terminal = deg_save.outcomes[0].terminal.clone();
+    let all_failed_err = single_fail
+        .run_with_options(&margot_engine::PipelineOptions {
+            continue_on_outcome_error: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            &all_failed_err,
+            EngineError::AllBatchOutcomesFailed { failed_outcomes }
+                if failed_outcomes
+                    .get(&deg_outcome_name)
+                    .is_some_and(|f| f.stage == "degraded_nuisance" && !f.degraded_laws.is_empty())
+        ),
+        "expected structured AllBatchOutcomesFailed, got: {all_failed_err:?}"
+    );
+
+    // 4. Omitting original_missingness and observation_reason in batch JSON matches explicit
+    // defaults bit-for-bit on shared digests and outcome estimates.
+    let mut explicit_default = base.clone();
+    let n = explicit_default.shared.participant_id.len();
+    let waves = explicit_default.shared.exposure.len();
+    explicit_default.shared.observation_reason = (0..waves - 1)
+        .map(|t| {
+            margot_data::default_observation_reason(
+                &explicit_default.shared.observation_masks[t],
+                &explicit_default.shared.observation_masks[t + 1],
+            )
+        })
+        .collect();
+    explicit_default.shared.original_missingness.clear();
+    for (t, col) in explicit_default.shared.exposure.iter().enumerate() {
+        explicit_default
+            .shared
+            .original_missingness
+            .insert(format!("A{}", t + 1), margot_data::default_missingness(col));
+    }
+    for (name, col) in &explicit_default.shared.covariates {
+        explicit_default
+            .shared
+            .original_missingness
+            .insert(name.clone(), margot_data::default_missingness(&col.values));
+    }
+    let reached = explicit_default
+        .shared
+        .observation_masks
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(reached.len(), n);
+    for spec in &mut explicit_default.outcomes {
+        spec.final_observation_reason =
+            margot_data::default_observation_reason(&reached, &spec.final_mask);
+        spec.outcome_original_missingness = margot_data::default_missingness(&spec.outcome);
+    }
+    let exp_rep = explicit_default.clone().run().unwrap();
+
+    let mut omitted_json = serde_json::to_value(&explicit_default).unwrap();
+    omitted_json["shared"]
+        .as_object_mut()
+        .unwrap()
+        .remove("original_missingness");
+    omitted_json["shared"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observation_reason");
+    for spec in omitted_json["outcomes"].as_array_mut().unwrap() {
+        spec.as_object_mut()
+            .unwrap()
+            .remove("final_observation_reason");
+        spec.as_object_mut()
+            .unwrap()
+            .remove("outcome_original_missingness");
+    }
+    let omitted_in: margot_engine::MultiWaveBatchRunInput =
+        serde_json::from_value(omitted_json).unwrap();
+    let omit_rep = omitted_in.run().unwrap();
+    assert_eq!(omit_rep.shared_laws_digest, exp_rep.shared_laws_digest);
+    assert_eq!(omit_rep.exposure_law_digests, exp_rep.exposure_law_digests);
+    for name in exp_rep.outcomes.keys() {
+        assert_eq!(
+            omit_rep.outcomes[name].contrast.point,
+            exp_rep.outcomes[name].contrast.point
+        );
+        assert_eq!(
+            omit_rep.outcomes[name].contrast.standard_error,
+            exp_rep.outcomes[name].contrast.standard_error
+        );
+    }
+}

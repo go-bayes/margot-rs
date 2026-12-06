@@ -4,6 +4,18 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
+## [Unreleased]
+
+### Added
+- **Structured degraded-law diagnostics (`margot-engine`):** `EngineError::DegradedExposureLaw`, `EngineError::DegradedNuisanceLaw`, `EngineError::AllBatchOutcomesFailed`, exit-2 top-level `degraded_laws`, and `BatchOutcomeFailure::degraded_laws` (with `stage = "degraded_nuisance"`) now preserve `failed_candidates`, `failure_reasons`, and `surviving_candidates` in both JSON and text outputs.
+- **Positivity degraded-law reporting and gates (`margot-engine`):** `PositivityConfig` now accepts optional `fail_on_degraded_exposure_law` and `fail_on_degraded_nuisance_law` flags (`#[serde(default)]`), and `PositivityReport` / `inspect` surface `degraded_exposure_laws` and `degraded_nuisance_laws`.
+- **Optional missingness and observation-reason serde defaults (`margot-data`, `margot-engine`):** `original_missingness`, `observation_reason`, `final_observation_reason`, and `outcome_original_missingness` may now be omitted on schema-v2 run, batch, and positivity inputs, defaulting identically to `recorded`/`unknown` and `not_reached`/`observed`/`unknown` with bit-for-bit identical digests.
+
+### Changed
+- **Shared pre-terminal observation degradation (`margot-engine`):** Degraded pre-terminal observation laws (`q1` / `q/1..q/(T-1)`) under `fail_on_degraded_nuisance_law = true` now escalate to fatal `EngineError::SharedLaw` in multi-outcome batches instead of failing each outcome sequentially.
+- **Checkpoint gate invariance (`margot-engine`):** Toggling `fail_on_degraded_exposure_law` or `fail_on_degraded_nuisance_law` preserves checkpoint compatibility digests while enforcing the current run's gates on restored outcomes and streaming slices.
+- **Minimum supported Rust version (`Cargo.toml`):** Declared `rust-version = "1.89"` across the workspace and all five crates (matching `[T]::as_chunks` and `File::try_lock`).
+
 ## [0.4.1] - 2026-12-06
 
 ### Changed

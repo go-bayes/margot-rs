@@ -313,6 +313,7 @@ impl Checkpoints {
             "request_risk_ratio",
             "skip_identity_exposure_laws",
             "fail_on_degraded_exposure_law",
+            "fail_on_degraded_nuisance_law",
         ] {
             settings.remove(field);
         }
@@ -443,10 +444,14 @@ impl Checkpoints {
 impl PipelineConfig {
     pub(crate) fn batch_checkpoint_config(&self) -> Value {
         let mut config = margot_core::encoding::canonical(self);
-        config
-            .as_object_mut()
-            .expect("pipeline config object")
-            .remove("max_threads");
+        let obj = config.as_object_mut().expect("pipeline config object");
+        for field in [
+            "max_threads",
+            "fail_on_degraded_exposure_law",
+            "fail_on_degraded_nuisance_law",
+        ] {
+            obj.remove(field);
+        }
         config["report_detail"] = json!(self.report_detail);
         config
     }
@@ -887,8 +892,7 @@ impl BatchCheckpoints {
         let Some(config_bytes) = sniffer.config else {
             return Ok(None);
         };
-        let config: C =
-            serde_json::from_slice(&config_bytes).map_err(|e| failure(file, e))?;
+        let config: C = serde_json::from_slice(&config_bytes).map_err(|e| failure(file, e))?;
         let exposure_law_digests: Vec<String> = match sniffer.exposure_law_digests {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| failure(file, e))?,
             None => Vec::new(),
@@ -897,6 +901,16 @@ impl BatchCheckpoints {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| failure(file, e))?,
             None => BTreeMap::new(),
         };
+        let degraded_exposure_laws: Vec<crate::ensemble::DegradedExposureLaw> =
+            match sniffer.degraded_exposure_laws {
+                Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| failure(file, e))?,
+                None => Vec::new(),
+            };
+        let degraded_nuisance_laws: Vec<crate::ensemble::DegradedExposureLaw> =
+            match sniffer.degraded_nuisance_laws {
+                Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| failure(file, e))?,
+                None => Vec::new(),
+            };
         Ok(Some(StreamedOutcomeCheckpoint {
             path,
             file: f,
@@ -907,6 +921,8 @@ impl BatchCheckpoints {
             config,
             exposure_law_digests,
             policy_kind,
+            degraded_exposure_laws,
+            degraded_nuisance_laws,
         }))
     }
 }
@@ -928,11 +944,13 @@ pub(crate) struct StreamedOutcomeCheckpoint<C = MultiWaveRunConfig> {
     pub(crate) config: C,
     pub(crate) exposure_law_digests: Vec<String>,
     pub(crate) policy_kind: BTreeMap<String, String>,
+    pub(crate) degraded_exposure_laws: Vec<crate::ensemble::DegradedExposureLaw>,
+    pub(crate) degraded_nuisance_laws: Vec<crate::ensemble::DegradedExposureLaw>,
 }
 
 /// Incremental single-pass JSON top-level field sniffer for `MultiWaveRunReport`, capturing
-/// only `config`, `policy_kind`, and `exposure_law_digests` during SHA-256 verification and
-/// skipping the multi-GB `learning` payload with zero allocation.
+/// only `config`, `policy_kind`, `exposure_law_digests`, and optional degraded-law records
+/// during SHA-256 verification while skipping the multi-GB `learning` payload with zero allocation.
 struct ReportMetaSniffer {
     started: bool,
     done: bool,
@@ -949,6 +967,8 @@ struct ReportMetaSniffer {
     config: Option<Vec<u8>>,
     policy_kind: Option<Vec<u8>>,
     exposure_law_digests: Option<Vec<u8>>,
+    degraded_exposure_laws: Option<Vec<u8>>,
+    degraded_nuisance_laws: Option<Vec<u8>>,
 }
 
 impl ReportMetaSniffer {
@@ -969,14 +989,13 @@ impl ReportMetaSniffer {
             config: None,
             policy_kind: None,
             exposure_law_digests: None,
+            degraded_exposure_laws: None,
+            degraded_nuisance_laws: None,
         }
     }
 
     fn is_complete(&self) -> bool {
         self.done
-            || (self.config.is_some()
-                && self.policy_kind.is_some()
-                && self.exposure_law_digests.is_some())
     }
 
     fn finish_capture(&mut self) {
@@ -986,6 +1005,8 @@ impl ReportMetaSniffer {
                 "config" => self.config = Some(bytes),
                 "policy_kind" => self.policy_kind = Some(bytes),
                 "exposure_law_digests" => self.exposure_law_digests = Some(bytes),
+                "degraded_exposure_laws" => self.degraded_exposure_laws = Some(bytes),
+                "degraded_nuisance_laws" => self.degraded_nuisance_laws = Some(bytes),
                 _ => {}
             }
         }
@@ -1103,6 +1124,12 @@ impl ReportMetaSniffer {
                             b"policy_kind" if self.policy_kind.is_none() => Some("policy_kind"),
                             b"exposure_law_digests" if self.exposure_law_digests.is_none() => {
                                 Some("exposure_law_digests")
+                            }
+                            b"degraded_exposure_laws" if self.degraded_exposure_laws.is_none() => {
+                                Some("degraded_exposure_laws")
+                            }
+                            b"degraded_nuisance_laws" if self.degraded_nuisance_laws.is_none() => {
+                                Some("degraded_nuisance_laws")
                             }
                             _ => None,
                         };
@@ -1337,10 +1364,8 @@ mod tests {
 
     #[test]
     fn batch_checkpoint_readers_reject_symlinks() {
-        let dir = std::env::temp_dir().join(format!(
-            "margot-batch-cp-symlink-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("margot-batch-cp-symlink-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         let real = dir.join("real.json");
@@ -1349,9 +1374,11 @@ mod tests {
         symlink(&real, &link).unwrap();
         assert!(open_regular_readonly(&link, "link.json").is_err());
         assert!(open_regular_readonly(&real, "real.json").unwrap().is_some());
-        assert!(open_regular_readonly(&dir.join("missing.json"), "missing.json")
-            .unwrap()
-            .is_none());
+        assert!(
+            open_regular_readonly(&dir.join("missing.json"), "missing.json")
+                .unwrap()
+                .is_none()
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

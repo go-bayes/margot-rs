@@ -1,8 +1,9 @@
 //! Outcome-free cross-fitted support diagnostics for fixed exposure kernels.
 use crate::checkpoint::{resolve_single_law_store_dir, LawCohort, LawRequest, LawStore};
 use crate::ensemble::{
-    fit_with, map_ordered, AllZeroPolicy, Candidate, Combiner, EnsembleCombination, EnsembleSpec,
-    FitOptions, LearningRecord, Views,
+    degraded_exposure_laws, degraded_nuisance_laws, fit_with, map_ordered, AllZeroPolicy,
+    Candidate, Combiner, DegradedExposureLaw, EnsembleCombination, EnsembleSpec, FitOptions,
+    LearningRecord, Views,
 };
 use crate::multi_wave::{exposure_law_digests, indexed_task, outer_path, CompactLearning};
 use crate::pipeline::{predict, thread_budget};
@@ -37,6 +38,10 @@ pub struct PositivityConfig {
     pub record_timings: bool,
     #[serde(default = "compact")]
     pub report_detail: ReportDetail,
+    #[serde(default)]
+    pub fail_on_degraded_exposure_law: bool,
+    #[serde(default)]
+    pub fail_on_degraded_nuisance_law: bool,
 }
 
 fn one_thread() -> usize {
@@ -109,6 +114,10 @@ pub struct PositivityReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation_laws: Option<Vec<ObservationLawSummary>>,
     pub policies: BTreeMap<String, PositivityPolicyReport>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_exposure_laws: Vec<DegradedExposureLaw>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_nuisance_laws: Vec<DegradedExposureLaw>,
     pub timings: Option<PositivityTimings>,
     #[serde(flatten)]
     audit: Audit,
@@ -1122,6 +1131,22 @@ impl PositivityInput {
             }
         }
         let fitted = Instant::now();
+        let degraded_exposure = degraded_exposure_laws(&learning);
+        let degraded_nuisance = degraded_nuisance_laws(&learning);
+        if c.fail_on_degraded_exposure_law && !degraded_exposure.is_empty() {
+            let tasks: Vec<_> = degraded_exposure.iter().map(|d| d.task.clone()).collect();
+            return Err(EngineError::DegradedExposureLaw {
+                tasks,
+                records: degraded_exposure,
+            });
+        }
+        if c.fail_on_degraded_nuisance_law && !degraded_nuisance.is_empty() {
+            let tasks: Vec<_> = degraded_nuisance.iter().map(|d| d.task.clone()).collect();
+            return Err(EngineError::DegradedNuisanceLaw {
+                tasks,
+                records: degraded_nuisance,
+            });
+        }
         let membership = folds
             .membership()
             .map(|(id, f)| (id.to_owned(), f))
@@ -1195,6 +1220,8 @@ impl PositivityInput {
             exposure_laws,
             observation_laws,
             policies,
+            degraded_exposure_laws: degraded_exposure,
+            degraded_nuisance_laws: degraded_nuisance,
             timings: c.record_timings.then(|| PositivityTimings {
                 fitting_seconds: fitted.duration_since(started).as_secs_f64(),
                 scoring_seconds: fitted.elapsed().as_secs_f64(),

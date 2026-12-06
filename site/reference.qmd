@@ -24,7 +24,7 @@ Use `-` for commands that read JSON input (`prune-law-store` takes a directory; 
 | Code | Meaning |
 |---:|---|
 | `0` | Success. |
-| `2` | Invalid request, schema error, degraded-law gate (emits top-level `degraded_laws` beside `error` when a degradation gate triggers), all batch outcomes failed (`AllBatchOutcomesFailed`), checkpoint mismatch or fatal worker failure (structured JSON emitted). |
+| `2` | Invalid request, schema error, degraded-law gate, all batch outcomes failed (`AllBatchOutcomesFailed`), checkpoint mismatch or fatal worker failure (structured JSON emitted; top-level `degraded_laws` is included beside `error` whenever the fatal error carries non-empty degradation records). |
 | `3` | Partial batch completion under `run-batch --continue-on-outcome-error` (`status = "partial"`; writes a valid partial `report.json` that `margot-rs export`—run automatically by `margotrs`—exports to CSV, with failed endpoints listed in `failed_outcomes` including `degraded_laws` when `stage = "degraded_nuisance"`). |
 
 ## 2. Report detail tiers (`--report-detail` / `report_detail`)

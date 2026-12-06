@@ -1,0 +1,200 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach prebuilt binaries to (defaults to Cargo.toml version as vX.Y.Z)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin_name: margot-rs
+            run_smoke: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin_name: margot-rs
+            run_smoke: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin_name: margot-rs
+            run_smoke: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin_name: margot-rs.exe
+            run_smoke: true
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            tag="${INPUT_TAG}"
+          else
+            ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+            tag="v${ver}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: ${tag}"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.target }}" --bin margot-rs
+
+      - name: Smoke-test native release binary
+        if: ${{ matrix.run_smoke }}
+        shell: bash
+        run: |
+          bin="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          ver_out=$("$bin" --version)
+          echo "$ver_out"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            expected="${GITHUB_REF_NAME#v}"
+            if [[ "$ver_out" != "margot-rs ${expected} "* ]]; then
+              echo "Version mismatch: expected 'margot-rs ${expected} ...', got '${ver_out}'"
+              exit 1
+            fi
+          fi
+          smoke_dir="$RUNNER_TEMP/margot-smoke"
+          mkdir -p "$smoke_dir"
+          "$bin" plan fixtures/invented-tuned.json --out "$smoke_dir/plan.json" --overwrite
+          test -s "$smoke_dir/plan.json"
+
+      - name: Package release archive (Unix)
+        if: ${{ matrix.archive == 'tar.gz' }}
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          stem="margot-rs-${RELEASE_TAG}-${{ matrix.target }}"
+          stage="$RUNNER_TEMP/${stem}"
+          mkdir -p "$stage" dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/"
+          cp LICENSE README.md "$stage/"
+          chmod +x "$stage/${{ matrix.bin_name }}"
+          tar -C "$RUNNER_TEMP" -czf "dist/${stem}.tar.gz" "${stem}"
+          ls -lh "dist/${stem}.tar.gz"
+
+      - name: Package release archive (Windows)
+        if: ${{ matrix.archive == 'zip' }}
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          $stem = "margot-rs-$env:RELEASE_TAG-${{ matrix.target }}"
+          $stage = Join-Path $env:RUNNER_TEMP $stem
+          New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" $stage
+          Copy-Item "LICENSE", "README.md" $stage
+          Compress-Archive -Path $stage -DestinationPath "dist/$stem.zip" -Force
+          Get-Item "dist/$stem.zip" | Format-List Name, Length
+
+      - name: Upload target artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish release assets and SHA-256 checksums
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Resolve release tag
+        id: meta
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            tag="${INPUT_TAG}"
+          else
+            ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
+            tag="v${ver}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Download built release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+
+      - name: Generate and verify SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd dist
+          LC_ALL=C sha256sum margot-rs-* | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Upload assets to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" dist/* --clobber
+          else
+            prerelease_flag=""
+            if [[ "$RELEASE_TAG" == *-* ]]; then
+              prerelease_flag="--prerelease"
+            fi
+            gh release create "$RELEASE_TAG" dist/* --title "$RELEASE_TAG" --generate-notes $prerelease_flag
+          fi

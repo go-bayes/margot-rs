@@ -1,0 +1,130 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  check:
+    name: Rust & R (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+          - os: macos-latest
+            label: macos-arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run Clippy
+        run: cargo clippy --workspace --locked --all-targets -- -D warnings
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Run Rust doctests
+        run: cargo test --workspace --locked --doc
+
+      - name: Build release binary
+        run: |
+          cargo build --release --locked --bin margot-rs
+          ./target/release/margot-rs --version
+
+      - name: Set up R
+        uses: r-lib/actions/setup-r@v2
+        with:
+          use-public-rspm: true
+
+      - name: Install R package dependencies
+        uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          working-directory: r/margotrs
+          extra-packages: ""
+
+      - name: Build margotrs source tarball
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/r-build"
+          (cd "$RUNNER_TEMP/r-build" && R CMD build "$GITHUB_WORKSPACE/r/margotrs")
+          tarball=$(ls "$RUNNER_TEMP"/r-build/margotrs_*.tar.gz)
+          echo "MARGOTRS_TARBALL=$tarball" >> "$GITHUB_ENV"
+
+      - name: Run offline R CMD check
+        shell: bash
+        env:
+          MARGOT_RS_BIN: ""
+        run: |
+          mkdir -p "$RUNNER_TEMP/r-check-offline"
+          cd "$RUNNER_TEMP/r-check-offline"
+          R CMD check --no-manual "$MARGOTRS_TARBALL"
+          cat margotrs.Rcheck/00check.log
+          if grep -Eq '^Status:.*(ERROR|WARNING)' margotrs.Rcheck/00check.log; then
+            echo "Offline R CMD check reported ERROR or WARNING."
+            exit 1
+          fi
+
+      - name: Run live R CMD check
+        shell: bash
+        env:
+          MARGOT_RS_BIN: ${{ github.workspace }}/target/release/margot-rs
+        run: |
+          mkdir -p "$RUNNER_TEMP/r-check-live"
+          cd "$RUNNER_TEMP/r-check-live"
+          R CMD check --no-manual "$MARGOTRS_TARBALL"
+          cat margotrs.Rcheck/00check.log
+          if grep -Eq '^Status:.*(ERROR|WARNING)' margotrs.Rcheck/00check.log; then
+            echo "Live R CMD check reported ERROR or WARNING."
+            exit 1
+          fi
+
+      - name: Run standalone R client and lmtp parity tests
+        shell: bash
+        env:
+          MARGOT_RS_BIN: ${{ github.workspace }}/target/release/margot-rs
+        run: Rscript r/tests/test_client.R
+
+  windows-smoke:
+    name: Rust build & smoke (windows-x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and smoke-test Windows binary
+        shell: pwsh
+        run: |
+          cargo build --release --locked --bin margot-rs
+          .\target\release\margot-rs.exe --version
+          $smoke = Join-Path $env:RUNNER_TEMP "margot-smoke"
+          New-Item -ItemType Directory -Force -Path $smoke | Out-Null
+          .\target\release\margot-rs.exe plan fixtures\invented-tuned.json --out "$smoke\plan.json" --overwrite
+          if (-not (Test-Path "$smoke\plan.json")) { throw "smoke plan output missing" }

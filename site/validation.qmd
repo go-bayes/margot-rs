@@ -13,12 +13,12 @@ To verify the sequentially doubly robust (SDR) recursion and finite-cluster vari
 |---|---|---:|---:|
 | Independent 6-wave R SDR (continuous) | Clustered, weighted, 5-wave censored, fixed nuisance | $\le 7.96 \times 10^{-13}$ | $\le 8.88 \times 10^{-16}$ |
 | Independent 6-wave R SDR (binary, RD & log-RR) | Clustered, weighted, 5-wave censored, fixed nuisance | $\le 5.55 \times 10^{-16}$ | $\le 2.22 \times 10^{-16}$ |
-| `lmtp::lmtp_contrast()` via `margot_rs_as_lmtp()` | 120 fits ($N = 40{,}024$, 40 outcomes × 3 shifts) | $0.00 \times 10^{0}$ | $1.91 \times 10^{-17}$ |
-| Disk-backed 4.09 GB R API vs Rust (`margot_rs_contrast()`) | $N = 40{,}024$, 2,000 clusters | $0.00 \times 10^{0}$ | $0.00 \times 10^{0}$ (`lmtp` SE $1.04 \times 10^{-17}$) |
+| `lmtp::lmtp_contrast()` via `margotrs_as_lmtp()` (measured on `v0.3.0` `margot_rs_as_lmtp()`) | 120 fits ($N = 40{,}024$, 40 outcomes × 3 shifts) | $0.00 \times 10^{0}$ | $1.91 \times 10^{-17}$ |
+| Disk-backed 4.09 GB R API vs Rust (`margotrs_contrast()`, measured on `v0.3.0`) | $N = 40{,}024$, 2,000 clusters | $0.00 \times 10^{0}$ | $0.00 \times 10^{0}$ (`lmtp` SE $1.04 \times 10^{-17}$) |
 
 ## 2. Monte Carlo calibration (1,000 replicates)
 
-We evaluated finite-sample bias, variance calibration and 95% confidence-interval coverage across 1,000 synthetic replicates per scenario using the shipped `v0.3.0` defaults (`glm_penalty = 1e-4`, `glm_standardize = TRUE`, `trim = 0.999` unless varied). Every cell below completed with **zero errors, zero degraded laws, zero failed candidates and zero combiner fallbacks**.
+We evaluated finite-sample bias, variance calibration and 95% confidence-interval coverage across 1,000 synthetic replicates per scenario using the shipped `v0.3.0` defaults (`glm_penalty = 1e-4`, `glm_standardize = TRUE`, `trim = 0.999` unless varied). These Monte Carlo calibration tables have not yet been rerun under the `v0.4.1`/`v0.5.0` propensity-ladder defaults. Every cell below completed with **zero errors, zero degraded laws, zero failed candidates and zero combiner fallbacks**.
 
 | Scenario | Replicates | Mean \|Bias\| / SD | SE / SD | 95% coverage (±MC SE) | `interval_status` |
 |---|---:|---:|---:|---:|---|
@@ -56,7 +56,7 @@ We tested response rescaling, response translation, extreme covariate offsets an
 
 ## 4. Throughput, scaling and constant-memory streaming
 
-| Workload | Hardware & threads | Wall time | Peak RSS | Key artefact / parity |
+| Workload | Hardware & threads | Wall time | Peak RSS / R heap | Key artefact / parity |
 |---|---|---:|---:|---|
 | Outcome-wide batch ($N = 40{,}024$, 40 outcomes × 3 shifts = 120 10-fold fits, `trees_4fam`, `eif`) | 16-core arm64, 16 threads | ~34 min (warm shifts ~11–12 s/outcome) | ~2.5 GB | ~20 MB `report.json` per shift; `lmtp` SE diff $1.91 \times 10^{-17}$ |
 | Paired 3-wave 6-outcome × 2-shift cohort ($N = 19{,}758$, 1,000 clusters, 5/3 folds, `trees_4fam`) | 10-core arm64, 10 threads | 33.88 s median (3 repeats: 33.88 / 34.25 / 33.32 s) | ~530 MB | Exact cross-repeat determinism; `deg = 0`, `fc = 0` |
@@ -65,7 +65,8 @@ We tested response rescaling, response translation, extreme covariate offsets an
 | Streaming `Full` report export (4.09 GB / 8.17 GB JSON, 4 vs 8 outcomes at $N = 40{,}024$) | 16-core arm64 | 3.72 s / 7.38 s | 15.4 MB / 26.4 MB | O(1) RAM independent of file size |
 | Streaming `inspect --format json --include-eif` (4.09 GB JSON) | 16-core arm64 | 3.67 s (`1.11 GB/s`) | 3.7 MB | Preserves `unit_d` and legacy `participant_d` |
 | Changed-thread `16 → 4` 100% resume on 4.09 GB `Full` report | 16-core arm64, 4 threads | 22.07 s | 31.8 MB | Exact CSV SHA-256 parity across cold, partial and resumed runs |
-| Disk-backed R API on 4.09 GB `Full` report (2,000 clusters: `print`, `effects`, `diagnostics`, `as_lmtp`, `contrast`) | 16-core arm64 | 4.48 s | 152.6 MB (R process) | `0.0` contrast/SE diff vs Rust |
+| Disk-backed R API on 4.09 GB `Full` report (2,000 clusters: `print`, `effects`, `diagnostics`, `as_lmtp`, `contrast`, `v0.3.0`) | 16-core arm64 | 4.48 s | 152.6 MB (R process) | `0.0` contrast/SE diff vs Rust |
+| Pure-R streaming transport benchmark (`v0.5.0`, $N = 47{,}224 \times 512$ covariates, 4 policies spliced) | 16-core arm64, R 4.6.2 | `spec` 0.06 s; stream 11.97 s; 4× splice 0.41 s | +73.1 MiB R Vcells delta (`gc()`) | 467.2 MB shared body (default missingness omitted); `fit` object $< 5$ MB |
 
 ### Crash recovery and determinism
 

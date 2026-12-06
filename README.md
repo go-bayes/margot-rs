@@ -1,12 +1,12 @@
 # `margot-rs`
 
-> **Release `v0.4.1` (Alpha):** Pure-Rust (`#![forbid(unsafe_code)]`, zero-FFI) longitudinal modified treatment policy (LMTP) estimation engine and R client (`margotrs`). Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)) · [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24764991.svg)](https://doi.org/10.5281/zenodo.24764991). Input schemas, CLI options, learner presets and R helpers may still evolve before `1.0.0`.
+> **Release `v0.5.0` (Alpha):** Pure-Rust (`#![forbid(unsafe_code)]`, zero-FFI, MSRV 1.89) longitudinal modified treatment policy (LMTP) estimation engine and R client (`margotrs`). Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)) · [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24764991.svg)](https://doi.org/10.5281/zenodo.24764991). Input schemas, CLI options, learner presets and R helpers may still evolve before `1.0.0`.
 
 `margot-rs` is a pure-Rust engine for estimating causal effects under *longitudinal modified treatment policies (LMTPs)*, built directly on the methodological foundations and open-source design of Iván Díaz, Nicholas Williams and their collaborators in the [`lmtp`](https://github.com/nt-williams/lmtp) R package. For most studies, start with `lmtp`: it is flexible, well validated and fast enough for typical analyses.
 
 Reach for `margot-rs` when longitudinal or outcome-wide studies exhaust memory or take days to run in R. `margot-rs` implements Díaz and Williams’s *sequentially doubly robust (SDR)* estimator in safe Rust (`#![forbid(unsafe_code)]`, zero FFI) with built-in weighted parametric and tree learners, cross-policy nuisance-law sharing and streaming I/O. For example, on a 16-core Apple Silicon workstation, `margot-rs v0.3.0` completes **120 full 10-fold multi-wave fits** (40,000 participants × 40 outcomes × 3 shifts) in **~34 minutes at ~2.5 GB peak RAM**, while reproducing `lmtp::lmtp_contrast()` standard errors to machine precision (`< 3e-17`) and achieving nominal 94%–96% coverage across 1,000-replicate Monte Carlo simulations. A companion pure-R package (`margotrs`, `NeedsCompilation: no`) prepares data frames, drives the compiled binary and returns objects ready for `lmtp` and `margot`.
 
-## Why use `margot-rs v0.4.1`
+## Why use `margot-rs v0.5.0`
 
 `margot-rs` compiles the numerical solvers, tree learners and causal estimation routines required for longitudinal modified treatment policies into a pure-Rust executable (21 locked `crates.io` dependencies). Applied R researchers and automated scripts at the command line run the same deterministic engine.
 
@@ -14,11 +14,11 @@ Reach for `margot-rs` when longitudinal or outcome-wide studies exhaust memory o
 - **Constant-memory large reports and crash recovery:** `report_detail = "eif"` keeps reports compact (~20 MB for 40 outcomes) while retaining each independent unit's influence function for downstream contrasts. Even 4–8 GB `full` reports stream-assemble and export in ~4–7 seconds at ~15–26 MB RAM, and interrupted runs resume across thread counts with bit-identical results.
 - **Full longitudinal scope:** 2 to 64 exposure occasions in paired two-arm mode and 1 to 64 occasions in schema-v2 single-arm mode (including one-occasion censoring-only *augmented inverse probability weighting (AIPW)* and retained stage predictions from held-out folds), with time-varying covariates, monotone censoring, baseline weights, clustered cross-fitting, exogenous transition kernels and incremental propensity score interventions on the risk-ratio scale.
 - **Built-in pure-Rust learners:** weighted average, standardised ridge, lasso, elastic net, logistic, multinomial, proportional odds, random forest, histogram gradient boosting and *accelerated Bayesian additive regression trees (XBART)*, invariant across extreme covariate offsets (`1e16`) and response scales (`1e-8` to `1e8`).
-- **Honest support and trimming labels:** outcome-free `positivity` audits, separate exposure and nuisance degradation counts, and explicit `interval_status` labels (`nominal`, `approximate_binding_trim`, `unavailable`) across CSV exports, CLI summaries and R contrasts.
+- **Honest support, degradation gates and trimming labels:** outcome-free `positivity` audits with shared `margotrs_lmtp_spec()`, fail-fast exposure and nuisance degradation gates returning structured candidate failure diagnostics, and explicit `interval_status` labels (`nominal`, `approximate_binding_trim`, `unavailable`) across CSV exports, CLI summaries and tidy R contrasts.
 
 ## Install
 
-Build the Rust executable once from the repository root, then install the pure-R `margotrs` package (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
+Download a prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases) once published, or build `v0.5.0` from source with Rust 1.89 or later, then install the pure-R `margotrs` package (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
 
 ```sh
 cargo build --release --locked --bin margot-rs

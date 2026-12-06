@@ -1,9 +1,9 @@
 ---
 title: "CLI, Schema v2 & R Reference"
-subtitle: "Concise lookup tables for margot-rs v0.4.1 commands, exit codes, report tiers, and R functions"
+subtitle: "Concise lookup tables for margot-rs v0.5.0 commands, exit codes, report tiers, and R functions"
 ---
 
-Use this page as a compact reference for `margot-rs v0.4.1` commands, options, exported tables and R helpers. In R, run `?margot_rs_lmtp`, `?margot_rs_library` or `?margot_rs_contrast` for full argument documentation.
+Use this page as a compact reference for `margot-rs v0.5.0` commands, options, exported tables and all 21 exported `margotrs_*` R functions. In R, run `?margotrs_lmtp_spec`, `?margotrs_lmtp_paired`, `?margotrs_lmtp_policy_mean`, `?margotrs_contrast` or `?margotrs_library` for full argument documentation.
 
 ## 1. CLI subcommands
 
@@ -12,29 +12,29 @@ Use `-` for commands that read JSON input (`prune-law-store` takes a directory; 
 | Subcommand | Purpose | Main options |
 |---|---|---|
 | `plan` | Validate two-occasion paired planning metadata (schema v1 or v2), nested fit counts and memory bounds | `--out FILE`, `--overwrite` |
-| `positivity` | Audit exposure support across 1 to 64 occasions without outcomes (pre-outcome observation models require explicit masks and $\ge 2$ occasions) | `--threads N`, `--law-store-dir DIR`, `--checkpoint-dir DIR`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
+| `positivity` | Audit exposure support across 1 to 64 occasions without outcomes (pre-outcome observation models require explicit masks and $\ge 2$ occasions; supports `fail_on_degraded_*_law` gates) | `--threads N`, `--law-store-dir DIR`, `--checkpoint-dir DIR`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
 | `run` | Fit a single outcome (paired v1 at 2 occasions, paired v2 across 2–64 occasions, or single-arm v2 across 1–64 occasions) | `--threads N`, `--report-detail full\|compact\|eif` (`eif` v2 only), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--out FILE`, `--overwrite` |
-| `run-batch` | Fit multiple outcomes on a shared cohort (paired v1 at 2 occasions, paired v2 across 2–64 occasions, or single-arm v2 across 1–64 occasions) | `--threads N`, `--report-detail full\|compact\|eif` (`eif` v2 only), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--continue-on-outcome-error` (v2 only), `--preflight-failures-json FILE` (v2 only), `--out FILE`, `--overwrite` |
+| `run-batch` | Fit multiple outcomes on a shared cohort (paired v1 at 2 occasions, paired v2 across 2–64 occasions, or single-arm v2 across 1–64 occasions; optional `original_missingness` / `observation_reason` serde defaults in v2) | `--threads N`, `--report-detail full\|compact\|eif` (`eif` v2 only), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--continue-on-outcome-error` (v2 only), `--preflight-failures-json FILE` (v2 only), `--out FILE`, `--overwrite` |
 | `inspect` | Stream-summarise any plan, positivity, run or batch report in constant memory | `--format text\|json`, `--include-eif`, `--include-stage-predictions` (both projections require `--format json`; stage predictions require a full single-arm report with `retain_stage_predictions = true`), `--outcome=NAME` (filters a batch projection) |
 | `export` | Stream-write aggregate CSV tables omitting individual identifiers | `--out-dir DIR` (required), `--overwrite` |
-| `prune-law-store` | Remove legacy pre-v3 or stale-build `laws/v3/` files while keeping corrupt frames | `DIR`, `--dry-run`, `--stale-builds` |
+| `prune-law-store` | Remove legacy pre-v3 or stale-build `laws/v3/` files while keeping corrupt frames | `DIR`, `--dry-run`, `--stale-builds`, `--out FILE`, `--overwrite` |
 
 ### Exit codes
 
 | Code | Meaning |
 |---:|---|
 | `0` | Success. |
-| `2` | Invalid request, schema error, degraded-law gate, checkpoint mismatch or fatal worker failure (structured JSON emitted). |
-| `3` | Partial batch completion under `run-batch --continue-on-outcome-error` (`status = "partial"`; completed outcomes are valid and exportable, failed endpoints listed in `failed_outcomes`). |
+| `2` | Invalid request, schema error, degraded-law gate, all batch outcomes failed (`AllBatchOutcomesFailed`), checkpoint mismatch or fatal worker failure (structured JSON emitted; top-level `degraded_laws` is included beside `error` whenever the fatal error carries non-empty degradation records). |
+| `3` | Partial batch completion under `run-batch --continue-on-outcome-error` (`status = "partial"`; writes a valid partial `report.json` that `margot-rs export`—run automatically by `margotrs`—exports to CSV, with failed endpoints listed in `failed_outcomes` including `degraded_laws` when `stage = "degraded_nuisance"`). |
 
 ## 2. Report detail tiers (`--report-detail` / `report_detail`)
 
-`margot_rs_lmtp()` defaults to `report_detail = "eif"`. Low-level `run` and `run-batch` default to `"full"` when the input omits `report_detail`.
+`margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()` default to `report_detail = "eif"`, while `margotrs_lmtp_positivity()` defaults to `"compact"`. Low-level CLI `run` and `run-batch` default to `"full"` when the input omits `report_detail`.
 
 | Tier | Contains unit influence functions (`unit_d`)? | Contains fold-level predictions? | Typical size ($N = 40{,}000$, 40 outcomes) | Best use |
 |---|---|---|---|---|
-| `"eif"` | Yes | No | ~20 MB | Recommended default for applied R studies, contrasts and `lmtp`/`margot` handoff |
-| `"compact"` | No | No | ~10 MB | Lightweight CSV export when cross-shift contrasts are not needed |
+| `"eif"` | Yes | No | ~20 MB | Recommended default for applied R studies, contrasts and `lmtp`/`ife` handoff |
+| `"compact"` | No | No | ~10 MB | Lightweight CSV export when cross-policy EIF contrasts are not needed |
 | `"full"` | Yes | Yes | Multi-GB, streamed in O(1) RAM | Deep fold-level audit, debugging and `retain_stage_predictions = TRUE` |
 
 ## 3. Exported CSV tables (`margot-rs export`)
@@ -48,20 +48,28 @@ Use `-` for commands that read JSON input (`prune-law-store` takes a directory; 
 
 Batch exports prepend an `outcome` column sorted by name, and `timings.csv` adds `__batch__` summary rows.
 
-## 4. Exported R functions (`margotrs`)
+## 4. Exported R functions (`margotrs 0.5.0`, 21 exports)
 
-| Function | Role |
-|---|---|
-| `margot_rs_lmtp()` | High-level paired two-arm, multi-wave, multi-outcome, multi-shift LMTP workflow with shared law store and CSV export. |
-| `margot_rs_library()` | Build validated learner libraries (`"linear"`, `"trees_4fam"`, `"five_fam_xbart"`, `"exposure_*"`, `"observation_*"`). |
-| `margot_rs_policy_map()`, `margot_rs_policy_kernel()`, `margot_rs_policy_risk_ratio_ipsi()` | Construct validated deterministic shift maps, row-stochastic transition kernels and binary risk-ratio IPSI policies. |
-| `margot_rs_positivity()` / `margot_rs_prepare_positivity_input()` | Outcome-free support auditing across 1 to 64 occasions, populating a reusable `law_store_dir`. |
-| `margot_rs_effects()` | Extract tidy estimate tables (`estimand = NULL` for all rows, or `"natural"`, `"shift"`, `"contrast"`, `"risk_ratio"`, `"mean_ratio"`, `"policy"`) with `interval_status`. |
-| `margot_rs_diagnostics()` | Summarise exposure/nuisance degradation, candidate failures, combiner fallbacks, support minima and learner weights across all outcomes (labelling single-arm rows as `"policy"`). |
-| `margot_rs_contrast()` | Compute additive or risk-ratio contrasts between any two shifts or arms (including two single-arm fits on the same cohort), keeping `interval_status` and degradation warnings. |
-| `margot_rs_as_lmtp()` | Convert a fitted arm (`"shift"`, `"natural"` or `"policy"`) into an `lmtp`/`ife` object reproducing `margot-rs` SEs to machine precision (`< 3e-17`). |
-| `margot_rs_as_margot_lmtp()` | Convert a paired two-arm `margot_rs_lmtp` or batch fit into `margot`-compatible summary tables (`individual_tables`, `combined_tables`, `unavailable_contrasts`). |
-| `margot_rs_plan()` | Low-level wrapper for two-occasion paired planning (`margot-rs plan`). |
-| `margot_rs_run()`, `margot_rs_run_batch()` | Low-level wrappers matching `margot-rs run` and `run-batch` (supporting paired and single-arm schema-v2 inputs, with automatic CSV export when `export_csv = TRUE`). |
-| `margot_rs_inspect()`, `margot_rs_read_tables()`, `margot_rs_read_stage_predictions()` | Inspect reports, read exported CSVs (standalone export runs via `margot-rs export`) and stream retained `stage_predictions` + `outer_membership` from saved full-detail single-arm reports. |
-| `margot_rs_locate_bin()` | Resolve an explicit `bin` or `MARGOT_RS_BIN`; when neither is set, search `PATH`, then `target/release` and `target/debug`. |
+| Group | Function | Role |
+|---|---|---|
+| Setup | `margotrs_lmtp_spec()` | Zero-copy outcome-free cohort specification (`censoring = R2..RT`, `exposures = NULL` for `T = 1` censoring-only, explicit `weight_dependencies`). |
+| Setup | `margotrs_lmtp_learners()` | Role-structured learner configuration separating `continuous_outcome` and `binary_outcome`. |
+| Setup | `margotrs_library()` | Build validated single-role candidate lists (`"linear"`, `"trees_4fam"`, `"five_fam_xbart"`, `"exposure_*"`, `"observation_*"`). |
+| Policies | `margotrs_lmtp_policy_shift()` | Clamped additive integer shift policy with optional `waves` subset scheduling. |
+| Policies | `margotrs_lmtp_policy_static()` | Static exposure level policy with optional `waves` subset scheduling. |
+| Policies | `margotrs_lmtp_policy_map()` | Deterministic exposure map (`images` or `by_occasion`) with optional `waves` scheduling. |
+| Policies | `margotrs_lmtp_policy_kernel()` | Exogenous row-stochastic transition kernel (`matrix` or `by_occasion`) with optional `waves` scheduling. |
+| Policies | `margotrs_lmtp_policy_risk_ratio_ipsi()` | Binary Díaz–Williams risk-ratio keep-or-set IPSI policy with optional `waves` scheduling. |
+| Workflows | `margotrs_lmtp_positivity()` | Outcome-free support audit across 1 to 64 occasions populating a reusable `law_store_dir`, with fail-fast degradation gates. |
+| Workflows | `margotrs_lmtp_paired()` | Paired two-arm LMTP estimation ($2 \le T \le 64$) across multiple policies and outcomes with streaming JSON transport and atomic `manifest.json`. |
+| Workflows | `margotrs_lmtp_policy_mean()` | Single-arm policy mean estimation ($1 \le T \le 64$, including `T = 1` censoring-only via `exposures = NULL` and optional `retain_stage_predictions = TRUE`). |
+| Accessors | `margotrs_read()` | Losslessly reopen any saved `margotrs` run directory (or standalone `report.json` directory) into a `< 5 MB` disk-backed result object. |
+| Accessors | `margotrs_effects()` | Unified 23-column tidy `data.frame` of policy means, differences, and ratios (refuses partial or degraded fits unless explicitly overridden). |
+| Accessors | `margotrs_contrast()` | Unified 23-column tidy `data.frame` for stored paired contrasts (`source = "engine"`, zero EIF loads), within-fit policy-vs-policy contrasts, or cross-fit contrasts (`source = "eif"`, lazy per-outcome atomic EIFs). |
+| Accessors | `margotrs_diagnostics()` | Structured list of diagnostic tables (`summary`, `support`, `learners`, `degraded_exposure`, `degraded_nuisance`, `failed_outcomes`, `timings`). |
+| Accessors | `margotrs_eif()` | Lazily stream one outcome's centred influence function (`unit_d`) from disk into an atomic numeric vector with scalar `fit_signature` and overwrite-integrity checks. |
+| Accessors | `margotrs_stage_predictions()` | Lazily stream retained held-out `stage_predictions` and `outer_membership` from a `full` single-arm report. |
+| Adapters | `margotrs_as_lmtp()` | Convert one outcome and arm to an `"lmtp"` / `ife` object reproducing `margot-rs` SEs to machine precision (`< 3e-17`). |
+| Adapters | `margotrs_as_lmtp_contrast()` | Convert one single-outcome contrast to an `"lmtp_contrast"` S3 object. |
+| Ops | `margotrs_version()` | Locate `margot-rs`, run `--version`, and return package, engine, and schema version metadata. |
+| Ops | `margotrs_prune_law_store()` | Inspect or prune legacy/stale `laws/v3/` entries (`dry_run = TRUE` default). |

@@ -1,0 +1,318 @@
+# LMTP modified treatment policy constructors and compiler
+
+.margotrs_check_waves_subset <- function(waves) {
+  if (is.null(waves)) return(NULL)
+  if (!.margotrs_integer_levels(waves) || any(waves < 1L) || anyDuplicated(waves)) {
+    stop("waves must be NULL or a vector of distinct positive integer occasion indices", call. = FALSE)
+  }
+  sort(as.integer(waves))
+}
+
+#' Construct an additive integer shift policy
+#'
+#' Shifts each discrete exposure level by `delta`, clamped to the endpoints of
+#' `exposure_domain`. When `waves` is specified, unshifted occasions remain at
+#' the identity map.
+#'
+#' @param delta Single finite integer shift (for example, `1L` or `-1L`).
+#' @param waves Optional vector of positive integer occasion indices (1-based)
+#'   on which to apply the shift. `NULL` applies the shift on every occasion.
+#' @return A `"margotrs_lmtp_policy"` object.
+#' @export
+margotrs_lmtp_policy_shift <- function(delta, waves = NULL) {
+  if (!.margotrs_integer_levels(delta) || length(delta) != 1L) {
+    stop("delta must be a single finite integer", call. = FALSE)
+  }
+  waves <- .margotrs_check_waves_subset(waves)
+  structure(
+    list(kind = "shift", delta = as.integer(unname(delta)), waves = waves),
+    class = c("margotrs_lmtp_policy", "list")
+  )
+}
+
+#' Construct a static regime policy
+#'
+#' Sets exposure to a single target integer `level` across all occasions (or on
+#' the selected `waves`, leaving other occasions at identity).
+#'
+#' @param level Single integer exposure level belonging to `exposure_domain`.
+#' @param waves Optional vector of positive integer occasion indices (1-based).
+#' @return A `"margotrs_lmtp_policy"` object.
+#' @export
+margotrs_lmtp_policy_static <- function(level, waves = NULL) {
+  if (!.margotrs_integer_levels(level) || length(level) != 1L) {
+    stop("level must be a single finite integer", call. = FALSE)
+  }
+  waves <- .margotrs_check_waves_subset(waves)
+  structure(
+    list(kind = "static", level = as.integer(unname(level)), waves = waves),
+    class = c("margotrs_lmtp_policy", "list")
+  )
+}
+
+#' Construct a deterministic exposure map policy
+#'
+#' Maps each level of `exposure_domain` (by position) to a target integer level.
+#' Supply either `images` (shared across occasions, optionally restricted to
+#' `waves`) or `by_occasion` (one image vector per occasion).
+#'
+#' @param images Integer vector of length `length(exposure_domain)`.
+#' @param by_occasion List of `T` integer image vectors, one per occasion.
+#' @param waves Optional vector of positive integer occasion indices when using
+#'   `images`; cannot be combined with `by_occasion`.
+#' @return A `"margotrs_lmtp_policy"` object.
+#' @export
+margotrs_lmtp_policy_map <- function(images = NULL, by_occasion = NULL, waves = NULL) {
+  if (is.null(images) == is.null(by_occasion)) {
+    stop("supply images or by_occasion", call. = FALSE)
+  }
+  waves <- .margotrs_check_waves_subset(waves)
+  if (!is.null(by_occasion) && !is.null(waves)) {
+    stop("waves cannot be combined with by_occasion", call. = FALSE)
+  }
+  check_vec <- function(x) {
+    if (!.margotrs_integer_levels(x)) stop("expected integer policy images", call. = FALSE)
+    as.integer(unname(x))
+  }
+  if (!is.null(images)) {
+    return(structure(
+      list(kind = "deterministic_map", images = check_vec(images), waves = waves),
+      class = c("margotrs_lmtp_policy", "list")
+    ))
+  }
+  if (!is.list(by_occasion) || !length(by_occasion)) {
+    stop("expected one image vector per occasion", call. = FALSE)
+  }
+  structure(
+    list(kind = "deterministic_map", by_occasion = unname(lapply(by_occasion, check_vec)), waves = NULL),
+    class = c("margotrs_lmtp_policy", "list")
+  )
+}
+
+#' Construct a stochastic transition kernel policy
+#'
+#' Defines a row-stochastic transition matrix over `exposure_domain`, either
+#' shared across occasions (`matrix`, optionally restricted to `waves`) or
+#' varying by occasion (`by_occasion`).
+#'
+#' @param matrix Square numeric row-stochastic matrix with dimensions matching
+#'   `exposure_domain`.
+#' @param by_occasion List of `T` square row-stochastic matrices.
+#' @param waves Optional vector of positive integer occasion indices when using
+#'   `matrix`; cannot be combined with `by_occasion`.
+#' @return A `"margotrs_lmtp_policy"` object.
+#' @export
+margotrs_lmtp_policy_kernel <- function(matrix = NULL, by_occasion = NULL, waves = NULL) {
+  if (is.null(matrix) == is.null(by_occasion)) {
+    stop("supply matrix or by_occasion", call. = FALSE)
+  }
+  waves <- .margotrs_check_waves_subset(waves)
+  if (!is.null(by_occasion) && !is.null(waves)) {
+    stop("waves cannot be combined with by_occasion", call. = FALSE)
+  }
+  check_mat <- function(x) {
+    if (!is.matrix(x) || !is.numeric(x) || !nrow(x) || nrow(x) != ncol(x) ||
+        any(!is.finite(x) | x < 0 | x > 1) || any(abs(rowSums(x) - 1) > 1e-12)) {
+      stop("expected a square row-stochastic matrix", call. = FALSE)
+    }
+    unname(x)
+  }
+  if (!is.null(matrix)) {
+    return(structure(
+      list(kind = "kernel", matrix = check_mat(matrix), waves = waves),
+      class = c("margotrs_lmtp_policy", "list")
+    ))
+  }
+  if (!is.list(by_occasion) || !length(by_occasion)) {
+    stop("expected one matrix per occasion", call. = FALSE)
+  }
+  structure(
+    list(kind = "kernel", by_occasion = unname(lapply(by_occasion, check_mat)), waves = NULL),
+    class = c("margotrs_lmtp_policy", "list")
+  )
+}
+
+#' Construct a Diaz-Williams risk-ratio incremental propensity score (IPSI) policy
+#'
+#' Implements the Diaz-Williams risk-ratio keep-or-set incremental propensity
+#' score intervention (distinct from Kennedy odds-ratio IPSI). For a binary
+#' exposure with treated level `treated_level`:
+#' - `delta > 1` scales the untreated probability down by `1 / delta`;
+#' - `0 < delta < 1` scales the treated probability down by `delta`;
+#' - `delta == 1` is the identity policy.
+#'
+#' @param treated_level Single integer identifying the treated level in a
+#'   binary `exposure_domain`.
+#' @param delta Single positive finite numeric risk-ratio factor, or a numeric
+#'   vector of length `T` (one per occasion).
+#' @param waves Optional vector of positive integer occasion indices when
+#'   `delta` is scalar; unshifted occasions receive `delta = 1`.
+#' @return A `"margotrs_lmtp_policy"` object.
+#' @export
+margotrs_lmtp_policy_risk_ratio_ipsi <- function(treated_level, delta, waves = NULL) {
+  if (!.margotrs_integer_levels(treated_level) || length(treated_level) != 1L) {
+    stop("treated_level must be a single integer", call. = FALSE)
+  }
+  if (!is.numeric(delta) || !is.null(dim(delta)) || !length(delta) ||
+      any(!is.finite(delta) | delta <= 0)) {
+    stop("delta must contain finite positive numbers", call. = FALSE)
+  }
+  waves <- .margotrs_check_waves_subset(waves)
+  if (!is.null(waves) && length(delta) != 1L) {
+    stop("waves requires a scalar delta", call. = FALSE)
+  }
+  structure(
+    list(kind = "risk_ratio_ipsi", treated_level = as.integer(unname(treated_level)),
+         delta = as.numeric(unname(delta)), waves = waves),
+    class = c("margotrs_lmtp_policy", "list")
+  )
+}
+
+#' @export
+print.margotrs_lmtp_policy <- function(x, ...) {
+  w_str <- if (is.null(x$waves)) "all occasions" else paste0("waves ", paste(x$waves, collapse = ","))
+  switch(x$kind,
+    shift = cat("margotrs LMTP policy: shift (", sprintf("%+d", x$delta), "; ", w_str, ")\n", sep = ""),
+    static = cat("margotrs LMTP policy: static (level = ", x$level, "; ", w_str, ")\n", sep = ""),
+    deterministic_map = cat("margotrs LMTP policy: deterministic_map (",
+                            if (!is.null(x$by_occasion)) paste0(length(x$by_occasion), " occasions") else w_str,
+                            ")\n", sep = ""),
+    kernel = cat("margotrs LMTP policy: kernel (",
+                 if (!is.null(x$by_occasion)) paste0(length(x$by_occasion), " occasions") else w_str,
+                 ")\n", sep = ""),
+    risk_ratio_ipsi = cat("margotrs LMTP policy: risk_ratio_ipsi (treated = ", x$treated_level,
+                          ", delta = ", paste(format(x$delta), collapse = ","),
+                          if (!is.null(x$waves)) paste0("; ", w_str) else "", ")\n", sep = ""),
+    cat("margotrs LMTP policy: ", x$kind, "\n", sep = "")
+  )
+  invisible(x)
+}
+
+# internal policy compilation into Rust schema-v2 tagged PolicyInput
+
+.margotrs_policy_natural_wire <- function(domain) {
+  list(kind = "deterministic_map", images = I(as.integer(unname(domain))))
+}
+
+.margotrs_policy_is_positional <- function(policy) {
+  if (!inherits(policy, "margotrs_lmtp_policy")) return(TRUE)
+  !identical(policy$kind, "risk_ratio_ipsi")
+}
+
+.margotrs_compile_policy <- function(policy, domain, waves) {
+  if (!inherits(policy, "margotrs_lmtp_policy")) {
+    stop("policies must be constructed with margotrs_lmtp_policy_*()", call. = FALSE)
+  }
+  domain <- as.integer(unname(domain))
+  if (!is.null(policy$waves) && any(policy$waves > waves)) {
+    stop("policy waves exceed occasion count T = ", waves, call. = FALSE)
+  }
+  expand_waves <- function(active_val, identity_val, subset) {
+    if (is.null(subset) || length(subset) == waves) return(NULL)
+    out <- rep(list(identity_val), waves)
+    for (w in subset) out[[w]] <- active_val
+    out
+  }
+  if (identical(policy$kind, "shift")) {
+    shifted <- pmin(pmax(domain + policy$delta, min(domain)), max(domain))
+    if (!all(shifted %in% domain)) {
+      stop("additive shift by ", policy$delta,
+           " leaves declared exposure_domain; use margotrs_lmtp_policy_map() for gapped domains",
+           call. = FALSE)
+    }
+    by_occ <- expand_waves(I(as.integer(shifted)), I(domain), policy$waves)
+    if (!is.null(by_occ)) {
+      return(list(kind = "deterministic_map", by_occasion = by_occ))
+    }
+    return(list(kind = "deterministic_map", images = I(as.integer(shifted))))
+  }
+  if (identical(policy$kind, "static")) {
+    if (!policy$level %in% domain) {
+      stop("static policy level ", policy$level, " is not in exposure_domain", call. = FALSE)
+    }
+    imgs <- rep(as.integer(policy$level), length(domain))
+    by_occ <- expand_waves(I(imgs), I(domain), policy$waves)
+    if (!is.null(by_occ)) {
+      return(list(kind = "deterministic_map", by_occasion = by_occ))
+    }
+    return(list(kind = "deterministic_map", images = I(imgs)))
+  }
+  if (identical(policy$kind, "deterministic_map")) {
+    check_img <- function(x) {
+      if (length(x) != length(domain) || !all(x %in% domain)) {
+        stop("invalid policy images for exposure_domain", call. = FALSE)
+      }
+      I(as.integer(unname(x)))
+    }
+    if (!is.null(policy$by_occasion)) {
+      if (length(policy$by_occasion) != waves) {
+        stop("by_occasion deterministic_map must have length T = ", waves, call. = FALSE)
+      }
+      return(list(kind = "deterministic_map", by_occasion = lapply(policy$by_occasion, check_img)))
+    }
+    imgs <- check_img(policy$images)
+    by_occ <- expand_waves(imgs, I(domain), policy$waves)
+    if (!is.null(by_occ)) {
+      return(list(kind = "deterministic_map", by_occasion = by_occ))
+    }
+    return(list(kind = "deterministic_map", images = imgs))
+  }
+  if (identical(policy$kind, "kernel")) {
+    to_rows <- function(m) {
+      if (nrow(m) != length(domain) || ncol(m) != length(domain)) {
+        stop("kernel dimensions differ from exposure_domain", call. = FALSE)
+      }
+      lapply(seq_len(nrow(m)), function(i) I(as.numeric(unname(m[i, ]))))
+    }
+    if (!is.null(policy$by_occasion)) {
+      if (length(policy$by_occasion) != waves) {
+        stop("by_occasion kernel must have length T = ", waves, call. = FALSE)
+      }
+      return(list(kind = "kernel", by_occasion = lapply(policy$by_occasion, to_rows)))
+    }
+    rows <- to_rows(policy$matrix)
+    id_rows <- to_rows(diag(nrow = length(domain)))
+    by_occ <- expand_waves(rows, id_rows, policy$waves)
+    if (!is.null(by_occ)) {
+      return(list(kind = "kernel", by_occasion = by_occ))
+    }
+    return(list(kind = "kernel", matrix = rows))
+  }
+  if (identical(policy$kind, "risk_ratio_ipsi")) {
+    if (length(domain) != 2L || !policy$treated_level %in% domain) {
+      stop("risk_ratio_ipsi requires a binary exposure_domain containing treated_level", call. = FALSE)
+    }
+    if (!is.null(policy$waves)) {
+      dvec <- rep(1, waves)
+      dvec[policy$waves] <- policy$delta[[1L]]
+      return(list(kind = "risk_ratio_ipsi", treated_level = policy$treated_level,
+                  delta = if (waves == 1L) dvec[[1L]] else I(dvec)))
+    }
+    if (!length(policy$delta) %in% c(1L, waves)) {
+      stop("risk_ratio_ipsi delta must be scalar or length T = ", waves, call. = FALSE)
+    }
+    return(list(
+      kind = "risk_ratio_ipsi",
+      treated_level = policy$treated_level,
+      delta = if (length(policy$delta) == 1L) policy$delta[[1L]] else I(policy$delta)
+    ))
+  }
+  stop("unknown policy kind: ", policy$kind, call. = FALSE)
+}
+
+.margotrs_is_identity_wire <- function(wire, domain) {
+  domain <- as.integer(unname(domain))
+  switch(wire$kind,
+    deterministic_map = {
+      if (!is.null(wire$images)) all(as.integer(wire$images) == domain)
+      else all(vapply(wire$by_occasion, function(v) all(as.integer(v) == domain), logical(1L)))
+    },
+    risk_ratio_ipsi = all(as.numeric(wire$delta) == 1),
+    kernel = {
+      mats <- if (!is.null(wire$matrix)) list(wire$matrix) else wire$by_occasion
+      id_mat <- diag(nrow = length(domain))
+      all(vapply(mats, function(rows) all(do.call(rbind, lapply(rows, as.numeric)) == id_mat), logical(1L)))
+    },
+    FALSE
+  )
+}

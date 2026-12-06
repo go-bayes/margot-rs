@@ -472,8 +472,8 @@ fn read_binary_law_stream(
             file.read_exact(&mut chunk[..take])
                 .map_err(|e| failure(name, e))?;
             hasher.update(&chunk[..take]);
-            for word in chunk[..take].chunks_exact(8) {
-                values.push(f64::from_le_bytes(word.try_into().unwrap()));
+            for &word in chunk[..take].as_chunks::<8>().0 {
+                values.push(f64::from_le_bytes(word));
             }
             left_bytes -= take;
         }

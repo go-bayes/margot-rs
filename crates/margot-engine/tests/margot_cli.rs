@@ -1358,8 +1358,10 @@ fn parse_binary_law(bytes: &[u8]) -> (Value, Vec<f64>, Vec<f64>) {
         *cursor += 8;
         let end = *cursor + count * 8;
         let vals: Vec<f64> = bytes[*cursor..end]
-            .chunks_exact(8)
-            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&c| f64::from_le_bytes(c))
             .collect();
         *cursor = end;
         vals

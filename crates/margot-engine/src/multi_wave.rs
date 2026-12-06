@@ -3011,9 +3011,8 @@ fn merge_folds<const A: usize>(
                                 None => p,
                             });
                             let kernel = &plan.policies[dest_arm][t];
-                            for d in 0..domain.len() {
+                            for (d, &pd) in law.g.iter().enumerate().take(domain.len()) {
                                 if kernel.probability(idx, d) > 0.0 {
-                                    let pd = law.g[d];
                                     min_policy_destination_prob =
                                         Some(match min_policy_destination_prob {
                                             Some(cur) => cur.min(pd),

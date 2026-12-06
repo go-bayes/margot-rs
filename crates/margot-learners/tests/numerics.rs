@@ -143,7 +143,7 @@ fn mean_is_invariant_for_each_response_kind_and_logits_tolerate_collinearity() {
             ResponseKind::Categorical(_) => &WeightedMultinomialRidgeLearner,
         };
         let model = fit(learner, &x, &kind, &y, &w);
-        for block in model.coefficients().chunks_exact(3) {
+        for block in model.coefficients().as_chunks::<3>().0 {
             close(block[1], block[2], 1e-10);
         }
     }

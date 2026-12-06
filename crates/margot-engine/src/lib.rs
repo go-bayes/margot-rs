@@ -130,12 +130,16 @@ impl std::fmt::Display for EngineError {
     }
 }
 impl EngineError {
-    pub(crate) fn degraded_records(&self) -> &[ensemble::DegradedExposureLaw] {
+    pub fn degraded_records(&self) -> Vec<ensemble::DegradedExposureLaw> {
         match self {
             Self::DegradedExposureLaw { records, .. }
-            | Self::DegradedNuisanceLaw { records, .. } => records,
+            | Self::DegradedNuisanceLaw { records, .. } => records.clone(),
             Self::SharedLaw(cause) | Self::BatchOutcome { cause, .. } => cause.degraded_records(),
-            _ => &[],
+            Self::AllBatchOutcomesFailed { failed_outcomes } => failed_outcomes
+                .values()
+                .flat_map(|f| f.degraded_laws.iter().cloned())
+                .collect(),
+            _ => Vec::new(),
         }
     }
 }

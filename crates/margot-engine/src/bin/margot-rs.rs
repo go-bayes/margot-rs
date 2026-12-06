@@ -486,8 +486,18 @@ fn execute() -> Result<ExitCode, EngineError> {
 
 fn main() -> ExitCode {
     execute().unwrap_or_else(|error| {
-        let _ = Options::default()
-            .emit(&serde_json::json!({"schema_version":1,"status":"failed","error":error}));
+        let degraded = error.degraded_records();
+        let payload = if degraded.is_empty() {
+            serde_json::json!({"schema_version": 1, "status": "failed", "error": error})
+        } else {
+            serde_json::json!({
+                "schema_version": 1,
+                "status": "failed",
+                "error": error,
+                "degraded_laws": degraded
+            })
+        };
+        let _ = Options::default().emit(&payload);
         ExitCode::from(2)
     })
 }

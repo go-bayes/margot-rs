@@ -913,6 +913,8 @@ impl BatchRunInput {
                     name: spec.name.clone(),
                     cause: Box::new(cause),
                 })?;
+                saved.config.fail_on_degraded_exposure_law = config.fail_on_degraded_exposure_law;
+                saved.config.fail_on_degraded_nuisance_law = config.fail_on_degraded_nuisance_law;
                 if !config.record_timings {
                     saved.config.max_threads = config.max_threads;
                 }
@@ -1401,12 +1403,8 @@ fn serialize_multi_wave_batch_report<R: BatchOutcomeSerialize, S: serde::Seriali
 ) -> std::result::Result<S::Ok, S::Error> {
     use serde::ser::SerializeMap;
 
-    let (shared_records, omitted_tasks) = collect_unanimous_shared_learning(
-        outcomes,
-        waves,
-        R::report_detail,
-        R::learning_records,
-    );
+    let (shared_records, omitted_tasks) =
+        collect_unanimous_shared_learning(outcomes, waves, R::report_detail, R::learning_records);
 
     struct OutcomeRef<'a, R> {
         report: &'a R,
@@ -2585,7 +2583,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                             BatchOutcomeFailure {
                                 stage: outcome_failure_stage(&cause),
                                 error: cause.to_string(),
-                                degraded_laws: cause.degraded_records().to_vec(),
+                                degraded_laws: cause.degraded_records(),
                             },
                         );
                         continue;
@@ -2618,7 +2616,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                         BatchOutcomeFailure {
                             stage: outcome_failure_stage(&cause),
                             error: cause.to_string(),
-                            degraded_laws: cause.degraded_records().to_vec(),
+                            degraded_laws: cause.degraded_records(),
                         },
                     );
                     continue;
@@ -2628,8 +2626,14 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                     cause: Box::new(cause),
                 });
             }
-            if !D::fitting(&config).record_timings {
-                D::report_fitting_mut(&mut saved).max_threads = D::fitting(&config).max_threads;
+            {
+                let fit_cfg = D::fitting(&config);
+                let saved_fit = D::report_fitting_mut(&mut saved);
+                saved_fit.fail_on_degraded_exposure_law = fit_cfg.fail_on_degraded_exposure_law;
+                saved_fit.fail_on_degraded_nuisance_law = fit_cfg.fail_on_degraded_nuisance_law;
+                if !fit_cfg.record_timings {
+                    saved_fit.max_threads = fit_cfg.max_threads;
+                }
             }
             progress.outcomes.insert(spec.name, saved);
             continue;
@@ -2667,7 +2671,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                     BatchOutcomeFailure {
                         stage: outcome_failure_stage(&cause),
                         error: cause.to_string(),
-                        degraded_laws: cause.degraded_records().to_vec(),
+                        degraded_laws: cause.degraded_records(),
                     },
                 );
                 continue;
@@ -2732,7 +2736,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                         BatchOutcomeFailure {
                             stage: outcome_failure_stage(&cause),
                             error: cause.to_string(),
-                            degraded_laws: cause.degraded_records().to_vec(),
+                            degraded_laws: cause.degraded_records(),
                         },
                     );
                     continue;
@@ -2905,9 +2909,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                                         .0
                                         .lock()
                                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    while !st.aborted
-                                        && st.job_queue.is_empty()
-                                        && !st.all_admitted
+                                    while !st.aborted && st.job_queue.is_empty() && !st.all_admitted
                                     {
                                         st = sync
                                             .1
@@ -2943,8 +2945,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                                             panic!("injected worker fold panic");
                                         }
                                         if let Some(TestFault::HoldUntilCancelled {
-                                            entered,
-                                            ..
+                                            entered, ..
                                         }) = take_test_fault(test_faults.as_ref(), |fault| {
                                             matches!(
                                                 fault,
@@ -2956,8 +2957,8 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                                             )
                                         }) {
                                             entered.store(true, Ordering::Release);
-                                            let deadline = Instant::now()
-                                                + std::time::Duration::from_secs(10);
+                                            let deadline =
+                                                Instant::now() + std::time::Duration::from_secs(10);
                                             while !cancel.load(Ordering::Acquire)
                                                 && Instant::now() < deadline
                                             {
@@ -2980,8 +2981,8 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                                                 } if outcome == &active.name && *fold == f
                                             )
                                         }) {
-                                            let deadline = Instant::now()
-                                                + std::time::Duration::from_secs(5);
+                                            let deadline =
+                                                Instant::now() + std::time::Duration::from_secs(5);
                                             while !entered.load(Ordering::Acquire)
                                                 && Instant::now() < deadline
                                             {
@@ -2991,8 +2992,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                                             }
                                             return Err(EngineError::Checkpoint {
                                                 component: format!("{} fold {f}", active.name),
-                                                cause: "injected fatal checkpoint error"
-                                                    .to_owned(),
+                                                cause: "injected fatal checkpoint error".to_owned(),
                                             });
                                         }
                                         if let Some(TestFault::OutOfOrderFatal { .. }) =
@@ -3008,8 +3008,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                                         {
                                             return Err(EngineError::Checkpoint {
                                                 component: format!("{} fold {f}", active.name),
-                                                cause: "injected fatal checkpoint error"
-                                                    .to_owned(),
+                                                cause: "injected fatal checkpoint error".to_owned(),
                                             });
                                         }
                                     }
@@ -3027,9 +3026,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                                                 Some(&terminal_obs_cache),
                                                 Some(&active.final_obs_digest),
                                                 active.shared_terminal_obs,
-                                                law_store
-                                                    .as_ref()
-                                                    .zip(active.law_cohort.as_ref()),
+                                                law_store.as_ref().zip(active.law_cohort.as_ref()),
                                                 1,
                                                 Some(Arc::clone(&tail_budget)),
                                                 Some(Arc::clone(&cancel)),
@@ -3302,7 +3299,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                                     BatchOutcomeFailure {
                                         stage: outcome_failure_stage(&cause),
                                         error: cause.to_string(),
-                                        degraded_laws: cause.degraded_records().to_vec(),
+                                        degraded_laws: cause.degraded_records(),
                                     },
                                 );
                             } else {
@@ -3457,11 +3454,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                                         )
                                     } else {
                                         progress
-                                            .save_outcome_checkpoint(
-                                                &active.name,
-                                                &report,
-                                                &digest,
-                                            )
+                                            .save_outcome_checkpoint(&active.name, &report, &digest)
                                             .map(|()| None)
                                     };
                                     match save_res {
@@ -4032,10 +4025,7 @@ mod fault_tests {
 
     #[test]
     fn full_outcome_spill_bounds_open_checkpoint_handles() {
-        let tmp = std::env::temp_dir().join(format!(
-            "margot-spill-bound-{}",
-            std::process::id()
-        ));
+        let tmp = std::env::temp_dir().join(format!("margot-spill-bound-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let mut spill = FullOutcomeSpill::new(Some(&tmp)).unwrap();

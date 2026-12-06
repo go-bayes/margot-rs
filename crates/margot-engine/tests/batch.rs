@@ -1269,7 +1269,12 @@ fn degraded_nuisance_diagnostics_shared_obs_escalation_checkpoint_toggle_and_omi
     let _ = std::fs::remove_dir_all(&cp_dir);
     assert_eq!(resumed_rep.shared_laws_digest, first_rep.shared_laws_digest);
     assert_eq!(
-        resumed_rep.batch_timings.as_ref().unwrap().resumed_outcomes.len(),
+        resumed_rep
+            .batch_timings
+            .as_ref()
+            .unwrap()
+            .resumed_outcomes
+            .len(),
         base.outcomes.len()
     );
 
@@ -1421,7 +1426,12 @@ fn degraded_nuisance_diagnostics_shared_obs_escalation_checkpoint_toggle_and_omi
             .original_missingness
             .insert(name.clone(), margot_data::default_missingness(&col.values));
     }
-    let reached = explicit_default.shared.observation_masks.last().unwrap().clone();
+    let reached = explicit_default
+        .shared
+        .observation_masks
+        .last()
+        .unwrap()
+        .clone();
     assert_eq!(reached.len(), n);
     for spec in &mut explicit_default.outcomes {
         spec.final_observation_reason =

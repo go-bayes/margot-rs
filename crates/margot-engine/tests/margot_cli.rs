@@ -1979,6 +1979,10 @@ fn cli_prune_law_store_preflight_merge_and_degraded_nuisance_gate() {
         .stdout,
     );
     assert_eq!(err["status"], json!("failed"));
+    assert_eq!(
+        err["degraded_laws"],
+        err["error"]["BatchOutcome"]["cause"]["DegradedNuisanceLaw"]["records"]
+    );
     let deg = &err["error"]["BatchOutcome"]["cause"]["DegradedNuisanceLaw"];
     assert!(deg["tasks"].as_array().is_some_and(|t| !t.is_empty()));
     let records = deg["records"]

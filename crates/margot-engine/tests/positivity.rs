@@ -831,8 +831,7 @@ fn positivity_reports_and_gates_degraded_exposure_and_observation_laws() {
         .as_object_mut()
         .unwrap()
         .remove("observation_reason");
-    let omit_parsed: margot_engine::PositivityInput =
-        serde_json::from_value(omitted_req).unwrap();
+    let omit_parsed: margot_engine::PositivityInput = serde_json::from_value(omitted_req).unwrap();
     let omit_rep = omit_parsed.run().unwrap();
     assert_eq!(omit_rep.cohort_digest, exp_rep.cohort_digest);
     assert_eq!(omit_rep.exposure_law_digests, exp_rep.exposure_law_digests);

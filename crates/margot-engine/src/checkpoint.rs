@@ -892,8 +892,7 @@ impl BatchCheckpoints {
         let Some(config_bytes) = sniffer.config else {
             return Ok(None);
         };
-        let config: C =
-            serde_json::from_slice(&config_bytes).map_err(|e| failure(file, e))?;
+        let config: C = serde_json::from_slice(&config_bytes).map_err(|e| failure(file, e))?;
         let exposure_law_digests: Vec<String> = match sniffer.exposure_law_digests {
             Some(bytes) => serde_json::from_slice(&bytes).map_err(|e| failure(file, e))?,
             None => Vec::new(),
@@ -1365,10 +1364,8 @@ mod tests {
 
     #[test]
     fn batch_checkpoint_readers_reject_symlinks() {
-        let dir = std::env::temp_dir().join(format!(
-            "margot-batch-cp-symlink-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("margot-batch-cp-symlink-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         let real = dir.join("real.json");
@@ -1377,9 +1374,11 @@ mod tests {
         symlink(&real, &link).unwrap();
         assert!(open_regular_readonly(&link, "link.json").is_err());
         assert!(open_regular_readonly(&real, "real.json").unwrap().is_some());
-        assert!(open_regular_readonly(&dir.join("missing.json"), "missing.json")
-            .unwrap()
-            .is_none());
+        assert!(
+            open_regular_readonly(&dir.join("missing.json"), "missing.json")
+                .unwrap()
+                .is_none()
+        );
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -5,7 +5,7 @@ margot_rs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart
                               n_rounds = 80L, xbart_trees = 25L, xbart_burn_in = 6L,
                               xbart_sweeps = 12L, xbart_prior_beta = 1.25,
                               xbart_leaf_prior_scale = NULL,
-                              glm_penalty = 1e-4, glm_standardize = TRUE) {
+                              glm_penalty = NULL, glm_standardize = TRUE) {
   # reject ambiguous or abbreviated selectors in a saved analysis specification
   if (missing(preset)) preset <- preset[[1L]]
   if (!is.character(preset) || length(preset) != 1L || !is.null(dim(preset)) || is.na(preset)) stop("expected a preset name")
@@ -33,6 +33,11 @@ margot_rs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart
               xbart_leaf_prior_scale = !has_xbart && !missing(xbart_leaf_prior_scale))
   if (any(unused)) stop("unused tuning arguments for ", preset, ": ", paste(names(unused)[unused], collapse = ", "))
 
+  is_propensity <- preset %in% c("exposure_linear", "exposure_nonlinear",
+                                 "observation_linear", "observation_nonlinear")
+  if (is.null(glm_penalty)) {
+    glm_penalty <- if (is_propensity) 1e-2 else 1e-4
+  }
   if (!is.numeric(glm_penalty) || length(glm_penalty) != 1L || !is.null(dim(glm_penalty)) ||
       !is.finite(glm_penalty) || glm_penalty <= 0) {
     stop("glm_penalty must be a single finite positive number")
@@ -41,18 +46,24 @@ margot_rs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart
       is.na(glm_standardize)) {
     stop("glm_standardize must be TRUE or FALSE")
   }
-  controls <- list(penalty = as.numeric(glm_penalty), tolerance = 1e-12,
-                   max_iterations = 150L, standardize = isTRUE(glm_standardize))
-  candidates <- list(list(algorithm = "mean"), list(algorithm = regression, controls = controls))
-  # Exposure and observation laws feed directly into inverse-probability weights; add a
-  # stronger 1e-2 standardised ridge safeguard alongside light regularisation to prevent
-  # quasi-separation blowups while keeping cross-validated accuracy intact.
-  is_propensity <- preset %in% c("exposure_linear", "exposure_nonlinear",
-                                 "observation_linear", "observation_nonlinear")
-  if (is_propensity && glm_penalty < 1e-2) {
-    safeguard <- list(penalty = 1e-2, tolerance = 1e-12,
-                      max_iterations = 150L, standardize = isTRUE(glm_standardize))
-    candidates[[length(candidates) + 1L]] <- list(algorithm = regression, controls = safeguard)
+  is_iterative_glm <- regression %in% c("logistic", "proportional_odds")
+  glm_tol <- if (is_iterative_glm) 1e-6 else 1e-12
+  glm_max_iter <- if (is_iterative_glm) 400L else 150L
+  make_glm_controls <- function(pen) {
+    list(penalty = as.numeric(pen), tolerance = glm_tol,
+         max_iterations = glm_max_iter, standardize = isTRUE(glm_standardize))
+  }
+  candidates <- list(list(algorithm = "mean"),
+                     list(algorithm = regression, controls = make_glm_controls(glm_penalty)))
+  # Exposure and observation laws feed directly into inverse-probability weights; add
+  # stronger standardised ridge safeguards (0.1 and 1.0) above glm_penalty so high-dimensional
+  # L-BFGS fits converge reliably without quasi-separation blowups.
+  if (is_propensity) {
+    safeguards <- c(0.1, 1.0)
+    for (pen in safeguards[safeguards > glm_penalty]) {
+      candidates[[length(candidates) + 1L]] <- list(algorithm = regression,
+                                                    controls = make_glm_controls(pen))
+    }
   }
   if (linear) return(candidates)
 

@@ -27,6 +27,8 @@ enum Ensemble {
         learning_rate: LearningRate,
         // Round-major order. Every class uses the same pre-round probabilities.
         trees: Vec<FlatTree>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        active_classes: Option<(usize, Vec<usize>)>,
     },
     ProbabilityForest {
         classes: usize,
@@ -46,6 +48,7 @@ impl CategoricalModel {
                 base_margins,
                 learning_rate,
                 trees,
+                active_classes,
             } => {
                 margins.clear();
                 margins.extend_from_slice(base_margins);
@@ -54,8 +57,18 @@ impl CategoricalModel {
                         *margin += learning_rate.increment(tree.predict(x)?);
                     }
                 }
-                out.resize(margins.len(), 0.0);
-                link::softmax(margins, out)?;
+                if let Some((full_k, indices)) = active_classes {
+                    let mut active_probs = vec![0.0; margins.len()];
+                    link::softmax(margins, &mut active_probs)?;
+                    out.clear();
+                    out.resize(*full_k, 0.0);
+                    for (&idx, &p) in indices.iter().zip(&active_probs) {
+                        out[idx] = p;
+                    }
+                } else {
+                    out.resize(margins.len(), 0.0);
+                    link::softmax(margins, out)?;
+                }
                 Ok(())
             }
             Ensemble::ProbabilityForest { classes, trees } => {
@@ -85,10 +98,15 @@ impl CategoricalModel {
                 base_margins,
                 learning_rate,
                 trees,
+                active_classes,
             } => {
                 let k = base_margins.len();
                 let mut margins = vec![0.0_f64; BLOCK * k];
                 let mut probs = vec![0.0_f64; k];
+                let mut full_probs = vec![
+                    0.0_f64;
+                    active_classes.as_ref().map_or(0, |(full_k, _)| *full_k)
+                ];
                 for start in (0..n).step_by(BLOCK) {
                     let len = (n - start).min(BLOCK);
                     for row in 0..len {
@@ -104,7 +122,15 @@ impl CategoricalModel {
                     }
                     for row in 0..len {
                         link::softmax(&margins[row * k..(row + 1) * k], &mut probs)?;
-                        emit(start + row, &probs)?;
+                        if let Some((_, indices)) = active_classes {
+                            full_probs.fill(0.0);
+                            for (&idx, &p) in indices.iter().zip(&probs) {
+                                full_probs[idx] = p;
+                            }
+                            emit(start + row, &full_probs)?;
+                        } else {
+                            emit(start + row, &probs)?;
+                        }
                     }
                 }
                 Ok(())
@@ -137,11 +163,18 @@ impl CategoricalModel {
 
 impl TreeTraining<'_> {
     pub(super) fn softmax_boost(&self, rate: LearningRate) -> Result<Trained, Failure> {
-        let k = self.classes.domain.len();
+        let full_k = self.classes.domain.len();
+        let (reduced, active_classes) = if self.classes.counts.contains(&0) {
+            let (active, indices) = self.classes.compact_active();
+            (Some(active), Some((full_k, indices)))
+        } else {
+            (None, None)
+        };
+        let classes = reduced.as_ref().unwrap_or(self.classes);
+        let k = classes.domain.len();
         let n = self.r.features.rows();
-        let total: f64 = self.classes.mass.iter().sum();
-        let mut base_margins: Vec<_> = self
-            .classes
+        let total: f64 = classes.mass.iter().sum();
+        let mut base_margins: Vec<_> = classes
             .mass
             .iter()
             .map(|&mass| link::log_positive(mass / total))
@@ -173,7 +206,7 @@ impl TreeTraining<'_> {
                     let row = &probabilities[i * k..(i + 1) * k];
                     let p = row[class];
                     let w = self.weights.values[i];
-                    let g = logit_gradient(row, class, self.classes.labels[i]);
+                    let g = logit_gradient(row, class, classes.labels[i]);
                     let h = w * (2.0 * p * (1.0 - p)).max(1e-12);
                     terms[i] = Totals::row(w * g, h.max(f64::from_bits(1)));
                     root_h += terms[i].h;
@@ -211,7 +244,7 @@ impl TreeTraining<'_> {
             let f = &margins[row.clone()];
             let p = &mut probabilities[row];
             let sum_exp = link::softmax(f, p)?;
-            let label = self.classes.labels[i];
+            let label = classes.labels[i];
             let w = self.weights.values[i];
             let max = f.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             loss += w * ((max - f[label]) + link::log_positive(sum_exp));
@@ -225,6 +258,7 @@ impl TreeTraining<'_> {
                 base_margins,
                 learning_rate: rate,
                 trees,
+                active_classes,
             })),
             objective: "normalised training multiclass log loss of the final ensemble",
             loss,

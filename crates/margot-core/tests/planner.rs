@@ -242,6 +242,16 @@ fn p06_response_capabilities_and_domain_are_checked() {
     let mut r = request();
     r.capabilities.candidates[0].normalised_baseline_weights = false;
     error(&r, "learner_contract_missing");
+    let mut r = request();
+    r.execution.tuning = Tuning::Tuned { inner_folds: 10 };
+    let p10 = plan(&r);
+    assert_ne!(p10.axes["capability"].status, AxisStatus::Failed);
+    assert!(p10
+        .diagnostics
+        .iter()
+        .all(|d| d.code != "inner_fold_count_invalid"));
+    r.execution.tuning = Tuning::Tuned { inner_folds: 17 };
+    error(&r, "inner_fold_count_invalid");
 }
 
 #[test]

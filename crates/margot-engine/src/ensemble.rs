@@ -1192,7 +1192,12 @@ impl CandidateFit<'_> {
                 for (index, (sum, model)) in scores.iter_mut().zip(path).enumerate() {
                     let model = match model {
                         Ok(model) => model,
-                        Err(e) if e.failure == Failure::DidNotConverge => {
+                        Err(e)
+                            if matches!(
+                                e.failure,
+                                Failure::DidNotConverge | Failure::LineSearchStalled
+                            ) =>
+                        {
                             *sum = f64::INFINITY;
                             fold_failures[index] = Some(e.failure.to_string());
                             continue;

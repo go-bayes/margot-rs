@@ -399,7 +399,7 @@ pub(super) fn fit(
         .and_then(|b| b.checked_add(common))
         .filter(|&b| b <= r.workspace_bytes && b <= isize::MAX as usize)
         .ok_or(Failure::WorkspaceExceeded)?;
-    let (weights, classes, positive) = training_rows(&r, binary)?;
+    let (weights, classes, positive, _missing) = training_rows(&r, binary)?;
     let mut local = None;
     let bins = HistogramBinner::for_fit(&r, &positive, c.max_bins, binned, &mut local)?;
     let w = &weights.values;
@@ -564,6 +564,7 @@ pub(super) fn fit(
         raw_coefficients_overflowed: false,
         standardized: None,
         linear_origin: None,
+        active_classes: None,
         names: r.features.names().to_vec(),
         kind: r.response_kind.clone(),
         diagnostics: FitDiagnostics {

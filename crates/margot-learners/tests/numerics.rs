@@ -663,7 +663,7 @@ fn ordinal_score_in_cutpoint_coordinates_and_binary_equivalence() {
     }
 }
 #[test]
-fn ordinal_reports_exact_absent_positive_weight_levels() {
+fn ordinal_handles_missing_classes_with_two_active_and_rejects_single_active() {
     let x = matrix(&[&[], &[], &[]]);
     let kind = ResponseKind::Categorical(vec![8, 3, 6, 9]);
     let r = FitRequest::unchecked_for_benchmark(
@@ -673,12 +673,34 @@ fn ordinal_reports_exact_absent_positive_weight_levels() {
         &[8.0, 3.0, 6.0],
         &[1.0, 0.0, 2.0],
     );
+    let fitted = WeightedProportionalOddsLearner.fit(r).unwrap();
+    assert_eq!(fitted.diagnostics.class_domain, vec![8, 3, 6, 9]);
+    assert_eq!(fitted.diagnostics.class_counts, vec![1, 0, 1, 0]);
+    assert_eq!(fitted.diagnostics.missing_classes, vec![3, 9]);
+    for row in values(&fitted, &x) {
+        assert_eq!(row.len(), 4);
+        assert_eq!(row[1], 0.0);
+        assert_eq!(row[3], 0.0);
+        close(row[0], 1.0 / 3.0, 1e-10);
+        close(row[2], 2.0 / 3.0, 1e-10);
+    }
+    // Fewer than two observed classes still fails closed with MissingClasses.
+    let single = FitRequest::unchecked_for_benchmark(
+        "ordinal-single",
+        &kind,
+        &x,
+        &[8.0, 3.0, 6.0],
+        &[1.0, 0.0, 0.0],
+    );
     assert_eq!(
-        WeightedProportionalOddsLearner.fit(r).unwrap_err().failure,
+        WeightedProportionalOddsLearner
+            .fit(single)
+            .unwrap_err()
+            .failure,
         Failure::MissingClasses {
             domain: vec![8, 3, 6, 9],
-            counts: vec![1, 0, 1, 0],
-            missing: vec![3, 9]
+            counts: vec![1, 0, 0, 0],
+            missing: vec![3, 6, 9],
         }
     );
 }

@@ -14,6 +14,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Changed
 - **Shared pre-terminal observation degradation (`margot-engine`):** Degraded pre-terminal observation laws (`q1` / `q/1..q/(T-1)`) under `fail_on_degraded_nuisance_law = true` now escalate to fatal `EngineError::SharedLaw` in multi-outcome batches instead of failing each outcome sequentially.
 - **Checkpoint gate invariance (`margot-engine`):** Toggling `fail_on_degraded_exposure_law` or `fail_on_degraded_nuisance_law` preserves checkpoint compatibility digests while enforcing the current run's gates on restored outcomes and streaming slices.
+- **Minimum supported Rust version (`Cargo.toml`):** Declared `rust-version = "1.89"` across the workspace and all five crates (matching `[T]::as_chunks` and `File::try_lock`).
 
 ## [0.4.1] - 2026-12-06
 

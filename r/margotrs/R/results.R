@@ -754,25 +754,7 @@ margotrs_contrast.margotrs_fit <- function(
     }
 
     # ratio on stored paired fit: reuse engine rows where available, lazily compute via EIF only where absent
-    # check coarse compatibility before any EIF-unavailable ratio fallback can mask incompatible fits
-  if (!is.null(ref)) {
-    mx <- x$metadata
-    mr <- ref_obj$metadata
-    check_meta_eq <- function(field) {
-      vx <- mx[[field]]
-      vr <- mr[[field]]
-      if (is.null(vx) || is.null(vr) || is.na(vx) || is.na(vr)) return(TRUE)
-      if (is.numeric(vx) && is.numeric(vr)) return(identical(as.numeric(vx), as.numeric(vr)))
-      identical(as.character(vx), as.character(vr))
-    }
-    if (!check_meta_eq("trim") || !check_meta_eq("sampling_unit") ||
-        !check_meta_eq("independent_units") || !check_meta_eq("n_participants") ||
-        !check_meta_eq("outer_folds") || !check_meta_eq("seed")) {
-      stop("cannot contrast fits from different cohorts, folds, sampling units, or trim settings", call. = FALSE)
-    }
-  }
-
-  parts <- list()
+    parts <- list()
     for (p in pols) {
       p_outcomes <- x$diagnostics$per_policy[[p]]$outcomes
       for (y in outs) {

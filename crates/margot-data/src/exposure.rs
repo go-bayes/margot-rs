@@ -65,6 +65,7 @@ pub struct ExposureCohortColumns {
     pub history_map: Vec<Vec<String>>,
     pub weight_dependencies: Vec<String>,
     pub observation_masks: ObservationMasks,
+    #[serde(default)]
     pub original_missingness: BTreeMap<String, Vec<Missingness>>,
     #[serde(default)]
     pub observation_reason: Vec<Vec<ObservationReason>>,
@@ -92,7 +93,9 @@ impl ExposureCohortColumns {
                 "complete masks require empty or omitted observation_reason",
             )),
             ObservationMasks::Explicit { masks }
-                if masks.len() == waves && self.observation_reason.len() == waves - 1 =>
+                if masks.len() == waves
+                    && (self.observation_reason.is_empty()
+                        || self.observation_reason.len() == waves - 1) =>
             {
                 Ok(())
             }
@@ -132,10 +135,32 @@ impl CohortIdentity for ExposureCohort {
 }
 
 impl ExposureCohort {
-    pub fn new(columns: ExposureCohortColumns) -> Result<Self> {
+    pub fn new(mut columns: ExposureCohortColumns) -> Result<Self> {
         columns.validate_boundary()?;
         let waves = columns.exposure.len();
         let n = columns.participant_id.len();
+        if let ObservationMasks::Explicit { masks } = &columns.observation_masks {
+            if columns.observation_reason.is_empty()
+                && waves > 1
+                && masks.iter().all(|m| m.len() == n)
+            {
+                columns.observation_reason = (0..waves - 1)
+                    .map(|t| default_observation_reason(&masks[t], &masks[t + 1]))
+                    .collect();
+            }
+        }
+        if columns.original_missingness.is_empty() {
+            for (t, col) in columns.exposure.iter().enumerate() {
+                columns
+                    .original_missingness
+                    .insert(format!("A{}", t + 1), default_missingness(col));
+            }
+            for (name, col) in &columns.covariates {
+                columns
+                    .original_missingness
+                    .insert(name.clone(), default_missingness(&col.values));
+            }
+        }
         let (complete_masks, complete_reasons) = match &columns.observation_masks {
             ObservationMasks::Complete => (
                 vec![vec![true; n]; waves],

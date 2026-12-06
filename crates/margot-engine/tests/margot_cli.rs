@@ -1979,9 +1979,21 @@ fn cli_prune_law_store_preflight_merge_and_degraded_nuisance_gate() {
         .stdout,
     );
     assert_eq!(err["status"], json!("failed"));
-    assert!(
-        err["error"]["BatchOutcome"]["cause"]["DegradedNuisanceLaw"]["tasks"]
+    let deg = &err["error"]["BatchOutcome"]["cause"]["DegradedNuisanceLaw"];
+    assert!(deg["tasks"].as_array().is_some_and(|t| !t.is_empty()));
+    let records = deg["records"]
+        .as_array()
+        .expect("DegradedNuisanceLaw must expose structured records");
+    assert_eq!(records.len(), deg["tasks"].as_array().unwrap().len());
+    assert!(records.iter().all(|r| {
+        r["failed_candidates"]
             .as_array()
-            .is_some_and(|t| !t.is_empty())
-    );
+            .is_some_and(|f| !f.is_empty())
+            && r["failure_reasons"]
+                .as_array()
+                .is_some_and(|f| !f.is_empty())
+            && r["surviving_candidates"]
+                .as_array()
+                .is_some_and(|s| s.iter().any(|c| c == "0/mean"))
+    }));
 }

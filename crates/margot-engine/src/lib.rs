@@ -36,8 +36,13 @@ pub enum EngineError {
         context: String,
         message: String,
     },
+    DegradedExposureLaw {
+        tasks: Vec<String>,
+        records: Vec<ensemble::DegradedExposureLaw>,
+    },
     DegradedNuisanceLaw {
         tasks: Vec<String>,
+        records: Vec<ensemble::DegradedExposureLaw>,
     },
     Cancelled,
     AllCandidatesFailed {
@@ -62,11 +67,28 @@ impl std::fmt::Display for EngineError {
             ),
             Self::Checkpoint { component, cause } => write!(f, "checkpoint {component}: {cause}"),
             Self::Panic { context, message } => write!(f, "panic during {context}: {message}"),
-            Self::DegradedNuisanceLaw { tasks } => write!(
-                f,
-                "degraded nuisance law(s) collapsed to mean-only fallback: {}",
-                tasks.join(", ")
-            ),
+            Self::DegradedExposureLaw { tasks, records } => {
+                let detail = if records.is_empty() {
+                    tasks.join(", ")
+                } else {
+                    ensemble::format_degraded_records(records)
+                };
+                write!(
+                    f,
+                    "exposure law degraded to mean-only after candidate failure: {detail}"
+                )
+            }
+            Self::DegradedNuisanceLaw { tasks, records } => {
+                let detail = if records.is_empty() {
+                    tasks.join(", ")
+                } else {
+                    ensemble::format_degraded_records(records)
+                };
+                write!(
+                    f,
+                    "degraded nuisance law(s) collapsed to mean-only fallback: {detail}"
+                )
+            }
             Self::Cancelled => write!(f, "Cancelled"),
             Self::Invalid(cause) => write!(f, "Invalid: {cause}"),
             Self::AllCandidatesFailed { task, candidates } => {
@@ -94,6 +116,16 @@ impl std::fmt::Display for EngineError {
             Self::IntervalUnavailable(reasons) => {
                 write!(f, "IntervalUnavailable: {}", reasons.join(", "))
             }
+        }
+    }
+}
+impl EngineError {
+    pub(crate) fn degraded_records(&self) -> &[ensemble::DegradedExposureLaw] {
+        match self {
+            Self::DegradedExposureLaw { records, .. }
+            | Self::DegradedNuisanceLaw { records, .. } => records,
+            Self::SharedLaw(cause) | Self::BatchOutcome { cause, .. } => cause.degraded_records(),
+            _ => &[],
         }
     }
 }

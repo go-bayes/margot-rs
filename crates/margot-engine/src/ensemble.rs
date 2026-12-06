@@ -607,6 +607,65 @@ pub(crate) fn degraded_nuisance_laws(learning: &[LearningRecord]) -> Vec<Degrade
     degraded_laws_matching(learning, |record| !is_exposure_task(&record.task))
 }
 
+/// Identify shared pre-terminal observation tasks (`q1` for 2-wave, `q/1..q/(T-1)` for 3+-wave)
+/// so multi-outcome batches can treat their degradation as a fatal shared-law failure.
+pub(crate) fn is_shared_observation_task(task: &str, waves: usize) -> bool {
+    if waves <= 1 {
+        return false;
+    }
+    let mut parts = task.rsplit('/');
+    let Some(last) = parts.next() else {
+        return false;
+    };
+    let idx = if let Some(rest) = last.strip_prefix('q') {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            rest.parse::<usize>().ok()
+        } else {
+            None
+        }
+    } else if !last.is_empty()
+        && last.bytes().all(|b| b.is_ascii_digit())
+        && parts.next() == Some("q")
+    {
+        last.parse::<usize>().ok()
+    } else {
+        None
+    };
+    idx.is_some_and(|k| (1..waves).contains(&k))
+}
+
+pub(crate) fn format_degraded_records(records: &[DegradedExposureLaw]) -> String {
+    records
+        .iter()
+        .map(|d| {
+            let failed: Vec<String> = d
+                .failed_candidates
+                .iter()
+                .enumerate()
+                .map(|(i, cand)| {
+                    if let Some(reason) = d.failure_reasons.get(i) {
+                        format!("{cand} ({reason})")
+                    } else {
+                        cand.clone()
+                    }
+                })
+                .collect();
+            let surviving = if d.surviving_candidates.is_empty() {
+                "none".to_owned()
+            } else {
+                d.surviving_candidates.join(", ")
+            };
+            format!(
+                "{} [failed: {}; surviving: {}]",
+                d.task,
+                failed.join(", "),
+                surviving
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 pub(crate) fn failed_candidate_count(learning: &[LearningRecord]) -> usize {
     learning
         .iter()

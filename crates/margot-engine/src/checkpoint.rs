@@ -313,6 +313,7 @@ impl Checkpoints {
             "request_risk_ratio",
             "skip_identity_exposure_laws",
             "fail_on_degraded_exposure_law",
+            "fail_on_degraded_nuisance_law",
         ] {
             settings.remove(field);
         }
@@ -443,10 +444,14 @@ impl Checkpoints {
 impl PipelineConfig {
     pub(crate) fn batch_checkpoint_config(&self) -> Value {
         let mut config = margot_core::encoding::canonical(self);
-        config
-            .as_object_mut()
-            .expect("pipeline config object")
-            .remove("max_threads");
+        let obj = config.as_object_mut().expect("pipeline config object");
+        for field in [
+            "max_threads",
+            "fail_on_degraded_exposure_law",
+            "fail_on_degraded_nuisance_law",
+        ] {
+            obj.remove(field);
+        }
         config["report_detail"] = json!(self.report_detail);
         config
     }

@@ -20,8 +20,9 @@ use margot_core::encoding::ordered_digest;
 use margot_core::{OutcomeKind, RegularisationStatus};
 pub use margot_data::Missingness as MissingnessStatus;
 use margot_data::{
-    canonical_participant_rows, reorder_column, validate_terminal_observations, CohortColumns,
-    Covariate, FoldAssignment, ObservationReason, PreparedCohort,
+    canonical_participant_rows, default_missingness, default_observation_reason, reorder_column,
+    validate_terminal_observations, CohortColumns, Covariate, FoldAssignment, ObservationReason,
+    PreparedCohort,
 };
 use margot_data::{MultiWaveCohort, MultiWaveCohortColumns, MultiWaveCovariate};
 use serde::{Deserialize, Serialize};
@@ -512,6 +513,7 @@ fn run_maybe_isolated<T>(
 fn outcome_failure_stage(cause: &EngineError) -> String {
     match cause {
         EngineError::Panic { .. } => "panic".into(),
+        EngineError::DegradedNuisanceLaw { .. } => "degraded_nuisance".into(),
         _ => "fit".into(),
     }
 }
@@ -1132,7 +1134,9 @@ pub struct MultiWaveBatchSharedCohort {
     pub history_map: Vec<Vec<String>>,
     pub weight_dependencies: Vec<String>,
     pub observation_masks: Vec<Vec<bool>>,
+    #[serde(default)]
     pub observation_reason: Vec<Vec<ObservationReason>>,
+    #[serde(default)]
     pub original_missingness: BTreeMap<String, Vec<MissingnessStatus>>,
 }
 
@@ -1144,8 +1148,10 @@ pub struct MultiWaveBatchOutcomeSpec {
     #[serde(default)]
     pub request_risk_ratio: Option<bool>,
     pub final_mask: Vec<bool>,
+    #[serde(default)]
     pub final_observation_reason: Vec<ObservationReason>,
     pub outcome: Vec<Option<f64>>,
+    #[serde(default)]
     pub outcome_original_missingness: Vec<MissingnessStatus>,
     pub terminal: Option<Vec<Candidate>>,
     pub stage_one: Option<Vec<Candidate>>,
@@ -1178,6 +1184,8 @@ pub struct MultiWaveSingleArmBatchRunInput {
 pub struct BatchOutcomeFailure {
     pub stage: String,
     pub error: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded_laws: Vec<crate::ensemble::DegradedExposureLaw>,
 }
 
 #[derive(Debug)]
@@ -2149,7 +2157,30 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
     let reached = shared
         .observation_masks
         .last()
-        .ok_or_else(|| EngineError::Invalid("missing shared observation masks".into()))?;
+        .ok_or_else(|| EngineError::Invalid("missing shared observation masks".into()))?
+        .clone();
+    if shared.observation_reason.is_empty() && waves > 1 {
+        shared.observation_reason = (0..waves - 1)
+            .map(|t| {
+                default_observation_reason(
+                    &shared.observation_masks[t],
+                    &shared.observation_masks[t + 1],
+                )
+            })
+            .collect();
+    }
+    if shared.original_missingness.is_empty() {
+        for (t, col) in shared.exposure.iter().enumerate() {
+            shared
+                .original_missingness
+                .insert(format!("A{}", t + 1), default_missingness(col));
+        }
+        for (name, col) in &shared.covariates {
+            shared
+                .original_missingness
+                .insert(name.clone(), default_missingness(&col.values));
+        }
+    }
     let mut failed_outcomes = BTreeMap::<String, BatchOutcomeFailure>::new();
     let mut valid_outcomes = Vec::new();
     let mut configs = Vec::new();
@@ -2172,7 +2203,13 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
     }
     drop(names);
     let base_fitting = D::fitting(&base_config);
-    for spec in outcomes {
+    for mut spec in outcomes {
+        if spec.final_observation_reason.is_empty() && spec.final_mask.len() == reached.len() {
+            spec.final_observation_reason = default_observation_reason(&reached, &spec.final_mask);
+        }
+        if spec.outcome_original_missingness.is_empty() {
+            spec.outcome_original_missingness = default_missingness(&spec.outcome);
+        }
         let config = outcome_config(
             base_fitting,
             spec.outcome_kind,
@@ -2186,7 +2223,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
             cause: Box::new(cause),
         };
         let validation = MultiWaveCohort::validate_terminal(
-            reached,
+            &reached,
             &spec.final_mask,
             &spec.final_observation_reason,
             &spec.outcome,
@@ -2205,6 +2242,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                     BatchOutcomeFailure {
                         stage: "validation".into(),
                         error: cause.to_string(),
+                        degraded_laws: Vec::new(),
                     },
                 );
             }
@@ -2256,6 +2294,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                     BatchOutcomeFailure {
                         stage: "budget".into(),
                         error: cause.to_string(),
+                        degraded_laws: Vec::new(),
                     },
                 );
             }
@@ -2497,6 +2536,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                     BatchOutcomeFailure {
                         stage: outcome_failure_stage(&cause),
                         error: cause.to_string(),
+                        degraded_laws: cause.degraded_records().to_vec(),
                     },
                 );
                 continue;
@@ -2561,6 +2601,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                         BatchOutcomeFailure {
                             stage: outcome_failure_stage(&cause),
                             error: cause.to_string(),
+                            degraded_laws: cause.degraded_records().to_vec(),
                         },
                     );
                     continue;
@@ -3130,6 +3171,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                                     BatchOutcomeFailure {
                                         stage: outcome_failure_stage(&cause),
                                         error: cause.to_string(),
+                                        degraded_laws: cause.degraded_records().to_vec(),
                                     },
                                 );
                             } else {

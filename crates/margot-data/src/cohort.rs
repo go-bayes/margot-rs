@@ -139,6 +139,35 @@ pub(crate) struct CanonicalCohortColumns<'a, C> {
 }
 const EXPOSURES: [&str; 2] = ["A1", "A2"];
 
+pub fn default_missingness<T>(values: &[Option<T>]) -> Vec<Missingness> {
+    values
+        .iter()
+        .map(|v| {
+            if v.is_some() {
+                Missingness::Recorded
+            } else {
+                Missingness::Unknown
+            }
+        })
+        .collect()
+}
+
+pub fn default_observation_reason(reached: &[bool], observed: &[bool]) -> Vec<ObservationReason> {
+    reached
+        .iter()
+        .zip(observed)
+        .map(|(&r, &o)| {
+            if !r {
+                ObservationReason::NotReached
+            } else if o {
+                ObservationReason::Observed
+            } else {
+                ObservationReason::Unknown
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn check_transition(
     reached: bool,
     observed: bool,

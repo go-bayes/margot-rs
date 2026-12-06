@@ -1170,3 +1170,174 @@ fn post_preflight_worker_fold_failure_and_eif_parity_and_nuisance_degradation() 
         assert_eq!(eif_outcome.shift.unit_d, full_outcome.shift.unit_d);
     }
 }
+
+#[test]
+fn degraded_nuisance_diagnostics_shared_obs_escalation_checkpoint_toggle_and_omitted_defaults() {
+    let (mut base, _) = fixture::three_wave();
+    base.config.fitting.record_timings = false;
+
+    // 1. Outcome-specific terminal degradation isolates cleanly with stage="degraded_nuisance"
+    // and full structured degraded_laws records under continue_on_outcome_error.
+    let mut partial_in = base.clone();
+    partial_in.config.fitting.fail_on_degraded_nuisance_law = true;
+    partial_in.outcomes[0].terminal = Some(
+        serde_json::from_value(json!([
+            {"algorithm": "mean"},
+            {"algorithm": "logistic", "controls": {"penalty": 1e-4, "tolerance": 1e-12, "max_iterations": 0, "standardize": true}}
+        ]))
+        .unwrap(),
+    );
+    let partial = partial_in
+        .run_with_options(&margot_engine::PipelineOptions {
+            continue_on_outcome_error: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(partial.status, "partial");
+    let failed_name = &base.outcomes[0].name;
+    let fail = &partial.failed_outcomes[failed_name];
+    assert_eq!(fail.stage, "degraded_nuisance");
+    assert!(!fail.degraded_laws.is_empty());
+    assert!(fail.degraded_laws.iter().all(|d| {
+        !d.failed_candidates.is_empty()
+            && !d.failure_reasons.is_empty()
+            && d.surviving_candidates.contains(&"0/mean".to_owned())
+    }));
+    assert!(
+        fail.error.contains("failed:") && fail.error.contains("surviving: 0/mean"),
+        "expected formatted candidate details in error: {}",
+        fail.error
+    );
+
+    // 2. Shared pre-terminal observation degradation (q/1..q/(T-1)) escalates to fatal SharedLaw
+    // even when continue_on_outcome_error = true.
+    let mut shared_obs_in = base.clone();
+    shared_obs_in.config.fitting.fail_on_degraded_nuisance_law = true;
+    shared_obs_in.config.fitting.observation = serde_json::from_value(json!([
+        {"algorithm": "mean"},
+        {"algorithm": "logistic", "controls": {"penalty": 1e-4, "tolerance": 1e-12, "max_iterations": 0, "standardize": true}}
+    ]))
+    .unwrap();
+    let shared_err = shared_obs_in
+        .run_with_options(&margot_engine::PipelineOptions {
+            continue_on_outcome_error: true,
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            &shared_err,
+            EngineError::SharedLaw(inner)
+                if matches!(
+                    inner.as_ref(),
+                    EngineError::DegradedNuisanceLaw { records, .. } if !records.is_empty()
+                )
+        ),
+        "expected fatal SharedLaw(DegradedNuisanceLaw), got: {shared_err:?}"
+    );
+
+    // 3. Toggling fail_on_degraded_exposure_law / fail_on_degraded_nuisance_law preserves
+    // batch checkpoint compatibility.
+    let cp_dir = std::env::temp_dir().join(format!(
+        "margot-rs-cp-toggle-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut cp_first = base.clone();
+    cp_first.config.fitting.record_timings = true;
+    cp_first.config.fitting.fail_on_degraded_exposure_law = false;
+    cp_first.config.fitting.fail_on_degraded_nuisance_law = false;
+    let first_rep = cp_first
+        .clone()
+        .run_with_options(&margot_engine::PipelineOptions {
+            checkpoint_dir: Some(cp_dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut cp_second = cp_first.clone();
+    cp_second.config.fitting.fail_on_degraded_exposure_law = true;
+    cp_second.config.fitting.fail_on_degraded_nuisance_law = true;
+    let resumed_rep = cp_second
+        .run_with_options(&margot_engine::PipelineOptions {
+            checkpoint_dir: Some(cp_dir.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&cp_dir);
+    assert_eq!(resumed_rep.shared_laws_digest, first_rep.shared_laws_digest);
+    assert_eq!(
+        resumed_rep.batch_timings.as_ref().unwrap().resumed_outcomes.len(),
+        base.outcomes.len()
+    );
+
+    // 4. Omitting original_missingness and observation_reason in batch JSON matches explicit
+    // defaults bit-for-bit on shared digests and outcome estimates.
+    let mut explicit_default = base.clone();
+    let n = explicit_default.shared.participant_id.len();
+    let waves = explicit_default.shared.exposure.len();
+    explicit_default.shared.observation_reason = (0..waves - 1)
+        .map(|t| {
+            margot_data::default_observation_reason(
+                &explicit_default.shared.observation_masks[t],
+                &explicit_default.shared.observation_masks[t + 1],
+            )
+        })
+        .collect();
+    explicit_default.shared.original_missingness.clear();
+    for (t, col) in explicit_default.shared.exposure.iter().enumerate() {
+        explicit_default
+            .shared
+            .original_missingness
+            .insert(format!("A{}", t + 1), margot_data::default_missingness(col));
+    }
+    for (name, col) in &explicit_default.shared.covariates {
+        explicit_default
+            .shared
+            .original_missingness
+            .insert(name.clone(), margot_data::default_missingness(&col.values));
+    }
+    let reached = explicit_default.shared.observation_masks.last().unwrap().clone();
+    assert_eq!(reached.len(), n);
+    for spec in &mut explicit_default.outcomes {
+        spec.final_observation_reason =
+            margot_data::default_observation_reason(&reached, &spec.final_mask);
+        spec.outcome_original_missingness = margot_data::default_missingness(&spec.outcome);
+    }
+    let exp_rep = explicit_default.clone().run().unwrap();
+
+    let mut omitted_json = serde_json::to_value(&explicit_default).unwrap();
+    omitted_json["shared"]
+        .as_object_mut()
+        .unwrap()
+        .remove("original_missingness");
+    omitted_json["shared"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observation_reason");
+    for spec in omitted_json["outcomes"].as_array_mut().unwrap() {
+        spec.as_object_mut()
+            .unwrap()
+            .remove("final_observation_reason");
+        spec.as_object_mut()
+            .unwrap()
+            .remove("outcome_original_missingness");
+    }
+    let omitted_in: margot_engine::MultiWaveBatchRunInput =
+        serde_json::from_value(omitted_json).unwrap();
+    let omit_rep = omitted_in.run().unwrap();
+    assert_eq!(omit_rep.shared_laws_digest, exp_rep.shared_laws_digest);
+    assert_eq!(omit_rep.exposure_law_digests, exp_rep.exposure_law_digests);
+    for name in exp_rep.outcomes.keys() {
+        assert_eq!(
+            omit_rep.outcomes[name].contrast.point,
+            exp_rep.outcomes[name].contrast.point
+        );
+        assert_eq!(
+            omit_rep.outcomes[name].contrast.standard_error,
+            exp_rep.outcomes[name].contrast.standard_error
+        );
+    }
+}

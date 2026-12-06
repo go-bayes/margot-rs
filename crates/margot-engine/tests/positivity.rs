@@ -733,3 +733,100 @@ fn generic_occasion_kernels_match_ipsi_and_skip_identity_occasions() {
     assert_eq!(skipped["shift"], unskipped["shift"]);
     assert_eq!(skipped["contrast"], unskipped["contrast"]);
 }
+
+#[test]
+fn positivity_reports_and_gates_degraded_exposure_and_observation_laws() {
+    let run = serde_json::to_value(input(2, false, 8)).unwrap();
+    let mut request = audit(&run, false, true);
+    request["config"]["exposure"] = json!([
+        {"algorithm": "mean"},
+        {"algorithm": "proportional_odds", "controls": {"penalty": 1e-12, "tolerance": 1e-300, "max_iterations": 1}}
+    ]);
+    request["config"]["observation"] = json!([
+        {"algorithm": "mean"},
+        {"algorithm": "logistic", "controls": {"penalty": 1e-4, "tolerance": 1e-12, "max_iterations": 0, "standardize": true}}
+    ]);
+
+    let report = command_json("positivity", &[], &request);
+    assert!(report["degraded_exposure_laws"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+    assert!(report["degraded_nuisance_laws"]
+        .as_array()
+        .is_some_and(|a| !a.is_empty()));
+
+    let bytes = serde_json::to_vec(&report).unwrap();
+    let summary = margot_engine::report_export::summary(&bytes).unwrap();
+    let mut text = Vec::new();
+    margot_engine::report_export::write_text(&mut text, &summary).unwrap();
+    let rendered = String::from_utf8(text).unwrap();
+    assert!(rendered.contains("exposure law(s) degraded to mean-only"));
+    assert!(rendered.contains("observation/nuisance law(s) degraded to mean-only"));
+
+    let mut fail_exp = request.clone();
+    fail_exp["config"]["fail_on_degraded_exposure_law"] = json!(true);
+    let parsed_exp: margot_engine::PositivityInput = serde_json::from_value(fail_exp).unwrap();
+    assert!(matches!(
+        parsed_exp.run(),
+        Err(margot_engine::EngineError::DegradedExposureLaw { ref records, .. })
+            if !records.is_empty() && records.iter().all(|r| !r.failure_reasons.is_empty())
+    ));
+
+    let mut fail_obs = request.clone();
+    fail_obs["config"]["exposure"] = json!([{"algorithm": "mean"}]);
+    fail_obs["config"]["fail_on_degraded_nuisance_law"] = json!(true);
+    let parsed_obs: margot_engine::PositivityInput = serde_json::from_value(fail_obs).unwrap();
+    assert!(matches!(
+        parsed_obs.run(),
+        Err(margot_engine::EngineError::DegradedNuisanceLaw { ref records, .. })
+            if !records.is_empty() && records.iter().all(|r| !r.failure_reasons.is_empty())
+    ));
+
+    // Omitting original_missingness and observation_reason in positivity JSON matches explicit
+    // defaults bit-for-bit on cohort_digest and exposure_law_digests.
+    let mut explicit_req = audit(&run, false, true);
+    let masks = explicit_req["cohort"]["observation_masks"]["masks"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let r1: Vec<bool> = serde_json::from_value(masks[0].clone()).unwrap();
+    let r2: Vec<bool> = serde_json::from_value(masks[1].clone()).unwrap();
+    explicit_req["cohort"]["observation_reason"] =
+        json!([margot_data::default_observation_reason(&r1, &r2)]);
+    let mut def_miss = serde_json::Map::new();
+    for (t, exp_col) in explicit_req["cohort"]["exposure"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+    {
+        let vals: Vec<Option<i32>> = serde_json::from_value(exp_col.clone()).unwrap();
+        def_miss.insert(
+            format!("A{}", t + 1),
+            json!(margot_data::default_missingness(&vals)),
+        );
+    }
+    for (name, cov) in explicit_req["cohort"]["covariates"].as_object().unwrap() {
+        let vals: Vec<Option<f64>> = serde_json::from_value(cov["values"].clone()).unwrap();
+        def_miss.insert(name.clone(), json!(margot_data::default_missingness(&vals)));
+    }
+    explicit_req["cohort"]["original_missingness"] = Value::Object(def_miss);
+    let exp_parsed: margot_engine::PositivityInput =
+        serde_json::from_value(explicit_req.clone()).unwrap();
+    let exp_rep = exp_parsed.run().unwrap();
+
+    let mut omitted_req = explicit_req;
+    omitted_req["cohort"]
+        .as_object_mut()
+        .unwrap()
+        .remove("original_missingness");
+    omitted_req["cohort"]
+        .as_object_mut()
+        .unwrap()
+        .remove("observation_reason");
+    let omit_parsed: margot_engine::PositivityInput =
+        serde_json::from_value(omitted_req).unwrap();
+    let omit_rep = omit_parsed.run().unwrap();
+    assert_eq!(omit_rep.cohort_digest, exp_rep.cohort_digest);
+    assert_eq!(omit_rep.exposure_law_digests, exp_rep.exposure_law_digests);
+}

@@ -30,7 +30,9 @@ pub struct MultiWaveCohortColumns {
     pub history_map: Vec<Vec<String>>,
     pub weight_dependencies: Vec<String>,
     pub observation_masks: Vec<Vec<bool>>,
+    #[serde(default)]
     pub original_missingness: BTreeMap<String, Vec<Missingness>>,
+    #[serde(default)]
     pub observation_reason: Vec<Vec<ObservationReason>>,
     pub outcome: Vec<Option<f64>>,
 }
@@ -341,15 +343,34 @@ impl CohortIdentity for MultiWaveCohort {
 }
 
 impl MultiWaveCohort {
-    pub fn new(c: MultiWaveCohortColumns) -> Result<Self> {
+    pub fn new(mut c: MultiWaveCohortColumns) -> Result<Self> {
         let waves = c.exposure.len();
         let n = c.participant_id.len();
         if !(1..=MAX_OCCASIONS).contains(&waves)
             || c.history_map.len() != waves
             || c.observation_masks.len() != waves + 1
-            || c.observation_reason.len() != waves
+            || (!c.observation_reason.is_empty() && c.observation_reason.len() != waves)
         {
             return Err(DataError("expected 1 to 64 exposures, one history and reason per occasion, and one additional terminal mask"));
+        }
+        if c.observation_reason.is_empty() && c.observation_masks.iter().all(|m| m.len() == n) {
+            c.observation_reason = (0..waves)
+                .map(|t| {
+                    default_observation_reason(&c.observation_masks[t], &c.observation_masks[t + 1])
+                })
+                .collect();
+        }
+        if c.original_missingness.is_empty() {
+            for (t, col) in c.exposure.iter().enumerate() {
+                c.original_missingness
+                    .insert(format!("A{}", t + 1), default_missingness(col));
+            }
+            for (name, col) in &c.covariates {
+                c.original_missingness
+                    .insert(name.clone(), default_missingness(&col.values));
+            }
+            c.original_missingness
+                .insert("Y".into(), default_missingness(&c.outcome));
         }
         let (canonical_rows, exposure_index) = c.prefix().validate(true)?;
         if c.outcome.len() != n {

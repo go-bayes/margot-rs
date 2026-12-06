@@ -5,6 +5,7 @@ use crate::checkpoint::{
 };
 use crate::ensemble::{
     degraded_exposure_laws, degraded_nuisance_laws, fallback_reason, fit_fixed_target, fit_with,
+    is_shared_observation_task,
     map_ordered_budgeted, map_ordered_with_tail_budget, penalty_losses, validation_metric,
     Candidate, CandidateRecord, Combiner, CompactFoldMap, CompactPredictionMap,
     DegradedExposureLaw, Ensemble, EnsembleCombination, EnsembleSpec, FailedPenalty, FitOptions,
@@ -2974,17 +2975,27 @@ fn merge_folds<const A: usize>(
     let degraded_nuisance = degraded_nuisance_laws(&learning);
     let failed_candidates = crate::ensemble::failed_candidate_count(&learning);
     if config.fail_on_degraded_exposure_law && !degraded.is_empty() {
-        let tasks: Vec<_> = degraded.iter().map(|d| d.task.as_str()).collect();
-        return Err(EngineError::SharedLaw(Box::new(EngineError::Invalid(
-            format!(
-                "exposure law degraded to mean-only after candidate failure: {}",
-                tasks.join(", ")
-            ),
-        ))));
+        let tasks: Vec<_> = degraded.iter().map(|d| d.task.clone()).collect();
+        return Err(EngineError::SharedLaw(Box::new(
+            EngineError::DegradedExposureLaw {
+                tasks,
+                records: degraded,
+            },
+        )));
     }
     if config.fail_on_degraded_nuisance_law && !degraded_nuisance.is_empty() {
+        let has_shared_obs = degraded_nuisance
+            .iter()
+            .any(|d| is_shared_observation_task(&d.task, waves));
         let tasks: Vec<_> = degraded_nuisance.iter().map(|d| d.task.clone()).collect();
-        return Err(EngineError::DegradedNuisanceLaw { tasks });
+        let err = EngineError::DegradedNuisanceLaw {
+            tasks,
+            records: degraded_nuisance,
+        };
+        if has_shared_obs {
+            return Err(EngineError::SharedLaw(Box::new(err)));
+        }
+        return Err(err);
     }
     let combiner_fallback_count: usize = learning
         .iter()

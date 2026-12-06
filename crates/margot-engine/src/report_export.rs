@@ -1014,6 +1014,10 @@ struct PositivityView {
     exposure_laws: Vec<Value>,
     observation_laws: Option<Vec<Value>>,
     policies: BTreeMap<String, PositivityPolicyView>,
+    #[serde(default)]
+    degraded_exposure_laws: Vec<crate::ensemble::DegradedExposureLaw>,
+    #[serde(default)]
+    degraded_nuisance_laws: Vec<crate::ensemble::DegradedExposureLaw>,
     learning: Vec<Learning>,
     timings: Option<Value>,
 }
@@ -1035,7 +1039,10 @@ impl PositivityView {
             "fold_digest": self.fold_digest, "domain": self.domain, "baseline": self.baseline,
             "exposure_law_digests": self.exposure_law_digests,
             "exposure_laws": self.exposure_laws, "observation_laws": self.observation_laws,
-            "policies": self.policies, "learning": learning_rows(&self.learning, &[], LearningMode::SharedOnly)?, "timings": self.timings,
+            "policies": self.policies,
+            "degraded_exposure_laws": self.degraded_exposure_laws,
+            "degraded_nuisance_laws": self.degraded_nuisance_laws,
+            "learning": learning_rows(&self.learning, &[], LearningMode::SharedOnly)?, "timings": self.timings,
         }))
     }
 }
@@ -2826,16 +2833,49 @@ fn lock_export_destination(dir: &Path) -> io::Result<File> {
 
 fn write_positivity_text(out: &mut impl Write, s: &Value) -> io::Result<()> {
     let baseline = &s["baseline"];
-    writeln!(
-        out,
-        "Participants {}, independent units {} ({}), baseline weight {}, ESS {}, masks {}",
-        field(&baseline["n_participants"]),
-        field(&baseline["independent_units"]),
-        field(&baseline["sampling_unit"]),
-        field(&baseline["baseline_weight_sum"]),
-        field(&baseline["baseline_ess"]),
-        field(&baseline["censoring_mode"])
-    )?;
+        writeln!(
+            out,
+            "Participants {}, independent units {} ({}), baseline weight {}, ESS {}, masks {}",
+            field(&baseline["n_participants"]),
+            field(&baseline["independent_units"]),
+            field(&baseline["sampling_unit"]),
+            field(&baseline["baseline_weight_sum"]),
+            field(&baseline["baseline_ess"]),
+            field(&baseline["censoring_mode"])
+        )?;
+        if let Some(degraded) = s["degraded_exposure_laws"].as_array() {
+            write_degraded_exposure_laws(out, degraded, None)?;
+        }
+        if let Some(degraded) = s["degraded_nuisance_laws"].as_array() {
+            if !degraded.is_empty() {
+                writeln!(
+                    out,
+                    "Warning: {} observation/nuisance law(s) degraded to mean-only after candidate failure:",
+                    degraded.len()
+                )?;
+                for item in degraded {
+                    let failed: Vec<_> = item["failed_candidates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    let surviving: Vec<_> = item["surviving_candidates"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect();
+                    writeln!(
+                        out,
+                        "  {} (failed: {}; surviving: {})",
+                        field(&item["task"]),
+                        failed.join(", "),
+                        surviving.join(", ")
+                    )?;
+                }
+            }
+        }
     table_text(
         out,
         &s["exposure_laws"],

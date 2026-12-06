@@ -4,14 +4,14 @@ message: "If you use this software, please cite it using the metadata in this fi
 type: software
 version: "0.4.1"
 date-released: "2026-12-06"
-doi: "10.5281/zenodo.24764991"
+doi: "10.5281/zenodo.24882556"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.24764991"
     description: "Concept DOI representing all versions of margot-rs"
   - type: doi
-    value: "10.5281/zenodo.24852901"
-    description: "Version-specific DOI for margot-rs v0.4.0"
+    value: "10.5281/zenodo.24882556"
+    description: "Version-specific DOI for margot-rs v0.4.1"
 license: MIT
 repository-code: "https://github.com/go-bayes/margot-rs"
 url: "https://go-bayes.github.io/margot-rs/"

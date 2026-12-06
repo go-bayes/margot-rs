@@ -198,29 +198,49 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+          BUILD_SHA: ${{ needs.resolve.outputs.sha }}
         run: |
+          # Re-verify tag still points to the exact commit SHA we built.
+          ref_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${RELEASE_TAG}")
+          obj_type=$(jq -r '.object.type' <<< "$ref_json")
+          obj_sha=$(jq -r '.object.sha' <<< "$ref_json")
+          if [[ "$obj_type" == "tag" ]]; then
+            live_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}" --jq '.object.sha')
+          else
+            live_sha="$obj_sha"
+          fi
+          if [[ "$live_sha" != "$BUILD_SHA" ]]; then
+            echo "Tag ${RELEASE_TAG} moved during build (built ${BUILD_SHA}, live ${live_sha}); aborting publish."
+            exit 1
+          fi
+
           archives=(dist/margot-rs-*)
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             existing=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            # Check manifest first before mutating any release asset.
+            if grep -Fxq "SHA256SUMS.txt" <<< "$existing"; then
+              echo "SHA256SUMS.txt already exists on ${RELEASE_TAG}; refusing to clobber a completed release."
+              exit 1
+            fi
             missing=()
+            published_dir="$RUNNER_TEMP/published-check"
+            mkdir -p "$published_dir"
             for f in "${archives[@]}"; do
               name=$(basename "$f")
               if grep -Fxq "$name" <<< "$existing"; then
-                echo "Archive already published on ${RELEASE_TAG}, refusing to clobber: ${name}"
-                exit 1
+                echo "Keeping previously uploaded archive ${name}; hashing hosted bytes for SHA256SUMS.txt."
+                gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name" --dir "$published_dir"
               else
                 missing+=("$f")
+                cp "$f" "$published_dir/$name"
               fi
             done
             if [[ "${#missing[@]}" -gt 0 ]]; then
               gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
             fi
-            if grep -Fxq "SHA256SUMS.txt" <<< "$existing"; then
-              echo "SHA256SUMS.txt already exists on ${RELEASE_TAG}; refusing to clobber."
-              exit 1
-            fi
-            # Upload checksum manifest last once every archive is in place.
-            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" dist/SHA256SUMS.txt
+            # Recompute and verify SHA256SUMS.txt against the exact hosted archive bytes, then upload last.
+            (cd "$published_dir" && LC_ALL=C sha256sum margot-rs-* | sort -k2 > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "$published_dir/SHA256SUMS.txt"
           else
             prerelease_flag=""
             if [[ "$RELEASE_TAG" == *-* ]]; then

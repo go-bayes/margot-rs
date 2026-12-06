@@ -57,7 +57,7 @@ Use `-` for commands that read JSON input (`prune-law-store` takes a directory; 
 
 In an outcome-wide study comparing several shift regimes on the same cohort, refitting exposure models ($g_t$), pre-outcome observation models ($q_t$) and natural-arm stage-one regressions wastes most of the compute budget. Pointing `positivity`, `run` and `run-batch` at a shared `--law-store-dir` eliminates that redundant work.
 
-`margot-rs v0.3.0` stores fitted nuisance predictions in a framed binary format under `laws/v3/` (`MGLW` header, schema 3, SHA-256 verified over the full payload before allocation). Each law key binds the engine build stamp, cohort membership digest, covariates, fold split, learner library and fitting controls. For example, suppose you run an outcome-free `positivity` audit first, then run a 40-outcome batch under `shift_up`, and then run the same 40 outcomes under `shift_down`:
+`margot-rs` stores fitted nuisance predictions in a framed binary format under `laws/v3/` (`MGLW` header, schema 3, SHA-256 verified over the full payload before allocation). Each law key binds the engine build stamp, cohort membership digest, covariates, fold split, learner library and fitting controls. For example, suppose you run an outcome-free `positivity` audit first, then run a 40-outcome batch under `shift_up`, and then run the same 40 outcomes under `shift_down`:
 
 1. `positivity` fits and stores the exposure and pre-terminal observation laws once.
 2. `shift_up` reuses every verified exposure and pre-terminal observation law from disk and stores the terminal observation, terminal outcome and natural-arm stage-one laws as each outcome completes.

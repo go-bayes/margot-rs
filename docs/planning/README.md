@@ -12,7 +12,7 @@ The planning specifications cover the following topics.
 6. [Staged validation](staged-validation.md): explicit sample sizes, statistical complexity, learner workload, replication and resource requirements for future experiments.
 7. [LMTP reference validations](lmtp-validation-reference.md): source-linked upstream comparisons and the joint statistical/systems objectives.
 8. [Early learner roadmap](learner-roadmap.md): useful learner families developed in parallel and admitted under a versioned extension contract.
-9. [Post-`v0.4.0` roadmap](v0.4-roadmap.md): prioritised sequence after `v0.4.0` (applied validation, high-level R single-arm ergonomics, and cross-platform CI/release binaries).
+9. [Post-`v0.4.1` roadmap](v0.4-roadmap.md): prioritised sequence after `v0.4.1` (cross-platform CI and prebuilt release binaries, extensible high-level `margot_rs_*` R functions, and applied registered studies).
 
 The worked capped tuned design expands to 3,420 logical fit requests and 2,970 unique candidate fits under the proposed root/child reuse rule. Optional terminal-Q sharing reduces that count to 2,505. The fully uncapped reference has its own graph and counts. Under the invented allocation envelopes, 2 GiB admits three simultaneous fold workers. Neither quantity is a performance measurement. The statistical graph is fixed by the specification; concurrency and verified component reuse can reduce peak resource use without changing the declared fitting procedure.
 

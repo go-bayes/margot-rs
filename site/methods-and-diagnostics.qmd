@@ -44,7 +44,7 @@ Extreme cumulative density ratios destabilise inverse-probability-weighted terms
 
 Heavy trimming changes the finite-sample sampling distribution and can cause plug-in Wald intervals to undercover the untrimmed causal estimand. In 1,000-replicate Monte Carlo simulations under strong positivity stress (see the [Technical Appendix](validation.qmd)), empirical 95% coverage remains nominal at `trim = 1.0` (94.9%) and at the default `trim = 0.999` (94.4%), but drops to 90.7% at `trim = 0.99` (4.4% capped) and 83.3% at `trim = 0.95` (16.9% capped).
 
-`margot-rs v0.3.0` stamps every estimate, CSV row, CLI summary, `margot_rs_effects()` table, `margot_rs_contrast()` result and `margot_rs_as_margot_lmtp()` table with an explicit `interval_status`:
+`margot-rs` stamps every estimate, CSV row, CLI summary, `margot_rs_effects()` table, `margot_rs_contrast()` result and `margot_rs_as_margot_lmtp()` table with an explicit `interval_status`:
 
 | `interval_status` | Condition | Interpretation |
 |---|---|---|

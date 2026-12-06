@@ -300,6 +300,47 @@ margotrs_eif.character <- function(x, ..., bin = NULL) {
   margotrs_eif(margotrs_read(x, bin = bin), ..., bin = bin)
 }
 
+.margotrs_eif_unavailable_error <- function(...) {
+  stop(structure(
+    list(message = paste0(...), call = NULL),
+    class = c("margotrs_eif_unavailable", "error", "condition")
+  ))
+}
+
+.margotrs_pick_ref_policy <- function(x, outcome) {
+  pnames <- names(x$paths$policies)
+  for (p in pnames) {
+    if (outcome %in% x$diagnostics$per_policy[[p]]$outcomes) return(p)
+  }
+  pnames[[1L]]
+}
+
+.margotrs_verify_report_fingerprint <- function(x, policy) {
+  pmeta <- x$diagnostics$per_policy[[policy]]
+  rpath <- x$paths$policies[[policy]]$report
+  if (!file_test("-f", rpath)) stop("saved report.json not found: ", rpath, call. = FALSE)
+  if (!is.null(pmeta$report_size) && is.finite(pmeta$report_size)) {
+    cur_sz <- as.numeric(file.info(rpath)$size)
+    if (!is.finite(cur_sz) || !identical(cur_sz, pmeta$report_size)) {
+      stop("report.json on disk no longer matches this margotrs_fit (file size changed)", call. = FALSE)
+    }
+  }
+  est_csv <- if (length(x$paths$policies[[policy]]$tables) &&
+                 "estimates" %in% names(x$paths$policies[[policy]]$tables)) {
+    unname(x$paths$policies[[policy]]$tables[["estimates"]])
+  } else {
+    NULL
+  }
+  if (!is.null(pmeta$estimates_md5) && !is.na(pmeta$estimates_md5) &&
+      !is.null(est_csv) && file.exists(est_csv)) {
+    cur_md5 <- unname(tools::md5sum(est_csv))
+    if (!identical(cur_md5, pmeta$estimates_md5)) {
+      stop("exported estimates.csv on disk no longer matches this margotrs_fit (likely overwritten)", call. = FALSE)
+    }
+  }
+  invisible(rpath)
+}
+
 #' @rdname margotrs_eif
 #' @export
 margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
@@ -313,13 +354,16 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
   ref_label <- x$metadata$reference
 
   # allow selecting the paired reference arm via policy = "natural" (or custom reference name)
-  if (!single_arm && !is.null(policy) && is.null(arm) && identical(policy, ref_label) && !policy %in% names(x$paths$policies)) {
+  if (!single_arm && !is.null(policy) && (is.null(arm) || identical(arm, "natural")) &&
+      identical(policy, ref_label) && !policy %in% names(x$paths$policies)) {
     arm <- "natural"
-    policy <- names(x$paths$policies)[[1L]]
+    policy <- .margotrs_pick_ref_policy(x, outcome)
   }
   if (is.null(policy)) {
     if (length(x$paths$policies) == 1L) {
       policy <- names(x$paths$policies)[[1L]]
+    } else if (identical(arm, "natural") && !single_arm) {
+      policy <- .margotrs_pick_ref_policy(x, outcome)
     } else {
       stop("supply policy from: ", paste(names(x$paths$policies), collapse = ", "), call. = FALSE)
     }
@@ -339,15 +383,13 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
     stop("outcome '", outcome, "' not found in policy '", policy, "' (available: ",
          paste(pmeta$outcomes, collapse = ", "), ")", call. = FALSE)
   }
-  rpath <- x$paths$policies[[policy]]$report
-  if (!file_test("-f", rpath)) stop("saved report.json not found: ", rpath, call. = FALSE)
+  rpath <- .margotrs_verify_report_fingerprint(x, policy)
 
   bin_path <- .margotrs_locate_bin(bin = bin)
   proj <- .margotrs_inspect_projection(
     rpath, bin = bin_path, include_eif = TRUE,
     outcome = if (isTRUE(pmeta$is_batch)) outcome else NULL
   )
-  # verify disk identity against cached shared_laws_digest
   if (!is.null(pmeta$shared_laws_digest) && !identical(proj$shared_laws_digest, pmeta$shared_laws_digest)) {
     stop("report.json on disk no longer matches this margotrs_fit (shared_laws_digest changed)", call. = FALSE)
   }
@@ -366,13 +408,31 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
          paste(unique(tasks), collapse = ", "),
          " (set allow_degraded = TRUE to override)", call. = FALSE)
   }
-  if (length(fit$interval_unavailable_reasons) > 0L) {
-    stop("cannot extract EIF when causal intervals are unavailable: ",
-         paste(unlist(fit$interval_unavailable_reasons), collapse = ", "), call. = FALSE)
-  }
+
   arm_est <- fit[[arm]]
+  # verify loaded arm point agrees with the cached estimate on this margotrs_fit
+  if (!is.null(arm_est) && !is.null(arm_est$point) && is.finite(as.numeric(arm_est$point))) {
+    expected_pol <- if (identical(arm, "natural")) as.character(ref_label) else policy
+    cached_row <- x$estimates[x$estimates$estimand == "policy_mean" &
+                              x$estimates$outcome == outcome &
+                              x$estimates$policy == expected_pol, , drop = FALSE]
+    if (nrow(cached_row) == 1L && is.finite(cached_row$estimate[[1L]])) {
+      exp_pt <- cached_row$estimate[[1L]]
+      got_pt <- as.numeric(arm_est$point)
+      if (abs(got_pt - exp_pt) > 1e-10 * max(1, abs(exp_pt))) {
+        stop("report.json on disk no longer matches this margotrs_fit (outcome estimate changed)", call. = FALSE)
+      }
+    }
+  }
+
+  if (length(fit$interval_unavailable_reasons) > 0L) {
+    .margotrs_eif_unavailable_error(
+      "cannot extract EIF when causal intervals are unavailable: ",
+      paste(unlist(fit$interval_unavailable_reasons), collapse = ", ")
+    )
+  }
   if (is.null(arm_est) || is.null(arm_est$standard_error) || !is.finite(arm_est$standard_error)) {
-    stop("arm '", arm, "' has no valid standard_error; re-run with inference = 'interval_required'", call. = FALSE)
+    .margotrs_eif_unavailable_error("arm '", arm, "' has no valid standard_error; re-run with inference = 'interval_required'")
   }
 
   if (length(arm_est$unit_d) > 0L) {
@@ -392,16 +452,22 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
     }
     rep_kind <- "participant_d"
   } else {
-    stop("report contains neither unit_d nor participant_d; re-run with report_detail = 'eif' or 'full'", call. = FALSE)
+    .margotrs_eif_unavailable_error("report contains neither unit_d nor participant_d; re-run with report_detail = 'eif' or 'full'")
   }
 
+  norm_rpath <- normalizePath(rpath, mustWork = TRUE)
   sig <- .margotrs_scalar_signature(list(
+    report = norm_rpath,
+    outcome = outcome,
     estimation_mode = .margotrs_or(fit$estimation_mode, "paired"),
     cohort_digest = fit$cohort_digest,
     fold_digest = fit$fold_digest,
+    exposure_law_digests = fit$exposure_law_digests,
     sampling_unit = fit$sampling_unit,
     trim = fit$config$trim,
-    policy_images = if (single_arm) fit$policy_image else fit$policy_images
+    config = fit$config,
+    policy_images = if (single_arm) fit$policy_image else fit$policy_images,
+    contrast = if (!is.null(fit$contrast)) list(point = fit$contrast$point, se = fit$contrast$standard_error) else NULL
   ))
 
   trim_bind <- isTRUE(fit$trim_binding_warning) ||
@@ -414,6 +480,7 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
       outcome = outcome,
       policy = if (identical(arm, "natural")) as.character(ref_label) else policy,
       source_policy = policy,
+      report = norm_rpath,
       arm = arm,
       outcome_kind = as.character(.margotrs_or(fit$config$outcome_kind, "continuous")),
       point = as.numeric(arm_est$point),
@@ -479,11 +546,17 @@ print.margotrs_eif <- function(x, ...) {
   deg_nuis <- as.integer(max(a$degraded_nuisance_laws, b$degraded_nuisance_laws))
 
   if (scale == "difference") {
-    same_pair <- identical(a$fit_signature, b$fit_signature) && !identical(a$arm, b$arm) &&
+    sgn <- if (identical(a$arm, "shift") && identical(b$arm, "natural")) 1.0 else -1.0
+    same_pair <- identical(a$report, b$report) &&
+      identical(a$outcome, b$outcome) &&
+      identical(a$fit_signature, b$fit_signature) &&
+      !identical(a$arm, b$arm) &&
       !is.null(a$contrast_point) && !is.null(a$contrast_se) &&
-      is.finite(a$contrast_point) && is.finite(a$contrast_se)
+      identical(a$contrast_point, b$contrast_point) &&
+      identical(a$contrast_se, b$contrast_se) &&
+      is.finite(a$contrast_point) && is.finite(a$contrast_se) &&
+      abs((a$point - b$point) - sgn * a$contrast_point) <= 1e-12 * max(1, abs(a$point), abs(b$point))
     if (same_pair) {
-      sgn <- if (identical(a$arm, "shift") && identical(b$arm, "natural")) 1.0 else -1.0
       est <- sgn * a$contrast_point
       se <- a$contrast_se
     } else {
@@ -671,23 +744,42 @@ margotrs_contrast.margotrs_fit <- function(
     # ratio on stored paired fit: reuse engine rows where available, lazily compute via EIF only where absent
     parts <- list()
     for (p in pols) {
+      p_outcomes <- x$diagnostics$per_policy[[p]]$outcomes
       for (y in outs) {
+        if (!y %in% p_outcomes) {
+          if (!is.null(outcome)) {
+            stop("outcome '", y, "' not found in policy '", p, "'", call. = FALSE)
+          }
+          next
+        }
         hit <- est_df[est_df$policy == p & est_df$outcome == y & est_df$scale == "ratio", , drop = FALSE]
         if (nrow(hit) == 1L) {
-          if (abs(conf_level - 0.95) > 1e-12 && hit$interval_status[[1L]] != "unavailable" &&
-              is.finite(hit$std_error[[1L]]) && is.finite(hit$estimate[[1L]]) && hit$estimate[[1L]] > 0) {
+          if (abs(conf_level - 0.95) > 1e-12) {
             hit$conf_level <- conf_level
-            hit$ci_low <- exp(log(hit$estimate[[1L]]) - z * hit$std_error[[1L]])
-            hit$ci_high <- exp(log(hit$estimate[[1L]]) + z * hit$std_error[[1L]])
+            if (hit$interval_status[[1L]] != "unavailable" &&
+                is.finite(hit$std_error[[1L]]) && is.finite(hit$estimate[[1L]]) && hit$estimate[[1L]] > 0) {
+              lo <- exp(log(hit$estimate[[1L]]) - z * hit$std_error[[1L]])
+              hi <- exp(log(hit$estimate[[1L]]) + z * hit$std_error[[1L]])
+              if (is.finite(lo) && is.finite(hi) && lo > 0 && hi > 0) {
+                hit$ci_low <- lo
+                hit$ci_high <- hi
+              } else {
+                hit$ci_low <- NA_real_
+                hit$ci_high <- NA_real_
+                hit$p_value <- NA_real_
+                hit$interval_status <- "unavailable"
+                hit$unavailable_reasons <- "risk_ratio_interval_out_of_range"
+              }
+            }
           }
           parts[[length(parts) + 1L]] <- hit
         } else {
-          # compute lazily via EIF if EIFs are retained, otherwise emit clean unavailable row
+          # catch ONLY typed EIF/interval unavailability; let integrity, binary, and degraded-law errors propagate
           row_eif <- tryCatch({
             ea <- margotrs_eif(x, outcome = y, policy = p, arm = "shift", allow_degraded = allow_degraded, bin = bin)
             eb <- margotrs_eif(x, outcome = y, policy = p, arm = "natural", allow_degraded = allow_degraded, bin = bin)
             .margotrs_contrast_row_from_eifs(ea, eb, scale = "ratio", conf_level = conf_level)
-          }, error = function(e) {
+          }, margotrs_eif_unavailable = function(e) {
             diff_row <- est_df[est_df$policy == p & est_df$outcome == y & est_df$estimand == "difference", , drop = FALSE]
             okind <- if (nrow(diff_row)) diff_row$outcome_kind[[1L]] else "continuous"
             data.frame(
@@ -725,6 +817,7 @@ margotrs_contrast.margotrs_fit <- function(
   }
 
   # resolve reference policy / arm
+  ref_is_natural_label <- FALSE
   if (is.null(reference)) {
     if (length(ref_obj$metadata$policies) == 1L) {
       ref_pol <- ref_obj$metadata$policies[[1L]]
@@ -737,7 +830,8 @@ margotrs_contrast.margotrs_fit <- function(
       stop("reference must be a single policy name", call. = FALSE)
     }
     if (!single_arm_ref && identical(reference, ref_obj$metadata$reference) && !reference %in% ref_obj$metadata$policies) {
-      ref_pol <- ref_obj$metadata$policies[[1L]]
+      ref_is_natural_label <- TRUE
+      ref_pol <- NULL
       ref_arm <- "natural"
     } else if (reference %in% ref_obj$metadata$policies) {
       ref_pol <- reference
@@ -764,14 +858,58 @@ margotrs_contrast.margotrs_fit <- function(
   bad_o <- setdiff(outs, common_outcomes)
   if (length(bad_o)) stop("outcome(s) missing from x or ref: ", paste(bad_o, collapse = ", "), call. = FALSE)
 
+  make_eif_unavail_row <- function(p, y, ref_lbl, reason) {
+    est_x <- x$estimates[x$estimates$estimand == "policy_mean" & x$estimates$policy == p & x$estimates$outcome == y, , drop = FALSE]
+    est_r <- ref_obj$estimates[ref_obj$estimates$estimand == "policy_mean" & ref_obj$estimates$policy == ref_lbl & ref_obj$estimates$outcome == y, , drop = FALSE]
+    okind <- if (nrow(est_x)) est_x$outcome_kind[[1L]] else "continuous"
+    data.frame(
+      outcome = y, outcome_kind = okind,
+      policy = p, reference = ref_lbl,
+      estimand = if (scale == "difference") "difference" else if (identical(okind, "binary")) "risk_ratio" else "mean_ratio",
+      scale = scale,
+      policy_point = if (nrow(est_x)) est_x$estimate[[1L]] else NA_real_,
+      reference_point = if (nrow(est_r)) est_r$estimate[[1L]] else NA_real_,
+      estimate = NA_real_, std_error = NA_real_,
+      se_scale = if (scale == "difference") "identity" else "log",
+      conf_level = conf_level, ci_low = NA_real_, ci_high = NA_real_,
+      null_value = if (scale == "difference") 0 else 1, p_value = NA_real_,
+      interval_status = "unavailable", unavailable_reasons = reason,
+      trim = x$metadata$trim,
+      degraded_exposure_laws = if (nrow(est_x)) est_x$degraded_exposure_laws[[1L]] else 0L,
+      degraded_nuisance_laws = if (nrow(est_x)) est_x$degraded_nuisance_laws[[1L]] else 0L,
+      independent_units = as.integer(.margotrs_or(x$metadata$independent_units, NA_integer_)),
+      source = "eif", stringsAsFactors = FALSE
+    )
+  }
+
   parts <- list()
   for (p in pols) {
+    p_outcomes <- x$diagnostics$per_policy[[p]]$outcomes
     for (y in outs) {
-      ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, allow_degraded = allow_degraded, bin = bin)
-      eb <- margotrs_eif(ref_obj, outcome = y, policy = ref_pol, arm = ref_arm, allow_degraded = allow_degraded, bin = bin)
-      parts[[length(parts) + 1L]] <- .margotrs_contrast_row_from_eifs(ea, eb, scale = scale, conf_level = conf_level)
+      resolved_ref_pol <- if (ref_is_natural_label) .margotrs_pick_ref_policy(ref_obj, y) else ref_pol
+      ref_outcomes <- ref_obj$diagnostics$per_policy[[resolved_ref_pol]]$outcomes
+      if (!y %in% p_outcomes || !y %in% ref_outcomes) {
+        if (!is.null(outcome)) {
+          stop("outcome '", y, "' missing from requested policy/reference", call. = FALSE)
+        }
+        next
+      }
+      ref_lbl <- if (ref_is_natural_label) as.character(ref_obj$metadata$reference) else resolved_ref_pol
+      row_i <- if (scale == "ratio") {
+        tryCatch({
+          ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, allow_degraded = allow_degraded, bin = bin)
+          eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, allow_degraded = allow_degraded, bin = bin)
+          .margotrs_contrast_row_from_eifs(ea, eb, scale = scale, conf_level = conf_level)
+        }, margotrs_eif_unavailable = function(e) make_eif_unavail_row(p, y, ref_lbl, conditionMessage(e)))
+      } else {
+        ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, allow_degraded = allow_degraded, bin = bin)
+        eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, allow_degraded = allow_degraded, bin = bin)
+        .margotrs_contrast_row_from_eifs(ea, eb, scale = scale, conf_level = conf_level)
+      }
+      parts[[length(parts) + 1L]] <- row_i
     }
   }
+  if (!length(parts)) stop("no common completed outcomes to contrast", call. = FALSE)
   out <- do.call(rbind, parts)
   rownames(out) <- NULL
   out
@@ -819,8 +957,7 @@ margotrs_stage_predictions.margotrs_fit <- function(x, outcome = NULL, policy = 
   if (!is.null(outcome) && !outcome %in% pmeta$outcomes) {
     stop("outcome '", outcome, "' not found in policy '", policy, "'", call. = FALSE)
   }
-  rpath <- x$paths$policies[[policy]]$report
-  if (!file_test("-f", rpath)) stop("saved report.json not found: ", rpath, call. = FALSE)
+  rpath <- .margotrs_verify_report_fingerprint(x, policy)
   bin_path <- .margotrs_locate_bin(bin = bin)
 
   proj <- .margotrs_inspect_projection(

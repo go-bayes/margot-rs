@@ -131,7 +131,7 @@
 
       okind <- if (!is.null(outcome_kinds) && y %in% names(outcome_kinds)) {
         as.character(outcome_kinds[[y]])
-      } else if (identical(as.character(keep$scale[[i]]), "risk") || raw_e == "risk_ratio") {
+      } else if (as.character(keep$scale[[i]]) %in% c("risk", "risk_difference") || raw_e == "risk_ratio") {
         "binary"
       } else {
         "continuous"
@@ -366,9 +366,17 @@
       stringsAsFactors = FALSE
     )
 
-    # store only tiny per-policy metadata (never EIFs or raw learning arrays)
+    # store only tiny per-policy metadata + O(1) immutable file fingerprint (never EIFs)
+    rpath_p <- run$paths$report
+    est_csv <- if (length(run$paths$tables) && "estimates" %in% names(run$paths$tables)) {
+      unname(run$paths$tables[["estimates"]])
+    } else {
+      NULL
+    }
     per_policy[[p]] <- list(
       shared_laws_digest = rep$shared_laws_digest,
+      report_size = if (!is.null(rpath_p) && file.exists(rpath_p)) as.numeric(file.info(rpath_p)$size) else NA_real_,
+      estimates_md5 = if (!is.null(est_csv) && file.exists(est_csv)) unname(tools::md5sum(est_csv)) else NA_character_,
       exposure_law_digests = unlist(rep$exposure_law_digests, use.names = FALSE),
       policy_kind = rep$policy_kind,
       status = as.character(.margotrs_or(rep$status, "completed")),
@@ -607,7 +615,12 @@
     if (is.null(reference_policy)) {
       .margotrs_policy_natural_wire(exposure_domain)
     } else {
-      .margotrs_compile_policy(reference_policy, domain = exposure_domain, waves = spec$waves)
+      ref_wire <- .margotrs_compile_policy(reference_policy, domain = exposure_domain, waves = spec$waves)
+      if (!.margotrs_is_identity_wire(ref_wire, exposure_domain)) {
+        stop("margotrs_lmtp_paired() requires an identity natural reference policy; for contrasts between two non-identity policies use margotrs_lmtp_policy_mean() and margotrs_contrast()",
+             call. = FALSE)
+      }
+      ref_wire
     }
   } else {
     NULL
@@ -668,7 +681,10 @@
     }
   }
   manifest_path <- file.path(out_dir, "manifest.json")
-  if (!overwrite && (file.exists(manifest_path) || .margotrs_link(manifest_path))) {
+  if (.margotrs_link(manifest_path) || dir.exists(manifest_path)) {
+    stop("manifest.json path is a symbolic link or directory: ", manifest_path, call. = FALSE)
+  }
+  if (!overwrite && file.exists(manifest_path)) {
     stop("output exists: ", manifest_path, call. = FALSE)
   }
   all_tab_names <- union(.margotrs_table_names, .margotrs_positivity_table_names)
@@ -719,6 +735,11 @@
   if (!dir.exists(out_dir) && !dir.create(out_dir, recursive = TRUE, showWarnings = FALSE) && !dir.exists(out_dir)) {
     stop("cannot create output directory: ", out_dir, call. = FALSE)
   }
+  root_lock <- .margotrs_acquire_root_lock(out_dir)
+  on.exit(unlink(root_lock, recursive = TRUE, expand = FALSE), add = TRUE)
+  if (!overwrite && file.exists(manifest_path)) {
+    stop("output exists: ", manifest_path, call. = FALSE)
+  }
   if (!dir.exists(resolved_law_store) && !dir.create(resolved_law_store, recursive = TRUE, showWarnings = FALSE) && !dir.exists(resolved_law_store)) {
     stop("cannot create law store directory: ", resolved_law_store, call. = FALSE)
   }
@@ -735,6 +756,12 @@
     learners = learners,
     single_arm = single_arm
   )
+
+  # retire any prior manifest before overwriting policy directories so an interrupted rerun
+  # cannot be silently reloaded as a mixed generation
+  if (overwrite && file.exists(manifest_path) && unlink(manifest_path, expand = FALSE) != 0L) {
+    stop("cannot retire previous manifest.json in ", out_dir, call. = FALSE)
+  }
 
   policy_runs <- setNames(vector("list", length(policy_names)), policy_names)
   for (nm in policy_names) {
@@ -814,7 +841,7 @@
     law_store_dir = resolved_law_store,
     checkpoint_dir = checkpoint_dir
   )
-  .margotrs_write_manifest(manifest, out_dir)
+  .margotrs_write_manifest(manifest, out_dir, overwrite = overwrite)
 
   if (nrow(fit$status$failed_outcomes) > 0L) {
     warning("margotrs ", kind, " completed partially; failed outcomes: ",
@@ -964,8 +991,22 @@ margotrs_lmtp_positivity <- function(
     stop("--law-store-dir and --checkpoint-dir must not nest inside each other", call. = FALSE)
   }
   manifest_path <- file.path(out_dir, "manifest.json")
-  if (!overwrite && (file.exists(manifest_path) || .margotrs_link(manifest_path))) {
+  if (.margotrs_link(manifest_path) || dir.exists(manifest_path)) {
+    stop("manifest.json path is a symbolic link or directory: ", manifest_path, call. = FALSE)
+  }
+  if (!overwrite && file.exists(manifest_path)) {
     stop("output exists: ", manifest_path, call. = FALSE)
+  }
+  if (!dir.exists(out_dir) && !dir.create(out_dir, recursive = TRUE, showWarnings = FALSE) && !dir.exists(out_dir)) {
+    stop("cannot create output directory: ", out_dir, call. = FALSE)
+  }
+  root_lock <- .margotrs_acquire_root_lock(out_dir)
+  on.exit(unlink(root_lock, recursive = TRUE, expand = FALSE), add = TRUE)
+  if (!overwrite && file.exists(manifest_path)) {
+    stop("output exists: ", manifest_path, call. = FALSE)
+  }
+  if (overwrite && file.exists(manifest_path) && unlink(manifest_path, expand = FALSE) != 0L) {
+    stop("cannot retire previous manifest.json in ", out_dir, call. = FALSE)
   }
 
   cfg <- list(
@@ -1026,7 +1067,7 @@ margotrs_lmtp_positivity <- function(
     metadata = metadata,
     law_store_dir = law_store_dir,
     checkpoint_dir = checkpoint_dir
-  ), out_dir)
+  ), out_dir, overwrite = overwrite)
   res
 }
 
@@ -1052,9 +1093,11 @@ margotrs_lmtp_positivity <- function(
 #'   covering `outcomes`).
 #' @param policies Named list of `"margotrs_lmtp_policy"` objects (or a single
 #'   policy object).
-#' @param reference Optional reference policy: `NULL` (natural course,
-#'   default), a `"margotrs_lmtp_policy"` object, or a length-1 named list
-#'   `list(label = policy)`.
+#' @param reference Optional identity reference policy: `NULL` (natural course,
+#'   default), an identity `"margotrs_lmtp_policy"` object, or a length-1 named
+#'   list `list(label = identity_policy)` to customise the reference label.
+#'   For contrasts between two non-identity policies, use
+#'   [margotrs_lmtp_policy_mean()] and [margotrs_contrast()].
 #' @param outcome_data Optional separate `data.frame` containing `spec$id`,
 #'   `outcomes`, and optional `final_masks`, aligned 1-to-1 by participant ID.
 #' @param final_masks Optional `NULL` (derived as `!is.na(y)`), single column
@@ -1124,9 +1167,10 @@ margotrs_lmtp_paired <- function(
       ref_policy <- reference
       ref_name <- "reference"
     } else if (is.list(reference) && length(reference) == 1L &&
-               !is.null(names(reference)) && nzchar(names(reference)[[1L]]) &&
+               !is.null(names(reference)) && !is.na(names(reference)[[1L]]) &&
+               nzchar(trimws(names(reference)[[1L]])) &&
                inherits(reference[[1L]], "margotrs_lmtp_policy")) {
-      ref_name <- names(reference)[[1L]]
+      ref_name <- trimws(names(reference)[[1L]])
       ref_policy <- reference[[1L]]
     } else {
       stop("reference must be NULL, a margotrs_lmtp_policy object, or a length-1 named list of one policy", call. = FALSE)

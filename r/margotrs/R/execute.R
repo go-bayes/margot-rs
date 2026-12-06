@@ -296,7 +296,11 @@
       failed <- character()
       if (dir.exists(tables_dir)) {
         for (p in tables) {
-          if (file.exists(p) && !p %in% existing_tables) unlink(p, expand = FALSE)
+          if (file.exists(p) && !p %in% existing_tables) {
+            if (unlink(p, expand = FALSE) != 0L || file.exists(p)) {
+              failed <- c(failed, p)
+            }
+          }
         }
       }
       for (i in which(changed)) {
@@ -370,6 +374,9 @@
   changed[[2L]] <- .margotrs_publish_file(staged_report, report_path, overwrite)
   .margotrs_call(bin, c("export", report_path, "--out-dir", tables_dir, if (overwrite) "--overwrite"), stdout)
 
+  # read exported CSVs before committing so an unreadable export still rolls back cleanly
+  tbls <- .margotrs_read_tables_dir(tables_dir, table_names = table_names)
+
   owner_meta$stage <- "committed"
   .margotrs_write_owner(lock, owner_meta)
   success <- TRUE
@@ -377,7 +384,6 @@
     warning("cannot delete retired CSV files: ", paste(retired[file.exists(retired)], collapse = ", "), call. = FALSE)
   }
 
-  tbls <- .margotrs_read_tables_dir(tables_dir, table_names = table_names)
   list(
     summary = summary_rep,
     tables = tbls,
@@ -392,13 +398,47 @@
   )
 }
 
-.margotrs_write_manifest <- function(manifest, out_dir) {
+.margotrs_acquire_root_lock <- function(out_dir) {
+  lock <- file.path(out_dir, ".margot-run.lock")
+  if (!dir.create(lock, showWarnings = FALSE)) {
+    if (dir.exists(lock)) {
+      owner_path <- file.path(lock, "owner.json")
+      owner <- if (file.exists(owner_path)) {
+        tryCatch(jsonlite::read_json(owner_path, simplifyVector = FALSE), error = function(e) NULL)
+      } else {
+        NULL
+      }
+      this_host <- as.character(Sys.info()[["nodename"]])
+      if (!is.null(owner) && identical(as.character(owner$host), this_host) &&
+          !.margotrs_pid_alive(as.numeric(owner$pid)) &&
+          !.margotrs_worker_alive_for_dir(lock, out_dir) &&
+          unlink(lock, recursive = TRUE, expand = FALSE) == 0L &&
+          dir.create(lock, showWarnings = FALSE)) {
+        message("recovered stale margot-rs run lock from dead PID ", owner$pid, " in ", out_dir)
+      } else {
+        stop("output directory is locked by another margotrs workflow: ", out_dir, call. = FALSE)
+      }
+    } else {
+      stop("cannot create run lock directory: ", lock, call. = FALSE)
+    }
+  }
+  .margotrs_write_owner(lock, list(
+    pid = Sys.getpid(),
+    host = as.character(Sys.info()[["nodename"]]),
+    started_at = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
+    stage = "running"
+  ))
+  lock
+}
+
+.margotrs_write_manifest <- function(manifest, out_dir, overwrite) {
   dest <- file.path(out_dir, "manifest.json")
+  if (.margotrs_link(dest) || dir.exists(dest)) {
+    stop("manifest.json path is a symbolic link or directory: ", dest, call. = FALSE)
+  }
   tmp <- tempfile(".manifest-", tmpdir = out_dir)
   on.exit(if (file.exists(tmp)) unlink(tmp, expand = FALSE), add = TRUE)
   .margotrs_write_json(manifest, tmp)
-  if (!isTRUE(suppressWarnings(file.rename(tmp, dest)))) {
-    stop("cannot publish manifest.json in ", out_dir, call. = FALSE)
-  }
+  .margotrs_publish_file(tmp, dest, overwrite = overwrite)
   invisible(dest)
 }

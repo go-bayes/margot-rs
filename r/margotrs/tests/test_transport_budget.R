@@ -22,7 +22,7 @@ test_transport_budget <- function() {
   cov_names <- sprintf("W%03d", seq_len(p))
 
   gc_base <- gc(reset = TRUE)
-  base_vcells_mb <- gc_base["Vcells", 2L]
+  base_vcells_mb <- gc_base["Vcells", "used"] * 8 / (1024 * 1024)
   t0 <- proc.time()[["elapsed"]]
   spec <- margotrs_lmtp_spec(
     data = df, id = "id", exposures = c("a1", "a2"),
@@ -42,7 +42,7 @@ test_transport_budget <- function() {
   margotrs:::.margotrs_stream_batch_body(body_path, spec, 0:1, ro, "continuous", lrn)
   t_stream <- proc.time()[["elapsed"]] - t1
   gc_after <- gc()
-  peak_vcells_delta_mb <- gc_after["Vcells", 6L] - base_vcells_mb
+  peak_vcells_delta_mb <- (gc_after["Vcells", "max used"] * 8 / (1024 * 1024)) - base_vcells_mb
   body_mb <- file.info(body_path)$size / (1024 * 1024)
 
   # splice 4 shifts onto the single pre-serialised body
@@ -59,9 +59,12 @@ test_transport_budget <- function() {
   }
   t_splice <- proc.time()[["elapsed"]] - t2
 
-  # verify omitted default missingness keeps JSON lean
-  head_txt <- paste(readLines(body_path, n = 1L, warn = FALSE), collapse = "")
-  stopifnot(!grepl('"original_missingness"', substr(head_txt, 1L, 4096L), fixed = TRUE))
+  # verify omitted default missingness keeps JSON lean (read bounded 4 KiB prefix only)
+  con <- file(body_path, open = "rb")
+  on.exit(close(con), add = TRUE)
+  head_raw <- readBin(con, what = "raw", n = 4096L)
+  head_txt <- rawToChar(head_raw[head_raw != as.raw(0L)])
+  stopifnot(!grepl('"original_missingness"', head_txt, fixed = TRUE))
 
   if (full_scale) {
     cat(sprintf("Transport benchmark (%d x %d): spec=%.2fs, stream=%.2fs (%.1f MB, +%.1f MB peak Vcells), 4x splice=%.2fs\n",

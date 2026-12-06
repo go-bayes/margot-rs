@@ -1,5 +1,6 @@
 #' @importFrom jsonlite fromJSON read_json toJSON write_json
 #' @importFrom stats pnorm qnorm setNames var
+#' @importFrom tools md5sum
 #' @importFrom utils file_test head packageVersion read.csv
 NULL
 
@@ -26,7 +27,7 @@ NULL
 
 .margotrs_integer_levels <- function(x) {
   is.numeric(x) && is.null(dim(x)) && length(x) > 0L && all(is.finite(x)) &&
-    all(x == trunc(x) & x >= -2^31 & x < 2^31)
+    all(x == trunc(x) & x > -2^31 & x < 2^31)
 }
 
 .margotrs_link <- function(path) {

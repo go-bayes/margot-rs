@@ -47,9 +47,11 @@ covering \code{outcomes}).}
 \item{policies}{Named list of \code{"margotrs_lmtp_policy"} objects (or a single
 policy object).}
 
-\item{reference}{Optional reference policy: \code{NULL} (natural course,
-default), a \code{"margotrs_lmtp_policy"} object, or a length-1 named list
-\code{list(label = policy)}.}
+\item{reference}{Optional identity reference policy: \code{NULL} (natural course,
+default), an identity \code{"margotrs_lmtp_policy"} object, or a length-1 named
+list \code{list(label = identity_policy)} to customise the reference label.
+For contrasts between two non-identity policies, use
+\code{\link[=margotrs_lmtp_policy_mean]{margotrs_lmtp_policy_mean()}} and \code{\link[=margotrs_contrast]{margotrs_contrast()}}.}
 
 \item{outcome_data}{Optional separate \code{data.frame} containing \code{spec$id},
 \code{outcomes}, and optional \code{final_masks}, aligned 1-to-1 by participant ID.}

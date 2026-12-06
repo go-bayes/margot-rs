@@ -1,6 +1,16 @@
 # binary discovery, version verification, subprocess execution and law-store pruning
 
-.margotrs_min_engine_version <- "0.4.1"
+.margotrs_min_engine_version <- "0.5.0"
+
+.margotrs_version_at_least <- function(actual, minimum) {
+  core <- sub("-.*$", "", actual)
+  is_pre <- grepl("-", actual, fixed = TRUE)
+  v_act <- numeric_version(core)
+  v_min <- numeric_version(minimum)
+  if (v_act > v_min) return(TRUE)
+  if (v_act < v_min) return(FALSE)
+  !is_pre
+}
 
 .margotrs_locate_bin <- function(bin = NULL, check_version = TRUE) {
   raw_bin <- if (is.null(bin)) Sys.getenv("MARGOT_RS_BIN") else bin
@@ -20,7 +30,7 @@
   resolved <- normalizePath(found[[1L]], mustWork = TRUE)
   if (isTRUE(check_version)) {
     ver <- .margotrs_query_version(resolved)
-    if (numeric_version(ver$engine_version) < numeric_version(.margotrs_min_engine_version)) {
+    if (!.margotrs_version_at_least(ver$engine_version, .margotrs_min_engine_version)) {
       stop("margot-rs binary at ", resolved, " reports version ", ver$engine_version,
            ", but margotrs ", .margotrs_pkg_version(), " requires >= ", .margotrs_min_engine_version,
            call. = FALSE)

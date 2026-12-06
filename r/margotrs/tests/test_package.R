@@ -225,10 +225,16 @@ test_external_dir_and_lock_recovery <- function(root) {
 }
 
 test_live_workflows <- function(root) {
-  bin <- tryCatch(margotrs:::.margotrs_locate_bin(), error = function(e) NULL)
-  if (is.null(bin)) {
-    message("Skipping live margot-rs workflow tests because MARGOT_RS_BIN is unavailable.")
-    return(invisible(NULL))
+  configured_bin <- Sys.getenv("MARGOT_RS_BIN")
+  if (nzchar(configured_bin)) {
+    # fail loudly if an explicit MARGOT_RS_BIN is missing or incompatible
+    bin <- margotrs:::.margotrs_locate_bin(bin = configured_bin)
+  } else {
+    bin <- tryCatch(margotrs:::.margotrs_locate_bin(), error = function(e) NULL)
+    if (is.null(bin)) {
+      message("Skipping live margot-rs workflow tests because MARGOT_RS_BIN is unavailable.")
+      return(invisible(NULL))
+    }
   }
 
   ver <- margotrs_version(bin = bin)
@@ -456,7 +462,108 @@ test_live_workflows <- function(root) {
   expect_error(margotrs_eif(deg_fit, outcome = "y_cont", policy = "static_1", bin = bin), "allow_degraded = TRUE")
   stopifnot(nrow(margotrs_effects(deg_fit, allow_degraded = TRUE)) >= 2L)
 
-  # 7. Law store dry-run prune
+  # 7. Non-identity paired reference fails closed before creating output dir
+  expect_error(
+    margotrs_lmtp_paired(
+      spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+      policies = list(static_1 = margotrs_lmtp_policy_static(1L)),
+      reference = list(static_0 = margotrs_lmtp_policy_static(0L)),
+      outcome_data = out_df, final_masks = "r3_y", learners = fast_lrn,
+      folds = 2L, inner_folds = 2L, trim = 1, seed = 42L, threads = 1L,
+      out_dir = file.path(root, "bad_ref"), bin = bin
+    ),
+    "identity natural reference"
+  )
+  stopifnot(!dir.exists(file.path(root, "bad_ref")))
+
+  # 8. Cross-fit contrast against reference = "natural" with different learners must NOT reuse fit A's stored contrast
+  mean_only_lrn <- margotrs_lmtp_learners(
+    exposure = mean_lib, observation = mean_lib,
+    continuous_outcome = mean_lib, binary_outcome = mean_lib, stage_one = mean_lib
+  )
+  fit_b <- margotrs_lmtp_paired(
+    spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+    policies = list(static_1 = margotrs_lmtp_policy_static(1L)),
+    outcome_data = out_df, final_masks = "r3_y", learners = mean_only_lrn,
+    folds = 2L, inner_folds = 2L, trim = 1, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "paired_mean_only"), law_store_dir = law_store,
+    report_detail = "eif", bin = bin
+  )
+  xf <- margotrs_contrast(fit, ref = fit_b, policy = "static_1", reference = "natural",
+                          outcome = "y_cont", scale = "difference", bin = bin)
+  stopifnot(nrow(xf) == 1L,
+            identical(xf$source, "eif"),
+            isTRUE(all.equal(xf$estimate, xf$policy_point - xf$reference_point, tolerance = 1e-12)))
+
+  # 9. Overwriting a saved fit with changed outcomes causes old_fit's lazy EIF read to fail closed
+  ow_dir <- file.path(root, "overwrite_check")
+  old_fit <- margotrs_lmtp_paired(
+    spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+    policies = list(static_1 = margotrs_lmtp_policy_static(1L)),
+    outcome_data = out_df, final_masks = "r3_y", learners = fast_lrn,
+    folds = 2L, inner_folds = 2L, trim = 1, seed = 42L, threads = 1L,
+    out_dir = ow_dir, law_store_dir = law_store, report_detail = "eif", bin = bin
+  )
+  shifted_out <- out_df
+  shifted_out$y_cont <- shifted_out$y_cont + 10.0
+  new_fit <- margotrs_lmtp_paired(
+    spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+    policies = list(static_1 = margotrs_lmtp_policy_static(1L)),
+    outcome_data = shifted_out, final_masks = "r3_y", learners = fast_lrn,
+    folds = 2L, inner_folds = 2L, trim = 1, seed = 42L, threads = 1L,
+    out_dir = ow_dir, law_store_dir = law_store, report_detail = "eif",
+    overwrite = TRUE, bin = bin
+  )
+  stopifnot(is.finite(margotrs_eif(new_fit, outcome = "y_cont", policy = "static_1", bin = bin)$point))
+  expect_error(margotrs_eif(old_fit, outcome = "y_cont", policy = "static_1", bin = bin),
+               "no longer matches")
+
+  # 10. Failed multi-policy overwrite retires previous manifest so margotrs_read() refuses mixed generations
+  mix_dir <- file.path(root, "mix_check")
+  margotrs_lmtp_paired(
+    spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+    policies = pols, outcome_data = out_df, final_masks = "r3_y", learners = fast_lrn,
+    folds = 2L, inner_folds = 2L, trim = 1, seed = 42L, threads = 1L,
+    out_dir = mix_dir, law_store_dir = law_store, report_detail = "compact", bin = bin
+  )
+  # lock second policy subdir with a live-PID owner so policy 2 fails mid-overwrite
+  p2_lock <- file.path(mix_dir, "ipsi_2", ".margot-client.lock")
+  dir.create(p2_lock)
+  margotrs:::.margotrs_write_owner(p2_lock, list(pid = Sys.getpid(), host = as.character(Sys.info()[["nodename"]]), stage = "running"))
+  expect_error(
+    margotrs_lmtp_paired(
+      spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+      policies = pols, outcome_data = shifted_out, final_masks = "r3_y", learners = fast_lrn,
+      folds = 2L, inner_folds = 2L, trim = 1, seed = 42L, threads = 1L,
+      out_dir = mix_dir, law_store_dir = law_store, report_detail = "compact",
+      overwrite = TRUE, bin = bin
+    ),
+    "locked"
+  )
+  unlink(p2_lock, recursive = TRUE)
+  expect_error(margotrs_read(mix_dir, bin = bin), "neither manifest.json nor report.json")
+
+  # 11. Compact-report cross-fit ratio contrast returns clean unavailable row (no crash)
+  c1 <- margotrs_lmtp_policy_mean(
+    spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+    policies = list(static_1 = margotrs_lmtp_policy_static(1L)),
+    outcome_data = out_df, final_masks = "r3_y", learners = fast_lrn,
+    folds = 2L, inner_folds = 2L, trim = 1, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "compact_1"), law_store_dir = law_store,
+    report_detail = "compact", bin = bin
+  )
+  c2 <- margotrs_lmtp_policy_mean(
+    spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+    policies = list(natural = margotrs_lmtp_policy_map(images = 0:1)),
+    outcome_data = out_df, final_masks = "r3_y", learners = fast_lrn,
+    folds = 2L, inner_folds = 2L, trim = 1, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "compact_2"), law_store_dir = law_store,
+    report_detail = "compact", bin = bin
+  )
+  cr <- margotrs_contrast(c1, ref = c2, scale = "ratio", bin = bin)
+  stopifnot(nrow(cr) == 1L, identical(cr$interval_status, "unavailable"))
+
+  # 12. Law store dry-run prune
   pruned <- margotrs_prune_law_store(law_store, dry_run = TRUE, bin = bin)
   stopifnot(is.list(pruned), isTRUE(pruned$dry_run))
 }

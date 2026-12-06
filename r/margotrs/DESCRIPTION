@@ -9,11 +9,11 @@ Description: Prepare outcome-free specifications, learner libraries and
     function extraction and tidy contrast summaries.
 License: MIT + file LICENSE
 Depends: R (>= 4.1.0)
-Imports: jsonlite (>= 1.8.0), stats, utils
+Imports: jsonlite (>= 1.8.0), stats, tools, utils
 Suggests: ife (>= 0.2.0), lmtp (>= 1.5.0)
 URL: https://github.com/go-bayes/margot-rs
 BugReports: https://github.com/go-bayes/margot-rs/issues
-SystemRequirements: margot-rs command-line executable (version >= 0.4.1)
+SystemRequirements: margot-rs command-line executable (version >= 0.5.0)
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 RoxygenNote: 8.0.0

@@ -2,16 +2,13 @@ cff-version: 1.2.0
 title: "margot-rs: Pure-Rust Longitudinal Modified Treatment Policy (LMTP) Estimation Engine"
 message: "If you use this software, please cite it using the metadata in this file."
 type: software
-version: "0.4.1"
+version: "0.5.0"
 date-released: "2026-12-06"
-doi: "10.5281/zenodo.24882556"
+doi: "10.5281/zenodo.24764991"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.24764991"
     description: "Concept DOI representing all versions of margot-rs"
-  - type: doi
-    value: "10.5281/zenodo.24882556"
-    description: "Version-specific DOI for margot-rs v0.4.1"
 license: MIT
 repository-code: "https://github.com/go-bayes/margot-rs"
 url: "https://go-bayes.github.io/margot-rs/"

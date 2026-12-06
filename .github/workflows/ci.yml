@@ -77,6 +77,10 @@ jobs:
         env:
           MARGOT_RS_BIN: ""
         run: |
+          if command -v margot-rs >/dev/null 2>&1; then
+            echo "Unexpected margot-rs executable on PATH during offline check: $(command -v margot-rs)"
+            exit 1
+          fi
           mkdir -p "$RUNNER_TEMP/r-check-offline"
           cd "$RUNNER_TEMP/r-check-offline"
           R CMD check --no-manual "$MARGOTRS_TARBALL"

@@ -7,20 +7,67 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to attach prebuilt binaries to (defaults to Cargo.toml version as vX.Y.Z)"
-        required: false
+        description: "Existing release tag (e.g. v0.4.1) whose exact tagged commit will be built and attached"
+        required: true
         type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
   cancel-in-progress: false
 
 jobs:
+  resolve:
+    name: Resolve tagged commit
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+    steps:
+      - name: Validate tag and resolve exact commit SHA
+        id: meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_EVENT_NAME}" == "push" && "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="${INPUT_TAG}"
+          fi
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag format: ${tag}"
+            exit 1
+          fi
+          ref_json=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}") || {
+            echo "Tag refs/tags/${tag} does not exist in ${GITHUB_REPOSITORY}."
+            exit 1
+          }
+          obj_type=$(jq -r '.object.type' <<< "$ref_json")
+          obj_sha=$(jq -r '.object.sha' <<< "$ref_json")
+          if [[ "$obj_type" == "tag" ]]; then
+            # Dereference annotated tag to its commit SHA.
+            commit_sha=$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${obj_sha}" --jq '.object.sha')
+          elif [[ "$obj_type" == "commit" ]]; then
+            commit_sha="$obj_sha"
+          else
+            echo "Unexpected tag object type: ${obj_type}"
+            exit 1
+          fi
+          if [[ ! "$commit_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Failed to resolve commit SHA for refs/tags/${tag}: ${commit_sha}"
+            exit 1
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "sha=${commit_sha}" >> "$GITHUB_OUTPUT"
+          echo "Resolved refs/tags/${tag} -> ${commit_sha}"
+
   build:
     name: Build (${{ matrix.target }})
+    needs: resolve
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -48,27 +95,11 @@ jobs:
             run_smoke: true
 
     steps:
-      - name: Checkout repository
+      - name: Checkout exact tagged commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.tag }}
-
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            tag="${GITHUB_REF_NAME}"
-          elif [[ -n "${INPUT_TAG}" ]]; then
-            tag="${INPUT_TAG}"
-          else
-            ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
-            tag="v${ver}"
-          fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "Resolved release tag: ${tag}"
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -87,16 +118,16 @@ jobs:
       - name: Smoke-test native release binary
         if: ${{ matrix.run_smoke }}
         shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           bin="target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
           ver_out=$("$bin" --version)
           echo "$ver_out"
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            expected="${GITHUB_REF_NAME#v}"
-            if [[ "$ver_out" != "margot-rs ${expected} "* ]]; then
-              echo "Version mismatch: expected 'margot-rs ${expected} ...', got '${ver_out}'"
-              exit 1
-            fi
+          expected="${RELEASE_TAG#v}"
+          if [[ "$ver_out" != "margot-rs ${expected} "* ]]; then
+            echo "Version mismatch: expected 'margot-rs ${expected} ...', got '${ver_out}'"
+            exit 1
           fi
           smoke_dir="$RUNNER_TEMP/margot-smoke"
           mkdir -p "$smoke_dir"
@@ -107,7 +138,7 @@ jobs:
         if: ${{ matrix.archive == 'tar.gz' }}
         shell: bash
         env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           stem="margot-rs-${RELEASE_TAG}-${{ matrix.target }}"
           stage="$RUNNER_TEMP/${stem}"
@@ -122,7 +153,7 @@ jobs:
         if: ${{ matrix.archive == 'zip' }}
         shell: pwsh
         env:
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
           $stem = "margot-rs-$env:RELEASE_TAG-${{ matrix.target }}"
           $stage = Join-Path $env:RUNNER_TEMP $stem
@@ -141,33 +172,12 @@ jobs:
 
   publish:
     name: Publish release assets and SHA-256 checksums
-    needs: build
+    needs: [resolve, build]
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag }}
-
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        env:
-          INPUT_TAG: ${{ inputs.tag }}
-        run: |
-          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
-            tag="${GITHUB_REF_NAME}"
-          elif [[ -n "${INPUT_TAG}" ]]; then
-            tag="${INPUT_TAG}"
-          else
-            ver=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
-            tag="v${ver}"
-          fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-
       - name: Download built release archives
         uses: actions/download-artifact@v4
         with:
@@ -183,18 +193,46 @@ jobs:
           cat SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
 
-      - name: Upload assets to GitHub Release
+      - name: Upload assets to GitHub Release without clobbering published archives
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
         run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/* --clobber
+          archives=(dist/margot-rs-*)
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            existing=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            missing=()
+            for f in "${archives[@]}"; do
+              name=$(basename "$f")
+              if grep -Fxq "$name" <<< "$existing"; then
+                echo "Archive already published on ${RELEASE_TAG}, refusing to clobber: ${name}"
+                exit 1
+              else
+                missing+=("$f")
+              fi
+            done
+            if [[ "${#missing[@]}" -gt 0 ]]; then
+              gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
+            fi
+            if grep -Fxq "SHA256SUMS.txt" <<< "$existing"; then
+              echo "SHA256SUMS.txt already exists on ${RELEASE_TAG}; refusing to clobber."
+              exit 1
+            fi
+            # Upload checksum manifest last once every archive is in place.
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" dist/SHA256SUMS.txt
           else
             prerelease_flag=""
             if [[ "$RELEASE_TAG" == *-* ]]; then
               prerelease_flag="--prerelease"
             fi
-            gh release create "$RELEASE_TAG" dist/* --title "$RELEASE_TAG" --generate-notes $prerelease_flag
+            gh release create "$RELEASE_TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "$RELEASE_TAG" \
+              --generate-notes \
+              $prerelease_flag \
+              "${archives[@]}"
+            # Upload checksum manifest last once all archives succeed.
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" dist/SHA256SUMS.txt
           fi

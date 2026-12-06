@@ -9,14 +9,21 @@ expect_error <- function(expr, text) {
 
 test_presets <- function(root) {
   path <- file.path(root, "preset.json")
-  controls <- '{"penalty":0.0001,"tolerance":1e-12,"max_iterations":150,"standardize":true}'
-  safeguard <- '{"penalty":0.01,"tolerance":1e-12,"max_iterations":150,"standardize":true}'
-  regression_json <- function(name, ctrl = controls) sprintf('{"algorithm":"%s","controls":%s}', name, ctrl)
+  ridge_controls <- '{"penalty":0.0001,"tolerance":1e-12,"max_iterations":150,"standardize":true}'
+  binary_controls <- '{"penalty":0.0001,"tolerance":1e-06,"max_iterations":400,"standardize":true}'
+  prop_p01 <- '{"penalty":0.01,"tolerance":1e-06,"max_iterations":400,"standardize":true}'
+  prop_p1  <- '{"penalty":0.1,"tolerance":1e-06,"max_iterations":400,"standardize":true}'
+  prop_1   <- '{"penalty":1,"tolerance":1e-06,"max_iterations":400,"standardize":true}'
+  regression_json <- function(name, ctrl) sprintf('{"algorithm":"%s","controls":%s}', name, ctrl)
   golden <- c(mean = '{"algorithm":"mean"}',
-              ridge = regression_json("ridge"), logistic = regression_json("logistic"),
-              logistic_safeguard = regression_json("logistic", safeguard),
-              proportional_odds = regression_json("proportional_odds"),
-              proportional_odds_safeguard = regression_json("proportional_odds", safeguard),
+              ridge = regression_json("ridge", ridge_controls),
+              logistic = regression_json("logistic", binary_controls),
+              logistic_p01 = regression_json("logistic", prop_p01),
+              logistic_p1 = regression_json("logistic", prop_p1),
+              logistic_1 = regression_json("logistic", prop_1),
+              proportional_odds_p01 = regression_json("proportional_odds", prop_p01),
+              proportional_odds_p1 = regression_json("proportional_odds", prop_p1),
+              proportional_odds_1 = regression_json("proportional_odds", prop_1),
               forest = '{"algorithm":{"forest":{"n_trees":80,"mtry":null,"min_node_size":5,"max_depth":12,"max_bins":64,"sample_fraction":1}}}',
               hist_gbm = '{"algorithm":{"hist_gbm":{"n_rounds":80,"learning_rate":0.05,"max_depth":4,"max_bins":64,"l2_leaf":0.01,"min_child_weight":0.001,"min_split_gain":0}}}',
               xbart_continuous = '{"algorithm":{"xbart":{"n_trees":25,"burn_in":6,"n_sweeps":12,"max_depth":5,"max_bins":64,"min_node_size":5,"prior_alpha":0.95,"prior_beta":1.25,"leaf_prior_scale":0.5}}}',
@@ -36,10 +43,15 @@ test_presets <- function(root) {
   }
   for (role in c("exposure", "observation")) {
     reg <- if (role == "exposure") "proportional_odds" else "logistic"
-    families <- c("mean", reg, paste0(reg, "_safeguard"), "forest", "hist_gbm")
-    check_wire(margot_rs_library(paste0(role, "_linear")), families[1:3])
+    families <- c("mean", paste0(reg, c("_p01", "_p1", "_1")), "forest", "hist_gbm")
+    check_wire(margot_rs_library(paste0(role, "_linear")), families[1:4])
     check_wire(margot_rs_library(paste0(role, "_nonlinear")), families)
   }
+  # explicit glm_penalty on propensity presets retains strictly stronger safeguard tiers
+  custom_prop <- margot_rs_library("exposure_linear", glm_penalty = 0.05)
+  stopifnot(identical(vapply(custom_prop[-1L], function(x) x$controls$penalty, numeric(1L)), c(0.05, 0.1, 1.0)))
+  high_prop <- margot_rs_library("observation_linear", glm_penalty = 2.0)
+  stopifnot(identical(vapply(high_prop[-1L], function(x) x$controls$penalty, numeric(1L)), 2.0))
   check_wire(margot_rs_library(outcome_kind = "continuous"), c("mean", "ridge"))
   custom <- margot_rs_library("five_fam_xbart", "continuous", n_trees = 7, n_rounds = 3, xbart_trees = 4,
                               xbart_burn_in = 0, xbart_sweeps = 2, xbart_prior_beta = 1.5,

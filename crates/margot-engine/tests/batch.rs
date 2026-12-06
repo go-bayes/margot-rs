@@ -741,18 +741,11 @@ fn malformed_shared_masks_are_reported_before_outcome_validation() {
 fn batch_text_inspection_surfaces_degraded_exposure_laws_per_outcome() {
     let (mut batch, _) = fixture::three_wave();
     batch.outcomes.truncate(1);
-    batch.shared.exposure_domain = vec![0, 1, 2];
-    batch.natural = margot_engine::MultiWavePolicyImages::Shared(vec![0, 1, 2]);
-    batch.shift = margot_engine::MultiWavePolicyImages::ByOccasion(vec![
-        vec![0, 1, 2],
-        vec![1, 1, 1],
-        vec![1, 1, 1],
-    ]);
     batch.config.fitting.skip_identity_exposure_laws = true;
     batch.config.fitting.report_detail = margot_engine::ReportDetail::Compact;
     batch.config.fitting.exposure = serde_json::from_value(json!([
         {"algorithm": "mean"},
-        {"algorithm": "proportional_odds"}
+        {"algorithm": "proportional_odds", "controls": {"penalty": 1e-4, "tolerance": 1e-15, "max_iterations": 1}}
     ]))
     .unwrap();
     let report = batch.run().unwrap();
@@ -937,18 +930,11 @@ fn batch_isolation_recovers_partial_outcomes_and_keeps_shared_errors_fatal() {
 
     // Shared exposure-law degradation stays fatal even with continue_on_outcome_error = true.
     let (mut degraded, _) = fixture::three_wave();
-    degraded.shared.exposure_domain = vec![0, 1, 2];
-    degraded.natural = margot_engine::MultiWavePolicyImages::Shared(vec![0, 1, 2]);
-    degraded.shift = margot_engine::MultiWavePolicyImages::ByOccasion(vec![
-        vec![0, 1, 2],
-        vec![1, 1, 1],
-        vec![1, 1, 1],
-    ]);
     degraded.config.fitting.skip_identity_exposure_laws = true;
     degraded.config.fitting.fail_on_degraded_exposure_law = true;
     degraded.config.fitting.exposure = serde_json::from_value(json!([
         {"algorithm": "mean"},
-        {"algorithm": "proportional_odds"}
+        {"algorithm": "proportional_odds", "controls": {"penalty": 1e-4, "tolerance": 1e-15, "max_iterations": 1}}
     ]))
     .unwrap();
     assert!(matches!(

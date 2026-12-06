@@ -249,11 +249,11 @@ pub fn capabilities(req: &PlanRequest, ds: &mut Vec<Failure>) {
     match &e.tuning {
         Tuning::Tuned { inner_folds } => check!(
             ds,
-            (2..=8).contains(inner_folds),
+            (2..=16).contains(inner_folds),
             "inner_fold_count_invalid",
             "execution.tuning.inner_folds",
             inner_folds,
-            "2 through 8 nested folds"
+            "2 through 16 nested folds"
         ),
         Tuning::Fixed {
             combination_weights: w,

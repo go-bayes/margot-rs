@@ -48,6 +48,55 @@ struct Classes {
     domain: Vec<i32>,
 }
 impl Classes {
+    fn observed_count(&self) -> usize {
+        self.counts.iter().filter(|&&c| c > 0).count()
+    }
+
+    fn compact_active(&self) -> (Self, Vec<usize>) {
+        let mut active_indices = Vec::new();
+        let mut remap = vec![usize::MAX; self.domain.len()];
+        let mut counts = Vec::new();
+        let mut mass = Vec::new();
+        let mut domain = Vec::new();
+        for (idx, (&level, (&count, &m))) in self
+            .domain
+            .iter()
+            .zip(self.counts.iter().zip(&self.mass))
+            .enumerate()
+        {
+            if count > 0 {
+                remap[idx] = active_indices.len();
+                active_indices.push(idx);
+                counts.push(count);
+                mass.push(m);
+                domain.push(level);
+            }
+        }
+        // Zero-weight rows carrying an absent class are skipped by every solver loop;
+        // map them to active class 0 so label indices stay in bounds.
+        let labels = self
+            .labels
+            .iter()
+            .map(|&c| {
+                let mapped = remap[c];
+                if mapped == usize::MAX {
+                    0
+                } else {
+                    mapped
+                }
+            })
+            .collect();
+        (
+            Self {
+                labels,
+                counts,
+                mass,
+                domain,
+            },
+            active_indices,
+        )
+    }
+
     fn missing_error(self, missing: Vec<i32>) -> Failure {
         Failure::MissingClasses {
             domain: self.domain,
@@ -132,8 +181,9 @@ fn admit_workspace(
     if let Some(domain) = required_domain {
         Weights::scale(r.case_weights, r.features.rows())?;
         let counts = class_counts(domain, r.response, r.case_weights, |_, _| {})?;
-        let missing = missing_classes(domain, &counts);
-        if !missing.is_empty() {
+        let observed = counts.iter().filter(|&&c| c > 0).count();
+        if observed < 2 {
+            let missing = missing_classes(domain, &counts);
             return Err(Failure::MissingClasses {
                 domain: domain.to_vec(),
                 counts,
@@ -292,9 +342,30 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
     let weights = Weights::new(r.case_weights, n)?;
     let classes = Classes::new(&r, &weights)?;
     let missing = missing_classes(&classes.domain, &classes.counts);
+    let mut form = form;
+    let mut fit_k = k;
+    let mut fit_d = d;
+    let mut active_classes = None;
+    let mut reduced_classes = None;
     if !missing.is_empty() {
         match method {
-            Method::Multinomial | Method::Ordinal => return Err(classes.missing_error(missing)),
+            Method::Multinomial | Method::Ordinal => {
+                if classes.observed_count() < 2 {
+                    return Err(classes.missing_error(missing));
+                }
+                let (active, active_indices) = classes.compact_active();
+                fit_k = active_indices.len();
+                fit_d = if matches!(method, Method::Ordinal) {
+                    (p - 1) + (fit_k - 1)
+                } else {
+                    p * (fit_k - 1)
+                };
+                if matches!(method, Method::Ordinal) {
+                    form = ModelForm::Ordinal(fit_k - 1);
+                }
+                reduced_classes = Some(active);
+                active_classes = Some(active_indices);
+            }
             Method::Logistic => {
                 return Err(Failure::OneClassBinary {
                     observed: u8::from(classes.counts[0] > 0),
@@ -303,16 +374,18 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
             _ => {}
         }
     }
+    let solver_classes = reduced_classes.as_ref().unwrap_or(&classes);
     let mut solution = match method {
         Method::Mean => mean(&r, &weights, &classes)?,
-        Method::Ordinal => ordinal::solve(&r, &weights, &classes, limited_memory)?,
+        Method::Ordinal => ordinal::solve(&r, &weights, solver_classes, limited_memory)?,
         Method::Elastic {
             alpha,
             standardize,
             start,
         } => elastic::solve(&r, &weights, alpha, standardize, start)?,
         Method::Ridge => ridge(&r, &weights)?,
-        _ => Classification::new(&r, &weights, &classes, p, k, d)?.solve(limited_memory)?,
+        _ => Classification::new(&r, &weights, solver_classes, p, fit_k, fit_d)?
+            .solve(limited_memory)?,
     };
     let mut raw_coefficients_overflowed = false;
     if let Some(stdz) = &solution.standardized {
@@ -339,6 +412,7 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
         raw_coefficients_overflowed,
         standardized: solution.standardized,
         linear_origin: solution.linear_origin,
+        active_classes,
         diagnostics: FitDiagnostics {
             task_identity: r.task_identity.into(),
             request_source: r.request_source,
@@ -975,7 +1049,7 @@ fn line_search(
             _ => scale *= 0.5,
         }
     }
-    Err(Failure::DidNotConverge)
+    Err(Failure::LineSearchStalled)
 }
 
 struct Curvature {

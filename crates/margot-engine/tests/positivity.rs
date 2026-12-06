@@ -243,6 +243,15 @@ fn clustered_dropout_matches_schema_two_exposure_laws_and_threads() {
 fn missing_exposure_class_blocks_the_audit_without_aborting_it() {
     let mut run = serde_json::to_value(input(2, false, 8)).unwrap();
     run["cohort"]["exposure_domain"] = json!([0, 1, 2]);
+    // Collapse all non-null exposures to level 0 (fewer than two observed classes)
+    // so multinomial fails closed with MissingClasses and blocks the audit.
+    for occ in run["cohort"]["exposure"].as_array_mut().unwrap() {
+        for val in occ.as_array_mut().unwrap() {
+            if !val.is_null() {
+                *val = json!(0);
+            }
+        }
+    }
     run["config"]["exposure"] = json!([{"algorithm":"multinomial"}]);
     run["natural"] = json!([0, 1, 2]);
     run["shift"] = json!([1, 1, 2]);
@@ -263,7 +272,7 @@ fn missing_exposure_class_blocks_the_audit_without_aborting_it() {
             assert!(record["candidates"][0]["failure"]
                 .as_str()
                 .unwrap()
-                .contains("missing: [2]"));
+                .contains("missing: [1, 2]"));
         }
     }
     for occasion in report["exposure_laws"].as_array().unwrap() {

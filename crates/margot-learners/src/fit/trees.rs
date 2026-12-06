@@ -431,7 +431,7 @@ impl TreeModel {
 fn training_rows(
     r: &FitRequest<'_>,
     binary: bool,
-) -> Result<(Weights, Classes, Vec<usize>), Failure> {
+) -> Result<(Weights, Classes, Vec<usize>, Vec<i32>), Failure> {
     let weights = Weights::new(r.case_weights, r.features.rows())?;
     let classes = Classes::new(r, &weights)?;
     if binary && classes.counts.contains(&0) {
@@ -439,19 +439,22 @@ fn training_rows(
             observed: u8::from(classes.counts[0] > 0),
         });
     }
-    if matches!(r.response_kind, ResponseKind::Categorical(_)) {
+    let missing = if matches!(r.response_kind, ResponseKind::Categorical(_)) {
         let missing = missing_classes(&classes.domain, &classes.counts);
-        if !missing.is_empty() {
+        if classes.observed_count() < 2 {
             return Err(classes.missing_error(missing));
         }
-    }
+        missing
+    } else {
+        Vec::new()
+    };
     let positive: Vec<_> = weights
         .values
         .iter()
         .enumerate()
         .filter_map(|(i, &w)| (w > 0.0).then_some(i))
         .collect();
-    Ok((weights, classes, positive))
+    Ok((weights, classes, positive, missing))
 }
 
 fn fit_tree(
@@ -551,7 +554,7 @@ fn fit(
         domain.map(|levels| levels.len()),
     );
     let bound = admit_workspace(&r, bound, domain)?;
-    let (weights, classes, positive) = training_rows(&r, binary)?;
+    let (weights, classes, positive, missing) = training_rows(&r, binary)?;
     let mut local = None;
     let binner = HistogramBinner::for_fit(&r, &positive, max_bins, binned, &mut local)?;
     let training = TreeTraining {
@@ -599,6 +602,7 @@ fn fit(
         raw_coefficients_overflowed: false,
         standardized: None,
         linear_origin: None,
+        active_classes: None,
         names: r.features.names.clone(),
         kind: r.response_kind.clone(),
         diagnostics: FitDiagnostics {
@@ -617,7 +621,7 @@ fn fit(
             relative_gradient_norm: gradient / (1.0 + gradient),
             class_domain: classes.domain,
             class_counts: classes.counts,
-            missing_classes: Vec::new(),
+            missing_classes: missing,
             weight_scale: weights.scale,
             scaled_weight_total: weights.scaled_total,
             workspace_bound_bytes: bound,

@@ -2151,6 +2151,30 @@ fn table_text(out: &mut impl Write, rows: &Value, columns: &[&str]) -> io::Resul
     Ok(())
 }
 
+fn format_failed_candidates(item: &Value) -> String {
+    let reasons: Vec<_> = item["failure_reasons"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    item["failed_candidates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .enumerate()
+        .map(|(i, cand)| {
+            if let Some(reason) = reasons.get(i) {
+                format!("{cand} ({reason})")
+            } else {
+                cand.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn write_degraded_exposure_laws(
     out: &mut impl Write,
     degraded: &[Value],
@@ -2172,12 +2196,7 @@ fn write_degraded_exposure_laws(
         )?,
     }
     for item in degraded {
-        let failed: Vec<_> = item["failed_candidates"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .collect();
+        let failed = format_failed_candidates(item);
         let surviving: Vec<_> = item["surviving_candidates"]
             .as_array()
             .into_iter()
@@ -2188,7 +2207,7 @@ fn write_degraded_exposure_laws(
             out,
             "  {} (failed: {}; surviving: {})",
             field(&item["task"]),
-            failed.join(", "),
+            failed,
             surviving.join(", ")
         )?;
     }
@@ -2854,12 +2873,7 @@ fn write_positivity_text(out: &mut impl Write, s: &Value) -> io::Result<()> {
                     degraded.len()
                 )?;
                 for item in degraded {
-                    let failed: Vec<_> = item["failed_candidates"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect();
+                    let failed = format_failed_candidates(item);
                     let surviving: Vec<_> = item["surviving_candidates"]
                         .as_array()
                         .into_iter()
@@ -2870,7 +2884,7 @@ fn write_positivity_text(out: &mut impl Write, s: &Value) -> io::Result<()> {
                         out,
                         "  {} (failed: {}; surviving: {})",
                         field(&item["task"]),
-                        failed.join(", "),
+                        failed,
                         surviving.join(", ")
                     )?;
                 }

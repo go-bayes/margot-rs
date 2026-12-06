@@ -762,6 +762,13 @@ fn positivity_reports_and_gates_degraded_exposure_and_observation_laws() {
     let rendered = String::from_utf8(text).unwrap();
     assert!(rendered.contains("exposure law(s) degraded to mean-only"));
     assert!(rendered.contains("observation/nuisance law(s) degraded to mean-only"));
+    let first_reason = report["degraded_exposure_laws"][0]["failure_reasons"][0]
+        .as_str()
+        .unwrap();
+    assert!(
+        rendered.contains(first_reason),
+        "expected positivity text inspection to include failure reason {first_reason:?}: {rendered}"
+    );
 
     let mut fail_exp = request.clone();
     fail_exp["config"]["fail_on_degraded_exposure_law"] = json!(true);

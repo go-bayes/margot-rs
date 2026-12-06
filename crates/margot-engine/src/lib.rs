@@ -23,6 +23,9 @@ pub enum EngineError {
         name: String,
         cause: Box<EngineError>,
     },
+    AllBatchOutcomesFailed {
+        failed_outcomes: std::collections::BTreeMap<String, BatchOutcomeFailure>,
+    },
     SharedLaw(Box<EngineError>),
     IncompatibleCheckpoint {
         expected: String,
@@ -60,6 +63,13 @@ impl std::fmt::Display for EngineError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::BatchOutcome { name, cause } => write!(f, "outcome {name:?}: {cause}"),
+            Self::AllBatchOutcomesFailed { failed_outcomes } => {
+                let summary: Vec<_> = failed_outcomes
+                    .iter()
+                    .map(|(k, v)| format!("{k}: {}", v.error))
+                    .collect();
+                write!(f, "all batch outcomes failed: {}", summary.join("; "))
+            }
             Self::SharedLaw(cause) => write!(f, "shared law: {cause}"),
             Self::IncompatibleCheckpoint { expected, found } => write!(
                 f,

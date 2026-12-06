@@ -3,7 +3,9 @@ use crate::checkpoint::{
     check_batch_dir_relation, BatchCheckpoints, LawCohort, LawRecovery, LawStore, OutcomeBinding,
     ReportLabel, SavedOutcomeSlice,
 };
-use crate::ensemble::{Candidate, LearningRecord, ThreadBudget};
+use crate::ensemble::{
+    is_shared_observation_task, Candidate, DegradedExposureLaw, LearningRecord, ThreadBudget,
+};
 use crate::multi_wave::{
     intern_learning_libraries_refs, InternedCompactLearningRefs, MultiWavePlan, OuterFoldOutput,
 };
@@ -239,6 +241,12 @@ impl FullOutcomeSpill {
         }
         if adds_open {
             self.open_checkpoint_slices += 1;
+        }
+    }
+
+    fn remove_entry(&mut self, name: &str) {
+        if let Some(SpillEntry::CheckpointSlice { .. }) = self.files.remove(name) {
+            self.open_checkpoint_slices = self.open_checkpoint_slices.saturating_sub(1);
         }
     }
 
@@ -516,6 +524,44 @@ fn outcome_failure_stage(cause: &EngineError) -> String {
         EngineError::DegradedNuisanceLaw { .. } => "degraded_nuisance".into(),
         _ => "fit".into(),
     }
+}
+
+fn enforce_degraded_gates(
+    config: &PipelineConfig,
+    waves: usize,
+    degraded_exposure: &[DegradedExposureLaw],
+    degraded_nuisance: &[DegradedExposureLaw],
+    wrap_shared: bool,
+) -> Result<()> {
+    if config.fail_on_degraded_exposure_law && !degraded_exposure.is_empty() {
+        let tasks = degraded_exposure.iter().map(|d| d.task.clone()).collect();
+        let err = EngineError::DegradedExposureLaw {
+            tasks,
+            records: degraded_exposure.to_vec(),
+        };
+        return Err(if wrap_shared {
+            EngineError::SharedLaw(Box::new(err))
+        } else {
+            err
+        });
+    }
+    if config.fail_on_degraded_nuisance_law && !degraded_nuisance.is_empty() {
+        let has_shared_obs = wrap_shared
+            && degraded_nuisance
+                .iter()
+                .any(|d| is_shared_observation_task(&d.task, waves));
+        let tasks = degraded_nuisance.iter().map(|d| d.task.clone()).collect();
+        let err = EngineError::DegradedNuisanceLaw {
+            tasks,
+            records: degraded_nuisance.to_vec(),
+        };
+        return Err(if has_shared_obs {
+            EngineError::SharedLaw(Box::new(err))
+        } else {
+            err
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -856,6 +902,17 @@ impl BatchRunInput {
         let mut working = None::<PreparedCohort>;
         for (index, (spec, config)) in self.outcomes.into_iter().zip(configs).enumerate() {
             if let Some(saved) = progress.outcomes.get_mut(&spec.name) {
+                enforce_degraded_gates(
+                    &config,
+                    2,
+                    &saved.degraded_exposure_laws,
+                    &saved.degraded_nuisance_laws,
+                    false,
+                )
+                .map_err(|cause| EngineError::BatchOutcome {
+                    name: spec.name.clone(),
+                    cause: Box::new(cause),
+                })?;
                 if !config.record_timings {
                     saved.config.max_threads = config.max_threads;
                 }
@@ -1531,6 +1588,8 @@ trait MultiWaveBatchDriver<const A: usize> {
     fn report_fitting_mut(report: &mut Self::Report) -> &mut PipelineConfig;
     fn report_exposure_law_digests(report: &Self::Report) -> &[String];
     fn report_policy_kind(report: &Self::Report) -> &BTreeMap<String, String>;
+    fn report_degraded_exposure(report: &Self::Report) -> &[DegradedExposureLaw];
+    fn report_degraded_nuisance(report: &Self::Report) -> &[DegradedExposureLaw];
 
     fn validate_base(base: &Self::Config) -> Result<()>;
     fn validate_endpoint(
@@ -1638,6 +1697,12 @@ impl MultiWaveBatchDriver<2> for PairedBatchDriver {
     }
     fn report_policy_kind(report: &Self::Report) -> &BTreeMap<String, String> {
         &report.policy_kind
+    }
+    fn report_degraded_exposure(report: &Self::Report) -> &[DegradedExposureLaw] {
+        &report.degraded_exposure_laws
+    }
+    fn report_degraded_nuisance(report: &Self::Report) -> &[DegradedExposureLaw] {
+        &report.degraded_nuisance_laws
     }
     fn validate_base(_base: &Self::Config) -> Result<()> {
         Ok(())
@@ -1792,6 +1857,12 @@ impl MultiWaveBatchDriver<1> for SingleArmBatchDriver {
     }
     fn report_policy_kind(report: &Self::Report) -> &BTreeMap<String, String> {
         &report.policy_kind
+    }
+    fn report_degraded_exposure(report: &Self::Report) -> &[DegradedExposureLaw] {
+        &report.degraded_exposure_laws
+    }
+    fn report_degraded_nuisance(report: &Self::Report) -> &[DegradedExposureLaw] {
+        &report.degraded_nuisance_laws
     }
     fn validate_base(base: &Self::Config) -> Result<()> {
         if base.base.fitting.request_risk_ratio {
@@ -2250,14 +2321,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
         }
     }
     if valid_outcomes.is_empty() {
-        let summary: Vec<_> = failed_outcomes
-            .iter()
-            .map(|(k, v)| format!("{k}: {}", v.error))
-            .collect();
-        return Err(EngineError::Invalid(format!(
-            "all batch outcomes failed validation: {}",
-            summary.join("; ")
-        )));
+        return Err(EngineError::AllBatchOutcomesFailed { failed_outcomes });
     }
     let rows = canonical_participant_rows(&shared.participant_id);
     if !rows.iter().copied().eq(0..rows.len()) {
@@ -2307,14 +2371,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
         }
     }
     if runnable_outcomes.is_empty() {
-        let summary: Vec<_> = failed_outcomes
-            .iter()
-            .map(|(k, v)| format!("{k}: {}", v.error))
-            .collect();
-        return Err(EngineError::Invalid(format!(
-            "all batch outcomes failed preflight: {}",
-            summary.join("; ")
-        )));
+        return Err(EngineError::AllBatchOutcomesFailed { failed_outcomes });
     }
     let folds = first.assign_folds(base.outer_folds, base.root_seed)?;
     let mut same_law_store = match (
@@ -2355,6 +2412,10 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
         (None, Some(cp)) => Some(cp.law_store()?),
         (None, None) => None,
     };
+    let mut streamed_degraded: BTreeMap<
+        String,
+        (Vec<DegradedExposureLaw>, Vec<DegradedExposureLaw>),
+    > = BTreeMap::new();
     let mut progress = if let Some(sp) = spill.as_deref_mut() {
         let mut digest = String::new();
         let mut timings = base.record_timings.then(BatchTimings::default);
@@ -2389,6 +2450,10 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                         &meta.shared_laws_digest,
                     )?;
                     if current == Some(&meta.binding) {
+                        streamed_degraded.insert(
+                            name.clone(),
+                            (meta.degraded_exposure_laws, meta.degraded_nuisance_laws),
+                        );
                         sp.register_checkpoint_slice(
                             name.clone(),
                             meta.path,
@@ -2433,6 +2498,13 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                         &saved.shared_laws_digest,
                     )?;
                     if current == Some(&saved.binding) {
+                        streamed_degraded.insert(
+                            name.clone(),
+                            (
+                                D::report_degraded_exposure(&saved.report).to_vec(),
+                                D::report_degraded_nuisance(&saved.report).to_vec(),
+                            ),
+                        );
                         sp.spill(
                             name.clone(),
                             &saved.report,
@@ -2481,22 +2553,6 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
             .entry(terminal_obs_key(spec, config))
             .or_insert(0) += 1;
     }
-    let mut pending = VecDeque::new();
-    for (spec, config) in runnable_outcomes.into_iter().zip(runnable_configs) {
-        if let Some(sp) = spill.as_deref() {
-            if sp.files.contains_key(&spec.name) {
-                continue;
-            }
-        } else if let Some(mut saved) = progress.outcomes.remove(&spec.name) {
-            if !D::fitting(&config).record_timings {
-                D::report_fitting_mut(&mut saved).max_threads = D::fitting(&config).max_threads;
-            }
-            progress.outcomes.insert(spec.name, saved);
-            continue;
-        }
-        pending.push_back((spec, config));
-    }
-
     let is_fatal = |cause: &EngineError| {
         matches!(
             cause,
@@ -2505,6 +2561,81 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                 | EngineError::SharedLaw(_)
         ) || (!options.continue_on_outcome_error && matches!(cause, EngineError::Panic { .. }))
     };
+    let mut pending = VecDeque::new();
+    for (spec, config) in runnable_outcomes.into_iter().zip(runnable_configs) {
+        if let Some(sp) = spill.as_deref_mut() {
+            if sp.files.contains_key(&spec.name) {
+                let (exp, nuis) = streamed_degraded
+                    .get(&spec.name)
+                    .map_or((&[][..], &[][..]), |(e, n)| (e.as_slice(), n.as_slice()));
+                if let Err(cause) =
+                    enforce_degraded_gates(D::fitting(&config), waves, exp, nuis, true)
+                {
+                    if is_fatal(&cause) {
+                        return Err(cause);
+                    }
+                    if options.continue_on_outcome_error {
+                        sp.remove_entry(&spec.name);
+                        if let Some(t) = &mut progress.timings {
+                            t.resumed_outcomes.retain(|n| n != &spec.name);
+                            t.per_outcome_seconds.remove(&spec.name);
+                        }
+                        failed_outcomes.insert(
+                            spec.name,
+                            BatchOutcomeFailure {
+                                stage: outcome_failure_stage(&cause),
+                                error: cause.to_string(),
+                                degraded_laws: cause.degraded_records().to_vec(),
+                            },
+                        );
+                        continue;
+                    }
+                    return Err(EngineError::BatchOutcome {
+                        name: spec.name,
+                        cause: Box::new(cause),
+                    });
+                }
+                continue;
+            }
+        } else if let Some(mut saved) = progress.outcomes.remove(&spec.name) {
+            if let Err(cause) = enforce_degraded_gates(
+                D::fitting(&config),
+                waves,
+                D::report_degraded_exposure(&saved),
+                D::report_degraded_nuisance(&saved),
+                true,
+            ) {
+                if is_fatal(&cause) {
+                    return Err(cause);
+                }
+                if options.continue_on_outcome_error {
+                    if let Some(t) = &mut progress.timings {
+                        t.resumed_outcomes.retain(|n| n != &spec.name);
+                        t.per_outcome_seconds.remove(&spec.name);
+                    }
+                    failed_outcomes.insert(
+                        spec.name,
+                        BatchOutcomeFailure {
+                            stage: outcome_failure_stage(&cause),
+                            error: cause.to_string(),
+                            degraded_laws: cause.degraded_records().to_vec(),
+                        },
+                    );
+                    continue;
+                }
+                return Err(EngineError::BatchOutcome {
+                    name: spec.name,
+                    cause: Box::new(cause),
+                });
+            }
+            if !D::fitting(&config).record_timings {
+                D::report_fitting_mut(&mut saved).max_threads = D::fitting(&config).max_threads;
+            }
+            progress.outcomes.insert(spec.name, saved);
+            continue;
+        }
+        pending.push_back((spec, config));
+    }
 
     let shared_exposure_digest = first.exposure_content_digest();
     let run_serial_count = if pending.len() <= 1 || base.max_threads <= 1 {
@@ -3425,14 +3556,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
         .as_deref()
         .map_or_else(|| progress.outcomes.len(), |sp| sp.files.len());
     if completed_count == 0 {
-        let summary: Vec<_> = failed_outcomes
-            .iter()
-            .map(|(k, v)| format!("{k}: {}", v.error))
-            .collect();
-        return Err(EngineError::Invalid(format!(
-            "all batch outcomes failed: {}",
-            summary.join("; ")
-        )));
+        return Err(EngineError::AllBatchOutcomesFailed { failed_outcomes });
     }
     if let Some(timing) = &mut progress.timings {
         timing.law_recovery = law_store.as_ref().map(LawStore::recovery_snapshot);

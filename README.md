@@ -30,28 +30,35 @@ R CMD INSTALL r/margotrs
 
 ### From R (`margotrs`)
 
-For multi-wave and outcome-wide studies, `margot_rs_lmtp()` prepares the cohort, shares fitted nuisance laws across shifts, exports CSV tables and collects run summaries. For example, suppose an exposure takes values `0`, `1`, `2` or `3`, and you want to evaluate a regime that shifts every participant up by one level where possible (`[1, 2, 3, 3]`) against the natural course (`[0, 1, 2, 3]`):
+For multi-wave and outcome-wide studies, build an outcome-free cohort specification with `margotrs_lmtp_spec()` and learner stacks with `margotrs_lmtp_learners()`, then run `margotrs_lmtp_positivity()`, `margotrs_lmtp_paired()`, or `margotrs_lmtp_policy_mean()`. For example, suppose an exposure takes values `0`, `1`, `2` or `3`, and you want to evaluate a regime that shifts every participant up by one level where possible (`[1, 2, 3, 3]`) against the natural course (`[0, 1, 2, 3]`):
 
 ```r
 library(margotrs)
 
-fit <- margot_rs_lmtp(
+spec <- margotrs_lmtp_spec(
   data = cohort_df,
   id = "pid",
-  cluster = "cluster_id",
-  weight = "wt",
-  weight_mechanism = "known_baseline_rule",
-  weight_dependencies = character(0),
   exposures = c("a1", "a2", "a3"),
-  outcomes = c("y_cont", "y_bin"),
-  outcome_kinds = c(y_cont = "continuous", y_bin = "binary"),
+  exposure_domain = 0:3,
   baseline = c("w1", "w2"),
   time_varying = list("l2", "l3"),
   censoring = c("r2", "r3"),
+  weight = "wt",
+  weight_mechanism = "known_baseline_rule",
+  weight_dependencies = character(0),
+  cluster = "cluster_id"
+)
+
+learners <- margotrs_lmtp_learners(preset = "trees_4fam")
+policies <- list(shift_up = margotrs_lmtp_policy_shift(1L))
+
+fit <- margotrs_lmtp_paired(
+  spec = spec,
+  outcomes = c("y_cont", "y_bin"),
+  outcome_kinds = c(y_cont = "continuous", y_bin = "binary"),
+  policies = policies,
   final_masks = "r4",
-  shifts = list(shift_up = c(1L, 2L, 3L, 3L)),
-  exposure_domain = 0:3,
-  preset = "trees_4fam",
+  learners = learners,
   report_detail = "eif",
   seed = 2026L,
   threads = 8L,
@@ -59,12 +66,12 @@ fit <- margot_rs_lmtp(
   allow_in_repo = FALSE
 )
 
-margot_rs_effects(fit)
-margot_rs_diagnostics(fit)
-margot_rs_contrast(fit, outcome = "y_cont", shift_x = "shift_up")
+margotrs_effects(fit)
+margotrs_contrast(fit, scale = "difference")
+margotrs_diagnostics(fit)
 ```
 
-To pass estimates to `lmtp::lmtp_contrast()` or `margot::margot_plot_effects()`, convert `fit` with `margot_rs_as_lmtp()` or `margot_rs_as_margot_lmtp()`. For a self-contained synthetic script using `fixtures/`, see the [Quick Start guide](https://go-bayes.github.io/margot-rs/) and [`r/tests/test_client.R`](r/tests/test_client.R).
+Reopen saved runs from disk with `margotrs_read(out_dir)`, stream a single outcome's atomic influence function with `margotrs_eif()`, or convert to `lmtp` / `lmtp_contrast` objects with `margotrs_as_lmtp()` and `margotrs_as_lmtp_contrast()`. For a self-contained synthetic script using `fixtures/`, see the [Quick Start guide](https://go-bayes.github.io/margot-rs/) and [`r/tests/test_client.R`](r/tests/test_client.R).
 
 ### From the CLI
 

@@ -9,7 +9,8 @@ pub use fit::trees::{
     WeightedForestLearner, WeightedHistGbmLearner, WeightedXbartLearner, XbartConfig,
 };
 pub use fit::{
-    CvPenaltyGrid, WeightedElasticNetLearner, WeightedLogisticRidgeLearner, WeightedMeanLearner,
+    CvPenaltyGrid, HalConfig, HalDiagnostics, HalModel, HalTerm, WeightedElasticNetLearner,
+    WeightedHalLearner, WeightedLogisticRidgeLearner, WeightedMeanLearner,
     WeightedMultinomialRidgeLearner, WeightedProportionalOddsLearner, WeightedRidgeLearner,
 };
 use margot_data::{check_probabilities, PredictionView, Role, TrainingView};
@@ -345,6 +346,8 @@ pub struct FitDiagnostics {
     pub elastic_net: Option<ElasticNetSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trees: Option<TreeDiagnostics>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hal: Option<HalDiagnostics>,
     pub objective_definition: &'static str,
     pub controls: Controls,
     pub iterations: usize,
@@ -369,6 +372,7 @@ enum ModelForm {
     Softmax,
     Ordinal(usize),
     Trees(fit::trees::TreeModel),
+    Hal(fit::HalModel),
 }
 #[derive(Debug)]
 pub struct FittedModel {
@@ -403,6 +407,13 @@ impl FittedModel {
     pub fn tree_parameters(&self) -> Option<impl Serialize + '_> {
         match &self.form {
             ModelForm::Trees(trees) => Some(trees),
+            _ => None,
+        }
+    }
+    /// Active indicator basis knots and coefficients for screened HAL model identity.
+    pub fn hal_parameters(&self) -> Option<impl Serialize + '_> {
+        match &self.form {
+            ModelForm::Hal(hal) => Some(hal),
             _ => None,
         }
     }
@@ -515,6 +526,11 @@ impl FittedModel {
             };
             let raw_slice: &[f64] = match &self.form {
                 ModelForm::Trees(_) => unreachable!(),
+                ModelForm::Hal(hal) => {
+                    buf.clear();
+                    buf.push(hal.predict_row(raw_x)?);
+                    &buf
+                }
                 ModelForm::Constant => &self.coefficients,
                 ModelForm::Linear => {
                     buf.clear();

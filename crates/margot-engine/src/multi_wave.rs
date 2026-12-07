@@ -1952,7 +1952,7 @@ struct TargetPlan {
 
 impl TargetPlan {
     fn fixed_tail(self, config: &PipelineConfig) -> bool {
-        self.depth == 0 && matches!(config.stage_one.as_slice(), [c] if c.penalty_grid.is_none())
+        self.depth == 0 && matches!(config.stage_one.as_slice(), [c] if !c.uses_penalty_cv())
     }
 
     fn child(self, waves: usize) -> Option<Self> {
@@ -1974,8 +1974,8 @@ fn planned_chain_count(config: &PipelineConfig, depth: usize) -> usize {
     let penalty: usize = config
         .stage_one
         .iter()
-        .filter_map(|c| c.penalty_grid.as_ref())
-        .map(|g| usize::from(g.folds))
+        .filter_map(|c| c.penalty_cv_folds(config.inner_folds))
+        .map(usize::from)
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .sum();
@@ -2221,7 +2221,7 @@ impl<const A: usize> Runner<'_, A> {
         let options = self.options.clone();
         let untuned = plan.fixed_tail(config)
             || plan.depth == 0
-            || config.stage_one.iter().all(|c| c.penalty_grid.is_none());
+            || config.stage_one.iter().all(|c| !c.uses_penalty_cv());
 
         if let Some((store, cohort)) = self.law_store.filter(|_| untuned) {
             let partition_digest = self.partition_digest(path, part);

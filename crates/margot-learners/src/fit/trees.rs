@@ -642,6 +642,7 @@ fn fit(
             algorithm,
             elastic_net: None,
             trees: Some(diagnostics),
+            hal: None,
             objective_definition: fitted.objective,
             controls: r.controls,
             iterations: count,

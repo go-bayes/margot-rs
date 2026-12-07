@@ -10,7 +10,7 @@ use std::{
     time::Instant,
 };
 
-const USAGE:&str = "margot-bench-learner [FILE|-] [--learner mean|ridge|logistic|multinomial|proportional_odds|lasso|elastic_net|forest|hist_gbm|xbart] [--kind real|binary|categorical] [--domain 0,1,2] [--penalty 0.1] [--alpha 0.5] [--standardize true|false] [--forest-config JSON | --hist-gbm-config JSON | --xbart-config JSON] [--random-stream U64]\nJSON: features (rows), response, weights, folds; optional row_ids, cluster_ids, feature_names, learner, response_kind, controls, forest_config, hist_gbm_config, xbart_config, random_stream. CSV: response,weight,fold, optional row_id and cluster_id, remaining columns are ordered predictors. Input defaults to stdin. Examples are in fixtures/.";
+const USAGE:&str = "margot-bench-learner [FILE|-] [--learner mean|ridge|logistic|multinomial|proportional_odds|lasso|elastic_net|forest|hist_gbm|xbart|hal] [--kind real|binary|categorical] [--domain 0,1,2] [--penalty 0.1] [--alpha 0.5] [--standardize true|false] [--forest-config JSON | --hist-gbm-config JSON | --xbart-config JSON | --hal-config JSON] [--random-stream U64]\nJSON: features (rows), response, weights, folds; optional row_ids, cluster_ids, feature_names, learner, response_kind, controls, forest_config, hist_gbm_config, xbart_config, hal_config, random_stream. CSV: response,weight,fold, optional row_id and cluster_id, remaining columns are ordered predictors. Input defaults to stdin. Examples are in fixtures/.";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Input {
@@ -29,6 +29,7 @@ struct Input {
     forest_config: Option<ForestConfig>,
     hist_gbm_config: Option<HistGbmConfig>,
     xbart_config: Option<XbartConfig>,
+    hal_config: Option<HalConfig>,
     random_stream: Option<u64>,
 }
 #[derive(Default)]
@@ -43,6 +44,7 @@ struct Args {
     forest_config: Option<ForestConfig>,
     hist_gbm_config: Option<HistGbmConfig>,
     xbart_config: Option<XbartConfig>,
+    hal_config: Option<HalConfig>,
     random_stream: Option<u64>,
 }
 impl Args {
@@ -77,6 +79,12 @@ impl Args {
                         out.xbart_config = Some(
                             serde_json::from_str(&value)
                                 .map_err(|e| format!("invalid XBART config: {e}"))?,
+                        );
+                    }
+                    "--hal-config" => {
+                        out.hal_config = Some(
+                            serde_json::from_str(&value)
+                                .map_err(|e| format!("invalid HAL config: {e}"))?,
                         );
                     }
                     "--hist-gbm-config" => {
@@ -191,6 +199,7 @@ fn csv(text: &str) -> Result<Input, String> {
         forest_config: None,
         hist_gbm_config: None,
         xbart_config: None,
+        hal_config: None,
         random_stream: None,
     };
     for row in records {
@@ -286,11 +295,13 @@ fn benchmark(input: Input, args: Args) -> Result<Value, Value> {
     let forest_config = args.forest_config.or(input.forest_config);
     let hist_gbm_config = args.hist_gbm_config.or(input.hist_gbm_config);
     let xbart_config = args.xbart_config.or(input.xbart_config);
+    let hal_config = args.hal_config.or(input.hal_config);
     if (xbart_config.is_some() && learner != "xbart")
         || (forest_config.is_some() && learner != "forest")
         || (hist_gbm_config.is_some() && learner != "hist_gbm")
+        || (hal_config.is_some() && learner != "hal")
     {
-        return Err(json!("tree config must match the selected learner"));
+        return Err(json!("learner config must match the selected learner"));
     }
     let forest = WeightedForestLearner {
         config: forest_config.unwrap_or_default(),
@@ -301,11 +312,15 @@ fn benchmark(input: Input, args: Args) -> Result<Value, Value> {
     let xbart = WeightedXbartLearner {
         config: xbart_config.unwrap_or_default(),
     };
+    let hal = WeightedHalLearner {
+        config: hal_config.unwrap_or_default(),
+    };
     let stream = args.random_stream.or(input.random_stream).unwrap_or(0);
     let solver: &dyn Learner = match learner.as_str() {
         "forest" => &forest,
         "xbart" => &xbart,
         "hist_gbm" => &gbm,
+        "hal" => &hal,
         "mean" => &WeightedMeanLearner,
         "ridge" => &WeightedRidgeLearner,
         "logistic" => &WeightedLogisticRidgeLearner,
@@ -324,7 +339,7 @@ fn benchmark(input: Input, args: Args) -> Result<Value, Value> {
         (None, None, None)
             if matches!(
                 learner.as_str(),
-                "ridge" | "lasso" | "elastic_net" | "forest" | "hist_gbm" | "xbart"
+                "ridge" | "lasso" | "elastic_net" | "forest" | "hist_gbm" | "xbart" | "hal"
             ) =>
         {
             ResponseKind::Real

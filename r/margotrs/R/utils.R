@@ -194,8 +194,8 @@ NULL
   if (!is.list(library) || !length(library) || !is.null(names(library))) {
     stop("expected an unnamed nonempty list of candidates for ", role, call. = FALSE)
   }
-  binary <- c("mean", "logistic", "forest", "hist_gbm", "xbart")
-  real <- c("mean", "ridge", "lasso", "elastic_net", "forest", "hist_gbm", "xbart")
+  binary <- c("mean", "logistic", "forest", "hist_gbm", "xbart", "hal")
+  real <- c("mean", "ridge", "lasso", "elastic_net", "forest", "hist_gbm", "xbart", "hal")
   allowed <- switch(role,
     exposure = c("mean", "multinomial", "proportional_odds", "forest", "hist_gbm"),
     density_ratio = binary,

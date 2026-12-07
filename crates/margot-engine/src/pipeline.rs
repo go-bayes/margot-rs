@@ -1962,11 +1962,7 @@ fn fit_outer_fold(
         (name, phase)
     });
     let parallel = runner.threads > 1
-        && runner
-            .config
-            .stage_one
-            .iter()
-            .all(|c| c.penalty_grid.is_none())
+        && runner.config.stage_one.iter().all(|c| !c.uses_penalty_cv())
         && saved.iter().all(|(_, phase)| matches!(phase, Ok(None)));
     let mut fits = if parallel {
         runner.parallel_stage_one(&part, &context, &mut cache)?

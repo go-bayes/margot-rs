@@ -9,16 +9,20 @@
 #' high-dimensional L-BFGS stalls.
 #'
 #' @param preset Character scalar preset name: one of `"linear"`,
-#'   `"trees_4fam"`, `"five_fam_xbart"`, `"exposure_linear"`,
-#'   `"exposure_nonlinear"`, `"observation_linear"`, `"observation_nonlinear"`,
-#'   `"density_ratio_linear"`, or `"density_ratio_nonlinear"`.
+#'   `"trees_4fam"`, `"five_fam_xbart"`, `"hal"`, `"six_fam_hal"`,
+#'   `"exposure_linear"`, `"exposure_nonlinear"`, `"observation_linear"`,
+#'   `"observation_nonlinear"`, `"density_ratio_linear"`, or
+#'   `"density_ratio_nonlinear"`.
 #' @param outcome_kind Required (`"continuous"` or `"binary"`) for outcome
-#'   presets (`"linear"`, `"trees_4fam"`, `"five_fam_xbart"`); must be `NULL`
-#'   for exposure and observation presets.
+#'   presets (`"linear"`, `"trees_4fam"`, `"five_fam_xbart"`, `"hal"`,
+#'   `"six_fam_hal"`); must be `NULL` for exposure and observation presets.
 #' @param n_trees Positive integer tree count for random forest candidates.
 #' @param n_rounds Positive integer boosting round count for histogram GBM.
 #' @param xbart_trees,xbart_burn_in,xbart_sweeps,xbart_prior_beta,xbart_leaf_prior_scale
-#'   Tuning parameters for `"five_fam_xbart"`.
+#'   Tuning parameters for `"five_fam_xbart"` and `"six_fam_hal"`.
+#' @param hal_max_degree,hal_max_knots_1d,hal_max_knots_2d,hal_screen_features,hal_max_2d_basis,hal_n_lambda
+#'   Tuning parameters for `"hal"` and `"six_fam_hal"` (screened zero-order
+#'   Highly Adaptive Lasso).
 #' @param glm_penalty Optional positive numeric ridge/L2 penalty. Defaults to
 #'   `1e-2` for exposure/observation presets and `1e-4` for outcome presets.
 #' @param glm_standardize Logical scalar controlling predictor standardisation
@@ -26,6 +30,7 @@
 #' @return An unnamed list of candidate learner specifications.
 #' @export
 margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart",
+                                        "hal", "six_fam_hal",
                                         "exposure_linear", "exposure_nonlinear",
                                         "observation_linear", "observation_nonlinear",
                                         "density_ratio_linear", "density_ratio_nonlinear"),
@@ -33,13 +38,16 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
                              n_rounds = 80L, xbart_trees = 25L, xbart_burn_in = 6L,
                              xbart_sweeps = 12L, xbart_prior_beta = 1.25,
                              xbart_leaf_prior_scale = NULL,
+                             hal_max_degree = 2L, hal_max_knots_1d = 16L,
+                             hal_max_knots_2d = 5L, hal_screen_features = 12L,
+                             hal_max_2d_basis = 384L, hal_n_lambda = 20L,
                              glm_penalty = NULL, glm_standardize = TRUE) {
   # reject ambiguous or abbreviated selectors in a saved analysis specification
   if (missing(preset)) preset <- preset[[1L]]
   if (!is.character(preset) || length(preset) != 1L || !is.null(dim(preset)) || is.na(preset)) {
     stop("expected a preset name", call. = FALSE)
   }
-  if (preset %in% c("linear", "trees_4fam", "five_fam_xbart")) {
+  if (preset %in% c("linear", "trees_4fam", "five_fam_xbart", "hal", "six_fam_hal")) {
     if (!is.character(outcome_kind) || length(outcome_kind) != 1L || !is.null(dim(outcome_kind)) ||
         !outcome_kind %in% c("continuous", "binary")) {
       stop(preset, " requires outcome_kind to be explicitly set to \"continuous\" or \"binary\"", call. = FALSE)
@@ -56,15 +64,24 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
   }
 
   linear <- preset %in% c("linear", "exposure_linear", "observation_linear", "density_ratio_linear")
-  has_xbart <- preset == "five_fam_xbart"
+  has_trees <- preset %in% c("trees_4fam", "five_fam_xbart", "six_fam_hal",
+                             "exposure_nonlinear", "observation_nonlinear", "density_ratio_nonlinear")
+  has_xbart <- preset %in% c("five_fam_xbart", "six_fam_hal")
+  has_hal <- preset %in% c("hal", "six_fam_hal")
   unused <- c(
-    n_trees = linear && !missing(n_trees),
-    n_rounds = linear && !missing(n_rounds),
+    n_trees = !has_trees && !missing(n_trees),
+    n_rounds = !has_trees && !missing(n_rounds),
     xbart_trees = !has_xbart && !missing(xbart_trees),
     xbart_burn_in = !has_xbart && !missing(xbart_burn_in),
     xbart_sweeps = !has_xbart && !missing(xbart_sweeps),
     xbart_prior_beta = !has_xbart && !missing(xbart_prior_beta),
-    xbart_leaf_prior_scale = !has_xbart && !missing(xbart_leaf_prior_scale)
+    xbart_leaf_prior_scale = !has_xbart && !missing(xbart_leaf_prior_scale),
+    hal_max_degree = !has_hal && !missing(hal_max_degree),
+    hal_max_knots_1d = !has_hal && !missing(hal_max_knots_1d),
+    hal_max_knots_2d = !has_hal && !missing(hal_max_knots_2d),
+    hal_screen_features = !has_hal && !missing(hal_screen_features),
+    hal_max_2d_basis = !has_hal && !missing(hal_max_2d_basis),
+    hal_n_lambda = !has_hal && !missing(hal_n_lambda)
   )
   if (any(unused)) {
     stop("unused tuning arguments for ", preset, ": ", paste(names(unused)[unused], collapse = ", "), call. = FALSE)
@@ -105,21 +122,23 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
   }
   if (linear) return(candidates)
 
-  .margotrs_count(n_trees, "n_trees", 1L)
-  .margotrs_count(n_rounds, "n_rounds", 1L)
-  is_density_ratio <- identical(preset, "density_ratio_nonlinear")
-  forest <- list(n_trees = as.integer(n_trees), mtry = NULL,
-                 min_node_size = if (is_density_ratio) 20L else 5L,
-                 max_depth = if (is_density_ratio) 10L else 12L,
-                 max_bins = 64L, sample_fraction = 1)
-  hist_gbm <- list(n_rounds = as.integer(n_rounds), learning_rate = 0.05, max_depth = 4L,
-                   max_bins = 64L, l2_leaf = if (is_density_ratio) 0.1 else 0.01,
-                   min_child_weight = 0.001, min_split_gain = 0)
-  candidates <- c(
-    candidates,
-    list(list(algorithm = list(forest = forest)),
-         list(algorithm = list(hist_gbm = hist_gbm)))
-  )
+  if (has_trees) {
+    .margotrs_count(n_trees, "n_trees", 1L)
+    .margotrs_count(n_rounds, "n_rounds", 1L)
+    is_density_ratio <- identical(preset, "density_ratio_nonlinear")
+    forest <- list(n_trees = as.integer(n_trees), mtry = NULL,
+                   min_node_size = if (is_density_ratio) 20L else 5L,
+                   max_depth = if (is_density_ratio) 10L else 12L,
+                   max_bins = 64L, sample_fraction = 1)
+    hist_gbm <- list(n_rounds = as.integer(n_rounds), learning_rate = 0.05, max_depth = 4L,
+                     max_bins = 64L, l2_leaf = if (is_density_ratio) 0.1 else 0.01,
+                     min_child_weight = 0.001, min_split_gain = 0)
+    candidates <- c(
+      candidates,
+      list(list(algorithm = list(forest = forest)),
+           list(algorithm = list(hist_gbm = hist_gbm)))
+    )
+  }
   if (has_xbart) {
     .margotrs_count(xbart_trees, "xbart_trees", 1L)
     .margotrs_count(xbart_burn_in, "xbart_burn_in", 0L)
@@ -139,21 +158,56 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
                   n_sweeps = as.integer(xbart_sweeps), max_depth = 5L, max_bins = 64L,
                   min_node_size = 5L, prior_alpha = 0.95, prior_beta = as.numeric(xbart_prior_beta),
                   leaf_prior_scale = as.numeric(xbart_leaf_prior_scale))
-    candidates[[5L]] <- list(algorithm = list(xbart = xbart))
+    candidates[[length(candidates) + 1L]] <- list(algorithm = list(xbart = xbart))
+  }
+  if (has_hal) {
+    .margotrs_count(hal_max_degree, "hal_max_degree", 1L)
+    if (!as.integer(hal_max_degree) %in% c(1L, 2L)) {
+      stop("hal_max_degree must be 1 or 2", call. = FALSE)
+    }
+    .margotrs_count(hal_max_knots_1d, "hal_max_knots_1d", 1L)
+    .margotrs_count(hal_max_knots_2d, "hal_max_knots_2d", 1L)
+    .margotrs_count(hal_screen_features, "hal_screen_features", 1L)
+    .margotrs_count(hal_max_2d_basis, "hal_max_2d_basis", 0L)
+    .margotrs_count(hal_n_lambda, "hal_n_lambda", 0L)
+    if (as.integer(hal_n_lambda) == 1L) {
+      stop("hal_n_lambda must be 0 (fixed penalty) or at least 2", call. = FALSE)
+    }
+    hal <- list(
+      max_degree = as.integer(hal_max_degree),
+      max_knots_1d = as.integer(hal_max_knots_1d),
+      max_knots_2d = as.integer(hal_max_knots_2d),
+      screen_features = as.integer(hal_screen_features),
+      max_2d_basis = as.integer(hal_max_2d_basis),
+      min_support = 0.01,
+      l2_stabilizer = 1e-6,
+      n_lambda = as.integer(hal_n_lambda),
+      lambda_min_ratio = 1e-3
+    )
+    candidates[[length(candidates) + 1L]] <- list(
+      algorithm = list(hal = hal),
+      controls = list(penalty = 1e-4, tolerance = 1e-5, max_iterations = 400L, standardize = FALSE)
+    )
   }
   candidates
 }
 
 .margotrs_allowed_learner_args <- function(preset) {
   base <- c("glm_penalty", "glm_standardize")
-  known <- c(base, "n_trees", "n_rounds", "xbart_trees", "xbart_burn_in", "xbart_sweeps",
-             "xbart_prior_beta", "xbart_leaf_prior_scale")
+  trees <- c("n_trees", "n_rounds")
+  xbart <- c("xbart_trees", "xbart_burn_in", "xbart_sweeps", "xbart_prior_beta", "xbart_leaf_prior_scale")
+  hal <- c("hal_max_degree", "hal_max_knots_1d", "hal_max_knots_2d",
+           "hal_screen_features", "hal_max_2d_basis", "hal_n_lambda")
   if (preset %in% c("linear", "exposure_linear", "observation_linear", "density_ratio_linear")) {
     base
+  } else if (preset == "hal") {
+    c(base, hal)
   } else if (preset == "five_fam_xbart") {
-    known
+    c(base, trees, xbart)
+  } else if (preset == "six_fam_hal") {
+    c(base, trees, xbart, hal)
   } else {
-    c(base, "n_trees", "n_rounds")
+    c(base, trees)
   }
 }
 
@@ -176,7 +230,7 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
 #' functions.
 #'
 #' @param preset Outcome and `stage_one` preset: `"trees_4fam"` (default),
-#'   `"five_fam_xbart"`, or `"linear"`.
+#'   `"five_fam_xbart"`, `"hal"`, `"six_fam_hal"`, or `"linear"`.
 #' @param exposure_preset Exposure preset: `"exposure_nonlinear"` (default) or
 #'   `"exposure_linear"`.
 #' @param observation_preset Observation/censoring preset:
@@ -200,7 +254,7 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
 #' @return An object of class `"margotrs_lmtp_learners"`.
 #' @export
 margotrs_lmtp_learners <- function(
-  preset = c("trees_4fam", "five_fam_xbart", "linear"),
+  preset = c("trees_4fam", "five_fam_xbart", "hal", "six_fam_hal", "linear"),
   exposure_preset = c("exposure_nonlinear", "exposure_linear"),
   observation_preset = c("observation_nonlinear", "observation_linear"),
   learner_args = list(),
@@ -219,7 +273,9 @@ margotrs_lmtp_learners <- function(
   observation_preset <- match.arg(observation_preset)
   density_ratio_preset <- match.arg(density_ratio_preset)
   known <- c("glm_penalty", "glm_standardize", "n_trees", "n_rounds", "xbart_trees",
-             "xbart_burn_in", "xbart_sweeps", "xbart_prior_beta", "xbart_leaf_prior_scale")
+             "xbart_burn_in", "xbart_sweeps", "xbart_prior_beta", "xbart_leaf_prior_scale",
+             "hal_max_degree", "hal_max_knots_1d", "hal_max_knots_2d",
+             "hal_screen_features", "hal_max_2d_basis", "hal_n_lambda")
   if (length(learner_args)) {
     if (!is.list(learner_args) || is.null(names(learner_args)) || anyNA(names(learner_args)) ||
         any(!nzchar(names(learner_args))) || anyDuplicated(names(learner_args))) {

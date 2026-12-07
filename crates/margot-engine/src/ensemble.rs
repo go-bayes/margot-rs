@@ -33,6 +33,7 @@ pub enum Algorithm {
     Forest(ForestConfig),
     HistGbm(HistGbmConfig),
     Xbart(XbartConfig),
+    Hal(HalConfig),
     Lasso { standardize: bool },
     ElasticNet { alpha: f64, standardize: bool },
 }
@@ -51,6 +52,7 @@ impl Algorithm {
             Self::Forest(_) => "forest",
             Self::HistGbm(_) => "hist_gbm",
             Self::Xbart(_) => "xbart",
+            Self::Hal(_) => "hal",
             Self::Lasso { .. } => "lasso",
             Self::ElasticNet { .. } => "elastic_net",
         }
@@ -68,6 +70,13 @@ impl Algorithm {
             _ => None,
         }
     }
+    fn hal(self) -> Option<WeightedHalLearner> {
+        match self {
+            Self::Hal(config) => Some(WeightedHalLearner { config }),
+            _ => None,
+        }
+    }
+
     fn bin_count(self) -> Option<usize> {
         match self {
             Self::Forest(c) => Some(c.max_bins),
@@ -101,6 +110,7 @@ impl Algorithm {
                     None => learner.fit(r),
                 }
             }
+            Self::Hal(config) => (WeightedHalLearner { config }).fit(r),
             Self::Ridge => WeightedRidgeLearner.fit(r),
             Self::Logistic => WeightedLogisticRidgeLearner.fit(r),
             Self::Multinomial => WeightedMultinomialRidgeLearner.fit(r),
@@ -116,6 +126,22 @@ pub struct Candidate {
     #[serde(default)]
     pub controls: Controls,
     pub penalty_grid: Option<CvPenaltyGrid>,
+}
+impl Candidate {
+    pub(crate) fn uses_penalty_cv(&self) -> bool {
+        self.penalty_grid.is_some()
+            || matches!(self.algorithm, Algorithm::Hal(cfg) if cfg.n_lambda >= 2)
+    }
+
+    pub(crate) fn penalty_cv_folds(&self, default_inner_folds: u16) -> Option<u16> {
+        if let Some(grid) = &self.penalty_grid {
+            Some(grid.folds)
+        } else if matches!(self.algorithm, Algorithm::Hal(cfg) if cfg.n_lambda >= 2) {
+            Some(default_inner_folds)
+        } else {
+            None
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1042,7 +1068,7 @@ pub(crate) fn fit_fixed_target(
     let [candidate] = spec.library else {
         return Err(DataError("expected one fixed target learner").into());
     };
-    if candidate.penalty_grid.is_some() {
+    if candidate.uses_penalty_cv() {
         return Err(DataError("a fixed target learner cannot select a penalty").into());
     }
     let matrix = DesignMatrix::from_view(view.predictors())?;
@@ -1148,11 +1174,16 @@ fn make_fit_record(model: &FittedModel, training_digest: &str) -> FitRecord {
         training_digest: training_digest.into(),
         coefficient_digest: match model.tree_parameters() {
             Some(trees) => ordered_digest(&trees),
-            None if model.raw_coefficients_overflowed() => match model.standardized_parameters() {
-                Some(stdz) => ordered_digest(&stdz),
+            None => match model.hal_parameters() {
+                Some(hal) => ordered_digest(&hal),
+                None if model.raw_coefficients_overflowed() => {
+                    match model.standardized_parameters() {
+                        Some(stdz) => ordered_digest(&stdz),
+                        None => digest(&model.coefficients()),
+                    }
+                }
                 None => digest(&model.coefficients()),
             },
-            None => digest(&model.coefficients()),
         },
         feature_schema: model.feature_schema().to_vec(),
         raw_coefficients_overflowed: model.raw_coefficients_overflowed(),
@@ -1188,7 +1219,52 @@ impl CandidateFit<'_> {
         let cand = self.candidate;
         let kind = self.spec.kind;
         let mut controls = cand.controls;
-        if let Some(grid) = &cand.penalty_grid {
+        let auto_grid = if cand.penalty_grid.is_none() {
+            if let Algorithm::Hal(cfg) = cand.algorithm {
+                if cfg.n_lambda >= 2 {
+                    let x = split
+                        .matrix
+                        .get_or_init(|| DesignMatrix::from_view(split.train.predictors()))
+                        .as_ref()
+                        .map_err(|f| EngineError::Invalid(f.to_string()))?;
+                    let fit_id = format!("{identity}/auto_grid");
+                    let mut r = FitRequest::from_training(&fit_id, kind, x, split.train)?
+                        .with_controls(controls)
+                        .with_random_stream(seed(&(self.spec.root_seed, &fit_id)))
+                        .with_training_diagnostics(false);
+                    if let Some(flag) = split.cancel {
+                        r = r.with_cancellation(flag);
+                    }
+                    match (WeightedHalLearner { config: cfg })
+                        .auto_penalty_grid(r, self.spec.inner_folds)
+                    {
+                        Ok(Some(grid)) => Some(grid),
+                        Ok(None) => {
+                            if !controls.penalty.is_finite() || controls.penalty <= 0.0 {
+                                controls.penalty = 1.0;
+                            }
+                            None
+                        }
+                        Err(e) if e.failure == Failure::Cancelled => {
+                            return Err(EngineError::Cancelled);
+                        }
+                        Err(e) => {
+                            return Err(EngineError::Invalid(format!(
+                                "{}: {}",
+                                e.task_identity, e.failure
+                            )));
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(grid) = cand.penalty_grid.as_ref().or(auto_grid.as_ref()) {
             if matches!(
                 cand.algorithm,
                 Algorithm::Forest(_) | Algorithm::HistGbm(_) | Algorithm::Xbart(_)
@@ -1227,7 +1303,23 @@ impl CandidateFit<'_> {
                 let path: Vec<FitOutcome> = if let Some(elastic) = cand.algorithm.elastic() {
                     elastic
                         .penalty_fits(r, &grid.penalties)
-                        .map_err(|e| EngineError::Invalid(e.failure.to_string()))?
+                        .map_err(|e| {
+                            if e.failure == Failure::Cancelled {
+                                EngineError::Cancelled
+                            } else {
+                                EngineError::Invalid(e.failure.to_string())
+                            }
+                        })?
+                        .collect()
+                } else if let Some(hal) = cand.algorithm.hal() {
+                    hal.penalty_fits(r, &grid.penalties)
+                        .map_err(|e| {
+                            if e.failure == Failure::Cancelled {
+                                EngineError::Cancelled
+                            } else {
+                                EngineError::Invalid(e.failure.to_string())
+                            }
+                        })?
                         .collect()
                 } else {
                     grid.penalties
@@ -1811,9 +1903,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
     };
     let keep_audit = detail.keeps_audit();
     let can_flatten_inner = spec.inner_folds > 1
-        && candidates
-            .iter()
-            .all(|c| c.candidate.penalty_grid.is_none())
+        && candidates.iter().all(|c| !c.candidate.uses_penalty_cv())
         && (threads > 1 || budget.as_deref().is_some_and(|b| b.available() > 0));
     if can_flatten_inner {
         // Prepare inner folds in memory-bounded chunks (<= 256 MiB ordinarily, or <= 128 MiB
@@ -2241,7 +2331,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             .collect();
         // Tuning can prepare recursive targets and append fits to the report.
         // Only speculate on untuned fits, and record results up to the first failure.
-        let batch_size = if jobs.iter().any(|(c, _)| c.candidate.penalty_grid.is_some()) {
+        let batch_size = if jobs.iter().any(|(c, _)| c.candidate.uses_penalty_cv()) {
             1
         } else if budget.is_some() {
             jobs.len().max(1)
@@ -2339,6 +2429,13 @@ mod tests {
                 n_trees: 3,
                 n_sweeps: 2,
                 burn_in: 1,
+                ..Default::default()
+            }),
+            Algorithm::Hal(HalConfig {
+                max_knots_1d: 4,
+                max_knots_2d: 2,
+                max_2d_basis: 8,
+                n_lambda: 0,
                 ..Default::default()
             }),
             Algorithm::Lasso { standardize: true },

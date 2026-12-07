@@ -52,7 +52,8 @@ test_presets_and_learners <- function(root) {
     forest = '{"algorithm":{"forest":{"n_trees":80,"mtry":null,"min_node_size":5,"max_depth":12,"max_bins":64,"sample_fraction":1}}}',
     hist_gbm = '{"algorithm":{"hist_gbm":{"n_rounds":80,"learning_rate":0.05,"max_depth":4,"max_bins":64,"l2_leaf":0.01,"min_child_weight":0.001,"min_split_gain":0}}}',
     xbart_continuous = '{"algorithm":{"xbart":{"n_trees":25,"burn_in":6,"n_sweeps":12,"max_depth":5,"max_bins":64,"min_node_size":5,"prior_alpha":0.95,"prior_beta":1.25,"leaf_prior_scale":0.5}}}',
-    xbart_binary = '{"algorithm":{"xbart":{"n_trees":25,"burn_in":6,"n_sweeps":12,"max_depth":5,"max_bins":64,"min_node_size":5,"prior_alpha":0.95,"prior_beta":1.25,"leaf_prior_scale":2}}}'
+    xbart_binary = '{"algorithm":{"xbart":{"n_trees":25,"burn_in":6,"n_sweeps":12,"max_depth":5,"max_bins":64,"min_node_size":5,"prior_alpha":0.95,"prior_beta":1.25,"leaf_prior_scale":2}}}',
+    hal = '{"algorithm":{"hal":{"max_degree":2,"max_knots_1d":16,"max_knots_2d":5,"screen_features":12,"max_2d_basis":384,"min_support":0.01,"l2_stabilizer":1e-06,"n_lambda":20,"lambda_min_ratio":0.001}},"controls":{"penalty":0.0001,"tolerance":1e-05,"max_iterations":400,"standardize":false}}'
   )
   check_wire <- function(lib, families) {
     margotrs:::.margotrs_write_json(lib, path)
@@ -62,10 +63,12 @@ test_presets_and_learners <- function(root) {
   for (kind in c("continuous", "binary")) {
     reg <- if (kind == "continuous") "ridge" else "logistic"
     xb <- if (kind == "continuous") "xbart_continuous" else "xbart_binary"
-    fams <- c("mean", reg, "forest", "hist_gbm", xb)
+    fams <- c("mean", reg, "forest", "hist_gbm", xb, "hal")
     check_wire(margotrs_library("linear", kind), fams[1:2])
     check_wire(margotrs_library("trees_4fam", kind), fams[1:4])
-    check_wire(margotrs_library("five_fam_xbart", kind), fams)
+    check_wire(margotrs_library("five_fam_xbart", kind), fams[1:5])
+    check_wire(margotrs_library("hal", kind), c("mean", reg, "hal"))
+    check_wire(margotrs_library("six_fam_hal", kind), fams)
   }
   for (role in c("exposure", "observation")) {
     reg <- if (role == "exposure") "proportional_odds" else "logistic"
@@ -78,6 +81,20 @@ test_presets_and_learners <- function(root) {
   expect_error(margotrs_library("linear"), "requires outcome_kind")
   expect_error(margotrs_library("exposure_linear", "continuous"), "does not take outcome_kind")
   expect_error(margotrs_library("linear", "continuous", n_trees = 10L), "unused tuning arguments")
+  expect_error(margotrs_library("hal", "continuous", n_trees = 10L), "unused tuning arguments")
+  expect_error(margotrs_library("trees_4fam", "continuous", hal_n_lambda = 10L), "unused tuning arguments")
+  expect_error(margotrs_library("hal", "continuous", hal_n_lambda = 1L), "0 (fixed penalty) or at least 2")
+  expect_error(margotrs_lmtp_learners(exposure = list(list(algorithm = list(hal = list())))), "incompatible algorithm")
+
+  lrn_hal <- margotrs_lmtp_learners(
+    preset = "six_fam_hal",
+    learner_args = list(hal_max_knots_1d = 8L, hal_n_lambda = 10L, n_trees = 10L)
+  )
+  stopifnot(
+    length(lrn_hal$continuous_outcome) == 6L,
+    identical(lrn_hal$continuous_outcome[[6L]]$algorithm$hal$max_knots_1d, 8L),
+    identical(lrn_hal$binary_outcome[[6L]]$algorithm$hal$n_lambda, 10L)
+  )
 
   lrn <- margotrs_lmtp_learners(preset = "linear", exposure_preset = "exposure_linear",
                                 observation_preset = "observation_linear")
@@ -988,6 +1005,24 @@ test_live_workflows <- function(root) {
     all(is.finite(fit_t1_paired$diagnostics$support$max_unit_contrast_variance_share)),
     all(is.finite(fit_t1_paired$diagnostics$support$contrast_n_var))
   )
+
+  # Stage 4 pure-Rust screened HAL live paired fits (continuous & binary)
+  lrn_hal_live <- margotrs_lmtp_learners(
+    preset = "hal",
+    exposure_preset = "exposure_linear",
+    observation_preset = "observation_linear",
+    learner_args = list(hal_max_knots_1d = 6L, hal_max_knots_2d = 3L, hal_max_2d_basis = 24L, hal_n_lambda = 6L)
+  )
+  fit_hal_live <- margotrs_lmtp_paired(
+    spec = spec, outcomes = c("y_cont", "y_bin"),
+    outcome_kinds = c(y_cont = "continuous", y_bin = "binary"),
+    policies = list(always_1 = margotrs_lmtp_policy_static(1L)),
+    final_masks = c(y_cont = "r3_y", y_bin = "r3_b"), learners = lrn_hal_live,
+    folds = 2L, inner_folds = 2L, trim = 0.99, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "hal_live"), bin = bin
+  )
+  eff_hal <- margotrs_effects(fit_hal_live)
+  stopifnot(nrow(eff_hal) == 2L, all(is.finite(eff_hal$estimate)), all(is.finite(eff_hal$std_error)))
 }
 
 run_all <- function() {

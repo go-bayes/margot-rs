@@ -10,7 +10,7 @@ use margot_core::{
     encoding::{ordered_digest, ordered_sequence},
     OutcomeKind, RegularisationStatus, SamplingUnit,
 };
-pub use margot_core::{InferenceRequest, Trim, WeightMechanism};
+pub use margot_core::{InferenceRequest, Trim, TrimScope, WeightMechanism};
 use margot_data::*;
 use margot_learners::{DesignMatrix, ResponseKind};
 pub use margot_sdr::RiskRatioEstimate;
@@ -1337,7 +1337,7 @@ impl Runner<'_> {
             self.training_factors.push(TrainingFactors {
                 context: context.into(),
                 arm: arm_name,
-                threshold: cap.as_ref().map(PooledCap::threshold),
+                threshold: cap.as_ref().and_then(PooledCap::shared_threshold),
                 raw_digest: ordered_digest(&ordered_sequence(
                     training
                         .iter()
@@ -1370,7 +1370,7 @@ impl Runner<'_> {
                         .into());
                     }
                     let h = match &cap {
-                        Some(c) => c.apply(joint[1])?.value(),
+                        Some(c) => c.apply_at(1, joint[1])?.value(),
                         None => joint[1].value(),
                     };
                     let target = if h == 0.0 {
@@ -1558,15 +1558,16 @@ fn cap(
     scope: &CapScope,
     steps: &[[RawJointStepFactor; 2]],
 ) -> Result<Option<PooledCap>> {
-    Ok(PooledCap::fit(arm, scope.clone(), steps, trim.value())?)
+    Ok(PooledCap::fit_with_trim(arm, scope.clone(), steps, trim)?)
 }
 fn support(rows: &[BaselineRow<'_>], raw: &Factors<'_>, cap: Option<&PooledCap>) -> [Support; 2] {
-    occasion_support(
+    let caps = cap.map_or_else(|| vec![None; 2], |c| c.thresholds_for_waves(2));
+    occasion_support_with_caps(
         rows.iter().map(|r| r.weight),
         &raw.steps,
         &raw.ratios,
         &raw.skip_exposure,
-        cap.map(PooledCap::threshold),
+        &caps,
     )
     .expect("validated two-occasion factor rows")
     .try_into()
@@ -1582,7 +1583,7 @@ fn factor_report(
     let mut report = ArmFactors {
         raw_joint: BTreeMap::new(),
         raw_exposure_ratios: BTreeMap::new(),
-        threshold: cap.map(PooledCap::threshold),
+        threshold: cap.and_then(PooledCap::shared_threshold),
         shared_law_digest: digests.shared.clone(),
         exposure_digest: digests.exposure.clone(),
         observation_digest: digests.observation.clone(),
@@ -2201,8 +2202,8 @@ pub(crate) fn run_on_folds(
             let steps = raw[a].steps[i];
             let factors = if let Some(c) = &caps[a] {
                 [
-                    StepFactor::Capped(c.apply(steps[0])?),
-                    StepFactor::Capped(c.apply(steps[1])?),
+                    StepFactor::Capped(c.apply_at(0, steps[0])?),
+                    StepFactor::Capped(c.apply_at(1, steps[1])?),
                 ]
             } else {
                 steps.map(StepFactor::Uncapped)

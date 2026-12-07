@@ -11,7 +11,7 @@ use crate::policy_report::{divide, fraction, read_tagged_policy, PolicyPrevalenc
 use crate::{EngineError, PipelineOptions, ReportDetail, Result};
 use margot_core::{
     encoding::{ordered_digest, ordered_sequence},
-    SamplingUnit, Trim,
+    SamplingUnit, Trim, TrimScope,
 };
 use margot_data::*;
 use margot_learners::ResponseKind;
@@ -32,6 +32,8 @@ pub struct PositivityConfig {
     pub observation: Option<Vec<Candidate>>,
     #[serde(default, deserialize_with = "read_trim")]
     pub trim: Option<Trim>,
+    #[serde(default)]
+    pub trim_scope: TrimScope,
     #[serde(default = "one_thread")]
     pub max_threads: usize,
     #[serde(default)]
@@ -280,7 +282,11 @@ pub struct Concentration {
 pub struct PreviewCap {
     pub preview_basis: &'static str,
     pub trim: f64,
-    pub threshold: f64,
+    #[serde(default, skip_serializing_if = "TrimScope::is_pooled_all")]
+    pub trim_scope: TrimScope,
+    pub threshold: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thresholds_by_occasion: Option<Vec<Option<f64>>>,
     pub fraction_positive_above_cap: Option<f64>,
     pub retained_factor_mass_fraction: Option<f64>,
     pub capped_ess: Option<f64>,
@@ -963,24 +969,82 @@ impl PolicyScore<'_> {
 
     fn preview_cap(&mut self, trim: Trim) -> PreviewCap {
         let steps = self.preview_steps.as_ref().expect("requested preview");
-        let mut values: Vec<_> = steps.iter().flatten().copied().collect();
-        values.sort_unstable_by(f64::total_cmp);
-        let threshold = quantile(&values, trim.value()).unwrap_or(0.0);
-        if threshold == 0.0 {
-            self.blocking.insert("empty_positive_support");
+        let (threshold, thresholds_by_occasion, per_wave) = match trim.scope() {
+            TrimScope::PooledAll => {
+                let mut values: Vec<_> = steps.iter().flatten().copied().collect();
+                values.sort_unstable_by(f64::total_cmp);
+                let t = quantile(&values, trim.value()).unwrap_or(0.0);
+                if t == 0.0 {
+                    self.blocking.insert("empty_positive_support");
+                }
+                (Some(t), None, vec![Some(t); steps.len()])
+            }
+            TrimScope::PooledPositive => {
+                let mut values: Vec<_> = steps
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .filter(|&v| v > 0.0)
+                    .collect();
+                values.sort_unstable_by(f64::total_cmp);
+                let t = quantile(&values, trim.value());
+                if t.is_none() {
+                    self.blocking.insert("empty_positive_support");
+                }
+                (t, None, vec![t; steps.len()])
+            }
+            TrimScope::PerOccasionPositive => {
+                let mut buf = Vec::with_capacity(self.data.rows.len());
+                let mut per_wave = Vec::with_capacity(steps.len());
+                for wave in steps {
+                    buf.clear();
+                    buf.extend(wave.iter().copied().filter(|&v| v > 0.0));
+                    buf.sort_unstable_by(f64::total_cmp);
+                    per_wave.push(quantile(&buf, trim.value()));
+                }
+                if per_wave.iter().all(Option::is_none) {
+                    self.blocking.insert("empty_positive_support");
+                }
+                (None, Some(per_wave.clone()), per_wave)
+            }
+        };
+        let mut positive = 0usize;
+        let mut above = 0usize;
+        let max = steps.iter().flatten().copied().fold(0.0_f64, f64::max);
+        let mut retained_mass = 0.0;
+        let mut total_mass = 0.0;
+        for (wave, &cap) in steps.iter().zip(&per_wave) {
+            for &v in wave {
+                if v > 0.0 {
+                    positive += 1;
+                }
+                if cap.is_some_and(|c| v > c) {
+                    above += 1;
+                }
+                if max > 0.0 {
+                    total_mass += v / max;
+                    retained_mass += match cap {
+                        Some(c) => v.min(c) / max,
+                        None => v / max,
+                    };
+                }
+            }
         }
-        let positive = values.iter().filter(|&&v| v > 0.0).count();
-        let above = values.iter().filter(|&&v| v > threshold).count();
-        let max = values.last().copied().unwrap_or(0.0);
-        let retained_mass = values.iter().map(|v| v.min(threshold) / max).sum();
-        let total_mass = values.iter().map(|v| v / max).sum();
         let logs = self
             .data
             .rows
             .iter()
             .enumerate()
             .map(|(i, row)| {
-                row.weight.ln() + steps.iter().map(|v| v[i].min(threshold).ln()).sum::<f64>()
+                row.weight.ln()
+                    + steps
+                        .iter()
+                        .zip(&per_wave)
+                        .map(|(v, &cap)| match cap {
+                            Some(c) => v[i].min(c).ln(),
+                            None => v[i].ln(),
+                        })
+                        .sum::<f64>()
             })
             .collect::<Vec<_>>();
         PreviewCap {
@@ -990,7 +1054,9 @@ impl PolicyScore<'_> {
                 "exposure_only"
             },
             trim: trim.value(),
+            trim_scope: trim.scope(),
             threshold,
+            thresholds_by_occasion,
             fraction_positive_above_cap: fraction(above, positive),
             retained_factor_mass_fraction: divide(retained_mass, total_mass),
             capped_ess: concentration(self.data.rows, &logs, Some(self.baseline)).ess,
@@ -1005,7 +1071,10 @@ fn score_policy(
     config: &PositivityConfig,
 ) -> PositivityPolicyReport {
     let full = config.report_detail.is_full();
-    let trim = config.trim.filter(|trim| trim.is_trimmed());
+    let trim = config
+        .trim
+        .map(|t| Trim::with_scope(t.value(), config.trim_scope).expect("validated trim"))
+        .filter(|trim| trim.is_trimmed());
     let logs: Vec<_> = data.rows.iter().map(|row| row.weight.ln()).collect();
     let mut score = PolicyScore {
         data,

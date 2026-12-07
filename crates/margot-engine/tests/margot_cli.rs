@@ -1347,6 +1347,31 @@ fn trim_and_policy_changes_reuse_compatible_laws_and_terminal_predictions() {
     assert_eq!(recovered(&filled["timings"]), untrimmed_counts);
 }
 
+#[test]
+fn trim_scope_changes_reuse_shared_laws_and_match_cold_bytes() {
+    let w = Work::new();
+    let mut input = law_input();
+    input["config"]["trim"] = json!(1.0);
+    input["config"]["record_timings"] = json!(true);
+    let untrimmed = json(&checkpoint_run(&w, "run", "scope-store", &input));
+    let untrimmed_counts = law_task_counts(&untrimmed);
+
+    for scope in ["pooled_all", "pooled_positive", "per_occasion_positive"] {
+        input["config"]["trim"] = json!(0.99);
+        input["config"]["trim_scope"] = json!(scope);
+        input["config"]["record_timings"] = json!(true);
+        let warm = json(&checkpoint_run(&w, "run", "scope-store", &input));
+        let rec = recovered(&warm["timings"]);
+        // Exposure, observation, and terminal outcome laws recover from the shared store.
+        assert!(rec[0] >= untrimmed_counts[0]);
+        assert!(rec[1] >= untrimmed_counts[1]);
+        assert_eq!(rec[2], untrimmed_counts[2]);
+        input["config"]["record_timings"] = json!(false);
+        let cold = w.run(&["run", "-"], &serde_json::to_vec(&input).unwrap(), 0);
+        assert_eq!(checkpoint_run(&w, "run", "scope-store", &input), cold.stdout);
+    }
+}
+
 fn parse_binary_law(bytes: &[u8]) -> (Value, Vec<f64>, Vec<f64>) {
     assert!(bytes.len() >= 44 && &bytes[0..4] == b"MGLW");
     let meta_len = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;

@@ -6,7 +6,7 @@
 //! library (libm) version, so a system update can change the last bits of recomputed results.
 use crate::report_export::{save_private_json, sync_directory};
 use crate::{EngineError, MultiWaveRunConfig, PipelineConfig, PolicyImages, ReportDetail, Result};
-use margot_core::encoding::ordered_digest;
+use margot_core::{encoding::ordered_digest, TrimScope};
 use margot_data::PreparedCohort;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
@@ -85,6 +85,8 @@ struct Manifest {
     compatibility_digest: String,
     #[serde(default)]
     trim: Option<f64>,
+    #[serde(default, skip_serializing_if = "TrimScope::is_pooled_all")]
+    trim_scope: TrimScope,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -353,7 +355,9 @@ impl Checkpoints {
                 if manifest.checkpoint_schema != CHECKPOINT_SCHEMA {
                     return Err(failure(name, "unsupported checkpoint schema"));
                 }
-                if manifest.trim != Some(config.trim.value()) {
+                if manifest.trim != Some(config.trim.value())
+                    || manifest.trim_scope != config.trim.scope()
+                {
                     return Err(failure(
                         name,
                         "checkpoint trim differs from the resolved configuration",
@@ -385,6 +389,7 @@ impl Checkpoints {
                         checkpoint_schema: CHECKPOINT_SCHEMA,
                         compatibility_digest: store.digest.clone(),
                         trim: Some(config.trim.value()),
+                        trim_scope: config.trim.scope(),
                     },
                 )?;
             }

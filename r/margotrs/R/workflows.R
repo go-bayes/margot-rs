@@ -547,7 +547,8 @@
   retain_input_json,
   overwrite,
   allow_in_repo,
-  bin
+  bin,
+  trim_scope = "pooled_all"
 ) {
   if (!inherits(spec, "margotrs_lmtp_spec")) {
     stop("spec must be a margotrs_lmtp_spec object", call. = FALSE)
@@ -568,6 +569,7 @@
   if (!is.numeric(trim) || length(trim) != 1L || !is.null(dim(trim)) || !is.finite(trim) || trim <= 0 || trim > 1) {
     stop("trim must be a single finite number in (0, 1]", call. = FALSE)
   }
+  trim_scope <- .margotrs_normalise_trim_scope(trim, trim_scope)
   if (!is.null(nesting_depth_limit)) {
     .margotrs_count(nesting_depth_limit, "nesting_depth_limit", 0L, spec$waves - 1L)
   }
@@ -724,6 +726,9 @@
     terminal = shared_terminal,
     stage_one = s1_lib
   )
+  if (!identical(trim_scope, "pooled_all")) {
+    cfg$trim_scope <- trim_scope
+  }
   if (!is.null(spec$weight_mechanism)) {
     cfg$weight_mechanism <- spec$weight_mechanism
   } else if (is.null(spec$weight)) {
@@ -813,6 +818,7 @@
     exposure_domain = as.integer(exposure_domain),
     censoring_only = isTRUE(spec$censoring_only),
     trim = as.numeric(trim),
+    trim_scope = trim_scope,
     seed = seed,
     report_detail = report_detail,
     record_timings = record_timings,
@@ -902,6 +908,11 @@
 #'   `input.json` in `out_dir`.
 #' @param overwrite,allow_in_repo Standard directory safety guards.
 #' @param bin Optional path to the `margot-rs` executable.
+#' @param trim_scope Quantile population for `trim`: `"pooled_all"` (default,
+#'   all rows and occasions including structural zeros), `"pooled_positive"`
+#'   (strictly positive step factors pooled across occasions), or
+#'   `"per_occasion_positive"` (strictly positive step factors per occasion).
+#'   Ignored when `trim` is `NULL` or `1.0`.
 #' @return An object of class `"margotrs_positivity"`.
 #' @export
 margotrs_lmtp_positivity <- function(
@@ -925,7 +936,8 @@ margotrs_lmtp_positivity <- function(
   retain_input_json = FALSE,
   overwrite = FALSE,
   allow_in_repo = FALSE,
-  bin = NULL
+  bin = NULL,
+  trim_scope = "pooled_all"
 ) {
   if (!inherits(spec, "margotrs_lmtp_spec")) stop("spec must be a margotrs_lmtp_spec object", call. = FALSE)
   if (!inherits(learners, "margotrs_lmtp_learners")) stop("learners must be a margotrs_lmtp_learners object", call. = FALSE)
@@ -944,6 +956,7 @@ margotrs_lmtp_positivity <- function(
   if (!is.null(trim) && (!is.numeric(trim) || length(trim) != 1L || !is.null(dim(trim)) || !is.finite(trim) || trim <= 0 || trim > 1)) {
     stop("trim must be NULL or a single finite number in (0, 1]", call. = FALSE)
   }
+  trim_scope <- .margotrs_normalise_trim_scope(if (is.null(trim)) 1 else trim, trim_scope)
   combiner <- match.arg(combiner)
   all_zero_policy <- match.arg(all_zero_policy)
   report_detail <- match.arg(report_detail)
@@ -1025,7 +1038,10 @@ margotrs_lmtp_positivity <- function(
     fail_on_degraded_exposure_law = fail_on_degraded_exposure_law,
     fail_on_degraded_nuisance_law = fail_on_degraded_nuisance_law
   )
-  if (!is.null(trim)) cfg$trim <- as.numeric(trim)
+  if (!is.null(trim)) {
+    cfg$trim <- as.numeric(trim)
+    if (!identical(trim_scope, "pooled_all")) cfg$trim_scope <- trim_scope
+  }
   if (!is.null(spec$censoring) && spec$waves >= 2L) {
     cfg$observation <- learners$observation
   }
@@ -1059,6 +1075,7 @@ margotrs_lmtp_positivity <- function(
     policies = names(compiled_policies),
     exposure_domain = as.integer(exposure_domain),
     trim = trim,
+    trim_scope = trim_scope,
     seed = seed,
     report_detail = report_detail,
     record_timings = record_timings,
@@ -1134,6 +1151,11 @@ margotrs_lmtp_positivity <- function(
 #' @param retain_input_json Logical flag (default `FALSE`).
 #' @param overwrite,allow_in_repo Directory safety guards.
 #' @param bin Optional path to the `margot-rs` executable.
+#' @param trim_scope Quantile population for `trim`: `"pooled_all"` (default,
+#'   all rows and occasions including structural zeros), `"pooled_positive"`
+#'   (strictly positive step factors pooled across occasions), or
+#'   `"per_occasion_positive"` (strictly positive step factors per occasion).
+#'   Canonicalises to `"pooled_all"` when `trim = 1.0`.
 #' @return A lean disk-backed `"margotrs_fit"` (`"margotrs_lmtp_paired"`)
 #'   object.
 #' @export
@@ -1166,7 +1188,8 @@ margotrs_lmtp_paired <- function(
   retain_input_json = FALSE,
   overwrite = FALSE,
   allow_in_repo = FALSE,
-  bin = NULL
+  bin = NULL,
+  trim_scope = "pooled_all"
 ) {
   ref_policy <- NULL
   ref_name <- "natural"
@@ -1216,7 +1239,8 @@ margotrs_lmtp_paired <- function(
     retain_input_json = retain_input_json,
     overwrite = overwrite,
     allow_in_repo = allow_in_repo,
-    bin = bin
+    bin = bin,
+    trim_scope = trim_scope
   )
 }
 
@@ -1266,7 +1290,8 @@ margotrs_lmtp_policy_mean <- function(
   retain_input_json = FALSE,
   overwrite = FALSE,
   allow_in_repo = FALSE,
-  bin = NULL
+  bin = NULL,
+  trim_scope = "pooled_all"
 ) {
   .margotrs_run_lmtp_workflow(
     spec = spec,
@@ -1300,7 +1325,8 @@ margotrs_lmtp_policy_mean <- function(
     retain_input_json = retain_input_json,
     overwrite = overwrite,
     allow_in_repo = allow_in_repo,
-    bin = bin
+    bin = bin,
+    trim_scope = trim_scope
   )
 }
 
@@ -1313,7 +1339,12 @@ print.margotrs_fit <- function(x, ...) {
   cat("margotrs LMTP ", mode_str, " fit (", n_pol, if (n_pol == 1L) " policy" else " policies", ", ",
       n_out, if (n_out == 1L) " outcome" else " outcomes",
       if (n_fail > 0L) paste0(", ", n_fail, " failed") else "", ")\n", sep = "")
-  cat("Trim ", x$metadata$trim, "  detail = ", x$metadata$report_detail,
+  scope_str <- if (!is.null(x$metadata$trim_scope) && !identical(x$metadata$trim_scope, "pooled_all")) {
+    paste0(" (", x$metadata$trim_scope, ")")
+  } else {
+    ""
+  }
+  cat("Trim ", x$metadata$trim, scope_str, "  detail = ", x$metadata$report_detail,
       "  waves = ", x$metadata$waves, "  status = ", x$status$overall, "\n", sep = "")
 
   target_est <- if (identical(x$metadata$estimation_mode, "single_arm")) "policy_mean" else "difference"

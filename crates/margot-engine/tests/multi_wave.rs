@@ -1103,3 +1103,99 @@ fn eif_report_detail_emits_unit_d_only_when_intervals_eligible_and_roundtrips_cl
     forged_contrast["contrast"]["unit_d"] = json!({"c0": 0.1});
     assert!(serde_json::from_value::<MultiWaveRunReport>(forged_contrast).is_err());
 }
+
+#[test]
+fn positive_trim_scopes_preserve_fold_isolation_and_single_arm_parity() {
+    use margot_core::{Trim, TrimScope};
+
+    for scope in [TrimScope::PooledPositive, TrimScope::PerOccasionPositive] {
+        let mut x = selection_input(3, Some(0), 32);
+        x.config.fitting.trim = Trim::with_scope(0.95, scope).unwrap();
+        x.config.fitting.inference = margot_core::InferenceRequest::PointAllowed;
+        let a = run(payload(&x));
+        // Mutate wave 3 in outer fold 0; outer/0 training learning and caps must be bit-identical.
+        let c = &mut x.cohort;
+        for (i, id) in c.participant_id.iter().enumerate() {
+            if a.outer_membership[id] != 0 || !c.observation_masks[2][i] {
+                continue;
+            }
+            c.exposure[2][i] = c.exposure[2][i].map(|v| 1 - v);
+            c.covariates.get_mut("L3").unwrap().values[i] = Some(7.0);
+            c.outcome[i] = c.observation_masks[3][i].then_some(17.0);
+        }
+        let b = x.run().unwrap();
+        let records = |r: &MultiWaveRunReport| {
+            serde_json::to_vec(
+                &r.learning
+                    .iter()
+                    .filter(|v| v.task.starts_with("outer/0/"))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        let caps = |r: &MultiWaveRunReport| {
+            serde_json::to_vec(
+                &r.training_factors
+                    .iter()
+                    .filter(|v| v.context == "outer/0" || v.context.starts_with("outer/0/"))
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap()
+        };
+        assert_eq!(records(&a), records(&b));
+        assert_eq!(caps(&a), caps(&b));
+
+        // Per-occasion mode sets scalar threshold = None while populating per-occasion support.cap_threshold.
+        if scope == TrimScope::PerOccasionPositive {
+            assert_eq!(a.shift_factors.threshold, None);
+            assert!(a
+                .shift_factors
+                .support
+                .iter()
+                .all(|s| s.cap_threshold.is_some()));
+        } else {
+            assert!(a.shift_factors.threshold.is_some());
+        }
+
+        // Exported summary carries nondefault trim_scope.
+        let summary =
+            margot_engine::report_export::summary(&serde_json::to_vec(&a).unwrap()).unwrap();
+        let summary_json = serde_json::to_value(&summary).unwrap();
+        assert_eq!(summary_json["trim_scope"], json!(scope));
+    }
+
+    // Single-arm T=1: pooled_positive and per_occasion_positive produce identical estimates.
+    let mut single_pos = input(1, true, 16);
+    single_pos.config.fitting.trim = Trim::with_scope(0.9, TrimScope::PooledPositive).unwrap();
+    let sa_pos = margot_engine::MultiWaveSingleArmRunInput {
+        schema_version: 2,
+        cohort: single_pos.cohort.clone(),
+        policy: single_pos.shift.clone(),
+        config: margot_engine::MultiWaveSingleArmRunConfig {
+            retain_stage_predictions: false,
+            base: single_pos.config.clone(),
+        },
+    }
+    .run()
+    .unwrap();
+    let mut sa_occ_cfg = single_pos.config.clone();
+    sa_occ_cfg.fitting.trim = Trim::with_scope(0.9, TrimScope::PerOccasionPositive).unwrap();
+    let sa_occ = margot_engine::MultiWaveSingleArmRunInput {
+        schema_version: 2,
+        cohort: single_pos.cohort,
+        policy: single_pos.shift,
+        config: margot_engine::MultiWaveSingleArmRunConfig {
+            retain_stage_predictions: false,
+            base: sa_occ_cfg,
+        },
+    }
+    .run()
+    .unwrap();
+    assert_eq!(sa_pos.policy.point, sa_occ.policy.point);
+    assert_eq!(sa_pos.policy.standard_error, sa_occ.policy.standard_error);
+    assert_eq!(sa_occ.policy_factors.threshold, None);
+    assert_eq!(
+        sa_occ.policy_factors.support[0].cap_threshold,
+        sa_pos.policy_factors.threshold
+    );
+}

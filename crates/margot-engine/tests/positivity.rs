@@ -836,3 +836,39 @@ fn positivity_reports_and_gates_degraded_exposure_and_observation_laws() {
     assert_eq!(omit_rep.cohort_digest, exp_rep.cohort_digest);
     assert_eq!(omit_rep.exposure_law_digests, exp_rep.exposure_law_digests);
 }
+
+#[test]
+fn positivity_preview_cap_supports_positive_and_per_occasion_trim_scopes() {
+    let run = serde_json::to_value(input(3, false, 16)).unwrap();
+    let mut req = audit(&run, false, true);
+    req["config"]["trim"] = json!(0.9);
+    req["config"]["trim_scope"] = json!("per_occasion_positive");
+    let rep = command_json("positivity", &[], &req);
+    let cap = &rep["policies"]["up"]["preview_cap"];
+    assert_eq!(cap["trim_scope"], "per_occasion_positive");
+    assert!(cap["threshold"].is_null());
+    let by_occ = cap["thresholds_by_occasion"].as_array().unwrap();
+    assert_eq!(by_occ.len(), 2);
+    assert!(by_occ.iter().all(|v| v.as_f64().is_some_and(|x| x > 0.0)));
+
+    // Exported positivity support rows carry cap_threshold for the previewed waves.
+    let summary =
+        margot_engine::report_export::summary(&serde_json::to_vec(&rep).unwrap()).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "margot-pos-trim-scope-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    margot_engine::report_export::export(&dir, true, &summary).unwrap();
+    let support_csv = std::fs::read_to_string(dir.join("support.csv")).unwrap();
+    assert!(support_csv.lines().next().unwrap().ends_with(",cap_threshold"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Pooled-positive preview keeps a numeric scalar threshold and omits thresholds_by_occasion.
+    req["config"]["trim_scope"] = json!("pooled_positive");
+    let rep_pos = command_json("positivity", &[], &req);
+    let cap_pos = &rep_pos["policies"]["up"]["preview_cap"];
+    assert_eq!(cap_pos["trim_scope"], "pooled_positive");
+    assert!(cap_pos["threshold"].as_f64().is_some_and(|x| x > 0.0));
+    assert!(cap_pos.get("thresholds_by_occasion").is_none());
+}

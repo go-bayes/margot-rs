@@ -582,6 +582,65 @@ test_live_workflows <- function(root) {
   # 12. Law store dry-run prune
   pruned <- margotrs_prune_law_store(law_store, dry_run = TRUE, bin = bin)
   stopifnot(is.list(pruned), isTRUE(pruned$dry_run))
+
+  # 13. Positive-weight & per-occasion trim_scope workflows, canonicalisation, and contrast guard
+  fit_occ <- margotrs_lmtp_policy_mean(
+    spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+    policies = list(static_1 = margotrs_lmtp_policy_static(1L)),
+    outcome_data = out_df, final_masks = "r3_y", learners = fast_lrn,
+    folds = 2L, inner_folds = 2L, trim = 0.95, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "trim_occ"), law_store_dir = law_store,
+    report_detail = "eif", bin = bin, trim_scope = "per_occasion_positive"
+  )
+  fit_all <- margotrs_lmtp_policy_mean(
+    spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+    policies = list(natural = margotrs_lmtp_policy_map(images = 0:1)),
+    outcome_data = out_df, final_masks = "r3_y", learners = fast_lrn,
+    folds = 2L, inner_folds = 2L, trim = 0.95, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "trim_all"), law_store_dir = law_store,
+    report_detail = "eif", bin = bin, trim_scope = "pooled_all"
+  )
+  stopifnot(identical(fit_occ$metadata$trim_scope, "per_occasion_positive"))
+  stopifnot(identical(fit_all$metadata$trim_scope, "pooled_all"))
+  # Mismatched trim_scope must fail contrast check (even at identical trim = 0.95).
+  expect_error(margotrs_contrast(fit_occ, ref = fit_all, scale = "difference", bin = bin), "cannot contrast fits")
+  # Matching per_occasion_positive fits contrast cleanly.
+  fit_occ_nat <- margotrs_lmtp_policy_mean(
+    spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+    policies = list(natural = margotrs_lmtp_policy_map(images = 0:1)),
+    outcome_data = out_df, final_masks = "r3_y", learners = fast_lrn,
+    folds = 2L, inner_folds = 2L, trim = 0.95, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "trim_occ_nat"), law_store_dir = law_store,
+    report_detail = "eif", bin = bin, trim_scope = "per_occasion_positive"
+  )
+  con_occ <- margotrs_contrast(fit_occ, ref = fit_occ_nat, scale = "difference", bin = bin)
+  stopifnot(nrow(con_occ) == 1L, is.finite(con_occ$estimate))
+  # trim = 1.0 canonicalises trim_scope to pooled_all so contrasts match.
+  fit_untrim_occ <- margotrs_lmtp_policy_mean(
+    spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+    policies = list(static_1 = margotrs_lmtp_policy_static(1L)),
+    outcome_data = out_df, final_masks = "r3_y", learners = fast_lrn,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "untrim_occ"), law_store_dir = law_store,
+    report_detail = "eif", bin = bin, trim_scope = "per_occasion_positive"
+  )
+  stopifnot(identical(fit_untrim_occ$metadata$trim_scope, "pooled_all"))
+  # Positivity preview with per_occasion_positive succeeds and records scope.
+  pos_occ <- margotrs_lmtp_positivity(
+    spec = spec, policies = list(static_1 = margotrs_lmtp_policy_static(1L)),
+    learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 0.95, seed = 42L,
+    threads = 1L, out_dir = file.path(root, "pos_occ"), law_store_dir = law_store,
+    bin = bin, trim_scope = "per_occasion_positive"
+  )
+  stopifnot(identical(pos_occ$metadata$trim_scope, "per_occasion_positive"))
+  expect_error(
+    margotrs_lmtp_positivity(
+      spec = spec, policies = list(), learners = fast_lrn, folds = 2L, inner_folds = 2L,
+      trim = 0.95, seed = 42L, out_dir = file.path(root, "pos_bad"),
+      bin = bin, trim_scope = "bogus"
+    ),
+    "arg"
+  )
 }
 
 run_all <- function() {

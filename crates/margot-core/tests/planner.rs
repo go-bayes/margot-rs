@@ -764,3 +764,72 @@ fn planning_resolves_trim_in_both_schema_versions_and_binds_it_to_the_request() 
         );
     }
 }
+
+#[test]
+fn trim_scope_parses_canonicalises_and_binds_cap_keys_only() {
+    use serde_json::json;
+
+    let mut base = serde_json::to_value(request()).unwrap();
+    let encode = |v: &serde_json::Value| serde_json::to_vec(v).unwrap();
+    let omitted = encoding::parse(&encode(&base)).unwrap();
+
+    // Explicit pooled_all matches omitted byte-for-byte on digest and graph keys.
+    base["study"]["trim_scope"] = json!("pooled_all");
+    let explicit_all = encoding::parse(&encode(&base)).unwrap();
+    assert_eq!(encoding::digest(&omitted), encoding::digest(&explicit_all));
+    let rep_omitted = plan(&omitted);
+    let rep_all = plan(&explicit_all);
+    assert_eq!(rep_omitted.trim_scope, None);
+    assert_eq!(rep_all.trim_scope, None);
+    assert_eq!(
+        rep_omitted.graph.as_ref().unwrap().graph_digest,
+        rep_all.graph.as_ref().unwrap().graph_digest
+    );
+
+    // Nondefault scope changes cap task keys while keeping nuisance-fit keys/seeds identical.
+    base["study"]["trim_scope"] = json!("per_occasion_positive");
+    let per_occ = encoding::parse(&encode(&base)).unwrap();
+    assert_eq!(per_occ.study.trim.scope(), TrimScope::PerOccasionPositive);
+    let rep_per_occ = plan(&per_occ);
+    assert_eq!(rep_per_occ.trim_scope, Some(TrimScope::PerOccasionPositive));
+    let g_all = rep_all.graph.as_ref().unwrap();
+    let g_occ = rep_per_occ.graph.as_ref().unwrap();
+    assert_ne!(g_all.graph_digest, g_occ.graph_digest);
+    let mut cap_changed = 0usize;
+    for (ta, tb) in g_all.tasks.iter().zip(&g_occ.tasks) {
+        assert_eq!(ta.kind, tb.kind);
+        if matches!(ta.kind.as_str(), "training_cap" | "final_cap") {
+            assert_ne!(ta.computation_key, tb.computation_key);
+            cap_changed += 1;
+        }
+        if matches!(ta.kind.as_str(), "inner_fit" | "refit")
+            && matches!(ta.role.as_deref(), Some("g1" | "g2" | "q1" | "q2" | "Q2"))
+        {
+            assert_eq!(ta.computation_key, tb.computation_key);
+            assert_eq!(ta.seed, tb.seed);
+        }
+    }
+    assert!(cap_changed > 0);
+
+    // trim = 1.0 canonicalises to Trim::UNTRIMMED for every valid scope.
+    for scope in ["pooled_all", "pooled_positive", "per_occasion_positive"] {
+        base["study"]["trim"] = json!(1.0);
+        base["study"]["trim_scope"] = json!(scope);
+        let untrimmed = encoding::parse(&encode(&base)).unwrap();
+        assert_eq!(untrimmed.study.trim, Trim::UNTRIMMED);
+    }
+
+    // Legacy pooled_quantile99 combined with positive-only scope is rejected.
+    base["study"].as_object_mut().unwrap().remove("trim");
+    base["study"]["profile"] = json!("pooled_quantile99");
+    base["study"]["trim_scope"] = json!("per_occasion_positive");
+    assert!(encoding::parse(&encode(&base))
+        .unwrap_err()
+        .contains("pooled_quantile99"));
+
+    // Unknown scope string is rejected.
+    base["study"].as_object_mut().unwrap().remove("profile");
+    base["study"]["trim"] = json!(0.99);
+    base["study"]["trim_scope"] = json!("not_a_scope");
+    assert!(encoding::parse(&encode(&base)).is_err());
+}

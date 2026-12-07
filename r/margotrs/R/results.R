@@ -147,6 +147,10 @@ margotrs_read <- function(path, bin = NULL) {
     exposure_domain = as.integer(unlist(first_o$domain)),
     censoring_only = FALSE,
     trim = as.numeric(.margotrs_or(summary_rep$trim, .margotrs_or(first_o$trim, NA_real_))),
+    trim_scope = .margotrs_normalise_trim_scope(
+      as.numeric(.margotrs_or(summary_rep$trim, .margotrs_or(first_o$trim, NA_real_))),
+      .margotrs_or(summary_rep$trim_scope, first_o$trim_scope)
+    ),
     seed = NA_real_,
     report_detail = NA_character_,
     record_timings = NA,
@@ -467,6 +471,7 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
     .margotrs_eif_unavailable_error("report contains neither unit_d nor participant_d; re-run with report_detail = 'eif' or 'full'")
   }
 
+  eif_trim_scope <- .margotrs_normalise_trim_scope(fit$config$trim, fit$config$trim_scope)
   norm_rpath <- normalizePath(rpath, mustWork = TRUE)
   sig <- .margotrs_scalar_signature(list(
     report = norm_rpath,
@@ -477,6 +482,7 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
     exposure_law_digests = fit$exposure_law_digests,
     sampling_unit = fit$sampling_unit,
     trim = fit$config$trim,
+    trim_scope = eif_trim_scope,
     config = fit$config,
     policy_images = if (single_arm) fit$policy_image else fit$policy_images,
     contrast = if (!is.null(fit$contrast)) list(point = fit$contrast$point, se = fit$contrast$standard_error) else NULL
@@ -504,6 +510,7 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
       sampling_unit = as.character(fit$sampling_unit),
       independent_units = as.integer(fit$independent_units),
       trim = as.numeric(fit$config$trim),
+      trim_scope = eif_trim_scope,
       regularisation_status = as.character(.margotrs_or(fit$regularisation_status, NA_character_)),
       interval_status = int_st,
       trim_binding_warning = trim_bind,
@@ -539,8 +546,11 @@ print.margotrs_eif <- function(x, ...) {
 }
 
 .margotrs_contrast_row_from_eifs <- function(a, b, scale, conf_level) {
+  scope_a <- .margotrs_normalise_trim_scope(a$trim, a$trim_scope)
+  scope_b <- .margotrs_normalise_trim_scope(b$trim, b$trim_scope)
   if (!identical(a$cohort_digest, b$cohort_digest) || !identical(a$fold_digest, b$fold_digest) ||
-      !identical(a$sampling_unit, b$sampling_unit) || !identical(a$trim, b$trim)) {
+      !identical(a$sampling_unit, b$sampling_unit) || !identical(a$trim, b$trim) ||
+      !identical(scope_a, scope_b)) {
     stop("cannot contrast fits from different cohorts, folds, sampling units, or trim settings", call. = FALSE)
   }
   if (!identical(a$id, b$id)) {
@@ -905,7 +915,9 @@ margotrs_contrast.margotrs_fit <- function(
       if (is.numeric(vx) && is.numeric(vr)) return(identical(as.numeric(vx), as.numeric(vr)))
       identical(as.character(vx), as.character(vr))
     }
-    if (!check_meta_eq("trim") || !check_meta_eq("sampling_unit") ||
+    scope_x <- .margotrs_normalise_trim_scope(mx$trim, mx$trim_scope)
+    scope_r <- .margotrs_normalise_trim_scope(mr$trim, mr$trim_scope)
+    if (!check_meta_eq("trim") || !identical(scope_x, scope_r) || !check_meta_eq("sampling_unit") ||
         !check_meta_eq("independent_units") || !check_meta_eq("n_participants") ||
         !check_meta_eq("outer_folds") || !check_meta_eq("seed")) {
       stop("cannot contrast fits from different cohorts, folds, sampling units, or trim settings", call. = FALSE)

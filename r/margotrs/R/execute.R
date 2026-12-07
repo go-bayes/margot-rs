@@ -184,7 +184,8 @@
     labels <- c("outcome", "estimand", "scale", "unavailable_reasons", "interval_status",
                 "regularisation_status", "regularisation_note", "arm", "role",
                 "candidate", "failure_reason", "phase", "resumed_component", "diagnostic", "policy_name",
-                "policy_kind", "policy", "blocking_reasons", "preview_basis", "exposure_law_digest",
+                "policy_kind", "policy", "blocking_reasons", "preview_basis", "trim_scope",
+                "thresholds_by_occasion", "exposure_law_digest",
                 "observed_mass_quantiles", "observed_q_quantiles", "mechanical_constants", "ratio_quantiles",
                 "predicted_prob_quantiles", "calibration")
     classes <- ifelse(columns %in% labels, "character", NA_character_)

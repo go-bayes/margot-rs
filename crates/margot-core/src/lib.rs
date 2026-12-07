@@ -42,6 +42,7 @@ fn empty_report() -> PlanReport {
         canonical_encoding: ENCODING.into(),
         request_digest: None,
         trim: None,
+        trim_scope: None,
         regularisation_status: None,
         regularisation_note: None,
         canonical_request: serde_json::Value::Null,
@@ -117,6 +118,7 @@ pub fn plan(req: &PlanRequest) -> PlanReport {
     }
     let regularisation = req.study.trim.status();
     report.trim = Some(req.study.trim.value());
+    report.trim_scope = (!req.study.trim.scope().is_pooled_all()).then_some(req.study.trim.scope());
     report.regularisation_status = Some(regularisation);
     report.regularisation_note = regularisation.note();
     report.canonical_request = encoding::canonical(req);

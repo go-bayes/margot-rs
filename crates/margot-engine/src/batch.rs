@@ -19,7 +19,7 @@ use crate::{
     ReportDetail, Result, RunConfig, RunReport,
 };
 use margot_core::encoding::ordered_digest;
-use margot_core::{OutcomeKind, RegularisationStatus};
+use margot_core::{OutcomeKind, RegularisationStatus, TrimScope};
 pub use margot_data::Missingness as MissingnessStatus;
 use margot_data::{
     canonical_participant_rows, default_missingness, default_observation_reason, reorder_column,
@@ -338,6 +338,7 @@ impl FullOutcomeSpill {
         status: &str,
         engine_version: &str,
         trim: f64,
+        trim_scope: TrimScope,
         regularisation_status: RegularisationStatus,
         regularisation_note: Option<&str>,
         waves: usize,
@@ -362,6 +363,10 @@ impl FullOutcomeSpill {
         serde_json::to_writer(&mut *writer, engine_version).map_err(json_err)?;
         write!(writer, ",\"trim\":").map_err(io_err)?;
         serde_json::to_writer(&mut *writer, &trim).map_err(json_err)?;
+        if !trim_scope.is_pooled_all() {
+            write!(writer, ",\"trim_scope\":").map_err(io_err)?;
+            serde_json::to_writer(&mut *writer, &trim_scope).map_err(json_err)?;
+        }
         write!(writer, ",\"regularisation_status\":").map_err(io_err)?;
         serde_json::to_writer(&mut *writer, &regularisation_status).map_err(json_err)?;
         write!(writer, ",\"regularisation_note\":").map_err(io_err)?;
@@ -452,6 +457,7 @@ impl FullOutcomeSpill {
             meta.status,
             &meta.engine_version,
             meta.trim,
+            meta.trim_scope,
             meta.regularisation_status,
             meta.regularisation_note,
             meta.waves,
@@ -475,6 +481,7 @@ impl FullOutcomeSpill {
             meta.status,
             &meta.engine_version,
             meta.trim,
+            meta.trim_scope,
             meta.regularisation_status,
             meta.regularisation_note,
             meta.waves,
@@ -674,6 +681,8 @@ pub struct BatchRunReport {
     pub schema_version: u32,
     pub engine_version: String,
     pub trim: f64,
+    #[serde(default, skip_serializing_if = "TrimScope::is_pooled_all")]
+    pub trim_scope: TrimScope,
     pub regularisation_status: RegularisationStatus,
     pub regularisation_note: Option<&'static str>,
     /// Digest of the held-out g1, q1 and g2 predictions in participant order.
@@ -964,6 +973,7 @@ impl BatchRunInput {
             schema_version: RUN_SCHEMA,
             engine_version: env!("CARGO_PKG_VERSION").into(),
             trim: self.config.trim.value(),
+            trim_scope: self.config.trim.scope(),
             regularisation_status: self.config.trim.status(),
             regularisation_note: self.config.trim.status().note(),
             shared_laws_digest: progress.digest,
@@ -1253,6 +1263,7 @@ pub struct MultiWaveBatchRunReport {
     pub status: &'static str,
     pub engine_version: String,
     pub trim: f64,
+    pub trim_scope: TrimScope,
     pub regularisation_status: RegularisationStatus,
     pub regularisation_note: Option<&'static str>,
     pub waves: usize,
@@ -1271,6 +1282,7 @@ pub struct MultiWaveSingleArmBatchRunReport {
     pub status: &'static str,
     pub engine_version: String,
     pub trim: f64,
+    pub trim_scope: TrimScope,
     pub regularisation_status: RegularisationStatus,
     pub regularisation_note: Option<&'static str>,
     pub waves: usize,
@@ -1390,6 +1402,7 @@ fn serialize_multi_wave_batch_report<R: BatchOutcomeSerialize, S: serde::Seriali
     status: &str,
     engine_version: &str,
     trim: f64,
+    trim_scope: TrimScope,
     regularisation_status: RegularisationStatus,
     regularisation_note: Option<&str>,
     waves: usize,
@@ -1444,6 +1457,9 @@ fn serialize_multi_wave_batch_report<R: BatchOutcomeSerialize, S: serde::Seriali
     map.serialize_entry("status", status)?;
     map.serialize_entry("engine_version", engine_version)?;
     map.serialize_entry("trim", &trim)?;
+    if !trim_scope.is_pooled_all() {
+        map.serialize_entry("trim_scope", &trim_scope)?;
+    }
     map.serialize_entry("regularisation_status", &regularisation_status)?;
     map.serialize_entry("regularisation_note", &regularisation_note)?;
     map.serialize_entry("waves", &waves)?;
@@ -1484,6 +1500,7 @@ impl Serialize for MultiWaveBatchRunReport {
             self.status,
             &self.engine_version,
             self.trim,
+            self.trim_scope,
             self.regularisation_status,
             self.regularisation_note,
             self.waves,
@@ -1506,6 +1523,7 @@ impl Serialize for MultiWaveSingleArmBatchRunReport {
             self.status,
             &self.engine_version,
             self.trim,
+            self.trim_scope,
             self.regularisation_status,
             self.regularisation_note,
             self.waves,
@@ -1984,6 +2002,7 @@ impl MultiWaveBatchDriver<1> for SingleArmBatchDriver {
 struct MultiWaveBatchOutcome<R> {
     status: &'static str,
     trim: f64,
+    trim_scope: TrimScope,
     regularisation_status: RegularisationStatus,
     regularisation_note: Option<&'static str>,
     waves: usize,
@@ -2074,6 +2093,7 @@ impl MultiWaveBatchRunInput {
             status: done.status,
             engine_version: env!("CARGO_PKG_VERSION").into(),
             trim: done.trim,
+            trim_scope: done.trim_scope,
             regularisation_status: done.regularisation_status,
             regularisation_note: done.regularisation_note,
             waves: done.waves,
@@ -2166,6 +2186,7 @@ impl MultiWaveSingleArmBatchRunInput {
             status: done.status,
             engine_version: env!("CARGO_PKG_VERSION").into(),
             trim: done.trim,
+            trim_scope: done.trim_scope,
             regularisation_status: done.regularisation_status,
             regularisation_note: done.regularisation_note,
             waves: done.waves,
@@ -3583,6 +3604,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
     Ok(MultiWaveBatchOutcome {
         status,
         trim: base.trim.value(),
+        trim_scope: base.trim.scope(),
         regularisation_status: base.trim.status(),
         regularisation_note: base.trim.status().note(),
         waves: first.occasions(),
@@ -4065,6 +4087,7 @@ mod fault_tests {
                 "completed",
                 "0.4.1",
                 1.0,
+                TrimScope::PooledAll,
                 RegularisationStatus::Untrimmed,
                 None,
                 1,

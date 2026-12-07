@@ -1569,3 +1569,139 @@ fn single_arm_binary_out_of_range_and_interval_gates() {
     )
     .is_err());
 }
+
+#[test]
+fn per_occasion_positive_thresholds_and_empty_slots_validate_and_match_explicit_shift() {
+    use margot_data::MultiWaveCap;
+
+    let trim = Trim::with_scope(0.5, TrimScope::PerOccasionPositive).unwrap();
+    let pos = |v: f64| RawJointStepFactor::from_observed_value("policy", &FINAL, v).unwrap();
+    let pzero = || RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap();
+
+    // Two occasions with distinct thresholds: wave 1 median = 2.0, wave 2 median = 10.0.
+    let raw_steps = vec![
+        vec![pos(1.0), pos(6.0)],
+        vec![pos(2.0), pos(10.0)],
+        vec![pos(4.0), pos(20.0)],
+    ];
+    let cap = MultiWaveCap::fit_multi_wave_with_trim("policy", FINAL.clone(), &raw_steps, trim)
+        .unwrap()
+        .unwrap();
+    assert_eq!(cap.threshold_at(0).unwrap(), Some(2.0));
+    assert_eq!(cap.threshold_at(1).unwrap(), Some(10.0));
+
+    let make_rows = |capped: bool| {
+        raw_steps
+            .iter()
+            .enumerate()
+            .map(|(i, s)| MultiWaveSingleArmParticipant {
+                id: match i {
+                    0 => "p0",
+                    1 => "p1",
+                    _ => "p2",
+                },
+                cluster: None,
+                baseline_population_weight: 1.0,
+                observed: vec![true, true, true],
+                outcome: Some(10.0 + i as f64),
+                policy: MultiWaveArmPredictions {
+                    factors: s
+                        .iter()
+                        .enumerate()
+                        .map(|(t, &step)| {
+                            if capped {
+                                StepFactor::Capped(cap.apply_at(t, step).unwrap())
+                            } else {
+                                StepFactor::Uncapped(step)
+                            }
+                        })
+                        .collect(),
+                    m_natural: vec![Some(1.0), Some(3.0)],
+                    m_shifted: vec![Some(2.0), Some(4.0)],
+                },
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let spec_capped = SingleArmSpecification {
+        arm: "policy",
+        trim,
+        sampling_unit: SamplingUnit::Participant,
+        weight_mechanism: WeightMechanism::KnownBaselineRule,
+    };
+    let spec_raw = SingleArmSpecification {
+        trim: Trim::UNTRIMMED,
+        ..spec_capped
+    };
+    let est_capped = evaluate_multi_wave_single_arm(
+        spec_capped,
+        &make_rows(true),
+        InferenceRequest::IntervalRequired,
+        OutcomeScale::Continuous,
+        true,
+    )
+    .unwrap();
+    let est_raw = evaluate_multi_wave_single_arm(
+        spec_raw,
+        &make_rows(false),
+        InferenceRequest::IntervalRequired,
+        OutcomeScale::Continuous,
+        true,
+    )
+    .unwrap();
+    assert_eq!(est_capped.threshold, None);
+    close(
+        est_capped
+            .estimate
+            .diagnostics
+            .untrimmed_correction_shift
+            .unwrap(),
+        est_raw.estimate.point - est_capped.estimate.point,
+    );
+
+    // Empty positive-only wave 2 accepts observed policy zeros, rejects a raw positive in that slot.
+    let empty_w2 = vec![vec![pos(1.0), pzero()], vec![pos(3.0), pzero()]];
+    let cap_empty =
+        MultiWaveCap::fit_multi_wave_with_trim("policy", FINAL.clone(), &empty_w2, trim)
+            .unwrap()
+            .unwrap();
+    assert_eq!(cap_empty.threshold_at(1).unwrap(), None);
+    let ok_rows: Vec<_> = empty_w2
+        .iter()
+        .enumerate()
+        .map(|(i, s)| MultiWaveSingleArmParticipant {
+            id: if i == 0 { "a" } else { "b" },
+            cluster: None,
+            baseline_population_weight: 1.0,
+            observed: vec![true, true, true],
+            outcome: Some(5.0),
+            policy: MultiWaveArmPredictions {
+                factors: vec![
+                    StepFactor::Capped(cap_empty.apply_at(0, s[0]).unwrap()),
+                    StepFactor::Capped(cap_empty.apply_at(1, s[1]).unwrap()),
+                ],
+                m_natural: vec![Some(1.0), Some(2.0)],
+                m_shifted: vec![Some(1.5), Some(2.5)],
+            },
+        })
+        .collect();
+    assert!(evaluate_multi_wave_single_arm(
+        spec_capped,
+        &ok_rows,
+        InferenceRequest::PointAllowed,
+        OutcomeScale::Continuous,
+        false,
+    )
+    .is_ok());
+
+    let mut bad_rows = ok_rows;
+    bad_rows[0].policy.factors[1] = StepFactor::Capped(cap_empty.apply_at(1, pos(2.0)).unwrap());
+    assert!(evaluate_multi_wave_single_arm(
+        spec_capped,
+        &bad_rows,
+        InferenceRequest::PointAllowed,
+        OutcomeScale::Continuous,
+        false,
+    )
+    .is_err());
+}

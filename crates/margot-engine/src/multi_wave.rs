@@ -17,7 +17,7 @@ use crate::pipeline::{
 use crate::{EngineError, Estimate, PipelineConfig, PipelineOptions, ReportDetail, Result};
 use margot_core::{
     encoding::{ordered_digest, ordered_sequence},
-    InferenceRequest, OutcomeKind, RegularisationStatus, SamplingUnit, WeightMechanism,
+    InferenceRequest, OutcomeKind, RegularisationStatus, SamplingUnit, Trim, WeightMechanism,
 };
 use margot_data::*;
 use margot_learners::ResponseKind;
@@ -1871,9 +1871,9 @@ impl<const A: usize> Runner<'_, A> {
         let mut steps: StepRows<A> = empty_step_rows();
         for (a, &arm) in self.arms.iter().enumerate() {
             let pooled = self.config.trim.is_trimmed();
-            let window = |trim| {
+            let window = |trim: Trim| {
                 if pooled {
-                    FactorWindow::Whole { trim }
+                    FactorWindow::WholeTrim(trim)
                 } else {
                     FactorWindow::UncappedFrom(start)
                 }
@@ -1885,7 +1885,7 @@ impl<const A: usize> Runner<'_, A> {
                 self.skip,
                 arm,
                 &scope,
-                window(self.config.trim.value()),
+                window(self.config.trim),
             )?;
             let cap = train.cap.as_ref();
             let apply = |raw: &MultiWaveArmFactors<'_>| -> Result<Vec<Vec<f64>>> {
@@ -1893,8 +1893,9 @@ impl<const A: usize> Runner<'_, A> {
                     .iter()
                     .map(|row| {
                         row.iter()
-                            .map(|&v| match cap {
-                                Some(c) => Ok(c.apply(v)?.value()),
+                            .enumerate()
+                            .map(|(t, &v)| match cap {
+                                Some(c) => Ok(c.apply_at(t, v)?.value()),
                                 None => Ok(v.value()),
                             })
                             .collect()
@@ -1912,7 +1913,7 @@ impl<const A: usize> Runner<'_, A> {
                     self.skip,
                     arm,
                     &scope,
-                    window(1.0),
+                    window(Trim::UNTRIMMED),
                 )?;
                 steps[1][a] = apply(&valid)?;
             }
@@ -1920,7 +1921,7 @@ impl<const A: usize> Runner<'_, A> {
                 first_occasion: start + 1,
                 context: path.into(),
                 arm,
-                threshold: cap.map(PooledCap::threshold),
+                threshold: cap.and_then(PooledCap::shared_threshold),
                 raw_digest: ordered_digest(&ordered_sequence(
                     rows[0].iter().zip(&train.steps).map(|(r, steps)| {
                         (r.id, ordered_sequence(steps.iter().map(|s| s.value())))
@@ -3074,7 +3075,7 @@ fn factor_report(
 ) -> MultiWaveFactorReport {
     let ids = baseline.iter().map(|r| r.id.to_owned());
     MultiWaveFactorReport {
-        threshold: raw.cap.as_ref().map(PooledCap::threshold),
+        threshold: raw.cap.as_ref().and_then(PooledCap::shared_threshold),
         raw_joint: if detail.is_full() {
             ids.clone().zip(raw.raw_joint_steps()).collect()
         } else {
@@ -3161,14 +3162,14 @@ impl MultiWaveRunConfig {
         )?;
         let scope = CapScope::FinalCohort;
         let factors = |a: usize| {
-            compute_multi_wave_factors(
+            compute_multi_wave_factors_with_trim(
                 &baseline,
                 &merged.laws,
                 &plan.policies[a],
                 &plan.skip,
                 ARMS[a],
                 &scope,
-                config.trim.value(),
+                config.trim,
             )
         };
         let raw = [factors(0)?, factors(1)?];
@@ -3187,8 +3188,9 @@ impl MultiWaveRunConfig {
             let arm = |a: usize| -> Result<_> {
                 let factors = raw[a].steps[i]
                     .iter()
-                    .map(|&step| match &raw[a].cap {
-                        Some(c) => Ok(StepFactor::Capped(c.apply(step)?)),
+                    .enumerate()
+                    .map(|(t, &step)| match &raw[a].cap {
+                        Some(c) => Ok(StepFactor::Capped(c.apply_at(t, step)?)),
                         None => Ok(StepFactor::Uncapped(step)),
                     })
                     .collect::<Result<_>>()?;
@@ -3448,14 +3450,14 @@ impl MultiWaveSingleArmRunConfig {
             is_batch,
         )?;
         let scope = CapScope::FinalCohort;
-        let raw = compute_multi_wave_factors(
+        let raw = compute_multi_wave_factors_with_trim(
             &baseline,
             &merged.laws,
             &plan.policies[0],
             &plan.skip,
             ARMS_SINGLE[0],
             &scope,
-            config.trim.value(),
+            config.trim,
         )?;
         let sampling_unit = if baseline[0].cluster.is_some() {
             SamplingUnit::Cluster
@@ -3471,8 +3473,9 @@ impl MultiWaveSingleArmRunConfig {
                 .ok_or(DataError("missing held-out predictions"))?;
             let factors = raw.steps[i]
                 .iter()
-                .map(|&step| match &raw.cap {
-                    Some(c) => Ok(StepFactor::Capped(c.apply(step)?)),
+                .enumerate()
+                .map(|(t, &step)| match &raw.cap {
+                    Some(c) => Ok(StepFactor::Capped(c.apply_at(t, step)?)),
                     None => Ok(StepFactor::Uncapped(step)),
                 })
                 .collect::<Result<_>>()?;

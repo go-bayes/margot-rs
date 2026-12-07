@@ -403,9 +403,16 @@ fn stacked_unequal_clusters_preserve_fold_isolation_exact_se_permutation_and_ins
             paired_rev.contrast.standard_error.unwrap().to_bits()
         );
         assert_eq!(
-            paired.shift.unit_d.len(),
-            paired_rev.shift.unit_d.len()
+            paired.shift.unit_d.keys().collect::<Vec<_>>(),
+            paired_rev.shift.unit_d.keys().collect::<Vec<_>>()
         );
+        for (k, v) in &paired.shift.unit_d {
+            assert_eq!(
+                v.to_bits(),
+                paired_rev.shift.unit_d[k].to_bits(),
+                "unit_d bit mismatch for cluster {k}"
+            );
+        }
         let uniq_clusters: BTreeSet<_> = cols.cluster_id.unwrap().into_iter().collect();
         assert_eq!(uniq_clusters.len(), k_persons);
     }

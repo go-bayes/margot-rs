@@ -549,12 +549,14 @@ print.margotrs_eif <- function(x, ...) {
 }
 
 .margotrs_align_unit_eif <- function(e) {
-  if (identical(e$sampling_unit, "cluster") && !identical(e$representation, "unit_d") &&
-      length(unique(e$id)) < length(e$id)) {
+  if (identical(e$sampling_unit, "cluster") && !identical(e$representation, "unit_d")) {
     n <- length(e$eif)
     sums <- tapply(e$eif, e$id, sum)
+    ord <- order(names(sums), method = "radix")
+    sums <- sums[ord]
     n_units <- length(sums)
-    e$eif <- as.numeric(sums) * (n_units / n)
+    u <- as.numeric(sums) * (n_units / n)
+    e$eif <- u - mean(u)
     e$id <- names(sums)
     e$weights <- rep(1.0, n_units)
     e$representation <- "unit_d"
@@ -575,7 +577,15 @@ print.margotrs_eif <- function(x, ...) {
     b <- .margotrs_align_unit_eif(b)
   }
   if (!identical(a$id, b$id)) {
-    stop("independent unit IDs do not match between policy and reference fits", call. = FALSE)
+    if (length(a$id) == length(b$id) && !anyDuplicated(a$id) && !anyDuplicated(b$id) &&
+        setequal(a$id, b$id)) {
+      ord <- match(a$id, b$id)
+      b$id <- b$id[ord]
+      b$eif <- b$eif[ord]
+      if (!is.null(b$weights)) b$weights <- b$weights[ord]
+    } else {
+      stop("independent unit IDs do not match between policy and reference fits", call. = FALSE)
+    }
   }
   z <- stats::qnorm(1 - (1 - conf_level) / 2)
   con_status <- if (identical(a$interval_status, "approximate_binding_trim") ||

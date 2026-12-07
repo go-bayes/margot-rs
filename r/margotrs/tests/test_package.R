@@ -194,6 +194,47 @@ test_spec_and_streaming <- function(root) {
             length(parsed$shared$participant_id) == 40L,
             length(parsed$outcomes) == 2L,
             !is.null(parsed$outcomes[[2L]]$terminal))
+
+  # offline nested spec tests: numeric trial ordering (2 vs 10), factor trial replacement,
+  # equal_per_trial -> weight_mechanism = "estimated", duplicate (person, trial) guard,
+  # and separate outcome_data joining on (person, trial)
+  df_off <- data.frame(
+    pid = c("p1", "p1", "p2", "p2", "p3"),
+    tr_num = c(2L, 10L, 2L, 10L, 2L),
+    tr_fac = factor(c("early", "late", "early", "late", "early"), levels = c("early", "late")),
+    w = c(0, 1, 1, 0, 1),
+    a1 = c(0L, 1L, 1L, 0L, 1L),
+    y = c(1.0, 2.0, 1.5, 2.5, 1.2),
+    stringsAsFactors = FALSE
+  )
+  ns_num <- margotrs_lmtp_nested_spec(
+    data = df_off, person = "pid", trial = "tr_num",
+    exposures = "a1", exposure_domain = 0:1, baseline = "w",
+    trial_weighting = "equal_per_trial", trial_weights = c(1, 3)
+  )
+  stopifnot(
+    identical(ns_num$weight_mechanism, "estimated"),
+    identical(names(ns_num$nested$trial_weights), c("2", "10")),
+    abs(ns_num$nested$trial_weights[["10"]] - 0.75) < 1e-12,
+    identical(ns_num$cluster_sizes$min, 1L),
+    identical(ns_num$cluster_sizes$max, 2L)
+  )
+  out_off <- df_off[rev(seq_len(nrow(df_off))), c("pid", "tr_num", "y")]
+  ro_off <- margotrs:::.margotrs_resolve_outcomes(ns_num, "y", "continuous", outcome_data = out_off)
+  stopifnot(identical(ro_off$out_order, rev(seq_len(nrow(df_off)))))
+  ns_fac <- margotrs_lmtp_nested_spec(
+    data = df_off, person = "pid", trial = "tr_fac",
+    exposures = "a1", exposure_domain = 0:1, baseline = c("w", "tr_fac"),
+    trial_weighting = "equal_per_trial"
+  )
+  stopifnot(!"tr_fac" %in% ns_fac$baseline, "tr_fac_late" %in% ns_fac$baseline)
+  df_dup <- rbind(df_off, df_off[1L, ])
+  df_dup$explicit_id <- paste0("r", seq_len(nrow(df_dup)))
+  expect_error(
+    margotrs_lmtp_nested_spec(df_dup, person = "pid", trial = "tr_num", id = "explicit_id",
+                              exposures = "a1", exposure_domain = 0:1),
+    "duplicate (person, trial)"
+  )
 }
 
 test_external_dir_and_lock_recovery <- function(root) {
@@ -809,28 +850,28 @@ test_live_workflows <- function(root) {
     data = df_n, person = "person_id", trial = "trial_start",
     exposures = c("a1", "a2"), exposure_domain = 0:1,
     baseline = "w", time_varying = list("l2"), censoring = "r2",
-    trial_weighting = "equal_per_trial"
+    trial_weighting = "supplied"
   )
   stopifnot(
     identical(spec_n$sampling_unit, "cluster"),
     identical(spec_n$independent_units, n_pers),
     "trial_start" %in% spec_n$baseline,
-    "trial_start" %in% spec_n$weight_dependencies,
-    identical(unname(spec_n$cluster_sizes[["min"]]), 1L),
-    identical(unname(spec_n$cluster_sizes[["max"]]), 3L)
+    identical(spec_n$cluster_sizes$min, 1L),
+    identical(spec_n$cluster_sizes$max, 3L)
   )
-  # Check equal_per_trial sums match equal trial mixture shares (1/3 each)
-  tw_sums <- tapply(spec_n$data[[spec_n$weight]], df_n$trial_start, sum)
-  stopifnot(max(abs(as.numeric(tw_sums) / sum(tw_sums) - 1 / 3)) < 1e-12)
-
-  spec_n_pers <- margotrs_lmtp_nested_spec(
+  # Check equal_per_trial sums match equal trial mixture shares (1/3 each) and sets weight_mechanism = "estimated"
+  spec_n_eq <- margotrs_lmtp_nested_spec(
     data = df_n, person = "person_id", trial = "trial_start",
     exposures = c("a1", "a2"), exposure_domain = 0:1,
     baseline = "w", time_varying = list("l2"), censoring = "r2",
-    trial_weighting = "equal_per_person"
+    trial_weighting = "equal_per_trial"
   )
-  pw_sums <- tapply(spec_n_pers$data[[spec_n_pers$weight]], df_n$person_id, sum)
-  stopifnot(max(abs(as.numeric(pw_sums) - mean(pw_sums))) < 1e-12)
+  tw_sums <- tapply(spec_n_eq$data[[spec_n_eq$weight]], df_n$trial_start, sum)
+  stopifnot(
+    identical(spec_n_eq$weight_mechanism, "estimated"),
+    "trial_start" %in% spec_n_eq$weight_dependencies,
+    max(abs(as.numeric(tw_sums) / sum(tw_sums) - 1 / 3)) < 1e-12
+  )
 
   fit_n_dir <- file.path(root, "nested_paired")
   fit_n <- margotrs_lmtp_paired(
@@ -853,15 +894,16 @@ test_live_workflows <- function(root) {
     identical(read_sa$metadata$n_participants, nrow(df_n))
   )
 
-  # Nested continuous exposure shift + single-arm contrast with unequal clusters
+  # Nested continuous exposure shift + single-arm contrast with unequal clusters (and separate outcome_data join)
   spec_nc <- margotrs_lmtp_nested_spec(
-    data = df_n, person = "person_id", trial = "trial_start",
+    data = df_n[, setdiff(names(df_n), c("y", "r3"))], person = "person_id", trial = "trial_start",
     exposures = c("a1_c", "a2_c"), baseline = "w",
     time_varying = list("l2"), censoring = "r2",
-    trial_weighting = "equal_per_trial", exposure_type = "continuous"
+    trial_weighting = "supplied", exposure_type = "continuous"
   )
   fit_nc <- margotrs_lmtp_policy_mean(
     spec = spec_nc, outcomes = "y", outcome_kinds = "continuous",
+    outcome_data = df_n[rev(seq_len(nrow(df_n))), c("person_id", "trial_start", "r3", "y")],
     policies = list(
       natural = margotrs_lmtp_policy_natural(),
       guarded = margotrs_lmtp_policy_shift_continuous(delta = 0.15, min = 0, max = 1, boundary = "keep")

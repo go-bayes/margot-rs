@@ -2,10 +2,10 @@
 #'
 #' Convenience constructor wrapping [margotrs_lmtp_spec()] for stacked or
 #' emulated nested target trials where the same individual (`person`) may enter
-#' multiple eligible trial starts (`trial`). Enforces unique person-trial row
-#' identifiers, clusters cross-fitting and influence-function inference by
-#' `person`, includes the trial-origin column as a baseline covariate, and
-#' computes explicit target-trial averaging weights.
+#' multiple eligible trial starts (`trial`). Enforces unique `(person, trial)`
+#' pairs, clusters cross-fitting and influence-function inference by `person`,
+#' includes the trial-origin column as a baseline covariate, and supports
+#' explicit target-trial weighting.
 #'
 #' @param data Data frame containing one row per eligible person-trial.
 #' @param person Character column name identifying unique individuals (passed
@@ -13,28 +13,33 @@
 #' @param trial Character column name identifying trial start / origin. Numeric
 #'   or integer columns are added directly to `baseline`; character or factor
 #'   columns are one-hot encoded into numeric baseline indicator columns
-#'   (omitting the reference level).
+#'   (omitting the reference level) and replace any direct references to `trial`
+#'   in `baseline` or `weight_dependencies`.
 #' @param exposures Character vector of exposure column names (`A1`, ..., `AT`),
 #'   or `NULL` for censoring-only (`T = 1`) specifications.
 #' @param id Optional character column name for unique person-trial row IDs.
-#'   When `NULL` (default), a unique `.margotrs_row_id` column is constructed
-#'   from `person` and `trial` (failing if duplicate `(person, trial)` pairs
-#'   exist).
+#'   When `NULL` (default), a collision-free `.margotrs_row_id` column is
+#'   constructed from `person` and `trial`, and separate `outcome_data` frames
+#'   may join either on `.margotrs_row_id` or directly on `(person, trial)`.
 #' @param trial_weighting How to weight stacked person-trial rows:
-#'   - `"equal_per_trial"` (default): normalises base weights within each trial
-#'     origin `s` so trial `s` carries exact mixture mass `trial_weights[s]`
-#'     (default `1 / S` per trial start), preventing frequent participants from
-#'     dominating the pooled estimand.
-#'   - `"equal_per_person"`: divides each row's base weight by that person's
-#'     number of entered trials `m_c` (rescaled to mean 1), giving equal weight
-#'     per unique person.
-#'   - `"supplied"`: keeps the supplied `weight` column (or equal weights when
-#'     `weight = NULL`) untouched.
+#'   - `"supplied"` (default): keeps the supplied `weight` column (or equal
+#'     unit weights when `weight = NULL`) untouched. When row weights are fixed
+#'     at each trial's baseline (e.g. unit weights or known survey weights),
+#'     clustered Hajek influence-function intervals for the stacked
+#'     person-trial estimand are nominal.
+#'   - `"equal_per_trial"`: normalises base weights within each trial origin
+#'     `s` so trial `s` carries exact mixture mass `trial_weights[s]` (default
+#'     `1 / S` per trial start). Because sample-estimated trial totals enter
+#'     the weight denominators, `weight_mechanism` defaults to `"estimated"`,
+#'     producing exact fixed-mixture point estimates while withholding nominal
+#'     pooled-weight intervals unless explicitly overridden.
 #' @param trial_weights Optional positive numeric vector of target mixture
 #'   weights across trial origins (only used when
 #'   `trial_weighting = "equal_per_trial"`). If named, names must match the
-#'   unique values of `trial`; otherwise length must match the number of sorted
-#'   unique trial origins. Normalised internally to sum to 1.
+#'   unique values of `trial`; if unnamed, entries align with numerically
+#'   sorted numeric/integer trials, `levels(trial)` (present levels) for
+#'   factors, or byte-sorted labels for character columns. Normalised
+#'   internally to sum to 1.
 #' @param exposure_domain Optional integer vector of discrete exposure levels
 #'   (must be `NULL` when `exposure_type = "continuous"`).
 #' @param baseline Character vector of baseline covariate column names. The
@@ -43,11 +48,12 @@
 #'   covariate column names.
 #' @param censoring Optional character vector of length `T - 1` of retention
 #'   mask column names.
-#' @param weight Optional character name of an existing positive base weight
-#'   column. When `trial_weighting != "supplied"`, the adjusted stacked weight
-#'   is written to `.margotrs_nested_weight` on the spec's internal data copy.
+#' @param weight Optional character name of an existing positive numeric base
+#'   weight column. When `trial_weighting == "equal_per_trial"`, the adjusted
+#'   stacked weight is written to `.margotrs_nested_weight` on the spec's
+#'   internal data copy.
 #' @param weight_mechanism Optional weight mechanism string (defaults to
-#'   `"known_baseline_rule"` when `trial_weighting != "supplied"`).
+#'   `"estimated"` when `trial_weighting == "equal_per_trial"`).
 #' @param weight_dependencies Optional character vector of covariate names on
 #'   which the weights depend (automatically includes the trial-origin
 #'   covariate(s) when `trial_weighting == "equal_per_trial"`).
@@ -65,7 +71,7 @@ margotrs_lmtp_nested_spec <- function(
   trial,
   exposures = NULL,
   id = NULL,
-  trial_weighting = c("equal_per_trial", "equal_per_person", "supplied"),
+  trial_weighting = c("supplied", "equal_per_trial"),
   trial_weights = NULL,
   exposure_domain = NULL,
   baseline = character(0),
@@ -105,56 +111,86 @@ margotrs_lmtp_nested_spec <- function(
             call. = FALSE)
   }
 
+  # Always validate (person, trial) uniqueness using collision-free length-prefixed keys.
+  pair_key <- .margotrs_nested_row_id(p_chr, t_chr)
+  if (anyDuplicated(pair_key)) {
+    stop("duplicate (person, trial) pairs found in stacked data", call. = FALSE)
+  }
+
   work <- data
-  if (is.null(id)) {
-    row_id <- paste0(p_chr, "__trial_", t_chr)
-    if (anyDuplicated(row_id)) {
-      stop("duplicate (person, trial) pairs found; supply an explicit unique 'id' column", call. = FALSE)
-    }
+  auto_id <- is.null(id)
+  if (auto_id) {
     id_col <- ".margotrs_row_id"
     while (id_col %in% names(work)) id_col <- paste0(id_col, "_")
-    work[[id_col]] <- row_id
+    work[[id_col]] <- pair_key
   } else {
     .margotrs_col(work, id, "id")
     id_col <- id
   }
 
-  # Ensure trial origin is represented as numeric baseline covariate(s)
+  # Order unique trial origins canonically by their native type (never string-sorting numbers).
+  if (is.numeric(t_raw) || is.integer(t_raw)) {
+    uniq_vals <- sort(unique(t_raw))
+    uniq_trials <- as.character(uniq_vals)
+  } else if (is.factor(t_raw)) {
+    present <- unique(t_chr)
+    uniq_trials <- levels(t_raw)[levels(t_raw) %in% present]
+  } else if (is.logical(t_raw)) {
+    uniq_vals <- sort(unique(t_raw))
+    uniq_trials <- as.character(uniq_vals)
+  } else {
+    uniq_trials <- sort(unique(t_chr), method = "radix")
+  }
+  n_trials <- length(uniq_trials)
+
+  # Ensure trial origin is represented as numeric baseline covariate(s).
   trial_cov_cols <- character(0)
+  replace_trial_ref <- function(cols) {
+    cols <- as.character(cols)
+    if (length(cols) == 0L) return(character(0))
+    out <- character(0)
+    for (nm in cols) {
+      if (identical(nm, trial)) {
+        out <- c(out, trial_cov_cols)
+      } else {
+        out <- c(out, nm)
+      }
+    }
+    unique(out)
+  }
   if (is.numeric(t_raw) || is.integer(t_raw) || is.logical(t_raw)) {
     work[[trial]] <- as.numeric(t_raw)
     trial_cov_cols <- trial
-  } else {
-    levels_t <- sort(unique(t_chr))
-    if (length(levels_t) >= 2L) {
-      for (lv in levels_t[-1L]) {
-        cname <- paste0(trial, "_", gsub("[^A-Za-z0-9_]", "_", lv))
-        while (cname %in% names(work)) cname <- paste0(cname, "_")
-        work[[cname]] <- as.numeric(t_chr == lv)
-        trial_cov_cols <- c(trial_cov_cols, cname)
-      }
+  } else if (n_trials >= 2L) {
+    for (lv in uniq_trials[-1L]) {
+      cname <- paste0(trial, "_", gsub("[^A-Za-z0-9_]", "_", lv))
+      while (cname %in% names(work)) cname <- paste0(cname, "_")
+      work[[cname]] <- as.numeric(t_chr == lv)
+      trial_cov_cols <- c(trial_cov_cols, cname)
     }
   }
-  baseline_out <- unique(c(as.character(baseline), trial_cov_cols))
+  baseline_out <- unique(c(replace_trial_ref(baseline), trial_cov_cols))
 
-  # Resolve base weights and stacked trial-averaging weights
+  # Validate base weights before coercion (reject factors/non-numeric columns).
   base_w <- if (is.null(weight)) {
     rep(1.0, nrow(work))
   } else {
     .margotrs_col(work, weight, "weight")
-    w_in <- as.numeric(work[[weight]])
+    w_raw <- work[[weight]]
+    if (!is.numeric(w_raw) || is.factor(w_raw)) {
+      stop("weight column '", weight, "' must be numeric (not a factor or character)", call. = FALSE)
+    }
+    w_in <- as.numeric(w_raw)
     if (any(!is.finite(w_in) | w_in <= 0)) {
       stop("weight column must contain positive finite numbers", call. = FALSE)
     }
     w_in
   }
 
-  uniq_trials <- sort(unique(t_chr))
-  n_trials <- length(uniq_trials)
   pi_map <- NULL
   weight_col <- weight
   wm_out <- weight_mechanism
-  wd_out <- weight_dependencies
+  wd_out <- if (is.null(weight_dependencies)) NULL else replace_trial_ref(weight_dependencies)
 
   if (identical(trial_weighting, "supplied")) {
     if (!is.null(trial_weights)) {
@@ -164,6 +200,9 @@ margotrs_lmtp_nested_spec <- function(
     if (is.null(trial_weights)) {
       pi_map <- stats::setNames(rep(1.0 / n_trials, n_trials), uniq_trials)
     } else {
+      if (!is.numeric(trial_weights) || is.factor(trial_weights)) {
+        stop("trial_weights must be a positive finite numeric vector", call. = FALSE)
+      }
       tw <- as.numeric(trial_weights)
       if (length(tw) != n_trials || any(!is.finite(tw) | tw <= 0)) {
         stop("trial_weights must be a positive finite numeric vector of length ", n_trials, call. = FALSE)
@@ -187,21 +226,9 @@ margotrs_lmtp_nested_spec <- function(
     while (w_col %in% names(work)) w_col <- paste0(w_col, "_")
     work[[w_col]] <- adj_w
     weight_col <- w_col
-    if (is.null(wm_out)) wm_out <- "known_baseline_rule"
+    # Sample-estimated trial counts W_s enter the denominator; do not claim known_baseline_rule.
+    if (is.null(wm_out)) wm_out <- "estimated"
     wd_out <- unique(c(as.character(wd_out), trial_cov_cols))
-  } else if (identical(trial_weighting, "equal_per_person")) {
-    if (!is.null(trial_weights)) {
-      stop("trial_weights is only supported when trial_weighting = 'equal_per_trial'", call. = FALSE)
-    }
-    counts <- table(p_chr)
-    mc <- as.numeric(counts[p_chr])
-    adj_w <- base_w / mc
-    adj_w <- adj_w * (nrow(work) / sum(adj_w))
-    w_col <- ".margotrs_nested_weight"
-    while (w_col %in% names(work)) w_col <- paste0(w_col, "_")
-    work[[w_col]] <- adj_w
-    weight_col <- w_col
-    if (is.null(wm_out)) wm_out <- "known_baseline_rule"
   }
 
   spec <- margotrs_lmtp_spec(
@@ -223,6 +250,7 @@ margotrs_lmtp_nested_spec <- function(
   spec$nested <- list(
     person = person,
     trial = trial,
+    auto_id = auto_id,
     trial_covariates = trial_cov_cols,
     n_trials = n_trials,
     trial_weighting = trial_weighting,

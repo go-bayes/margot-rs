@@ -10,7 +10,7 @@ margotrs_lmtp_nested_spec(
   trial,
   exposures = NULL,
   id = NULL,
-  trial_weighting = c("equal_per_trial", "equal_per_person", "supplied"),
+  trial_weighting = c("supplied", "equal_per_trial"),
   trial_weights = NULL,
   exposure_domain = NULL,
   baseline = character(0),
@@ -38,7 +38,9 @@ censoring-only (\code{T = 1}) specifications.}
 \item{id}{Optional character column name for unique person-trial row IDs.}
 
 \item{trial_weighting}{Weighting scheme for stacked person-trial rows:
-\code{"equal_per_trial"} (default), \code{"equal_per_person"}, or \code{"supplied"}.}
+\code{"supplied"} (default, exact nominal clustered intervals for fixed
+baseline weights) or \code{"equal_per_trial"} (exact fixed-mixture point
+estimates with \code{weight_mechanism = "estimated"} by default).}
 
 \item{trial_weights}{Optional positive numeric vector of target mixture weights
 across trial origins (used when \code{trial_weighting = "equal_per_trial"}).}
@@ -53,7 +55,7 @@ covariate column names.}
 \item{censoring}{Optional character vector of length \code{T - 1} of retention
 mask column names.}
 
-\item{weight}{Optional character name of an existing positive base weight column.}
+\item{weight}{Optional character name of an existing positive numeric base weight column.}
 
 \item{weight_mechanism}{Optional weight mechanism string.}
 
@@ -71,8 +73,8 @@ A \code{"margotrs_lmtp_spec"} object with an additional \code{$nested} metadata 
 \description{
 Convenience constructor wrapping \code{\link{margotrs_lmtp_spec}} for stacked or
 emulated nested target trials where the same individual (\code{person}) may enter
-multiple eligible trial starts (\code{trial}). Enforces unique person-trial row
-identifiers, clusters cross-fitting and influence-function inference by
-\code{person}, includes the trial-origin column as a baseline covariate, and
-computes explicit target-trial averaging weights.
+multiple eligible trial starts (\code{trial}). Enforces unique \code{(person, trial)}
+pairs, clusters cross-fitting and influence-function inference by \code{person},
+includes the trial-origin column as a baseline covariate, and supports explicit
+target-trial weighting.
 }

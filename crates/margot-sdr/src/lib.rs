@@ -47,6 +47,7 @@ impl StepFactor<'_> {
     fn checked(
         self,
         arm: &str,
+        occasion: usize,
         trim: Trim,
         state: ObservationState,
         slot: &mut ThresholdSlot,
@@ -54,8 +55,11 @@ impl StepFactor<'_> {
         let raw = match (trim.is_trimmed(), self) {
             (false, Self::Uncapped(raw)) => raw,
             (true, Self::Capped(f)) if f.trim() == trim => {
+                if trim.scope().is_per_occasion() && f.occasion() != Some(occasion) {
+                    return Err(DataError("step factor was capped for a different occasion"));
+                }
                 let raw = f.raw();
-                match f.threshold() {
+                match f.threshold_opt() {
                     Some(t) => {
                         if !t.is_finite() || t <= 0.0 {
                             return Err(DataError("invalid final threshold"));
@@ -266,8 +270,8 @@ fn phi(
     } else {
         ReachedCensored
     };
-    let h1 = predictions.factors[0].checked(arm, trim, first, scores.threshold_slot(0))?;
-    let h2 = predictions.factors[1].checked(arm, trim, second, scores.threshold_slot(1))?;
+    let h1 = predictions.factors[0].checked(arm, 0, trim, first, scores.threshold_slot(0))?;
+    let h2 = predictions.factors[1].checked(arm, 1, trim, second, scores.threshold_slot(1))?;
     let next_shifted = [predictions.m2_shift, row.outcome];
     let natural = [predictions.m1_nat, predictions.m2_nat];
     scores.record(&predictions.factors, row.baseline_population_weight, |t| {
@@ -991,7 +995,7 @@ fn eval_multi_wave_arm(
         } else {
             ObservationState::ReachedCensored
         };
-        *h = p.factors[t].checked(arm, trim, state, arm_scores.threshold_slot(t))?;
+        *h = p.factors[t].checked(arm, t, trim, state, arm_scores.threshold_slot(t))?;
     }
     arm_scores.record(&p.factors, weight, |t| {
         let next = if t + 1 == waves {

@@ -19,31 +19,72 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct PositivityConfig {
     pub outer_folds: u16,
     pub inner_folds: u16,
     pub root_seed: u64,
     pub combiner: Combiner,
-    #[serde(default)]
     pub all_zero_policy: AllZeroPolicy,
     pub exposure: Vec<Candidate>,
     pub observation: Option<Vec<Candidate>>,
-    #[serde(default, deserialize_with = "read_trim")]
     pub trim: Option<Trim>,
-    #[serde(default)]
-    pub trim_scope: TrimScope,
-    #[serde(default = "one_thread")]
     pub max_threads: usize,
-    #[serde(default)]
     pub record_timings: bool,
-    #[serde(default = "compact")]
     pub report_detail: ReportDetail,
-    #[serde(default)]
     pub fail_on_degraded_exposure_law: bool,
-    #[serde(default)]
     pub fail_on_degraded_nuisance_law: bool,
+}
+
+impl<'de> Deserialize<'de> for PositivityConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            outer_folds: u16,
+            inner_folds: u16,
+            root_seed: u64,
+            combiner: Combiner,
+            #[serde(default)]
+            all_zero_policy: AllZeroPolicy,
+            exposure: Vec<Candidate>,
+            observation: Option<Vec<Candidate>>,
+            #[serde(default)]
+            trim: Option<f64>,
+            #[serde(default)]
+            trim_scope: TrimScope,
+            #[serde(default = "one_thread")]
+            max_threads: usize,
+            #[serde(default)]
+            record_timings: bool,
+            #[serde(default = "compact")]
+            report_detail: ReportDetail,
+            #[serde(default)]
+            fail_on_degraded_exposure_law: bool,
+            #[serde(default)]
+            fail_on_degraded_nuisance_law: bool,
+        }
+        let wire = Wire::deserialize(de)?;
+        let trim = wire
+            .trim
+            .map(|t| Trim::with_scope(t, wire.trim_scope))
+            .transpose()
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            outer_folds: wire.outer_folds,
+            inner_folds: wire.inner_folds,
+            root_seed: wire.root_seed,
+            combiner: wire.combiner,
+            all_zero_policy: wire.all_zero_policy,
+            exposure: wire.exposure,
+            observation: wire.observation,
+            trim,
+            max_threads: wire.max_threads,
+            record_timings: wire.record_timings,
+            report_detail: wire.report_detail,
+            fail_on_degraded_exposure_law: wire.fail_on_degraded_exposure_law,
+            fail_on_degraded_nuisance_law: wire.fail_on_degraded_nuisance_law,
+        })
+    }
 }
 
 fn one_thread() -> usize {
@@ -51,14 +92,6 @@ fn one_thread() -> usize {
 }
 fn compact() -> ReportDetail {
     ReportDetail::Compact
-}
-fn read_trim<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> std::result::Result<Option<Trim>, D::Error> {
-    Option::<f64>::deserialize(de)?
-        .map(Trim::try_from)
-        .transpose()
-        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Deserialize)]
@@ -969,16 +1002,46 @@ impl PolicyScore<'_> {
 
     fn preview_cap(&mut self, trim: Trim) -> PreviewCap {
         let steps = self.preview_steps.as_ref().expect("requested preview");
-        let (threshold, thresholds_by_occasion, per_wave) = match trim.scope() {
-            TrimScope::PooledAll => {
-                let mut values: Vec<_> = steps.iter().flatten().copied().collect();
-                values.sort_unstable_by(f64::total_cmp);
-                let t = quantile(&values, trim.value()).unwrap_or(0.0);
-                if t == 0.0 {
-                    self.blocking.insert("empty_positive_support");
-                }
-                (Some(t), None, vec![Some(t); steps.len()])
+        let preview_basis = if self.fit_q {
+            "pre_outcome_joint_through_q_T_minus_1"
+        } else {
+            "exposure_only"
+        };
+        if trim.scope().is_pooled_all() {
+            // Preserve the exact v0.5.0 sorted summation order for default pooled_all previews.
+            let mut values: Vec<_> = steps.iter().flatten().copied().collect();
+            values.sort_unstable_by(f64::total_cmp);
+            let threshold = quantile(&values, trim.value()).unwrap_or(0.0);
+            if threshold == 0.0 {
+                self.blocking.insert("empty_positive_support");
             }
+            let positive = values.iter().filter(|&&v| v > 0.0).count();
+            let above = values.iter().filter(|&&v| v > threshold).count();
+            let max = values.last().copied().unwrap_or(0.0);
+            let retained_mass = values.iter().map(|v| v.min(threshold) / max).sum();
+            let total_mass = values.iter().map(|v| v / max).sum();
+            let logs = self
+                .data
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, row)| {
+                    row.weight.ln() + steps.iter().map(|v| v[i].min(threshold).ln()).sum::<f64>()
+                })
+                .collect::<Vec<_>>();
+            return PreviewCap {
+                preview_basis,
+                trim: trim.value(),
+                trim_scope: TrimScope::PooledAll,
+                threshold: Some(threshold),
+                thresholds_by_occasion: None,
+                fraction_positive_above_cap: fraction(above, positive),
+                retained_factor_mass_fraction: divide(retained_mass, total_mass),
+                capped_ess: concentration(self.data.rows, &logs, Some(self.baseline)).ess,
+            };
+        }
+        let (threshold, thresholds_by_occasion, per_wave) = match trim.scope() {
+            TrimScope::PooledAll => unreachable!("handled above"),
             TrimScope::PooledPositive => {
                 let mut values: Vec<_> = steps
                     .iter()
@@ -1048,11 +1111,7 @@ impl PolicyScore<'_> {
             })
             .collect::<Vec<_>>();
         PreviewCap {
-            preview_basis: if self.fit_q {
-                "pre_outcome_joint_through_q_T_minus_1"
-            } else {
-                "exposure_only"
-            },
+            preview_basis,
             trim: trim.value(),
             trim_scope: trim.scope(),
             threshold,
@@ -1071,10 +1130,7 @@ fn score_policy(
     config: &PositivityConfig,
 ) -> PositivityPolicyReport {
     let full = config.report_detail.is_full();
-    let trim = config
-        .trim
-        .map(|t| Trim::with_scope(t.value(), config.trim_scope).expect("validated trim"))
-        .filter(|trim| trim.is_trimmed());
+    let trim = config.trim.filter(|trim| trim.is_trimmed());
     let logs: Vec<_> = data.rows.iter().map(|row| row.weight.ln()).collect();
     let mut score = PolicyScore {
         data,

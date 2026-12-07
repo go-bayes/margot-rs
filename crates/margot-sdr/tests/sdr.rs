@@ -1704,4 +1704,37 @@ fn per_occasion_positive_thresholds_and_empty_slots_validate_and_match_explicit_
         false,
     )
     .is_err());
+
+    // Swapping per-occasion cap indices between wave 0 and wave 1 must be rejected.
+    let swapped: Vec<_> = raw_steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| MultiWaveSingleArmParticipant {
+            id: match i {
+                0 => "p0",
+                1 => "p1",
+                _ => "p2",
+            },
+            cluster: None,
+            baseline_population_weight: 1.0,
+            observed: vec![true, true, true],
+            outcome: Some(10.0 + i as f64),
+            policy: MultiWaveArmPredictions {
+                factors: vec![
+                    StepFactor::Capped(cap.apply_at(1, s[0]).unwrap()),
+                    StepFactor::Capped(cap.apply_at(0, s[1]).unwrap()),
+                ],
+                m_natural: vec![Some(1.0), Some(3.0)],
+                m_shifted: vec![Some(2.0), Some(4.0)],
+            },
+        })
+        .collect();
+    assert!(evaluate_multi_wave_single_arm(
+        spec_capped,
+        &swapped,
+        InferenceRequest::PointAllowed,
+        OutcomeScale::Continuous,
+        false,
+    )
+    .is_err());
 }

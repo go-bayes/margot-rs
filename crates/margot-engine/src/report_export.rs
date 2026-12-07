@@ -2947,11 +2947,33 @@ fn write_positivity_text(out: &mut impl Write, s: &Value) -> io::Result<()> {
             }
         }
         if let Some(basis) = policy["preview_cap"]["preview_basis"].as_str() {
+            let cap = &policy["preview_cap"];
+            let scope_tag = cap["trim_scope"]
+                .as_str()
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default();
+            let cap_text = if let Some(by_occ) = cap["thresholds_by_occasion"].as_array() {
+                let parts: Vec<String> = by_occ
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        if v.is_null() {
+                            format!("occ {}: empty", i + 1)
+                        } else {
+                            format!("occ {}: {}", i + 1, field(v))
+                        }
+                    })
+                    .collect();
+                parts.join(", ")
+            } else if cap["threshold"].is_null() {
+                "empty".to_owned()
+            } else {
+                field(&cap["threshold"])
+            };
             writeln!(
                 out,
-                "  Preview cap {} ({basis}), capped ESS {}",
-                field(&policy["preview_cap"]["threshold"]),
-                show(&policy["preview_cap"], "capped_ess")
+                "  Preview cap {cap_text}{scope_tag} ({basis}), capped ESS {}",
+                show(cap, "capped_ess")
             )?;
         }
     }
@@ -2968,14 +2990,70 @@ const POSITIVITY_POLICIES: &[&str] = &[
     "blocking_reasons",
     "preview_basis",
     "trim",
-    "trim_scope",
     "threshold",
-    "thresholds_by_occasion",
     "fraction_positive_above_cap",
     "retained_factor_mass_fraction",
     "capped_ess",
 ];
+const POSITIVITY_POLICIES_SCOPED: &[&str] = &[
+    "policy_name",
+    "policy_kind",
+    "policy",
+    "blocking_reasons",
+    "preview_basis",
+    "trim",
+    "threshold",
+    "fraction_positive_above_cap",
+    "retained_factor_mass_fraction",
+    "capped_ess",
+    "trim_scope",
+    "thresholds_by_occasion",
+];
 const POSITIVITY_SUPPORT: &[&str] = &[
+    "diagnostic",
+    "policy_name",
+    "occasion",
+    "reached",
+    "unreached",
+    "reached_weight_sum",
+    "exposure_law_digest",
+    "zero_observed_mass",
+    "missing_predictions",
+    "min_positive_observed_mass",
+    "observed_mass_quantiles",
+    "weighted_brier_score",
+    "weighted_log_loss",
+    "observed_next",
+    "censored_next",
+    "weighted_retention_rate",
+    "zero_q_on_observed",
+    "min_positive_q_on_observed",
+    "observed_q_quantiles",
+    "policy_zero_count",
+    "policy_zero_fraction",
+    "mechanical_branch_count",
+    "mechanical_branch_fraction",
+    "mechanical_constants",
+    "estimated_positive_count",
+    "estimated_zero_count",
+    "invalid_ratio_count",
+    "upper_tail_gt_10_fraction",
+    "lower_tail_lt_0_1_fraction",
+    "ratio_quantiles",
+    "weighted_mean_ratio",
+    "zero_fitted_destination_mass_count",
+    "weighted_unsupported_policy_mass",
+    "unseen_demanded_level_in_training_fold_count",
+    "exposure_ess",
+    "exposure_cluster_ess",
+    "exposure_ess_ratio",
+    "exposure_cluster_ess_ratio",
+    "retention_ess",
+    "retention_cluster_ess",
+    "retention_ess_ratio",
+    "retention_cluster_ess_ratio",
+];
+const POSITIVITY_SUPPORT_SCOPED: &[&str] = &[
     "diagnostic",
     "policy_name",
     "occasion",
@@ -3224,14 +3302,33 @@ fn export_into(dir: &Path, overwrite: bool, s: &Value) -> io::Result<Option<File
     let positivity = (s["report_type"] == "positivity")
         .then(|| positivity_tables(s))
         .transpose()?;
+    let has_scoped_preview = s["policies"].as_object().is_some_and(|map| {
+        map.values().any(|p| {
+            let cap = &p["preview_cap"];
+            cap.get("trim_scope").is_some_and(|v| !v.is_null())
+                || cap
+                    .get("thresholds_by_occasion")
+                    .is_some_and(|v| !v.is_null())
+        })
+    });
     let tables: &[(&str, &[&str])] = if positivity.is_some() {
-        &[
-            ("policies", POSITIVITY_POLICIES),
-            ("support", POSITIVITY_SUPPORT),
-            ("exposure_levels", POSITIVITY_LEVELS),
-            ("learning", LEARNING),
-            ("timings", TIMINGS),
-        ]
+        if has_scoped_preview {
+            &[
+                ("policies", POSITIVITY_POLICIES_SCOPED),
+                ("support", POSITIVITY_SUPPORT_SCOPED),
+                ("exposure_levels", POSITIVITY_LEVELS),
+                ("learning", LEARNING),
+                ("timings", TIMINGS),
+            ]
+        } else {
+            &[
+                ("policies", POSITIVITY_POLICIES),
+                ("support", POSITIVITY_SUPPORT),
+                ("exposure_levels", POSITIVITY_LEVELS),
+                ("learning", LEARNING),
+                ("timings", TIMINGS),
+            ]
+        }
     } else {
         &[
             ("estimates", ESTIMATES),

@@ -75,9 +75,11 @@ margotrs_read <- function(path, bin = NULL) {
     kind <- as.character(.margotrs_or(man$kind, ""))
     if (identical(kind, "lmtp_positivity")) {
       run <- read_one_dir(dir_path, .margotrs_positivity_table_names)
+      meta <- man$metadata
+      meta$trim_scope <- .margotrs_normalise_trim_scope(if (is.null(meta$trim)) 1 else meta$trim, meta$trim_scope)
       paths <- c(run$paths, list(out_dir = dir_path, manifest = manifest_path,
                                  law_store_dir = man$law_store_dir, checkpoint_dir = man$checkpoint_dir))
-      return(.margotrs_assemble_positivity(run, metadata = man$metadata, paths = paths))
+      return(.margotrs_assemble_positivity(run, metadata = meta, paths = paths))
     }
     if (kind %in% c("lmtp_paired", "lmtp_policy_mean")) {
       subdirs <- man$policy_subdirs
@@ -89,6 +91,7 @@ margotrs_read <- function(path, bin = NULL) {
       meta$outcomes <- as.character(unlist(meta$outcomes))
       meta$policies <- as.character(unlist(meta$policies))
       meta$exposure_domain <- as.integer(unlist(meta$exposure_domain))
+      meta$trim_scope <- .margotrs_normalise_trim_scope(meta$trim, meta$trim_scope)
       paths <- list(
         out_dir = dir_path,
         manifest = manifest_path,

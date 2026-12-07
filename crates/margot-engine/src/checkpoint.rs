@@ -50,6 +50,8 @@ pub(crate) fn report_label<'de, D: serde::Deserializer<'de>>(
             env!("CARGO_PKG_VERSION"),
             crate::pipeline::INFERENCE_CONVENTION,
             crate::pipeline::LEGACY_RECURSION,
+            crate::pipeline::POSITIVE_POOLED_RECURSION,
+            crate::pipeline::PER_OCCASION_POSITIVE_RECURSION,
             "full",
             "partial",
             "none",

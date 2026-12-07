@@ -851,17 +851,44 @@ fn positivity_preview_cap_supports_positive_and_per_occasion_trim_scopes() {
     assert_eq!(by_occ.len(), 2);
     assert!(by_occ.iter().all(|v| v.as_f64().is_some_and(|x| x > 0.0)));
 
-    // Exported positivity support rows carry cap_threshold for the previewed waves.
+    // Exported positivity tables append scoped columns at the end and render text preview caps.
     let summary =
         margot_engine::report_export::summary(&serde_json::to_vec(&rep).unwrap()).unwrap();
+    let mut text_out = Vec::new();
+    margot_engine::report_export::write_text(&mut text_out, &summary).unwrap();
+    let text = String::from_utf8(text_out).unwrap();
+    assert!(text.contains("occ 1:") && text.contains("occ 2:") && text.contains("[per_occasion_positive]"));
     let dir = std::env::temp_dir().join(format!(
         "margot-pos-trim-scope-{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&dir);
     margot_engine::report_export::export(&dir, true, &summary).unwrap();
+    let policies_csv = std::fs::read_to_string(dir.join("policies.csv")).unwrap();
+    assert!(policies_csv
+        .lines()
+        .next()
+        .unwrap()
+        .ends_with(",capped_ess,trim_scope,thresholds_by_occasion"));
     let support_csv = std::fs::read_to_string(dir.join("support.csv")).unwrap();
     assert!(support_csv.lines().next().unwrap().ends_with(",cap_threshold"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Default pooled_all export preserves exact v0.5.0 headers without appending scoped columns.
+    let mut req_all = audit(&run, false, true);
+    req_all["config"]["trim"] = json!(0.9);
+    let rep_all = command_json("positivity", &[], &req_all);
+    let summary_all =
+        margot_engine::report_export::summary(&serde_json::to_vec(&rep_all).unwrap()).unwrap();
+    margot_engine::report_export::export(&dir, true, &summary_all).unwrap();
+    let policies_all = std::fs::read_to_string(dir.join("policies.csv")).unwrap();
+    assert!(policies_all.lines().next().unwrap().ends_with(",capped_ess"));
+    let support_all = std::fs::read_to_string(dir.join("support.csv")).unwrap();
+    assert!(support_all
+        .lines()
+        .next()
+        .unwrap()
+        .ends_with(",retention_cluster_ess_ratio"));
     let _ = std::fs::remove_dir_all(&dir);
 
     // Pooled-positive preview keeps a numeric scalar threshold and omits thresholds_by_occasion.
@@ -871,4 +898,14 @@ fn positivity_preview_cap_supports_positive_and_per_occasion_trim_scopes() {
     assert_eq!(cap_pos["trim_scope"], "pooled_positive");
     assert!(cap_pos["threshold"].as_f64().is_some_and(|x| x > 0.0));
     assert!(cap_pos.get("thresholds_by_occasion").is_none());
+
+    // Direct Rust PositivityInput honours embedded TrimScope on PositivityConfig::trim.
+    let mut rust_req: margot_engine::PositivityInput = serde_json::from_value(req_all).unwrap();
+    rust_req.config.trim =
+        Some(margot_core::Trim::with_scope(0.9, margot_core::TrimScope::PerOccasionPositive).unwrap());
+    let rust_rep = rust_req.run().unwrap();
+    let rust_cap = rust_rep.policies["up"].preview_cap.as_ref().unwrap();
+    assert_eq!(rust_cap.trim_scope, margot_core::TrimScope::PerOccasionPositive);
+    assert_eq!(rust_cap.threshold, None);
+    assert_eq!(rust_cap.thresholds_by_occasion.as_ref().unwrap().len(), 2);
 }

@@ -91,14 +91,27 @@ impl<'a> RawJointStepFactor<'a> {
 pub struct RegularisedJointStepFactor<'a> {
     raw: RawJointStepFactor<'a>,
     threshold: Option<f64>,
+    occasion: Option<usize>,
     trim: Trim,
 }
 impl<'a> RegularisedJointStepFactor<'a> {
     pub fn raw(self) -> RawJointStepFactor<'a> {
         self.raw
     }
-    pub fn threshold(self) -> Option<f64> {
+    /// Legacy scalar threshold for pooled-all caps.
+    ///
+    /// # Panics
+    /// Panics if the cap had no shared scalar threshold (e.g. an empty positive-only pool).
+    /// Prefer [`Self::threshold_opt`] for scope-aware callers.
+    pub fn threshold(self) -> f64 {
+        self.threshold.expect("scalar threshold")
+    }
+    pub fn threshold_opt(self) -> Option<f64> {
         self.threshold
+    }
+    /// Applied 0-based occasion index when created from a per-occasion cap.
+    pub fn occasion(self) -> Option<usize> {
+        self.occasion
     }
     pub fn trim(self) -> Trim {
         self.trim
@@ -344,6 +357,10 @@ fn fit_cap_thresholds<'a, R: AsRef<[RawJointStepFactor<'a>]>>(
 }
 impl<C> PooledCap<C> {
     /// Legacy shared scalar threshold for pooled-all caps.
+    ///
+    /// # Panics
+    /// Panics if called on a per-occasion cap or an empty positive-only pool.
+    /// Prefer [`Self::shared_threshold`] or [`Self::threshold_at`].
     pub fn threshold(&self) -> f64 {
         self.shared_threshold().expect("shared scalar threshold")
     }
@@ -385,6 +402,7 @@ impl<C> PooledCap<C> {
         Ok(RegularisedJointStepFactor {
             raw,
             threshold,
+            occasion: None,
             trim: self.trim,
         })
     }
@@ -400,6 +418,7 @@ impl<C> PooledCap<C> {
         Ok(RegularisedJointStepFactor {
             raw,
             threshold,
+            occasion: matches!(self.thresholds, CapThresholds::PerOccasion(_)).then_some(occasion),
             trim: self.trim,
         })
     }

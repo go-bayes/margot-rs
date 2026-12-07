@@ -3,13 +3,17 @@
 use margot_core::{
     encoding::canonical, schema::MAX_INPUT_BYTES, validate_request_str, OverallStatus, PlanReport,
 };
+use margot_data::{CohortColumns, MultiWaveCohortColumns};
 use margot_engine::{
-    prune_law_store_with_options, report_export, BatchOutcomeFailure, BatchRunInput, EngineError,
-    MultiWaveBatchRunInput, MultiWaveRunInput, MultiWaveSingleArmBatchRunInput,
-    MultiWaveSingleArmRunInput, PipelineOptions, PositivityInput, ReportDetail, RunConfig,
-    RunInput,
+    prune_law_store_with_options, report_export, BatchOutcomeFailure, BatchOutcomeSpec,
+    BatchRunInput, BatchSharedCohort, EngineError, MultiWaveBatchOutcomeSpec,
+    MultiWaveBatchRunInput, MultiWaveBatchSharedCohort, MultiWavePolicyImages, MultiWaveRunConfig,
+    MultiWaveRunInput, MultiWaveSingleArmBatchRunInput, MultiWaveSingleArmRunConfig,
+    MultiWaveSingleArmRunInput, PipelineOptions, PolicyImages, PositivityInput, ReportDetail,
+    RunConfig, RunInput,
 };
-use serde::{Deserialize, Serialize};
+use serde::{de, Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::{
     collections::BTreeMap,
     env,
@@ -194,7 +198,10 @@ fn reader(path: &str) -> io::Result<Box<dyn Read>> {
     if path == "-" {
         Ok(Box::new(io::stdin().lock()))
     } else {
-        Ok(Box::new(BufReader::new(File::open(path)?)))
+        Ok(Box::new(BufReader::with_capacity(
+            512 * 1024,
+            File::open(path)?,
+        )))
     }
 }
 
@@ -238,6 +245,345 @@ fn open_run_input(path: &str) -> io::Result<(Option<StdinSpool>, BufReader<File>
     io::copy(&mut io::stdin().lock(), &mut file)?;
     file.rewind()?;
     Ok((spool, BufReader::new(file)))
+}
+
+const NEEDS_TWO_PASS_SENTINEL: &str = "__margot_needs_two_pass__";
+
+enum ParsedRunInput {
+    RunV1(RunInput),
+    RunV2(MultiWaveRunInput),
+    RunV2Single(MultiWaveSingleArmRunInput),
+    BatchV1(BatchRunInput),
+    BatchV2(MultiWaveBatchRunInput),
+    BatchV2Single(MultiWaveSingleArmBatchRunInput),
+}
+
+struct SinglePassRunSeed {
+    is_batch: bool,
+}
+
+impl<'de> de::DeserializeSeed<'de> for SinglePassRunSeed {
+    type Value = ParsedRunInput;
+
+    fn deserialize<D: de::Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        deserializer.deserialize_map(SinglePassRunVisitor {
+            is_batch: self.is_batch,
+        })
+    }
+}
+
+struct SinglePassRunVisitor {
+    is_batch: bool,
+}
+
+impl<'de> de::Visitor<'de> for SinglePassRunVisitor {
+    type Value = ParsedRunInput;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a margot-rs run or run-batch JSON object")
+    }
+
+    fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut schema_version: Option<u32> = None;
+        let mut cohort_v1: Option<CohortColumns> = None;
+        let mut cohort_v2: Option<MultiWaveCohortColumns> = None;
+        let mut shared_v1: Option<BatchSharedCohort> = None;
+        let mut shared_v2: Option<MultiWaveBatchSharedCohort> = None;
+        let mut outcomes_v1: Option<Vec<BatchOutcomeSpec>> = None;
+        let mut outcomes_v2: Option<Vec<MultiWaveBatchOutcomeSpec>> = None;
+        let mut natural_v1: Option<PolicyImages> = None;
+        let mut shift_v1: Option<PolicyImages> = None;
+        let mut natural_v2: Option<MultiWavePolicyImages> = None;
+        let mut shift_v2: Option<MultiWavePolicyImages> = None;
+        let mut policy_v2: Option<MultiWavePolicyImages> = None;
+        let mut saw_policy_v1 = false;
+        let mut config_raw: Option<Box<RawValue>> = None;
+
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "schema_version" => {
+                    if schema_version.is_some() {
+                        return Err(de::Error::duplicate_field("schema_version"));
+                    }
+                    let v: u32 = map.next_value()?;
+                    if !matches!(v, 1 | 2) {
+                        return Err(de::Error::custom("unsupported run input schema"));
+                    }
+                    schema_version = Some(v);
+                }
+                "config" => {
+                    if config_raw.is_some() {
+                        return Err(de::Error::duplicate_field("config"));
+                    }
+                    config_raw = Some(map.next_value()?);
+                }
+                "cohort" if !self.is_batch => match schema_version {
+                    None => return Err(de::Error::custom(NEEDS_TWO_PASS_SENTINEL)),
+                    Some(1) => {
+                        if cohort_v1.is_some() {
+                            return Err(de::Error::duplicate_field("cohort"));
+                        }
+                        cohort_v1 = Some(map.next_value()?);
+                    }
+                    Some(2) => {
+                        if cohort_v2.is_some() {
+                            return Err(de::Error::duplicate_field("cohort"));
+                        }
+                        cohort_v2 = Some(map.next_value()?);
+                    }
+                    _ => unreachable!(),
+                },
+                "shared" if self.is_batch => match schema_version {
+                    None => return Err(de::Error::custom(NEEDS_TWO_PASS_SENTINEL)),
+                    Some(1) => {
+                        if shared_v1.is_some() {
+                            return Err(de::Error::duplicate_field("shared"));
+                        }
+                        shared_v1 = Some(map.next_value()?);
+                    }
+                    Some(2) => {
+                        if shared_v2.is_some() {
+                            return Err(de::Error::duplicate_field("shared"));
+                        }
+                        shared_v2 = Some(map.next_value()?);
+                    }
+                    _ => unreachable!(),
+                },
+                "outcomes" if self.is_batch => match schema_version {
+                    None => return Err(de::Error::custom(NEEDS_TWO_PASS_SENTINEL)),
+                    Some(1) => {
+                        if outcomes_v1.is_some() {
+                            return Err(de::Error::duplicate_field("outcomes"));
+                        }
+                        outcomes_v1 = Some(map.next_value()?);
+                    }
+                    Some(2) => {
+                        if outcomes_v2.is_some() {
+                            return Err(de::Error::duplicate_field("outcomes"));
+                        }
+                        outcomes_v2 = Some(map.next_value()?);
+                    }
+                    _ => unreachable!(),
+                },
+                "natural" => match schema_version {
+                    None => return Err(de::Error::custom(NEEDS_TWO_PASS_SENTINEL)),
+                    Some(1) => {
+                        if natural_v1.is_some() {
+                            return Err(de::Error::duplicate_field("natural"));
+                        }
+                        natural_v1 = Some(map.next_value()?);
+                    }
+                    Some(2) => {
+                        if natural_v2.is_some() {
+                            return Err(de::Error::duplicate_field("natural"));
+                        }
+                        natural_v2 = Some(map.next_value()?);
+                    }
+                    _ => unreachable!(),
+                },
+                "shift" => match schema_version {
+                    None => return Err(de::Error::custom(NEEDS_TWO_PASS_SENTINEL)),
+                    Some(1) => {
+                        if shift_v1.is_some() {
+                            return Err(de::Error::duplicate_field("shift"));
+                        }
+                        shift_v1 = Some(map.next_value()?);
+                    }
+                    Some(2) => {
+                        if shift_v2.is_some() {
+                            return Err(de::Error::duplicate_field("shift"));
+                        }
+                        shift_v2 = Some(map.next_value()?);
+                    }
+                    _ => unreachable!(),
+                },
+                "policy" => match schema_version {
+                    None => return Err(de::Error::custom(NEEDS_TWO_PASS_SENTINEL)),
+                    Some(1) => {
+                        let _: de::IgnoredAny = map.next_value()?;
+                        saw_policy_v1 = true;
+                    }
+                    Some(2) => {
+                        if policy_v2.is_some() {
+                            return Err(de::Error::duplicate_field("policy"));
+                        }
+                        policy_v2 = Some(map.next_value()?);
+                    }
+                    _ => unreachable!(),
+                },
+                other => {
+                    return Err(de::Error::unknown_field(
+                        other,
+                        if self.is_batch {
+                            &[
+                                "schema_version",
+                                "shared",
+                                "outcomes",
+                                "natural",
+                                "shift",
+                                "policy",
+                                "config",
+                            ]
+                        } else {
+                            &[
+                                "schema_version",
+                                "cohort",
+                                "natural",
+                                "shift",
+                                "policy",
+                                "config",
+                            ]
+                        },
+                    ));
+                }
+            }
+        }
+
+        let schema_version =
+            schema_version.ok_or_else(|| de::Error::missing_field("schema_version"))?;
+        let has_policy = saw_policy_v1 || policy_v2.is_some();
+        let has_natural = natural_v1.is_some() || natural_v2.is_some();
+        let has_shift = shift_v1.is_some() || shift_v2.is_some();
+        let single_arm = match (has_policy, has_natural, has_shift) {
+            (false, true, true) => false,
+            (true, false, false) => true,
+            _ => {
+                return Err(de::Error::custom(
+                    "supply either 'policy' for single-arm estimation or both 'natural' and 'shift' for two-arm estimation",
+                ));
+            }
+        };
+        if single_arm && schema_version != 2 {
+            return Err(de::Error::custom(
+                "single-arm estimation requires schema_version 2",
+            ));
+        }
+        let config_raw = config_raw.ok_or_else(|| de::Error::missing_field("config"))?;
+        match (self.is_batch, schema_version, single_arm) {
+            (false, 1, false) => Ok(ParsedRunInput::RunV1(RunInput {
+                schema_version,
+                cohort: cohort_v1.ok_or_else(|| de::Error::missing_field("cohort"))?,
+                natural: natural_v1.ok_or_else(|| de::Error::missing_field("natural"))?,
+                shift: shift_v1.ok_or_else(|| de::Error::missing_field("shift"))?,
+                config: serde_json::from_str::<RunConfig>(config_raw.get())
+                    .map_err(de::Error::custom)?,
+            })),
+            (false, 2, false) => Ok(ParsedRunInput::RunV2(MultiWaveRunInput {
+                schema_version,
+                cohort: cohort_v2.ok_or_else(|| de::Error::missing_field("cohort"))?,
+                natural: natural_v2.ok_or_else(|| de::Error::missing_field("natural"))?,
+                shift: shift_v2.ok_or_else(|| de::Error::missing_field("shift"))?,
+                config: serde_json::from_str::<MultiWaveRunConfig>(config_raw.get())
+                    .map_err(de::Error::custom)?,
+            })),
+            (false, 2, true) => Ok(ParsedRunInput::RunV2Single(MultiWaveSingleArmRunInput {
+                schema_version,
+                cohort: cohort_v2.ok_or_else(|| de::Error::missing_field("cohort"))?,
+                policy: policy_v2.ok_or_else(|| de::Error::missing_field("policy"))?,
+                config: serde_json::from_str::<MultiWaveSingleArmRunConfig>(config_raw.get())
+                    .map_err(de::Error::custom)?,
+            })),
+            (true, 1, false) => Ok(ParsedRunInput::BatchV1(BatchRunInput {
+                schema_version,
+                shared: shared_v1.ok_or_else(|| de::Error::missing_field("shared"))?,
+                natural: natural_v1.ok_or_else(|| de::Error::missing_field("natural"))?,
+                shift: shift_v1.ok_or_else(|| de::Error::missing_field("shift"))?,
+                config: serde_json::from_str::<RunConfig>(config_raw.get())
+                    .map_err(de::Error::custom)?,
+                outcomes: outcomes_v1.ok_or_else(|| de::Error::missing_field("outcomes"))?,
+            })),
+            (true, 2, false) => Ok(ParsedRunInput::BatchV2(MultiWaveBatchRunInput {
+                schema_version,
+                shared: shared_v2.ok_or_else(|| de::Error::missing_field("shared"))?,
+                natural: natural_v2.ok_or_else(|| de::Error::missing_field("natural"))?,
+                shift: shift_v2.ok_or_else(|| de::Error::missing_field("shift"))?,
+                config: serde_json::from_str::<MultiWaveRunConfig>(config_raw.get())
+                    .map_err(de::Error::custom)?,
+                outcomes: outcomes_v2.ok_or_else(|| de::Error::missing_field("outcomes"))?,
+            })),
+            (true, 2, true) => Ok(ParsedRunInput::BatchV2Single(
+                MultiWaveSingleArmBatchRunInput {
+                    schema_version,
+                    shared: shared_v2.ok_or_else(|| de::Error::missing_field("shared"))?,
+                    policy: policy_v2.ok_or_else(|| de::Error::missing_field("policy"))?,
+                    config: serde_json::from_str::<MultiWaveSingleArmRunConfig>(config_raw.get())
+                        .map_err(de::Error::custom)?,
+                    outcomes: outcomes_v2.ok_or_else(|| de::Error::missing_field("outcomes"))?,
+                },
+            )),
+            _ => Err(de::Error::custom("unsupported run input schema")),
+        }
+    }
+}
+
+fn parse_run_input(
+    is_batch: bool,
+    mut input: BufReader<File>,
+) -> Result<ParsedRunInput, EngineError> {
+    let mut de = serde_json::Deserializer::from_reader(&mut input);
+    match de::DeserializeSeed::deserialize(SinglePassRunSeed { is_batch }, &mut de) {
+        Ok(parsed) => {
+            de.end().map_err(invalid)?;
+            return Ok(parsed);
+        }
+        Err(err) if err.to_string().contains(NEEDS_TWO_PASS_SENTINEL) => {
+            input.rewind().map_err(invalid)?;
+        }
+        Err(err) => return Err(invalid(err)),
+    }
+
+    fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(de)?;
+        Ok(true)
+    }
+    #[derive(Deserialize)]
+    struct Version {
+        schema_version: u32,
+        #[serde(default, deserialize_with = "present")]
+        policy: bool,
+        #[serde(default, deserialize_with = "present")]
+        natural: bool,
+        #[serde(default, deserialize_with = "present")]
+        shift: bool,
+    }
+    let header = serde_json::from_reader::<_, Version>(&mut input).map_err(invalid)?;
+    input.rewind().map_err(invalid)?;
+    if !matches!(header.schema_version, 1 | 2) {
+        return Err(invalid("unsupported run input schema"));
+    }
+    let single_arm = match (header.policy, header.natural, header.shift) {
+        (false, true, true) => false,
+        (true, false, false) => true,
+        _ => {
+            return Err(invalid(
+                "supply either 'policy' for single-arm estimation or both 'natural' and 'shift' for two-arm estimation",
+            ));
+        }
+    };
+    if single_arm && header.schema_version != 2 {
+        return Err(invalid("single-arm estimation requires schema_version 2"));
+    }
+    match (is_batch, header.schema_version, single_arm) {
+        (false, 1, false) => Ok(ParsedRunInput::RunV1(
+            serde_json::from_reader(input).map_err(invalid)?,
+        )),
+        (false, 2, false) => Ok(ParsedRunInput::RunV2(
+            serde_json::from_reader(input).map_err(invalid)?,
+        )),
+        (false, 2, true) => Ok(ParsedRunInput::RunV2Single(
+            serde_json::from_reader(input).map_err(invalid)?,
+        )),
+        (true, 1, false) => Ok(ParsedRunInput::BatchV1(
+            serde_json::from_reader(input).map_err(invalid)?,
+        )),
+        (true, 2, false) => Ok(ParsedRunInput::BatchV2(
+            serde_json::from_reader(input).map_err(invalid)?,
+        )),
+        (true, 2, true) => Ok(ParsedRunInput::BatchV2Single(
+            serde_json::from_reader(input).map_err(invalid)?,
+        )),
+        _ => Err(invalid("unsupported run input schema")),
+    }
 }
 
 fn execute() -> Result<ExitCode, EngineError> {
@@ -306,38 +652,9 @@ fn execute() -> Result<ExitCode, EngineError> {
             })?)?;
         }
         "run" | "run-batch" => {
-            fn present<'de, D: serde::Deserializer<'de>>(de: D) -> Result<bool, D::Error> {
-                serde::de::IgnoredAny::deserialize(de)?;
-                Ok(true)
-            }
-            #[derive(Deserialize)]
-            struct Version {
-                schema_version: u32,
-                #[serde(default, deserialize_with = "present")]
-                policy: bool,
-                #[serde(default, deserialize_with = "present")]
-                natural: bool,
-                #[serde(default, deserialize_with = "present")]
-                shift: bool,
-            }
-            let (spool, mut input) = open_run_input(&path).map_err(invalid)?;
-            let header = serde_json::from_reader::<_, Version>(&mut input).map_err(invalid)?;
-            input.rewind().map_err(invalid)?;
-            if !matches!(header.schema_version, 1 | 2) {
-                return Err(invalid("unsupported run input schema"));
-            }
-            let single_arm = match (header.policy, header.natural, header.shift) {
-                (false, true, true) => false,
-                (true, false, false) => true,
-                _ => {
-                    return Err(invalid(
-                        "supply either 'policy' for single-arm estimation or both 'natural' and 'shift' for two-arm estimation",
-                    ));
-                }
-            };
-            if single_arm && header.schema_version != 2 {
-                return Err(invalid("single-arm estimation requires schema_version 2"));
-            }
+            let (spool, input) = open_run_input(&path).map_err(invalid)?;
+            let parsed = parse_run_input(command == "run-batch", input)?;
+            drop(spool);
             let preflight_failures: BTreeMap<String, BatchOutcomeFailure> =
                 if let Some(pf_path) = &opts.preflight_failures_json {
                     let bytes = fs::read(pf_path).map_err(invalid)?;
@@ -351,38 +668,24 @@ fn execute() -> Result<ExitCode, EngineError> {
                 continue_on_outcome_error: opts.continue_on_outcome_error,
                 preflight_failures,
             };
-            match (command.as_str(), header.schema_version, single_arm) {
-                ("run", 1, false) => {
-                    let mut input: RunInput = serde_json::from_reader(input).map_err(invalid)?;
-                    drop(spool);
+            match parsed {
+                ParsedRunInput::RunV1(mut input) => {
                     opts.configure_run(&mut input.config);
                     opts.emit(&input.run_with_options(&options)?)?;
                 }
-                ("run", 2, false) => {
-                    let mut input: MultiWaveRunInput =
-                        serde_json::from_reader(input).map_err(invalid)?;
-                    drop(spool);
+                ParsedRunInput::RunV2(mut input) => {
                     opts.configure_run(&mut input.config.fitting);
                     opts.emit(&input.run_with_options(&options)?)?;
                 }
-                ("run", 2, true) => {
-                    let mut input: MultiWaveSingleArmRunInput =
-                        serde_json::from_reader(input).map_err(invalid)?;
-                    drop(spool);
+                ParsedRunInput::RunV2Single(mut input) => {
                     opts.configure_run(&mut input.config.base.fitting);
                     opts.emit(&input.run_with_options(&options)?)?;
                 }
-                ("run-batch", 1, false) => {
-                    let mut input: BatchRunInput =
-                        serde_json::from_reader(input).map_err(invalid)?;
-                    drop(spool);
+                ParsedRunInput::BatchV1(mut input) => {
                     opts.configure_run(&mut input.config);
                     opts.emit(&input.run_with_options(&options)?)?;
                 }
-                ("run-batch", 2, false) => {
-                    let mut input: MultiWaveBatchRunInput =
-                        serde_json::from_reader(input).map_err(invalid)?;
-                    drop(spool);
+                ParsedRunInput::BatchV2(mut input) => {
                     opts.configure_run(&mut input.config.fitting);
                     if input.config.fitting.report_detail == ReportDetail::Full
                         && input.outcomes.len() > 1
@@ -414,10 +717,7 @@ fn execute() -> Result<ExitCode, EngineError> {
                         }
                     }
                 }
-                ("run-batch", 2, true) => {
-                    let mut input: MultiWaveSingleArmBatchRunInput =
-                        serde_json::from_reader(input).map_err(invalid)?;
-                    drop(spool);
+                ParsedRunInput::BatchV2Single(mut input) => {
                     opts.configure_run(&mut input.config.base.fitting);
                     if input.config.base.fitting.report_detail == ReportDetail::Full
                         && input.outcomes.len() > 1
@@ -449,7 +749,6 @@ fn execute() -> Result<ExitCode, EngineError> {
                         }
                     }
                 }
-                _ => return Err(invalid("unsupported run input schema")),
             }
         }
         _ => {

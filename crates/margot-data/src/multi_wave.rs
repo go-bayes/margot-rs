@@ -5,9 +5,10 @@ use crate::cohort::{
 };
 use crate::policy::canonical_f64;
 use crate::*;
-use margot_core::encoding::ordered_digest;
+use margot_core::encoding::{ordered_digest, OrderedHasher};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, OnceLock};
 
 pub const MAX_OCCASIONS: usize = 64;
 pub type MultiWaveRole = Role<usize>;
@@ -54,6 +55,7 @@ pub(crate) struct ExposurePrefix<'a> {
     pub history_map: &'a [Vec<String>],
     pub weight_dependencies: &'a [String],
     pub observation_masks: &'a [Vec<bool>],
+    pub terminal_mask: Option<&'a [bool]>,
     pub original_missingness: &'a BTreeMap<String, Vec<Missingness>>,
     pub observation_reason: &'a [Vec<ObservationReason>],
 }
@@ -353,7 +355,13 @@ impl<'a> ExposurePrefix<'a> {
             })
             .collect();
         let is_outcome = matches!(role, Role::Outcome(_));
-        let risk = &self.observation_masks[t + usize::from(labelled && is_outcome)];
+        let mask_idx = t + usize::from(labelled && is_outcome);
+        let risk = if mask_idx == self.observation_masks.len() {
+            self.terminal_mask
+                .ok_or(DataError("missing terminal observation mask"))?
+        } else {
+            &self.observation_masks[mask_idx]
+        };
         let rows = indices.iter().copied().filter(|&i| risk[i]).collect();
         Ok(PredictionView {
             is_outcome,
@@ -425,7 +433,12 @@ impl<'a> ExposurePrefix<'a> {
             id: &self.participant_id[i],
             cluster: self.cluster_id.map(|v| v[i].as_str()),
             weight: self.baseline_population_weight[i],
-            observed: self.observation_masks.iter().map(|v| v[i]).collect(),
+            observed: self
+                .observation_masks
+                .iter()
+                .map(|v| v[i])
+                .chain(self.terminal_mask.map(|m| m[i]))
+                .collect(),
             exposure: self
                 .exposure
                 .iter()
@@ -464,27 +477,152 @@ impl MultiWaveCohortColumns {
             history_map: &self.history_map,
             weight_dependencies: &self.weight_dependencies,
             observation_masks: &self.observation_masks,
+            terminal_mask: None,
             original_missingness: &self.original_missingness,
             observation_reason: &self.observation_reason,
         }
     }
 }
 
-#[derive(Clone)]
-pub struct MultiWaveCohort {
-    columns: MultiWaveCohortColumns,
+struct SharedMultiWavePrefix {
+    participant_id: Vec<String>,
+    cluster_id: Option<Vec<String>>,
+    baseline_population_weight: Vec<f64>,
+    exposure_domain: Vec<i32>,
+    exposure: Vec<Vec<Option<i32>>>,
+    exposure_continuous: Option<Vec<Vec<Option<f64>>>>,
+    covariates: BTreeMap<String, MultiWaveCovariate>,
+    history_map: Vec<Vec<String>>,
+    weight_dependencies: Vec<String>,
+    /// Masks `R1..=R_T` (length `waves`); terminal mask `R_{T+1}` lives in `MultiWaveTerminal`.
+    observation_masks: Vec<Vec<bool>>,
+    /// Missingness for all sources except `"Y"`, which lives in `MultiWaveTerminal`.
+    original_missingness: BTreeMap<String, Vec<Missingness>>,
+    /// Observation reasons `0..waves - 1`; terminal reason lives in `MultiWaveTerminal`.
+    observation_reason: Vec<Vec<ObservationReason>>,
     canonical_rows: Vec<usize>,
     exposure_index: BTreeMap<String, usize>,
     paired_ids: [Vec<String>; 2],
+    exposure_digest: OnceLock<String>,
+    content_prefix: OnceLock<OrderedHasher>,
+}
+
+impl SharedMultiWavePrefix {
+    fn waves(&self) -> usize {
+        self.exposure_continuous
+            .as_ref()
+            .map_or(self.exposure.len(), Vec::len)
+    }
+
+    fn prefix<'a>(&'a self, terminal_mask: Option<&'a [bool]>) -> ExposurePrefix<'a> {
+        ExposurePrefix {
+            participant_id: &self.participant_id,
+            cluster_id: self.cluster_id.as_deref(),
+            baseline_population_weight: &self.baseline_population_weight,
+            exposure_domain: &self.exposure_domain,
+            exposure: &self.exposure,
+            exposure_continuous: self.exposure_continuous.as_deref(),
+            covariates: &self.covariates,
+            history_map: &self.history_map,
+            weight_dependencies: &self.weight_dependencies,
+            observation_masks: &self.observation_masks,
+            terminal_mask,
+            original_missingness: &self.original_missingness,
+            observation_reason: &self.observation_reason,
+        }
+    }
+
+    fn exposure_digest(&self) -> &str {
+        self.exposure_digest
+            .get_or_init(|| self.prefix(None).digest(&self.canonical_rows))
+    }
+
+    fn content_prefix(&self) -> &OrderedHasher {
+        self.content_prefix.get_or_init(|| {
+            let rows = &self.canonical_rows;
+            let covariates: BTreeMap<&str, CanonicalCovariate<'_>> = self
+                .covariates
+                .iter()
+                .map(|(name, v)| {
+                    (
+                        name.as_str(),
+                        CanonicalCovariate {
+                            available_occasion: v.available_occasion,
+                            values: CanonicalColumn(&v.values, rows),
+                        },
+                    )
+                })
+                .collect();
+            let cluster_id = self
+                .cluster_id
+                .as_deref()
+                .map(|v| CanonicalColumn(v, rows));
+            let mut h = OrderedHasher::new();
+            if let Some(cont) = self.exposure_continuous.as_deref() {
+                h.write_bytes(b"[\"continuous_cohort_v1\",");
+                h.write_json(&CanonicalColumn(&self.participant_id, rows));
+                h.write_bytes(b",");
+                h.write_json(&cluster_id);
+                h.write_bytes(b",");
+                h.write_json(&CanonicalColumn(&self.baseline_population_weight, rows));
+                h.write_bytes(b",");
+                h.write_json(&canonical_columns(cont, rows));
+                h.write_bytes(b",");
+                h.write_json(&covariates);
+                h.write_bytes(b",");
+                h.write_json(&self.history_map);
+                h.write_bytes(b",");
+                h.write_json(&self.weight_dependencies);
+                h.write_bytes(b",[");
+            } else {
+                h.write_bytes(b"{\"participant_id\":");
+                h.write_json(&CanonicalColumn(&self.participant_id, rows));
+                h.write_bytes(b",\"cluster_id\":");
+                h.write_json(&cluster_id);
+                h.write_bytes(b",\"baseline_population_weight\":");
+                h.write_json(&CanonicalColumn(&self.baseline_population_weight, rows));
+                h.write_bytes(b",\"exposure_domain\":");
+                h.write_json(&self.exposure_domain);
+                h.write_bytes(b",\"exposure\":");
+                h.write_json(&canonical_columns(&self.exposure, rows));
+                h.write_bytes(b",\"covariates\":");
+                h.write_json(&covariates);
+                h.write_bytes(b",\"history_map\":");
+                h.write_json(&self.history_map);
+                h.write_bytes(b",\"weight_dependencies\":");
+                h.write_json(&self.weight_dependencies);
+                h.write_bytes(b",\"observation_masks\":[");
+            }
+            for mask in &self.observation_masks {
+                h.write_json(&CanonicalColumn(mask, rows));
+                h.write_bytes(b",");
+            }
+            h
+        })
+    }
+}
+
+#[derive(Clone)]
+struct MultiWaveTerminal {
+    observed: Vec<bool>,
+    reason: Vec<ObservationReason>,
+    outcome: Vec<Option<f64>>,
+    missingness: Vec<Missingness>,
+}
+
+#[derive(Clone)]
+pub struct MultiWaveCohort {
+    shared: Arc<SharedMultiWavePrefix>,
+    terminal: MultiWaveTerminal,
 }
 
 impl CohortIdentity for MultiWaveCohort {
     type Occasion = usize;
     fn participant_ids(&self) -> &[String] {
-        &self.columns.participant_id
+        &self.shared.participant_id
     }
     fn cluster_ids(&self) -> Option<&[String]> {
-        self.columns.cluster_id.as_deref()
+        self.shared.cluster_id.as_deref()
     }
 }
 
@@ -541,11 +679,38 @@ impl MultiWaveCohort {
             }
         }
         let paired_ids = build_paired_ids(&c.participant_id, c.exposure_continuous.is_some());
+        let observed = c.observation_masks.pop().expect("terminal observation mask");
+        let reason = c.observation_reason.pop().expect("terminal observation reason");
+        let missingness = c
+            .original_missingness
+            .remove("Y")
+            .expect("terminal missingness");
         Ok(Self {
-            columns: c,
-            canonical_rows,
-            exposure_index,
-            paired_ids,
+            shared: Arc::new(SharedMultiWavePrefix {
+                participant_id: c.participant_id,
+                cluster_id: c.cluster_id,
+                baseline_population_weight: c.baseline_population_weight,
+                exposure_domain: c.exposure_domain,
+                exposure: c.exposure,
+                exposure_continuous: c.exposure_continuous,
+                covariates: c.covariates,
+                history_map: c.history_map,
+                weight_dependencies: c.weight_dependencies,
+                observation_masks: c.observation_masks,
+                original_missingness: c.original_missingness,
+                observation_reason: c.observation_reason,
+                canonical_rows,
+                exposure_index,
+                paired_ids,
+                exposure_digest: OnceLock::new(),
+                content_prefix: OnceLock::new(),
+            }),
+            terminal: MultiWaveTerminal {
+                observed,
+                reason,
+                outcome: c.outcome,
+                missingness,
+            },
         })
     }
 
@@ -568,7 +733,18 @@ impl MultiWaveCohort {
 
     /// Replace only the endpoint columns, retaining shared histories and row order.
     pub fn with_terminal(
-        mut self,
+        self,
+        observed: Vec<bool>,
+        reasons: Vec<ObservationReason>,
+        outcome: Vec<Option<f64>>,
+        missingness: Vec<Missingness>,
+    ) -> Result<Self> {
+        self.with_terminal_shared(observed, reasons, outcome, missingness)
+    }
+
+    /// Share the immutable exposure/covariate prefix via `Arc` with a new terminal endpoint.
+    pub fn with_terminal_shared(
+        &self,
         observed: Vec<bool>,
         reasons: Vec<ObservationReason>,
         outcome: Vec<Option<f64>>,
@@ -576,101 +752,112 @@ impl MultiWaveCohort {
     ) -> Result<Self> {
         let waves = self.occasions();
         Self::validate_terminal(
-            &self.columns.observation_masks[waves - 1],
+            &self.shared.observation_masks[waves - 1],
             &observed,
             &reasons,
             &outcome,
             &missingness,
         )?;
-        self.columns.observation_masks[waves] = observed;
-        self.columns.observation_reason[waves - 1] = reasons;
-        self.columns.outcome = outcome;
-        self.columns
-            .original_missingness
-            .insert("Y".into(), missingness);
-        Ok(self)
+        Ok(Self {
+            shared: Arc::clone(&self.shared),
+            terminal: MultiWaveTerminal {
+                observed,
+                reason: reasons,
+                outcome,
+                missingness,
+            },
+        })
     }
 
     pub fn occasions(&self) -> usize {
-        self.columns.waves()
+        self.shared.waves()
     }
     pub fn is_continuous(&self) -> bool {
-        self.columns.exposure_continuous.is_some()
+        self.shared.exposure_continuous.is_some()
     }
     pub fn exposure_domain(&self) -> &[i32] {
-        &self.columns.exposure_domain
+        &self.shared.exposure_domain
     }
     pub fn exposure_continuous(&self) -> Option<&[Vec<Option<f64>>]> {
-        self.columns.exposure_continuous.as_deref()
+        self.shared.exposure_continuous.as_deref()
     }
     pub fn resolve_continuous_policy(&self, input: &PolicyInput) -> Result<ContinuousPolicy> {
         let cont = self
-            .columns
+            .shared
             .exposure_continuous
             .as_deref()
             .ok_or(DataError("cohort does not have continuous exposures"))?;
         ContinuousPolicy::resolve(
             cont,
-            &self.columns.observation_masks[..self.occasions()],
-            &self.columns.baseline_population_weight,
-            &self.canonical_rows,
+            &self.shared.observation_masks,
+            &self.shared.baseline_population_weight,
+            &self.shared.canonical_rows,
             input,
         )
     }
     pub fn observed_outcomes(&self) -> impl Iterator<Item = f64> + '_ {
-        self.columns.outcome.iter().flatten().copied()
+        self.terminal.outcome.iter().flatten().copied()
     }
     pub fn content_digest(&self) -> String {
-        let prefix = self.columns.prefix();
-        let mut columns = prefix.canonical(&self.canonical_rows);
-        columns.outcome = CanonicalColumn(&self.columns.outcome, &self.canonical_rows);
-        if let Some(cont) = self.columns.exposure_continuous.as_deref() {
-            return ordered_digest(&(
-                "continuous_cohort_v1",
-                columns.participant_id,
-                columns.cluster_id,
-                columns.baseline_population_weight,
-                canonical_columns(cont, &self.canonical_rows),
-                columns.covariates,
-                columns.history_map,
-                columns.weight_dependencies,
-                columns.observation_masks,
-                columns.original_missingness,
-                columns.observation_reason,
-                columns.outcome,
-            ));
+        let rows = &self.shared.canonical_rows;
+        let mut h = self.shared.content_prefix().clone();
+        h.write_json(&CanonicalColumn(&self.terminal.observed, rows));
+        let mut original_missingness: BTreeMap<&str, CanonicalColumn<'_, Missingness>> = self
+            .shared
+            .original_missingness
+            .iter()
+            .map(|(name, v)| (name.as_str(), CanonicalColumn(v, rows)))
+            .collect();
+        original_missingness.insert("Y", CanonicalColumn(&self.terminal.missingness, rows));
+        if self.is_continuous() {
+            h.write_bytes(b"],");
+            h.write_json(&original_missingness);
+            h.write_bytes(b",[");
+            for r in &self.shared.observation_reason {
+                h.write_json(&CanonicalColumn(r, rows));
+                h.write_bytes(b",");
+            }
+            h.write_json(&CanonicalColumn(&self.terminal.reason, rows));
+            h.write_bytes(b"],");
+            h.write_json(&CanonicalColumn(&self.terminal.outcome, rows));
+            h.write_bytes(b"]");
+        } else {
+            h.write_bytes(b"],\"original_missingness\":");
+            h.write_json(&original_missingness);
+            h.write_bytes(b",\"observation_reason\":[");
+            for r in &self.shared.observation_reason {
+                h.write_json(&CanonicalColumn(r, rows));
+                h.write_bytes(b",");
+            }
+            h.write_json(&CanonicalColumn(&self.terminal.reason, rows));
+            h.write_bytes(b"],\"outcome\":");
+            h.write_json(&CanonicalColumn(&self.terminal.outcome, rows));
+            h.write_bytes(b"}");
         }
-        ordered_digest(&columns)
+        h.finish()
     }
 
     pub fn exposure_content_digest(&self) -> String {
-        self.columns.prefix().digest(&self.canonical_rows)
+        self.shared.exposure_digest().to_owned()
     }
 
     /// Identity of the final observation response in canonical participant order.
     pub fn final_observation_digest(&self) -> String {
-        let t = self.occasions();
         ordered_digest(&(
-            CanonicalColumn(&self.columns.observation_masks[t], &self.canonical_rows),
-            CanonicalColumn(
-                &self.columns.observation_reason[t - 1],
-                &self.canonical_rows,
-            ),
+            CanonicalColumn(&self.terminal.observed, &self.shared.canonical_rows),
+            CanonicalColumn(&self.terminal.reason, &self.shared.canonical_rows),
         ))
     }
 
     /// Identity of the terminal regression response and its training mask.
     pub fn terminal_response_digest(&self) -> String {
         ordered_digest(&(
-            CanonicalColumn(&self.columns.outcome, &self.canonical_rows),
-            CanonicalColumn(
-                &self.columns.observation_masks[self.occasions()],
-                &self.canonical_rows,
-            ),
+            CanonicalColumn(&self.terminal.outcome, &self.shared.canonical_rows),
+            CanonicalColumn(&self.terminal.observed, &self.shared.canonical_rows),
         ))
     }
     pub fn assign_folds(&self, folds: u16, seed: u64) -> Result<FoldAssignment<'_, Self>> {
-        split(self, &self.canonical_rows, folds, seed, "outer")
+        split(self, &self.shared.canonical_rows, folds, seed, "outer")
     }
     fn row(&self, i: usize) -> MultiWaveRow<'_> {
         let ExposureRow {
@@ -681,7 +868,7 @@ impl MultiWaveCohort {
             observed,
             exposure,
             exposure_continuous,
-        } = self.columns.prefix().row(i);
+        } = self.shared.prefix(Some(&self.terminal.observed)).row(i);
         MultiWaveRow {
             row_index,
             id,
@@ -690,11 +877,11 @@ impl MultiWaveCohort {
             observed,
             exposure,
             exposure_continuous,
-            outcome: self.columns.outcome[i],
+            outcome: self.terminal.outcome[i],
         }
     }
     pub fn baseline_rows(&self) -> impl Iterator<Item = MultiWaveRow<'_>> {
-        self.canonical_rows.iter().map(|&i| self.row(i))
+        self.shared.canonical_rows.iter().map(|&i| self.row(i))
     }
 }
 
@@ -712,7 +899,7 @@ pub struct MultiWaveRow<'a> {
 impl<'a> Partition<'a, MultiWaveCohort> {
     /// All earlier fitting risk sets contain the observed terminal rows.
     pub fn has_terminal_response(&self, side: Side) -> bool {
-        let terminal = &self.cohort.columns.observation_masks[self.cohort.occasions()];
+        let terminal = &self.cohort.terminal.observed;
         self.rows(side).iter().any(|&i| terminal[i])
     }
     pub fn has_terminal_training_response(&self) -> bool {
@@ -723,12 +910,15 @@ impl<'a> Partition<'a, MultiWaveCohort> {
     }
 
     fn view(&self, side: Side, role: MultiWaveRole, labelled: bool) -> Result<PredictionView<'a>> {
-        self.cohort.columns.prefix().view(
-            self.rows(side),
-            &self.cohort.exposure_index,
-            role,
-            labelled,
-        )
+        self.cohort
+            .shared
+            .prefix(Some(&self.cohort.terminal.observed))
+            .view(
+                self.rows(side),
+                &self.cohort.shared.exposure_index,
+                role,
+                labelled,
+            )
     }
 
     pub fn predict_on(&self, side: Side, role: MultiWaveRole) -> Result<PredictionView<'a>> {
@@ -750,26 +940,35 @@ impl<'a> Partition<'a, MultiWaveCohort> {
         if side == Side::Training && predictors.is_empty() {
             return Err(DataError("empty training risk set"));
         }
-        let terminal = role == Role::Outcome(self.cohort.occasions() - 1);
+        let waves = self.cohort.occasions();
+        let terminal = role == Role::Outcome(waves - 1);
         if targets.is_some() != (matches!(role, Role::Outcome(_)) && !terminal) {
             return Err(DataError("wrong target source for role"));
         }
-        let c = &self.cohort.columns;
+        let s = &self.cohort.shared;
+        let term = &self.cohort.terminal;
         let mut response = Vec::with_capacity(predictors.len());
         let mut weights = Vec::with_capacity(predictors.len());
         for &i in &predictors.rows {
             let value = match role {
-                Role::Exposure(t) => c.exposure[t][i].map(f64::from),
-                Role::Observation(t) => Some(f64::from(u8::from(c.observation_masks[t + 1][i]))),
-                Role::Outcome(_) if terminal => c.outcome[i],
-                Role::Outcome(_) => targets.and_then(|m| m.get(&c.participant_id[i]).copied()),
+                Role::Exposure(t) => s.exposure[t][i].map(f64::from),
+                Role::Observation(t) => {
+                    let obs = if t + 1 == waves {
+                        term.observed[i]
+                    } else {
+                        s.observation_masks[t + 1][i]
+                    };
+                    Some(f64::from(u8::from(obs)))
+                }
+                Role::Outcome(_) if terminal => term.outcome[i],
+                Role::Outcome(_) => targets.and_then(|m| m.get(&s.participant_id[i]).copied()),
             };
             response.push(
                 value
                     .filter(|v| v.is_finite())
                     .ok_or(DataError("missing or nonfinite task response"))?,
             );
-            weights.push(c.baseline_population_weight[i]);
+            weights.push(s.baseline_population_weight[i]);
         }
         Ok(TrainingView {
             role,
@@ -802,12 +1001,12 @@ impl<'a> Partition<'a, MultiWaveCohort> {
         t: usize,
         shifted: &'a [Option<f64>],
     ) -> Result<TrainingView<'a, usize>> {
-        self.cohort.columns.prefix().paired_exposure_view(
+        self.cohort.shared.prefix(None).paired_exposure_view(
             self.rows(Side::Training),
-            &self.cohort.exposure_index,
+            &self.cohort.shared.exposure_index,
             t,
             shifted,
-            &self.cohort.paired_ids,
+            &self.cohort.shared.paired_ids,
             true,
         )
     }
@@ -818,16 +1017,191 @@ impl<'a> Partition<'a, MultiWaveCohort> {
         shifted: &'a [Option<f64>],
     ) -> Result<ScoringView<'a, usize>> {
         self.cohort
-            .columns
-            .prefix()
+            .shared
+            .prefix(None)
             .paired_exposure_view(
                 self.rows(Side::Validation),
-                &self.cohort.exposure_index,
+                &self.cohort.shared.exposure_index,
                 t,
                 shifted,
-                &self.cohort.paired_ids,
+                &self.cohort.shared.paired_ids,
                 false,
             )
             .map(ScoringView)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_content_digest(c: &MultiWaveCohortColumns) -> String {
+        let mut c = c.clone();
+        canonicalise_continuous_exposures(&mut c.exposure_continuous);
+        let waves = c.waves();
+        let n = c.participant_id.len();
+        if c.observation_reason.is_empty() {
+            c.observation_reason = (0..waves)
+                .map(|t| {
+                    default_observation_reason(&c.observation_masks[t], &c.observation_masks[t + 1])
+                })
+                .collect();
+        }
+        if c.original_missingness.is_empty() {
+            if let Some(cont) = &c.exposure_continuous {
+                for (t, col) in cont.iter().enumerate() {
+                    c.original_missingness
+                        .insert(format!("A{}", t + 1), default_missingness(col));
+                }
+            } else {
+                for (t, col) in c.exposure.iter().enumerate() {
+                    c.original_missingness
+                        .insert(format!("A{}", t + 1), default_missingness(col));
+                }
+            }
+            for (name, col) in &c.covariates {
+                c.original_missingness
+                    .insert(name.clone(), default_missingness(&col.values));
+            }
+            c.original_missingness
+                .insert("Y".into(), default_missingness(&c.outcome));
+        }
+        let rows = canonical_participant_rows(&c.participant_id);
+        let prefix = c.prefix();
+        let mut columns = prefix.canonical(&rows);
+        columns.outcome = CanonicalColumn(&c.outcome, &rows);
+        assert_eq!(c.participant_id.len(), n);
+        if let Some(cont) = c.exposure_continuous.as_deref() {
+            ordered_digest(&(
+                "continuous_cohort_v1",
+                columns.participant_id,
+                columns.cluster_id,
+                columns.baseline_population_weight,
+                canonical_columns(cont, &rows),
+                columns.covariates,
+                columns.history_map,
+                columns.weight_dependencies,
+                columns.observation_masks,
+                columns.original_missingness,
+                columns.observation_reason,
+                columns.outcome,
+            ))
+        } else {
+            ordered_digest(&columns)
+        }
+    }
+
+    #[test]
+    fn shared_prefix_incremental_digest_matches_full_serialization() {
+        let discrete = MultiWaveCohortColumns {
+            participant_id: vec!["p2".into(), "p1".into(), "p3".into()],
+            cluster_id: Some(vec!["c1".into(), "c1".into(), "c2".into()]),
+            baseline_population_weight: vec![1.0, 1.5, 0.75],
+            exposure_domain: vec![0, 1],
+            exposure: vec![
+                vec![Some(0), Some(1), Some(0)],
+                vec![Some(1), None, Some(0)],
+            ],
+            exposure_continuous: None,
+            covariates: BTreeMap::from([
+                (
+                    "W1".into(),
+                    MultiWaveCovariate {
+                        available_occasion: 1,
+                        values: vec![Some(0.1), Some(-0.2), Some(0.3)],
+                    },
+                ),
+                (
+                    "z_after_y".into(),
+                    MultiWaveCovariate {
+                        available_occasion: 2,
+                        values: vec![Some(1.0), None, Some(2.0)],
+                    },
+                ),
+            ]),
+            history_map: vec![
+                vec!["W1".into()],
+                vec!["W1".into(), "A1".into(), "z_after_y".into()],
+            ],
+            weight_dependencies: vec!["W1".into()],
+            observation_masks: vec![
+                vec![true, true, true],
+                vec![true, false, true],
+                vec![true, false, false],
+            ],
+            original_missingness: BTreeMap::new(),
+            observation_reason: Vec::new(),
+            outcome: vec![Some(1.25), None, None],
+        };
+        let cohort_d = MultiWaveCohort::new(discrete.clone()).unwrap();
+        assert_eq!(cohort_d.content_digest(), reference_content_digest(&discrete));
+
+        let mut discrete2 = discrete.clone();
+        discrete2.observation_masks[2] = vec![true, false, true];
+        discrete2.outcome = vec![Some(2.5), None, Some(-0.5)];
+        let cohort_d2 = cohort_d
+            .with_terminal_shared(
+                discrete2.observation_masks[2].clone(),
+                default_observation_reason(
+                    &discrete2.observation_masks[1],
+                    &discrete2.observation_masks[2],
+                ),
+                discrete2.outcome.clone(),
+                default_missingness(&discrete2.outcome),
+            )
+            .unwrap();
+        assert_eq!(
+            cohort_d2.content_digest(),
+            reference_content_digest(&discrete2)
+        );
+        assert_eq!(
+            cohort_d.exposure_content_digest(),
+            cohort_d2.exposure_content_digest()
+        );
+
+        let continuous = MultiWaveCohortColumns {
+            participant_id: vec!["b".into(), "a".into()],
+            cluster_id: None,
+            baseline_population_weight: vec![1.0, 2.0],
+            exposure_domain: Vec::new(),
+            exposure: Vec::new(),
+            exposure_continuous: Some(vec![vec![Some(-0.0), Some(0.4)]]),
+            covariates: BTreeMap::from([(
+                "Z1".into(),
+                MultiWaveCovariate {
+                    available_occasion: 1,
+                    values: vec![Some(3.0), Some(4.0)],
+                },
+            )]),
+            history_map: vec![vec!["Z1".into()]],
+            weight_dependencies: vec!["Z1".into()],
+            observation_masks: vec![vec![true, true], vec![true, false]],
+            original_missingness: BTreeMap::new(),
+            observation_reason: Vec::new(),
+            outcome: vec![Some(0.5), None],
+        };
+        let cohort_c = MultiWaveCohort::new(continuous.clone()).unwrap();
+        assert_eq!(
+            cohort_c.content_digest(),
+            reference_content_digest(&continuous)
+        );
+        let mut continuous2 = continuous.clone();
+        continuous2.observation_masks[1] = vec![true, true];
+        continuous2.outcome = vec![Some(0.9), Some(1.1)];
+        let cohort_c2 = cohort_c
+            .with_terminal_shared(
+                continuous2.observation_masks[1].clone(),
+                default_observation_reason(
+                    &continuous2.observation_masks[0],
+                    &continuous2.observation_masks[1],
+                ),
+                continuous2.outcome.clone(),
+                default_missingness(&continuous2.outcome),
+            )
+            .unwrap();
+        assert_eq!(
+            cohort_c2.content_digest(),
+            reference_content_digest(&continuous2)
+        );
     }
 }

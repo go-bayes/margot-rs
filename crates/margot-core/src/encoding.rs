@@ -21,13 +21,45 @@ pub fn digest(value: &impl serde::Serialize) -> String {
 /// Hash a deterministic serialisation in its declared field order. Stream large cohort
 /// and training arrays directly to SHA-256. Callers must provide ordered maps.
 pub fn ordered_digest(value: &impl serde::Serialize) -> String {
-    use std::io::{BufWriter, Write};
-    let mut hash = Sha256::new();
-    let mut buffer = BufWriter::new(&mut hash);
-    serde_json::to_writer(&mut buffer, value).expect("serialisable identity");
-    buffer.flush().expect("infallible in-memory hash writer");
-    drop(buffer);
-    format!("{:x}", hash.finalize())
+    let mut hasher = OrderedHasher::new();
+    hasher.write_json(value);
+    hasher.finish()
+}
+
+/// Incremental SHA-256 hasher over canonical JSON bytes so shared immutable prefixes
+/// can be hashed once and cloned per outcome with byte-identical digests.
+#[derive(Clone)]
+pub struct OrderedHasher {
+    hash: Sha256,
+}
+
+impl Default for OrderedHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl OrderedHasher {
+    pub fn new() -> Self {
+        Self {
+            hash: Sha256::new(),
+        }
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8]) {
+        self.hash.update(bytes);
+    }
+
+    pub fn write_json(&mut self, value: &impl serde::Serialize) {
+        use std::io::{BufWriter, Write};
+        let mut buffer = BufWriter::new(&mut self.hash);
+        serde_json::to_writer(&mut buffer, value).expect("serialisable identity");
+        buffer.flush().expect("infallible in-memory hash writer");
+    }
+
+    pub fn finish(self) -> String {
+        format!("{:x}", self.hash.finalize())
+    }
 }
 
 /// Compute a raw 32-byte SHA-256 digest over a byte slice.

@@ -232,6 +232,7 @@ impl ExposureCohort {
             history_map: &c.history_map,
             weight_dependencies: &c.weight_dependencies,
             observation_masks,
+            terminal_mask: None,
             original_missingness: &c.original_missingness,
             observation_reason,
         }

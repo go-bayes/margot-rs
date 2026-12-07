@@ -483,6 +483,8 @@ fn fit_positivity_task(
         spec,
         partition_digest,
         context_digest,
+        shift_digest: None,
+        row_digests: [None, None],
         views: [
             store
                 .is_some()

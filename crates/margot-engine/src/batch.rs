@@ -2757,15 +2757,12 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
         let outcome_result = if is_anchor {
             Ok((&first, &folds))
         } else {
-            match working
-                .take()
-                .unwrap_or_else(|| first.clone())
-                .with_terminal(
-                    spec.final_mask,
-                    spec.final_observation_reason,
-                    spec.outcome,
-                    spec.outcome_original_missingness,
-                ) {
+            match first.with_terminal_shared(
+                spec.final_mask,
+                spec.final_observation_reason,
+                spec.outcome,
+                spec.outcome_original_missingness,
+            ) {
                 Ok(cohort) => {
                     let cohort: &MultiWaveCohort = working.insert(cohort);
                     match folds.for_cohort(cohort) {
@@ -3168,7 +3165,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                 let obs_key = terminal_obs_key(&spec, &config);
                 let shared_terminal_obs =
                     terminal_obs_counts.get(&obs_key).copied().unwrap_or(0) > 1;
-                match first.clone().with_terminal(
+                match first.with_terminal_shared(
                     spec.final_mask,
                     spec.final_observation_reason,
                     spec.outcome,

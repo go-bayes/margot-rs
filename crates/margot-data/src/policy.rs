@@ -401,6 +401,20 @@ impl TransitionKernel {
         self.identity
     }
 
+    pub fn content_digest(&self) -> String {
+        match &self.rows {
+            KernelRows::OneHot(images) => ordered_digest(&("one_hot", &self.domain, images)),
+            KernelRows::Probabilities(matrix) => ordered_digest(&(
+                "probabilities",
+                &self.domain,
+                matrix
+                    .iter()
+                    .map(|row| row.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+                    .collect::<Vec<_>>(),
+            )),
+        }
+    }
+
     pub fn index(&self, level: i32) -> Result<usize> {
         self.domain
             .iter()

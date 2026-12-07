@@ -570,6 +570,8 @@ struct SharedLawKey {
 #[derive(Default)]
 pub(crate) struct SharedLawCache {
     fits: BTreeMap<SharedLawKey, CachedLawFit>,
+    partition_digests: HashMap<String, String>,
+    risk_row_digests: HashMap<(String, usize, usize), String>,
     pub(crate) fit_attempts: usize,
     pub(crate) fit_seconds: f64,
 }
@@ -583,6 +585,61 @@ pub(crate) struct FoldSharedCache {
 }
 
 impl FoldSharedCache {
+    pub(crate) fn partition_digest(&self, path: &str, compute: impl FnOnce() -> String) -> String {
+        if path.contains("/penalty/") {
+            return compute();
+        }
+        if let Some(hit) = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .partition_digests
+            .get(path)
+            .cloned()
+        {
+            return hit;
+        }
+        let digest = compute();
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard
+            .partition_digests
+            .entry(path.to_owned())
+            .or_insert_with(|| digest)
+            .clone()
+    }
+
+    pub(crate) fn risk_row_digest(
+        &self,
+        path: &str,
+        side: usize,
+        occasion: usize,
+        compute: impl FnOnce() -> String,
+    ) -> String {
+        if path.contains("/penalty/") {
+            return compute();
+        }
+        let key = (path.to_owned(), side, occasion);
+        if let Some(hit) = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .risk_row_digests
+            .get(&key)
+            .cloned()
+        {
+            return hit;
+        }
+        let digest = compute();
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.risk_row_digests.entry(key).or_insert(digest).clone()
+    }
+
     pub(crate) fn lookup(
         &self,
         task: &str,

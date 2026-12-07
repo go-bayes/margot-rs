@@ -138,6 +138,56 @@ const MAX_ROW_MAJOR_HIST_BYTES: usize = if ROW_MAJOR_SCALAR_LIMIT > ROW_MAJOR_CA
     ROW_MAJOR_CAT_LIMIT
 };
 
+#[inline]
+const fn scalar_slot_stride(n_bins: usize) -> usize {
+    if n_bins <= 2 {
+        2
+    } else if n_bins <= 64 {
+        64
+    } else {
+        256
+    }
+}
+
+#[inline(always)]
+fn accumulate_4way<const N: usize, const MASK: usize>(
+    totals: &mut [Totals; N],
+    codes: &[u8],
+    i_chunks: &[[usize; 4]],
+    t_chunks: &[[Totals; 4]],
+    i_rem: &[usize],
+    t_rem: &[Totals],
+) {
+    for (&[i0, i1, i2, i3], &[t0, t1, t2, t3]) in i_chunks.iter().zip(t_chunks) {
+        let c0 = usize::from(codes[i0]) & MASK;
+        let c1 = usize::from(codes[i1]) & MASK;
+        let c2 = usize::from(codes[i2]) & MASK;
+        let c3 = usize::from(codes[i3]) & MASK;
+        let s0 = &mut totals[c0];
+        s0.g += t0.g;
+        s0.h += t0.h;
+        s0.count += t0.count;
+        let s1 = &mut totals[c1];
+        s1.g += t1.g;
+        s1.h += t1.h;
+        s1.count += t1.count;
+        let s2 = &mut totals[c2];
+        s2.g += t2.g;
+        s2.h += t2.h;
+        s2.count += t2.count;
+        let s3 = &mut totals[c3];
+        s3.g += t3.g;
+        s3.h += t3.h;
+        s3.count += t3.count;
+    }
+    for (&i, t) in i_rem.iter().zip(t_rem) {
+        let slot = &mut totals[usize::from(codes[i]) & MASK];
+        slot.g += t.g;
+        slot.h += t.h;
+        slot.count += t.count;
+    }
+}
+
 pub(super) struct HistogramBinner {
     pub(super) cuts: Vec<Vec<f64>>,
     pub(super) offsets: Vec<usize>,
@@ -597,7 +647,7 @@ impl FlatTree {
         Ok(*leaf_value)
     }
 
-    fn is_valid_scalar_dag(&self, p: usize) -> bool {
+    pub(super) fn is_valid_scalar_dag(&self, p: usize) -> bool {
         let n = self.nodes.len();
         n > 0
             && self
@@ -624,15 +674,15 @@ impl FlatTree {
 
     /// Evaluate this tree over `dst.len()` contiguous rows starting at `start` using 4-way
     /// interleaved descent while preserving exact per-row floating-point accumulation.
-    pub(super) fn predict_add_block(
+    pub(super) fn predict_add_block_validated(
         &self,
         features: &crate::DesignMatrix,
         start: usize,
         dst: &mut [f64],
+        validated_dag: bool,
         mut apply: impl FnMut(&mut f64, f64),
     ) -> Result<(), Failure> {
-        let p = features.names().len();
-        if !self.is_valid_scalar_dag(p) {
+        if !validated_dag || dst.len() < 4 {
             for (offset, slot) in dst.iter_mut().enumerate() {
                 apply(slot, self.predict(features.row(start + offset))?);
             }
@@ -893,11 +943,15 @@ impl Growth {
             charge(&[p, size_of::<Vec<f64>>() + 6 * size_of::<usize>()])?; // offsets, feature order, recount and diagnostics
             charge(&[n, size_of::<Totals>() + size_of::<[u64; 8]>()])?; // weights, labels, indices, sort scratch and margins
             charge(&[self.depth + 1, p, bins, size_of::<Totals>()])?;
-            charge(&[bins, size_of::<Totals>()])?; // suffix scan
             let tile = n.min(256);
             charge(&[tile, size_of::<Totals>()])?; // lazy block_terms gather scratch
             if self.forest {
-                let mtry_bins = self.mtry.min(p).checked_mul(bins)?;
+                let slot = if classes.is_some() {
+                    bins
+                } else {
+                    scalar_slot_stride(bins)
+                };
+                let mtry_bins = self.mtry.min(p).checked_mul(slot)?;
                 charge(&[mtry_bins, size_of::<Totals>()])?; // small_totals
                 if classes.is_none() {
                     charge(&[256 + 128, size_of::<Totals>()])?; // touched_table + packed_totals + packed_suffix
@@ -1086,7 +1140,6 @@ pub(super) struct TreeScratch {
     gini: GiniScan,
     features: Vec<usize>,
     recount_features: Vec<usize>,
-    suffix: Vec<Totals>,
     right_rows: Vec<usize>,
     small_totals: Vec<Totals>,
     small_classes: Vec<ClassCell>,
@@ -1321,7 +1374,6 @@ impl TreeBuilder<'_> {
     fn scan_feature_split(
         growth: &Growth,
         gini: &mut GiniScan,
-        _suffix: &mut Vec<Totals>,
         bins: &[Totals],
         class_bins: &[ClassCell],
         k: usize,
@@ -1333,6 +1385,7 @@ impl TreeBuilder<'_> {
     ) -> Result<(), Failure> {
         let inv_parent_h = parent_h.recip();
         let n_bins = bins.len();
+        debug_assert!(n_bins <= 256);
         let mut suffix_arr = [Totals::default(); 256];
         let mut right = Totals::default();
         for idx in (0..n_bins).rev() {
@@ -1416,7 +1469,6 @@ impl TreeBuilder<'_> {
             parent.score(self.growth.l2)
         };
         let features = &mut self.scratch.features;
-        let suffix = &mut self.scratch.suffix;
         let gini = &mut self.scratch.gini;
         for j in 0..self.growth.mtry.min(features.len()) {
             // In boosting all features compete. The stream orders ties. In a forest
@@ -1434,7 +1486,6 @@ impl TreeBuilder<'_> {
             Self::scan_feature_split(
                 self.growth,
                 gini,
-                suffix,
                 bins,
                 class_bins,
                 k,
@@ -1460,7 +1511,6 @@ impl TreeBuilder<'_> {
         let k = self.classes.map_or(0, |c| c.domain.len());
         let inv_parent_h = parent.h.recip();
         let features = &mut self.scratch.features;
-        let suffix = &mut self.scratch.suffix;
         let gini = &mut self.scratch.gini;
         let small_totals = &mut self.scratch.small_totals;
         let small_classes = &mut self.scratch.small_classes;
@@ -1534,7 +1584,6 @@ impl TreeBuilder<'_> {
                 Self::scan_feature_split(
                     self.growth,
                     gini,
-                    suffix,
                     &small_totals[offset + lo..=offset + hi],
                     &small_classes[(offset + lo) * k..(offset + hi + 1) * k],
                     k,
@@ -1618,7 +1667,8 @@ impl TreeBuilder<'_> {
                     }
                     continue;
                 }
-                if n_bins <= 64 {
+                let n_touched = if n_bins <= 64 {
+                    debug_assert!(n_bins <= 64);
                     let mut mask = 0u64;
                     for (&i, t) in rows.iter().zip(block_terms.iter()) {
                         let code = usize::from(codes[i]) & 63;
@@ -1628,8 +1678,8 @@ impl TreeBuilder<'_> {
                         slot.h += t.h;
                         slot.count += t.count;
                     }
-                    let n_touched = mask.count_ones() as usize;
-                    if n_touched >= 2 {
+                    let count = mask.count_ones() as usize;
+                    if count >= 2 {
                         let mut m = mask;
                         let mut idx = 0usize;
                         while m != 0 {
@@ -1641,68 +1691,36 @@ impl TreeBuilder<'_> {
                             *slot = Totals::default();
                             idx += 1;
                         }
-                        let mut right = Totals::default();
-                        for idx in (0..n_touched).rev() {
-                            packed_suffix[idx] = right;
-                            right.add(packed[idx]);
-                        }
-                        let mut left = Totals::default();
-                        for idx in 0..n_touched - 1 {
-                            left.add(packed[idx]);
-                            let right = packed_suffix[idx];
-                            if right.count < self.growth.min_size {
-                                break;
-                            }
-                            if !self.growth.admits(left) || !self.growth.admits(right) {
-                                continue;
-                            }
-                            let (gain, roundoff) = self.growth.gain_with_root(
-                                left,
-                                right,
-                                parent.h,
-                                inv_parent_h,
-                                0.0,
-                            );
-                            if !gain.is_finite() || !roundoff.is_finite() {
-                                return Err(Failure::NumericalFailure);
-                            }
-                            let improves = best.map_or(gain > roundoff, |s| {
-                                gain - s.gain > roundoff.max(s.roundoff)
-                            });
-                            if improves {
-                                best = Some(Split {
-                                    feature,
-                                    cut: usize::from(touched[idx]),
-                                    gain,
-                                    roundoff,
-                                    left_count: left.count,
-                                });
-                            }
-                        }
-                    } else if n_touched == 1 {
+                    } else if count == 1 {
                         table[mask.trailing_zeros() as usize] = Totals::default();
                     }
-                    continue;
-                }
-                let mut n_touched = 0usize;
-                for (&i, t) in rows.iter().zip(block_terms.iter()) {
-                    let code = codes[i];
-                    let slot = &mut table[usize::from(code)];
-                    if slot.count == 0 {
-                        touched[n_touched] = code;
-                        n_touched += 1;
-                    }
-                    slot.g += t.g;
-                    slot.h += t.h;
-                    slot.count += t.count;
-                }
-                if n_touched >= 2 {
-                    touched[..n_touched].sort_unstable();
-                    for (idx, &code) in touched[..n_touched].iter().enumerate() {
+                    count
+                } else {
+                    let mut count = 0usize;
+                    for (&i, t) in rows.iter().zip(block_terms.iter()) {
+                        let code = codes[i];
                         let slot = &mut table[usize::from(code)];
-                        packed[idx] = *slot;
-                        *slot = Totals::default();
+                        if slot.count == 0 {
+                            touched[count] = code;
+                            count += 1;
+                        }
+                        slot.g += t.g;
+                        slot.h += t.h;
+                        slot.count += t.count;
                     }
+                    if count >= 2 {
+                        touched[..count].sort_unstable();
+                        for (idx, &code) in touched[..count].iter().enumerate() {
+                            let slot = &mut table[usize::from(code)];
+                            packed[idx] = *slot;
+                            *slot = Totals::default();
+                        }
+                    } else if count == 1 {
+                        table[usize::from(touched[0])] = Totals::default();
+                    }
+                    count
+                };
+                if n_touched >= 2 {
                     let mut right = Totals::default();
                     for idx in (0..n_touched).rev() {
                         packed_suffix[idx] = right;
@@ -1724,7 +1742,7 @@ impl TreeBuilder<'_> {
                         if !gain.is_finite() || !roundoff.is_finite() {
                             return Err(Failure::NumericalFailure);
                         }
-                        let improves = best.as_ref().map_or(gain > roundoff, |s| {
+                        let improves = best.map_or(gain > roundoff, |s| {
                             gain - s.gain > roundoff.max(s.roundoff)
                         });
                         if improves {
@@ -1737,18 +1755,20 @@ impl TreeBuilder<'_> {
                             });
                         }
                     }
-                } else if n_touched == 1 {
-                    table[usize::from(touched[0])] = Totals::default();
                 }
             }
             return Ok(best);
         }
 
-        // Compact scalar mtry path: column-tiled accumulation with specialised 2-bin fast path
-        // and fixed-stride 64/256-bin slots to eliminate inner-loop bounds checks.
-        let slot_stride = if self.bins.max_bins <= 64 { 64 } else { 256 };
+        // Compact scalar mtry path: per-feature 2/64/256-bin slots avoid inner bounds checks
+        // and over-zeroing binary features while matching Growth::workspace exactly.
+        let mut scalar_total = 0usize;
+        for entry in sampled.iter_mut() {
+            entry.1 = scalar_total;
+            scalar_total += scalar_slot_stride(entry.2);
+        }
         small_totals.clear();
-        small_totals.resize(sampled.len() * slot_stride, Totals::default());
+        small_totals.resize(scalar_total, Totals::default());
         let tile = rows.len().min(256);
         if self.scratch.block_terms.len() < tile {
             self.scratch.block_terms.resize(tile, Totals::default());
@@ -1762,9 +1782,8 @@ impl TreeBuilder<'_> {
             }
             let (i_chunks, i_rem) = block.as_chunks::<4>();
             let (t_chunks, t_rem) = block_terms[..b_len].as_chunks::<4>();
-            for (s_idx, &(feature, _, n_bins)) in sampled.iter().enumerate() {
+            for &(feature, base, n_bins) in sampled.iter() {
                 let codes = self.bins.column(feature);
-                let base = s_idx * slot_stride;
                 if n_bins == 2 {
                     let totals = &mut small_totals[base..base + 2];
                     let mut l_g = totals[0].g;
@@ -1794,73 +1813,19 @@ impl TreeBuilder<'_> {
                         h: r_h,
                         count: r_c,
                     };
-                } else if slot_stride == 64 {
+                } else if n_bins <= 64 {
+                    debug_assert!(n_bins <= 64);
                     let totals: &mut [Totals; 64] =
                         (&mut small_totals[base..base + 64]).try_into().unwrap();
-                    for (&[i0, i1, i2, i3], &[t0, t1, t2, t3]) in i_chunks.iter().zip(t_chunks) {
-                        let c0 = usize::from(codes[i0]) & 63;
-                        let c1 = usize::from(codes[i1]) & 63;
-                        let c2 = usize::from(codes[i2]) & 63;
-                        let c3 = usize::from(codes[i3]) & 63;
-                        let s0 = &mut totals[c0];
-                        s0.g += t0.g;
-                        s0.h += t0.h;
-                        s0.count += t0.count;
-                        let s1 = &mut totals[c1];
-                        s1.g += t1.g;
-                        s1.h += t1.h;
-                        s1.count += t1.count;
-                        let s2 = &mut totals[c2];
-                        s2.g += t2.g;
-                        s2.h += t2.h;
-                        s2.count += t2.count;
-                        let s3 = &mut totals[c3];
-                        s3.g += t3.g;
-                        s3.h += t3.h;
-                        s3.count += t3.count;
-                    }
-                    for (&i, t) in i_rem.iter().zip(t_rem) {
-                        let slot = &mut totals[usize::from(codes[i]) & 63];
-                        slot.g += t.g;
-                        slot.h += t.h;
-                        slot.count += t.count;
-                    }
+                    accumulate_4way::<64, 63>(totals, codes, i_chunks, t_chunks, i_rem, t_rem);
                 } else {
                     let totals: &mut [Totals; 256] =
                         (&mut small_totals[base..base + 256]).try_into().unwrap();
-                    for (&[i0, i1, i2, i3], &[t0, t1, t2, t3]) in i_chunks.iter().zip(t_chunks) {
-                        let c0 = usize::from(codes[i0]);
-                        let c1 = usize::from(codes[i1]);
-                        let c2 = usize::from(codes[i2]);
-                        let c3 = usize::from(codes[i3]);
-                        let s0 = &mut totals[c0];
-                        s0.g += t0.g;
-                        s0.h += t0.h;
-                        s0.count += t0.count;
-                        let s1 = &mut totals[c1];
-                        s1.g += t1.g;
-                        s1.h += t1.h;
-                        s1.count += t1.count;
-                        let s2 = &mut totals[c2];
-                        s2.g += t2.g;
-                        s2.h += t2.h;
-                        s2.count += t2.count;
-                        let s3 = &mut totals[c3];
-                        s3.g += t3.g;
-                        s3.h += t3.h;
-                        s3.count += t3.count;
-                    }
-                    for (&i, t) in i_rem.iter().zip(t_rem) {
-                        let slot = &mut totals[usize::from(codes[i])];
-                        slot.g += t.g;
-                        slot.h += t.h;
-                        slot.count += t.count;
-                    }
+                    accumulate_4way::<256, 255>(totals, codes, i_chunks, t_chunks, i_rem, t_rem);
                 }
             }
         }
-        for (s_idx, &(feature, _, n_bins)) in sampled.iter().enumerate() {
-            let base = s_idx * slot_stride;
+        for &(feature, base, n_bins) in sampled.iter() {
             let totals = &small_totals[base..base + n_bins];
             if n_bins == 2 {
                 let left = totals[0];
@@ -1901,7 +1866,6 @@ impl TreeBuilder<'_> {
             Self::scan_feature_split(
                 self.growth,
                 gini,
-                suffix,
                 &totals[lo..=hi],
                 &[],
                 0,
@@ -2957,6 +2921,156 @@ mod tests {
             for (va, vb) in pa.iter().zip(pb) {
                 assert!((va - vb).abs() < 1e-12, "row {i}: rep={va} col={vb}");
             }
+        }
+    }
+
+    #[test]
+    fn predict_add_block_matches_scalar_across_tail_lengths_and_fallbacks() {
+        let ids: Vec<_> = (0..11).map(|i| format!("r{i}")).collect();
+        let data: Vec<f64> = (0..11)
+            .flat_map(|i| [i as f64 * 0.25, ((i * 7) % 11) as f64 * 0.1])
+            .collect();
+        let x = DesignMatrix::new(ids, vec!["x0".into(), "x1".into()], data.clone()).unwrap();
+        let mut tree = FlatTree::with_capacity(7);
+        let root = tree.push_leaf(0.0);
+        let left = tree.push_leaf(0.0);
+        let ll = tree.push_leaf(-1.25);
+        let lr = tree.push_leaf(0.75);
+        tree.set_split(left, 1, 0.45, ll, lr).unwrap();
+        let right = tree.push_leaf(2.5);
+        tree.set_split(root, 0, 1.1, left, right).unwrap();
+        assert!(tree.is_valid_scalar_dag(2));
+
+        for len in [1usize, 3, 4, 5, 11] {
+            let mut got = vec![0.0; len];
+            tree.predict_add_block_validated(&x, 0, &mut got, true, |dst, v| *dst += v)
+                .unwrap();
+            for (i, &val) in got.iter().enumerate() {
+                assert_eq!(val.to_bits(), tree.predict(x.row(i)).unwrap().to_bits());
+            }
+        }
+
+        let bad = FlatTree {
+            nodes: vec![
+                TreeNode::Split {
+                    feature: 0,
+                    threshold: 1.0,
+                    left: 0,
+                    right: 1,
+                },
+                TreeNode::Leaf { leaf_value: 1.0 },
+            ],
+            leaf_probs: [],
+        };
+        assert!(!bad.is_valid_scalar_dag(2));
+        let prob_leaf = FlatTree {
+            nodes: vec![TreeNode::ProbabilityLeaf { offset: 0 }],
+            leaf_probs: [],
+        };
+        assert!(!prob_leaf.is_valid_scalar_dag(2));
+        let mut err_buf = vec![0.0; 5];
+        assert!(prob_leaf
+            .predict_add_block_validated(&x, 0, &mut err_buf, false, |dst, v| *dst += v)
+            .is_err());
+
+        // Public FittedModel::predict rejects ID-free DesignMatrix::new_scoring.
+        let y: Vec<f64> = (0..11).map(|i| i as f64 * 0.2).collect();
+        let w = vec![1.0; 11];
+        let req = FitRequest::unchecked_for_benchmark("t", &ResponseKind::Real, &x, &y, &w);
+        let fitted = crate::WeightedForestLearner::new(crate::ForestConfig {
+            n_trees: 4,
+            max_depth: 3,
+            min_node_size: 2,
+            max_bins: 8,
+            ..crate::ForestConfig::default()
+        })
+        .fit(req)
+        .unwrap();
+        let scoring = DesignMatrix::new_scoring(vec!["x0".into(), "x1".into()], 11, data).unwrap();
+        assert_eq!(
+            fitted
+                .predict(crate::PredictRequest { features: &scoring })
+                .unwrap_err(),
+            Failure::InvalidDesign
+        );
+    }
+
+    #[test]
+    fn small_forest_bitmask_and_boundary_bins_match_full_histogram_splits() {
+        for (n, max_bins) in [(64usize, 64usize), (65, 64), (64, 80), (65, 80)] {
+            let ids: Vec<_> = (0..n).map(|i| format!("u{i:03}")).collect();
+            let mut data = Vec::with_capacity(n * 4);
+            let mut y = Vec::with_capacity(n);
+            for i in 0..n {
+                let x0 = (i as f64) / (n as f64);
+                let x1 = ((i * 17) % n) as f64 / (n as f64);
+                let x2 = f64::from((i % 2) as u8);
+                let x3 = ((i * 31) % 7) as f64;
+                data.extend_from_slice(&[x0, x1, x2, x3]);
+                y.push(if x0 > 0.5 { 1.5 } else { -0.5 } + 0.2 * x2);
+            }
+            let x = DesignMatrix::new(
+                ids,
+                vec!["x0".into(), "x1".into(), "x2".into(), "x3".into()],
+                data,
+            )
+            .unwrap();
+            let w = vec![1.0; n];
+            let req = FitRequest::unchecked_for_benchmark("b", &ResponseKind::Real, &x, &y, &w);
+            let positive: Vec<usize> = (0..n).collect();
+            let binner = HistogramBinner::fit_many(&req, &positive, &[max_bins])
+                .unwrap()
+                .pop()
+                .unwrap();
+            let terms: Vec<Totals> = y.iter().map(|&yi| Totals::row(-yi, 1.0)).collect();
+            let growth = Growth {
+                depth: 4,
+                min_size: 2,
+                mtry: 2,
+                l2: 0.0,
+                min_h: 0.0,
+                min_gain: 0.0,
+                forest: true,
+            };
+            let mut parent = Totals::default();
+            for &t in &terms {
+                parent.add(t);
+            }
+            let mut sc_ref = TreeScratch::default();
+            sc_ref.features = (0..4).collect();
+            let mut rng_ref = SplitMix64::for_tree(1234, 0);
+            let mut hist = Histogram::default();
+            let mut builder_ref = TreeBuilder {
+                scratch: &mut sc_ref,
+                bins: &binner,
+                terms: &terms,
+                classes: None,
+                growth: &growth,
+                rng: &mut rng_ref,
+                request: &req,
+            };
+            builder_ref.histogram(&positive, &mut hist).unwrap();
+            let split_ref = builder_ref.split(&hist, parent).unwrap();
+
+            let mut sc_fast = TreeScratch::default();
+            sc_fast.features = (0..4).collect();
+            let mut rng_fast = SplitMix64::for_tree(1234, 0);
+            let mut builder_fast = TreeBuilder {
+                scratch: &mut sc_fast,
+                bins: &binner,
+                terms: &terms,
+                classes: None,
+                growth: &growth,
+                rng: &mut rng_fast,
+                request: &req,
+            };
+            let split_fast = builder_fast.split_small_forest(&positive, parent).unwrap();
+
+            assert_eq!(
+                split_fast.map(|s| (s.feature, s.cut, s.gain.to_bits(), s.left_count)),
+                split_ref.map(|s| (s.feature, s.cut, s.gain.to_bits(), s.left_count)),
+                "mismatch at n={n}, max_bins={max_bins}"
+            );
         }
     }
 }

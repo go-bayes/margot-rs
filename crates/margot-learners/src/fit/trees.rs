@@ -313,126 +313,147 @@ impl TreeModel {
     ) -> Result<(), Failure> {
         const BLOCK: usize = 256;
         let n = features.rows();
+        let p = features.names().len();
         match self {
-            Self::Scalar(model) => match model.aggregation {
-                Aggregation::Average { anchor, delta_mean } => {
-                    if model.trees.is_empty() {
-                        return Err(Failure::NumericalFailure);
-                    }
-                    let inv_count = model.trees.len() as f64;
-                    let mut sums = [0.0_f64; BLOCK];
-                    for start in (0..n).step_by(BLOCK) {
-                        let len = (n - start).min(BLOCK);
-                        sums[..len].fill(0.0);
-                        for tree in &model.trees {
-                            tree.predict_add_block(features, start, &mut sums[..len], |dst, v| {
-                                *dst += v;
-                            })?;
+            Self::Scalar(model) => {
+                let valid_dags = n >= 4 && model.trees.iter().all(|t| t.is_valid_scalar_dag(p));
+                match model.aggregation {
+                    Aggregation::Average { anchor, delta_mean } => {
+                        if model.trees.is_empty() {
+                            return Err(Failure::NumericalFailure);
                         }
-                        for (offset, &sum) in sums[..len].iter().enumerate() {
-                            let pred = anchor + (delta_mean + sum / inv_count);
-                            super::finite(&[pred])?;
-                            emit(start + offset, &[pred])?;
-                        }
-                    }
-                    Ok(())
-                }
-                Aggregation::Boost {
-                    initial,
-                    anchor,
-                    delta_mean,
-                    rate,
-                    logistic,
-                } => {
-                    let mut scores = [0.0_f64; BLOCK];
-                    for start in (0..n).step_by(BLOCK) {
-                        let len = (n - start).min(BLOCK);
-                        scores[..len].fill(initial);
-                        for tree in &model.trees {
-                            tree.predict_add_block(
-                                features,
-                                start,
-                                &mut scores[..len],
-                                |dst, v| {
-                                    *dst += rate.increment(v);
-                                },
-                            )?;
-                        }
-                        for (offset, &score) in scores[..len].iter().enumerate() {
-                            super::finite(&[score])?;
-                            let pred = if logistic {
-                                link::probabilities(score).0
-                            } else {
-                                anchor + (delta_mean + score)
-                            };
-                            super::finite(&[pred])?;
-                            emit(start + offset, &[pred])?;
-                        }
-                    }
-                    Ok(())
-                }
-                Aggregation::Posterior {
-                    centre,
-                    delta_mean,
-                    scale,
-                    sweeps,
-                    n_trees,
-                    logistic,
-                } => {
-                    if sweeps == 0
-                        || sweeps.checked_mul(n_trees) != Some(model.trees.len())
-                        || (n_trees == 0 && (logistic || scale != 0.0))
-                    {
-                        return Err(Failure::NumericalFailure);
-                    }
-                    if logistic {
-                        let mut prob_sum = [0.0_f64; BLOCK];
-                        let mut logits = [0.0_f64; BLOCK];
-                        for start in (0..n).step_by(BLOCK) {
-                            let len = (n - start).min(BLOCK);
-                            prob_sum[..len].fill(0.0);
-                            for sweep in model.trees.chunks_exact(n_trees) {
-                                logits[..len].fill(centre);
-                                for tree in sweep {
-                                    tree.predict_add_block(
-                                        features,
-                                        start,
-                                        &mut logits[..len],
-                                        |dst, v| {
-                                            *dst += v;
-                                        },
-                                    )?;
-                                }
-                                for (p, &logit) in prob_sum[..len].iter_mut().zip(&logits[..len]) {
-                                    *p += link::probabilities(logit).0;
-                                }
-                            }
-                            for (offset, &p) in prob_sum[..len].iter().enumerate() {
-                                let pred = p / sweeps as f64;
-                                super::finite(&[pred])?;
-                                emit(start + offset, &[pred])?;
-                            }
-                        }
-                    } else {
+                        let inv_count = model.trees.len() as f64;
                         let mut sums = [0.0_f64; BLOCK];
                         for start in (0..n).step_by(BLOCK) {
                             let len = (n - start).min(BLOCK);
                             sums[..len].fill(0.0);
                             for tree in &model.trees {
-                                for (offset, dst) in sums[..len].iter_mut().enumerate() {
-                                    *dst += tree.predict(features.row(start + offset))?;
-                                }
+                                tree.predict_add_block_validated(
+                                    features,
+                                    start,
+                                    &mut sums[..len],
+                                    valid_dags,
+                                    |dst, v| {
+                                        *dst += v;
+                                    },
+                                )?;
                             }
                             for (offset, &sum) in sums[..len].iter().enumerate() {
-                                let pred = centre + (delta_mean + scale * (sum / sweeps as f64));
+                                let pred = anchor + (delta_mean + sum / inv_count);
                                 super::finite(&[pred])?;
                                 emit(start + offset, &[pred])?;
                             }
                         }
+                        Ok(())
                     }
-                    Ok(())
+                    Aggregation::Boost {
+                        initial,
+                        anchor,
+                        delta_mean,
+                        rate,
+                        logistic,
+                    } => {
+                        let mut scores = [0.0_f64; BLOCK];
+                        for start in (0..n).step_by(BLOCK) {
+                            let len = (n - start).min(BLOCK);
+                            scores[..len].fill(initial);
+                            for tree in &model.trees {
+                                tree.predict_add_block_validated(
+                                    features,
+                                    start,
+                                    &mut scores[..len],
+                                    valid_dags,
+                                    |dst, v| {
+                                        *dst += rate.increment(v);
+                                    },
+                                )?;
+                            }
+                            for (offset, &score) in scores[..len].iter().enumerate() {
+                                super::finite(&[score])?;
+                                let pred = if logistic {
+                                    link::probabilities(score).0
+                                } else {
+                                    anchor + (delta_mean + score)
+                                };
+                                super::finite(&[pred])?;
+                                emit(start + offset, &[pred])?;
+                            }
+                        }
+                        Ok(())
+                    }
+                    Aggregation::Posterior {
+                        centre,
+                        delta_mean,
+                        scale,
+                        sweeps,
+                        n_trees,
+                        logistic,
+                    } => {
+                        if sweeps == 0
+                            || sweeps.checked_mul(n_trees) != Some(model.trees.len())
+                            || (n_trees == 0 && (logistic || scale != 0.0))
+                        {
+                            return Err(Failure::NumericalFailure);
+                        }
+                        if logistic {
+                            let mut prob_sum = [0.0_f64; BLOCK];
+                            let mut logits = [0.0_f64; BLOCK];
+                            for start in (0..n).step_by(BLOCK) {
+                                let len = (n - start).min(BLOCK);
+                                prob_sum[..len].fill(0.0);
+                                for sweep in model.trees.chunks_exact(n_trees) {
+                                    logits[..len].fill(centre);
+                                    for tree in sweep {
+                                        tree.predict_add_block_validated(
+                                            features,
+                                            start,
+                                            &mut logits[..len],
+                                            valid_dags,
+                                            |dst, v| {
+                                                *dst += v;
+                                            },
+                                        )?;
+                                    }
+                                    for (p, &logit) in
+                                        prob_sum[..len].iter_mut().zip(&logits[..len])
+                                    {
+                                        *p += link::probabilities(logit).0;
+                                    }
+                                }
+                                for (offset, &p) in prob_sum[..len].iter().enumerate() {
+                                    let pred = p / sweeps as f64;
+                                    super::finite(&[pred])?;
+                                    emit(start + offset, &[pred])?;
+                                }
+                            }
+                        } else {
+                            let mut sums = [0.0_f64; BLOCK];
+                            for start in (0..n).step_by(BLOCK) {
+                                let len = (n - start).min(BLOCK);
+                                sums[..len].fill(0.0);
+                                for tree in &model.trees {
+                                    tree.predict_add_block_validated(
+                                        features,
+                                        start,
+                                        &mut sums[..len],
+                                        valid_dags,
+                                        |dst, v| {
+                                            *dst += v;
+                                        },
+                                    )?;
+                                }
+                                for (offset, &sum) in sums[..len].iter().enumerate() {
+                                    let pred =
+                                        centre + (delta_mean + scale * (sum / sweeps as f64));
+                                    super::finite(&[pred])?;
+                                    emit(start + offset, &[pred])?;
+                                }
+                            }
+                        }
+                        Ok(())
+                    }
                 }
-            },
+            }
             Self::Categorical(model) => model.predict_batch_slices(features, emit),
         }
     }

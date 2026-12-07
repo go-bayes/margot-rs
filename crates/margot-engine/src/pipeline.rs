@@ -459,6 +459,11 @@ fn predict_kernel(
     }
     let p = view.names().len();
     let mut result = vec![0.0; view.len()];
+    if view.is_empty() {
+        return Ok(result);
+    }
+    // Validate outcome/domain contract once before streaming rows without per-row Vecs.
+    let _ = view.kernel_features(0, kernel)?;
     let mut chunk_data = Vec::new();
     let mut sources = Vec::new();
     for start in (0..view.len()).step_by(1024) {
@@ -469,19 +474,12 @@ fn predict_kernel(
         sources.clear();
         sources.reserve(count);
         for i in start..end {
-            // Validate outcome/domain contract on the first row and stream without per-row Vecs.
-            if i == start {
-                let row = view.kernel_features(i, kernel)?;
-                sources.push(kernel.index(*row.last().expect("current exposure") as i32)?);
-                chunk_data.extend_from_slice(&row);
-            } else {
-                view.push_features_into(i, &mut chunk_data)
-                    .ok_or(DataError("unknown prediction row"))?;
-                let current = *chunk_data
-                    .last()
-                    .expect("outcome history includes current exposure");
-                sources.push(kernel.index(current as i32)?);
-            }
+            view.push_features_into(i, &mut chunk_data)
+                .ok_or(DataError("unknown prediction row"))?;
+            let current = *chunk_data
+                .last()
+                .expect("outcome history includes current exposure");
+            sources.push(kernel.index(current as i32)?);
         }
         for (d, &level) in kernel.domain().iter().enumerate() {
             let mut rows_and_weights = Vec::new();

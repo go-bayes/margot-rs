@@ -150,7 +150,7 @@ pub(crate) struct LawRequest<'a, 'data> {
     pub(crate) context_digest: Option<&'a str>,
     pub(crate) shift_digest: Option<&'a str>,
     pub(crate) row_digests: [Option<&'a str>; 2],
-    pub(crate) views: [Option<PredictionView<'data>>; 2],
+    pub(crate) views: [Option<&'a PredictionView<'data>>; 2],
 }
 
 #[derive(Serialize)]
@@ -787,12 +787,8 @@ impl LawStore {
 
     fn expected_side_counts(request: &LawRequest<'_, '_>, width: usize) -> [usize; 2] {
         [
-            request.views[0]
-                .as_ref()
-                .map_or(0, |v| v.len().saturating_mul(width)),
-            request.views[1]
-                .as_ref()
-                .map_or(0, |v| v.len().saturating_mul(width)),
+            request.views[0].map_or(0, |v| v.len().saturating_mul(width)),
+            request.views[1].map_or(0, |v| v.len().saturating_mul(width)),
         ]
     }
 

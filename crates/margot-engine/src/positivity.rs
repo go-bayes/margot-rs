@@ -477,6 +477,11 @@ fn fit_positivity_task(
         inner_folds: config.inner_folds,
         root_seed: config.root_seed,
     };
+    let train_view = store
+        .is_some()
+        .then(|| part.predict_on(Side::Training, role))
+        .transpose()?;
+    let valid_view = part.predict_on(Side::Validation, role)?;
     let request = LawRequest {
         role,
         task,
@@ -485,13 +490,7 @@ fn fit_positivity_task(
         context_digest,
         shift_digest: None,
         row_digests: [None, None],
-        views: [
-            store
-                .is_some()
-                .then(|| part.predict_on(Side::Training, role))
-                .transpose()?,
-            Some(part.predict_on(Side::Validation, role)?),
-        ],
+        views: [train_view.as_ref(), Some(&valid_view)],
     };
     let fit = || {
         let (model, record) = fit_with(

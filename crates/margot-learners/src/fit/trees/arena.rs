@@ -154,6 +154,11 @@ impl HistogramBinner {
         positive: &[usize],
         sizes: &[usize],
     ) -> Result<Vec<Self>, Failure> {
+        #[cfg(target_arch = "aarch64")]
+        const MAX_ROW_MAJOR_HIST_BYTES: usize = 112 * 1024;
+        #[cfg(not(target_arch = "aarch64"))]
+        const MAX_ROW_MAJOR_HIST_BYTES: usize = 32 * 1024;
+
         let n = r.features.rows();
         let p = r.features.names().len();
         let mut layouts: Vec<_> = sizes
@@ -165,7 +170,7 @@ impl HistogramBinner {
                     cuts: Vec::with_capacity(p),
                     offsets,
                     codes: vec![0; n * p],
-                    row_codes: vec![0; n * p],
+                    row_codes: Vec::new(),
                     non_constant: Vec::with_capacity(p),
                     smallest_feature: None,
                     n,
@@ -175,11 +180,14 @@ impl HistogramBinner {
                 }
             })
             .collect();
+        let mut col_vals = Vec::with_capacity(positive.len());
         let mut values = Vec::with_capacity(positive.len());
         for j in 0..p {
             r.active()?;
+            col_vals.clear();
+            col_vals.extend(positive.iter().map(|&i| r.features.row(i)[j]));
             values.clear();
-            values.extend(positive.iter().map(|&i| r.features.row(i)[j]));
+            values.extend_from_slice(&col_vals);
             values.sort_unstable_by(f64::total_cmp);
             for layout in &mut layouts {
                 let thresholds = Self::thresholds(&values, layout.max_bins);
@@ -195,17 +203,26 @@ impl HistogramBinner {
                         layout.smallest_feature = Some(j);
                     }
                     let column = &mut layout.codes[j * n..(j + 1) * n];
-                    for &i in positive {
-                        let value = r.features.row(i)[j];
-                        let code = thresholds.partition_point(|&cut| cut < value) as u8;
-                        column[i] = code;
-                        layout.row_codes[i * p + j] = code;
+                    for (&i, &value) in positive.iter().zip(&col_vals) {
+                        column[i] = thresholds.partition_point(|&cut| cut < value) as u8;
                     }
                 }
                 layout
                     .offsets
                     .push(layout.offsets[j] + thresholds.len() + 1);
                 layout.cuts.push(thresholds);
+            }
+        }
+        for layout in &mut layouts {
+            if layout.offsets[p] * size_of::<Totals>() <= MAX_ROW_MAJOR_HIST_BYTES {
+                let mut row_codes = vec![0u8; n * p];
+                for &j in &layout.non_constant {
+                    let column = &layout.codes[j * n..(j + 1) * n];
+                    for &i in positive {
+                        row_codes[i * p + j] = column[i];
+                    }
+                }
+                layout.row_codes = row_codes;
             }
         }
         Ok(layouts)

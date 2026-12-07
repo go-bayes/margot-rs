@@ -1603,9 +1603,12 @@ impl<'a, const A: usize> Runner<'a, A> {
     }
 
     fn partition_digest(&self, path: &str, part: &MultiWavePartition<'_>) -> String {
-        self.shared_cache.partition_digest(path, || {
-            ordered_digest(&SIDES.map(|s| ordered_sequence(part.row_ids(s))))
-        })
+        self.shared_cache.partition_digest(
+            path,
+            part.row_ids(Side::Training).len(),
+            part.row_ids(Side::Validation).len(),
+            || ordered_digest(&SIDES.map(|s| ordered_sequence(part.row_ids(s)))),
+        )
     }
 
     fn risk_row_digest(
@@ -1615,9 +1618,10 @@ impl<'a, const A: usize> Runner<'a, A> {
         occasion: usize,
         view: &PredictionView<'_>,
     ) -> String {
-        self.shared_cache.risk_row_digest(path, side, occasion, || {
-            ordered_digest(&ordered_sequence(view.row_ids()))
-        })
+        self.shared_cache
+            .risk_row_digest(path, side, occasion, view.len(), || {
+                ordered_digest(&ordered_sequence(view.row_ids()))
+            })
     }
 
     fn arm_wave_is_identity(&self, a: usize, t: usize) -> bool {
@@ -1757,7 +1761,7 @@ impl<'a, const A: usize> Runner<'a, A> {
                     context_digest,
                     shift_digest: None,
                     row_digests: [train_row_digest.as_deref(), Some(valid_row_digest.as_str())],
-                    views: [train_view, Some(valid_view)],
+                    views: [train_view.as_ref(), Some(&valid_view)],
                 };
                 let fit = || {
                     let (model, record) = if role == Role::Exposure(t) && self.is_continuous {
@@ -2218,15 +2222,16 @@ impl<const A: usize> Runner<'_, A> {
 
         if let Some((store, cohort)) = self.law_store.filter(|_| untuned) {
             let partition_digest = self.partition_digest(path, part);
-            let train_view_proto = include_training
+            let train_view = include_training
                 .then(|| part.predict_on(Side::Training, role))
                 .transpose()?;
-            let valid_view_proto = part.predict_on(Side::Validation, role)?;
-            let train_row_digest = train_view_proto
+            let valid_view = part.predict_on(Side::Validation, role)?;
+            let train_row_digest = train_view
                 .as_ref()
                 .map(|v| self.risk_row_digest(path, 0, t, v));
-            let valid_row_digest = self.risk_row_digest(path, 1, t, &valid_view_proto);
+            let valid_row_digest = self.risk_row_digest(path, 1, t, &valid_view);
             let row_digests = [train_row_digest.as_deref(), Some(valid_row_digest.as_str())];
+            let views = [train_view.as_ref(), Some(&valid_view)];
 
             let mut context_digests = Vec::with_capacity(A);
             let mut shift_digests = Vec::with_capacity(A);
@@ -2269,12 +2274,7 @@ impl<const A: usize> Runner<'_, A> {
                     context_digest: Some(&context_digests[a]),
                     shift_digest: shift_digests[a].as_deref(),
                     row_digests,
-                    views: [
-                        include_training
-                            .then(|| part.predict_on(Side::Training, role))
-                            .transpose()?,
-                        Some(part.predict_on(Side::Validation, role)?),
-                    ],
+                    views,
                 });
             }
 
@@ -2301,12 +2301,12 @@ impl<const A: usize> Runner<'_, A> {
                     )?]
                 } else {
                     let slots = options.threads.min(missed.len());
+                    let jobs: Vec<(usize, usize)> = missed.iter().copied().enumerate().collect();
                     map_ordered_budgeted(
-                        missed.clone(),
+                        jobs,
                         slots,
                         options.budget.as_deref(),
-                        |a| {
-                            let idx = missed.iter().position(|&m| m == a).unwrap_or(0);
+                        |(idx, a)| {
                             let arm_threads = thread_budget(options.threads, slots, idx);
                             self.fit_earlier_arm(
                                 part,
@@ -2448,7 +2448,7 @@ impl<const A: usize> Runner<'_, A> {
                 context_digest: Some(ctx),
                 shift_digest: None,
                 row_digests,
-                views: [train_view, Some(valid_view)],
+                views: [train_view.as_ref(), Some(&valid_view)],
             };
             let (fit, recovered) = store.get_or_fit(
                 cohort,
@@ -2500,7 +2500,7 @@ impl<const A: usize> Runner<'_, A> {
             context_digest: None,
             shift_digest: None,
             row_digests,
-            views: [train_view, Some(valid_view)],
+            views: [train_view.as_ref(), Some(&valid_view)],
         };
         let domain = self.domain;
         if self.policies.iter().any(|arm| {

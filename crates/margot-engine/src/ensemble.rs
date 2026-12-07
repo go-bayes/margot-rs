@@ -718,19 +718,21 @@ fn prediction_batches_of<'a>(
 ) -> impl Iterator<Item = Result<DesignMatrix>> + 'a {
     (0..view.len()).step_by(batch_size).map(move |start| {
         let end = (start + batch_size).min(view.len());
-        let mut ids = Vec::with_capacity(end - start);
-        let mut values = Vec::with_capacity((end - start) * view.names().len());
+        let rows = end - start;
+        let mut values = Vec::with_capacity(rows * view.names().len());
         for i in start..end {
-            ids.push(view.row_id(i).unwrap().to_owned());
-            let row = match policy {
-                Some(p) => view.shifted_features(i, p)?,
+            match policy {
+                Some(p) => view.push_shifted_into(i, p, &mut values)?,
                 None => view
-                    .features(i)
+                    .push_features_into(i, &mut values)
                     .ok_or(DataError("missing prediction row"))?,
-            };
-            values.extend(row);
+            }
         }
-        Ok(DesignMatrix::new(ids, view.names().to_vec(), values)?)
+        Ok(DesignMatrix::new_scoring(
+            view.names().to_vec(),
+            rows,
+            values,
+        )?)
     })
 }
 

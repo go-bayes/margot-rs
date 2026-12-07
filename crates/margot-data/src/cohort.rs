@@ -613,12 +613,13 @@ impl<'a> PredictionView<'a> {
         matches!(self.mode, ViewMode::Paired { .. })
     }
 
-    /// Evaluate Q at a continuous shifted exposure while retaining the observed history.
-    pub fn shifted_continuous_features(
+    /// Append Q features at a continuous shifted exposure directly into `out`.
+    pub fn push_shifted_continuous_into(
         &self,
         position: usize,
         shifted: &[Option<f64>],
-    ) -> Result<Vec<f64>> {
+        out: &mut Vec<f64>,
+    ) -> Result<()> {
         if !self.is_outcome || !self.domain.is_empty() {
             return Err(DataError(
                 "continuous shift requires an outcome regression on a continuous exposure cohort",
@@ -634,30 +635,51 @@ impl<'a> PredictionView<'a> {
             .flatten()
             .filter(|v| v.is_finite())
             .ok_or(DataError("missing or nonfinite shifted exposure"))?;
-        let mut features = self
-            .features(position)
+        self.push_features_into(position, out)
             .ok_or(DataError("unknown prediction row"))?;
-        let current = features
+        let current = out
             .last_mut()
             .expect("outcome history includes current exposure");
         *current = shifted_val;
+        Ok(())
+    }
+
+    /// Evaluate Q at a continuous shifted exposure while retaining the observed history.
+    pub fn shifted_continuous_features(
+        &self,
+        position: usize,
+        shifted: &[Option<f64>],
+    ) -> Result<Vec<f64>> {
+        let mut features = Vec::with_capacity(self.columns.len());
+        self.push_shifted_continuous_into(position, shifted, &mut features)?;
         Ok(features)
     }
 
-    /// Evaluate Q at the shifted exposure while retaining the observed history.
-    pub fn shifted_features(&self, position: usize, policy: &TransitionKernel) -> Result<Vec<f64>> {
+    /// Append Q features at the shifted discrete exposure directly into `out`.
+    pub fn push_shifted_into(
+        &self,
+        position: usize,
+        policy: &TransitionKernel,
+        out: &mut Vec<f64>,
+    ) -> Result<()> {
         if !self.is_outcome || self.domain != policy.domain() {
             return Err(DataError(
                 "shift requires an outcome regression and a matching policy domain",
             ));
         }
-        let mut features = self
-            .features(position)
+        self.push_features_into(position, out)
             .ok_or(DataError("unknown prediction row"))?;
-        let current = features
+        let current = out
             .last_mut()
             .expect("outcome history includes current exposure");
         *current = f64::from(policy.assign(*current as i32)?);
+        Ok(())
+    }
+
+    /// Evaluate Q at the shifted exposure while retaining the observed history.
+    pub fn shifted_features(&self, position: usize, policy: &TransitionKernel) -> Result<Vec<f64>> {
+        let mut features = Vec::with_capacity(self.columns.len());
+        self.push_shifted_into(position, policy, &mut features)?;
         Ok(features)
     }
     pub fn kernel_features(&self, position: usize, policy: &TransitionKernel) -> Result<Vec<f64>> {
@@ -705,7 +727,8 @@ impl<'a> PredictionView<'a> {
             end: self.len(),
         }
     }
-    pub fn features(&self, position: usize) -> Option<Vec<f64>> {
+    /// Append this row's predictor values into `out` without a per-row allocation.
+    pub fn push_features_into(&self, position: usize, out: &mut Vec<f64>) -> Option<()> {
         let (i, override_last) = match self.mode {
             ViewMode::Standard => (*self.rows.get(position)?, None),
             ViewMode::Paired { shifted, .. } => {
@@ -719,7 +742,7 @@ impl<'a> PredictionView<'a> {
             }
         };
         let p = self.columns.len();
-        let mut out = Vec::with_capacity(p);
+        let start = out.len();
         for (idx, col) in self.columns.iter().enumerate() {
             let val = if idx + 1 == p && override_last.is_some() {
                 override_last
@@ -728,9 +751,56 @@ impl<'a> PredictionView<'a> {
                     Column::Real(v) => v[i],
                     Column::Exposure(v) => v[i].map(f64::from),
                 }
-            }?;
+            };
+            let Some(val) = val else {
+                out.truncate(start);
+                return None;
+            };
             out.push(val);
         }
+        Some(())
+    }
+
+    /// Compare a materialised row slice against this view row without allocating.
+    pub fn row_matches(&self, position: usize, row: &[f64]) -> bool {
+        let p = self.columns.len();
+        if row.len() != p {
+            return false;
+        }
+        let Some((i, override_last)) = (match self.mode {
+            ViewMode::Standard => self.rows.get(position).map(|&i| (i, None)),
+            ViewMode::Paired { shifted, .. } => {
+                let m = self.rows.len();
+                if position < m {
+                    Some((self.rows[position], None))
+                } else {
+                    self.rows
+                        .get(position - m)
+                        .and_then(|&i| Some((i, Some(shifted.get(i).copied().flatten()?))))
+                }
+            }
+        }) else {
+            return false;
+        };
+        for (idx, (col, &expected)) in self.columns.iter().zip(row).enumerate() {
+            let actual = if idx + 1 == p && override_last.is_some() {
+                override_last
+            } else {
+                match col {
+                    Column::Real(v) => v[i],
+                    Column::Exposure(v) => v[i].map(f64::from),
+                }
+            };
+            if actual != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn features(&self, position: usize) -> Option<Vec<f64>> {
+        let mut out = Vec::with_capacity(self.columns.len());
+        self.push_features_into(position, &mut out)?;
         Some(out)
     }
 }

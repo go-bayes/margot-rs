@@ -34,10 +34,12 @@ pub struct DesignMatrix {
     ids: Vec<String>,
     names: Vec<String>,
     data: Vec<f64>,
+    rows: usize,
 }
 impl DesignMatrix {
     pub fn new(ids: Vec<String>, names: Vec<String>, data: Vec<f64>) -> Result<Self, Failure> {
-        if ids.len().checked_mul(names.len()) != Some(data.len())
+        let rows = ids.len();
+        if rows.checked_mul(names.len()) != Some(data.len())
             || data.iter().any(|v| !v.is_finite())
         {
             return Err(Failure::InvalidDesign);
@@ -49,16 +51,54 @@ impl DesignMatrix {
                 return Err(Failure::InvalidDesign);
             }
         }
-        Ok(Self { ids, names, data })
+        Ok(Self {
+            ids,
+            names,
+            data,
+            rows,
+        })
+    }
+    /// Construct a scoring-only design matrix without cloning row IDs or building an ID set.
+    pub fn new_scoring(
+        names: Vec<String>,
+        rows: usize,
+        data: Vec<f64>,
+    ) -> Result<Self, Failure> {
+        if rows.checked_mul(names.len()) != Some(data.len())
+            || data.iter().any(|v| !v.is_finite())
+            || names.iter().any(String::is_empty)
+            || names.iter().collect::<BTreeSet<_>>().len() != names.len()
+        {
+            return Err(Failure::InvalidDesign);
+        }
+        Ok(Self {
+            ids: Vec::new(),
+            names,
+            data,
+            rows,
+        })
     }
     pub fn from_view(view: &PredictionView<'_>) -> Result<Self, Failure> {
-        let mut ids = Vec::with_capacity(view.len());
-        let mut values = Vec::with_capacity(view.len() * view.names().len());
-        for i in 0..view.len() {
+        let rows = view.len();
+        let names = view.names().to_vec();
+        let mut ids = Vec::with_capacity(rows);
+        let mut values = Vec::with_capacity(rows * names.len());
+        for i in 0..rows {
             ids.push(view.row_id(i).ok_or(Failure::InvalidDesign)?.to_owned());
-            values.extend(view.features(i).ok_or(Failure::InvalidDesign)?);
+            view.push_features_into(i, &mut values)
+                .ok_or(Failure::InvalidDesign)?;
         }
-        Self::new(ids, view.names().to_vec(), values)
+        if rows.checked_mul(names.len()) != Some(values.len())
+            || values.iter().any(|v| !v.is_finite())
+        {
+            return Err(Failure::InvalidDesign);
+        }
+        Ok(Self {
+            ids,
+            names,
+            data: values,
+            rows,
+        })
     }
     pub fn row_ids(&self) -> &[String] {
         &self.ids
@@ -71,7 +111,7 @@ impl DesignMatrix {
         &self.data[i * p..(i + 1) * p]
     }
     pub fn rows(&self) -> usize {
-        self.ids.len()
+        self.rows
     }
 }
 
@@ -162,9 +202,10 @@ impl<'a> FitRequest<'a> {
         let predictors = view.predictors();
         if features.names() != predictors.names()
             || features.rows() != predictors.len()
+            || features.row_ids().len() != predictors.len()
             || (0..features.rows()).any(|i| {
                 predictors.row_id(i) != Some(features.row_ids()[i].as_str())
-                    || predictors.features(i).as_deref() != Some(features.row(i))
+                    || !predictors.row_matches(i, features.row(i))
             })
         {
             return Err(Failure::InvalidDesign);
@@ -421,7 +462,7 @@ impl FittedModel {
         if let ModelForm::Trees(trees) = &self.form {
             return trees.predict_batch_slices(req.features, |i, slice| {
                 validate(slice)?;
-                emit(&req.features.ids[i], slice)
+                emit(req.features.ids.get(i).map_or("", String::as_str), slice)
             });
         }
         let mut buf = Vec::with_capacity(width.max(2));
@@ -488,7 +529,7 @@ impl FittedModel {
                 raw_slice
             };
             validate(slice)?;
-            emit(&req.features.ids[i], slice)?;
+            emit(req.features.ids.get(i).map_or("", String::as_str), slice)?;
         }
         Ok(())
     }

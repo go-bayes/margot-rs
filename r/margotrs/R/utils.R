@@ -194,8 +194,8 @@ NULL
   if (!is.list(library) || !length(library) || !is.null(names(library))) {
     stop("expected an unnamed nonempty list of candidates for ", role, call. = FALSE)
   }
-  binary <- c("mean", "logistic", "forest", "hist_gbm", "xbart")
-  real <- c("mean", "ridge", "lasso", "elastic_net", "forest", "hist_gbm", "xbart")
+  binary <- c("mean", "logistic", "forest", "hist_gbm", "xbart", "hal")
+  real <- c("mean", "ridge", "lasso", "elastic_net", "forest", "hist_gbm", "xbart", "hal")
   allowed <- switch(role,
     exposure = c("mean", "multinomial", "proportional_odds", "forest", "hist_gbm"),
     density_ratio = binary,
@@ -209,11 +209,24 @@ NULL
     if (!is.list(candidate) || is.null(candidate[["algorithm"]])) {
       stop("missing algorithm for ", role, " candidate ", j, call. = FALSE)
     }
-    algorithm <- candidate[["algorithm"]]
-    if (is.list(algorithm) && length(algorithm) == 1L) algorithm <- names(algorithm)
+    raw_alg <- candidate[["algorithm"]]
+    is_tagged <- is.list(raw_alg) && length(raw_alg) == 1L
+    algorithm <- if (is_tagged) names(raw_alg) else raw_alg
     if (!is.character(algorithm) || length(algorithm) != 1L || !is.null(dim(algorithm)) ||
         is.na(algorithm) || !nzchar(algorithm)) {
       stop("expected one algorithm name for ", role, " candidate ", j, call. = FALSE)
+    }
+    if (identical(algorithm, "hal")) {
+      if (!is_tagged || !is.list(raw_alg[[1L]])) {
+        stop("algorithm 'hal' requires a tagged configuration list, e.g. list(hal = list())", call. = FALSE)
+      }
+      hal_cfg <- raw_alg[[1L]]
+      if (length(hal_cfg) > 0L) {
+        nms <- names(hal_cfg)
+        if (is.null(nms) || anyNA(nms) || any(!nzchar(nms)) || anyDuplicated(nms)) {
+          stop("algorithm 'hal' configuration must use unique field names", call. = FALSE)
+        }
+      }
     }
     if (!algorithm %in% allowed) {
       stop("incompatible algorithm '", algorithm, "' for ", role,

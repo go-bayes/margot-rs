@@ -1,11 +1,13 @@
 use super::*;
 mod elastic;
+mod hal;
 mod ordinal;
 pub(crate) mod trees;
 use crate::numeric::{
     cholesky, factor_cholesky, finite, inner, norm, relative_norm, solve_factored, Weights,
 };
 pub use elastic::{CvPenaltyGrid, WeightedElasticNetLearner};
+pub use hal::{HalConfig, HalDiagnostics, HalModel, HalTerm, WeightedHalLearner};
 pub(crate) use ordinal::probabilities as ordinal_probabilities;
 use std::{collections::BTreeMap, time::Instant};
 
@@ -426,6 +428,7 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
                 algorithm
             },
             trees: None,
+            hal: None,
             elastic_net: match method {
                 Method::Elastic {
                     alpha, standardize, ..

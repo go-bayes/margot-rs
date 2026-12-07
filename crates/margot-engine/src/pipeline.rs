@@ -1120,6 +1120,7 @@ impl Runner<'_> {
             threads: self.threads,
             budget: None,
             cancel: self.cancel.clone(),
+            recursive_targets: false,
         }
     }
 
@@ -1358,8 +1359,18 @@ impl Runner<'_> {
             }
             stage_views(child, cache, spec.inner_folds, context, key, score, arm)
         };
-        let (predictions, record) =
-            stage_model(part, spec, context, arm, policy, options, &mut prepare)?;
+        let (predictions, record) = stage_model(
+            part,
+            spec,
+            context,
+            arm,
+            policy,
+            FitOptions {
+                recursive_targets: true,
+                ..options
+            },
+            &mut prepare,
+        )?;
         self.learning.push(record);
         self.times.stage_one_seconds +=
             (started.elapsed().as_secs_f64() - (downstream_seconds(self) - before)).max(0.0);
@@ -1966,7 +1977,7 @@ fn fit_outer_fold(
             .config
             .stage_one
             .iter()
-            .all(|c| c.penalty_grid.is_none())
+            .all(|c| !c.uses_penalty_cv() && !c.uses_auto_hal_path())
         && saved.iter().all(|(_, phase)| matches!(phase, Ok(None)));
     let mut fits = if parallel {
         runner.parallel_stage_one(&part, &context, &mut cache)?

@@ -573,6 +573,7 @@ pub(super) fn fit(
             algorithm: "weighted_xbart_v1",
             elastic_net: None,
             trees: Some(diagnostics),
+            hal: None,
             objective_definition: if binary {
                 "normalised training log loss at the average retained probability"
             } else {

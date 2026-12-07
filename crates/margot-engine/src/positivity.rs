@@ -733,6 +733,7 @@ fn fit_positivity_task(
                 threads,
                 budget: None,
                 cancel: None,
+                recursive_targets: false,
             },
             &mut |p, _, score| match views_mode {
                 PositivityViews::Ordinary => Ok(Views {

@@ -5,9 +5,9 @@
 \title{Build a candidate learner library for one nuisance role}
 \usage{
 margotrs_library(
-  preset = c("linear", "trees_4fam", "five_fam_xbart", "exposure_linear",
-    "exposure_nonlinear", "observation_linear", "observation_nonlinear",
-    "density_ratio_linear", "density_ratio_nonlinear"),
+  preset = c("linear", "trees_4fam", "five_fam_xbart", "hal", "six_fam_hal",
+    "exposure_linear", "exposure_nonlinear", "observation_linear",
+    "observation_nonlinear", "density_ratio_linear", "density_ratio_nonlinear"),
   outcome_kind = NULL,
   n_trees = 80L,
   n_rounds = 80L,
@@ -17,30 +17,41 @@ margotrs_library(
   xbart_prior_beta = 1.25,
   xbart_leaf_prior_scale = NULL,
   glm_penalty = NULL,
-  glm_standardize = TRUE
+  glm_standardize = TRUE,
+  hal_max_degree = 2L,
+  hal_max_knots_1d = 16L,
+  hal_max_knots_2d = 5L,
+  hal_screen_features = 12L,
+  hal_max_2d_basis = 384L,
+  hal_n_lambda = 16L,
+  hal_penalty = 1e-4
 )
 }
 \arguments{
 \item{preset}{Character scalar preset name: one of \code{"linear"},
-\code{"trees_4fam"}, \code{"five_fam_xbart"}, \code{"exposure_linear"},
-\code{"exposure_nonlinear"}, \code{"observation_linear"}, \code{"observation_nonlinear"},
-\code{"density_ratio_linear"}, or \code{"density_ratio_nonlinear"}.}
+\code{"trees_4fam"}, \code{"five_fam_xbart"}, \code{"hal"}, \code{"six_fam_hal"},
+\code{"exposure_linear"}, \code{"exposure_nonlinear"}, \code{"observation_linear"},
+\code{"observation_nonlinear"}, \code{"density_ratio_linear"}, or
+\code{"density_ratio_nonlinear"}.}
 
 \item{outcome_kind}{Required (\code{"continuous"} or \code{"binary"}) for outcome
-presets (\code{"linear"}, \code{"trees_4fam"}, \code{"five_fam_xbart"}); must be \code{NULL}
+presets (\code{"linear"}, \code{"trees_4fam"}, \code{"five_fam_xbart"},
+\code{"hal"}, \code{"six_fam_hal"}); must be \code{NULL}
 for exposure and observation presets.}
 
 \item{n_trees}{Positive integer tree count for random forest candidates.}
 
 \item{n_rounds}{Positive integer boosting round count for histogram GBM.}
 
-\item{xbart_trees, xbart_burn_in, xbart_sweeps, xbart_prior_beta, xbart_leaf_prior_scale}{Tuning parameters for \code{"five_fam_xbart"}.}
+\item{xbart_trees, xbart_burn_in, xbart_sweeps, xbart_prior_beta, xbart_leaf_prior_scale}{Tuning parameters for \code{"five_fam_xbart"} and \code{"six_fam_hal"}.}
 
 \item{glm_penalty}{Optional positive numeric ridge/L2 penalty. Defaults to
 \code{1e-2} for exposure/observation presets and \code{1e-4} for outcome presets.}
 
 \item{glm_standardize}{Logical scalar controlling predictor standardisation
 in linear/GLM candidates. Defaults to \code{TRUE}.}
+
+\item{hal_max_degree, hal_max_knots_1d, hal_max_knots_2d, hal_screen_features, hal_max_2d_basis, hal_n_lambda, hal_penalty}{Tuning parameters for \code{"hal"} and \code{"six_fam_hal"} (screened zero-order Highly Adaptive Lasso). \code{hal_penalty} is used when \code{hal_n_lambda = 0L} (fixed-penalty mode).}
 }
 \value{
 An unnamed list of candidate learner specifications.

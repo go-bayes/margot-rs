@@ -5,7 +5,7 @@
 \title{Configure nuisance learner libraries for LMTP workflows}
 \usage{
 margotrs_lmtp_learners(
-  preset = c("trees_4fam", "five_fam_xbart", "linear"),
+  preset = c("trees_4fam", "five_fam_xbart", "hal", "six_fam_hal", "linear"),
   exposure_preset = c("exposure_nonlinear", "exposure_linear"),
   observation_preset = c("observation_nonlinear", "observation_linear"),
   learner_args = list(),
@@ -21,7 +21,7 @@ margotrs_lmtp_learners(
 }
 \arguments{
 \item{preset}{Outcome and \code{stage_one} preset: \code{"trees_4fam"} (default),
-\code{"five_fam_xbart"}, or \code{"linear"}.}
+\code{"five_fam_xbart"}, \code{"hal"}, \code{"six_fam_hal"}, or \code{"linear"}.}
 
 \item{exposure_preset}{Exposure preset: \code{"exposure_nonlinear"} (default) or
 \code{"exposure_linear"}.}

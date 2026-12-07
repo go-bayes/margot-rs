@@ -1331,6 +1331,8 @@ struct CompactCandidateView<'a> {
 #[derive(Serialize)]
 struct CompactPenaltyView<'a> {
     context: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    penalties: &'a Option<Vec<f64>>,
     losses: &'a [f64],
     selected: Option<f64>,
     failed_penalties: &'a [FailedPenalty],
@@ -1343,6 +1345,7 @@ impl Serialize for CompactTuning<'_> {
         for penalty in self.0 {
             seq.serialize_element(&CompactPenaltyView {
                 context: &penalty.context,
+                penalties: &penalty.penalties,
                 losses: &penalty.losses,
                 selected: penalty.selected,
                 failed_penalties: &penalty.failed_penalties,
@@ -1395,6 +1398,8 @@ struct CompactPenaltyDef {
     context: String,
     #[serde(default)]
     fold_membership: CompactFoldMap,
+    #[serde(default)]
+    penalties: Option<Vec<f64>>,
     #[serde(deserialize_with = "penalty_losses")]
     losses: Vec<f64>,
     selected: Option<f64>,
@@ -1484,6 +1489,7 @@ fn read_learning_row(
                     .map(|p| PenaltySelection {
                         context: p.context,
                         fold_membership: p.fold_membership,
+                        penalties: p.penalties,
                         losses: p.losses,
                         selected: p.selected,
                         failed_penalties: p.failed_penalties,
@@ -1952,7 +1958,11 @@ struct TargetPlan {
 
 impl TargetPlan {
     fn fixed_tail(self, config: &PipelineConfig) -> bool {
-        self.depth == 0 && matches!(config.stage_one.as_slice(), [c] if c.penalty_grid.is_none())
+        self.depth == 0
+            && matches!(
+                config.stage_one.as_slice(),
+                [c] if !c.uses_penalty_cv() && !c.uses_auto_hal_path()
+            )
     }
 
     fn child(self, waves: usize) -> Option<Self> {
@@ -1971,14 +1981,16 @@ impl TargetPlan {
 /// candidate scoring and the final refit. Different penalties share each split.
 fn planned_chain_count(config: &PipelineConfig, depth: usize) -> usize {
     let inner = usize::from(config.inner_folds);
-    let penalty: usize = config
+    let mut penalty_folds: std::collections::BTreeSet<usize> = config
         .stage_one
         .iter()
         .filter_map(|c| c.penalty_grid.as_ref())
         .map(|g| usize::from(g.folds))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .sum();
+        .collect();
+    if config.stage_one.iter().any(Candidate::uses_auto_hal_path) {
+        penalty_folds.insert(inner);
+    }
+    let penalty: usize = penalty_folds.into_iter().sum();
     let mut previous = 1usize;
     let mut count = 1usize; // the outer partition
     for _ in 0..depth {
@@ -2221,7 +2233,10 @@ impl<const A: usize> Runner<'_, A> {
         let options = self.options.clone();
         let untuned = plan.fixed_tail(config)
             || plan.depth == 0
-            || config.stage_one.iter().all(|c| c.penalty_grid.is_none());
+            || config
+                .stage_one
+                .iter()
+                .all(|c| !c.uses_penalty_cv() && !c.uses_auto_hal_path());
 
         if let Some((store, cohort)) = self.law_store.filter(|_| untuned) {
             let partition_digest = self.partition_digest(path, part);
@@ -2382,7 +2397,10 @@ impl<const A: usize> Runner<'_, A> {
                     spec,
                     path,
                     name,
-                    options.clone(),
+                    FitOptions {
+                        recursive_targets: true,
+                        ..options.clone()
+                    },
                     &mut |p, key, score| {
                         if !score {
                             return task_views(p, t, a, train, None);
@@ -3188,6 +3206,7 @@ fn run_outer_fold_arms<const A: usize>(
             threads,
             budget,
             cancel,
+            recursive_targets: false,
         },
         learning: Vec::new(),
         thresholds: Vec::new(),

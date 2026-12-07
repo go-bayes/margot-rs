@@ -729,6 +729,21 @@ impl<'a> PredictionView<'a> {
             }
         }
     }
+    /// Underlying participant identifier for `position` (maps both copies of a paired view
+    /// back to their shared participant ID so nested splits remain participant- and cluster-disjoint).
+    pub fn participant_id(&self, position: usize) -> Option<&'a str> {
+        match self.mode {
+            ViewMode::Standard => self.rows.get(position).map(|&i| self.ids[i].as_str()),
+            ViewMode::Paired { .. } => {
+                let m = self.rows.len();
+                if m == 0 || position >= 2 * m {
+                    None
+                } else {
+                    Some(self.ids[self.rows[position % m]].as_str())
+                }
+            }
+        }
+    }
     pub fn row_ids(&self) -> ViewRowIds<'_, 'a> {
         ViewRowIds {
             view: self,

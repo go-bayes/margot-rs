@@ -16,14 +16,15 @@ margotrs_library(
   xbart_sweeps = 12L,
   xbart_prior_beta = 1.25,
   xbart_leaf_prior_scale = NULL,
+  glm_penalty = NULL,
+  glm_standardize = TRUE,
   hal_max_degree = 2L,
   hal_max_knots_1d = 16L,
   hal_max_knots_2d = 5L,
   hal_screen_features = 12L,
   hal_max_2d_basis = 384L,
   hal_n_lambda = 20L,
-  glm_penalty = NULL,
-  glm_standardize = TRUE
+  hal_penalty = 1e-4
 )
 }
 \arguments{
@@ -44,13 +45,13 @@ for exposure and observation presets.}
 
 \item{xbart_trees, xbart_burn_in, xbart_sweeps, xbart_prior_beta, xbart_leaf_prior_scale}{Tuning parameters for \code{"five_fam_xbart"} and \code{"six_fam_hal"}.}
 
-\item{hal_max_degree, hal_max_knots_1d, hal_max_knots_2d, hal_screen_features, hal_max_2d_basis, hal_n_lambda}{Tuning parameters for \code{"hal"} and \code{"six_fam_hal"} (screened zero-order Highly Adaptive Lasso).}
-
 \item{glm_penalty}{Optional positive numeric ridge/L2 penalty. Defaults to
 \code{1e-2} for exposure/observation presets and \code{1e-4} for outcome presets.}
 
 \item{glm_standardize}{Logical scalar controlling predictor standardisation
 in linear/GLM candidates. Defaults to \code{TRUE}.}
+
+\item{hal_max_degree, hal_max_knots_1d, hal_max_knots_2d, hal_screen_features, hal_max_2d_basis, hal_n_lambda, hal_penalty}{Tuning parameters for \code{"hal"} and \code{"six_fam_hal"} (screened zero-order Highly Adaptive Lasso). \code{hal_penalty} is used when \code{hal_n_lambda = 0L} (fixed-penalty mode).}
 }
 \value{
 An unnamed list of candidate learner specifications.

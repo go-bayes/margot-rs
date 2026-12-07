@@ -20,13 +20,14 @@
 #' @param n_rounds Positive integer boosting round count for histogram GBM.
 #' @param xbart_trees,xbart_burn_in,xbart_sweeps,xbart_prior_beta,xbart_leaf_prior_scale
 #'   Tuning parameters for `"five_fam_xbart"` and `"six_fam_hal"`.
-#' @param hal_max_degree,hal_max_knots_1d,hal_max_knots_2d,hal_screen_features,hal_max_2d_basis,hal_n_lambda
-#'   Tuning parameters for `"hal"` and `"six_fam_hal"` (screened zero-order
-#'   Highly Adaptive Lasso).
 #' @param glm_penalty Optional positive numeric ridge/L2 penalty. Defaults to
 #'   `1e-2` for exposure/observation presets and `1e-4` for outcome presets.
 #' @param glm_standardize Logical scalar controlling predictor standardisation
 #'   in linear/GLM candidates. Defaults to `TRUE`.
+#' @param hal_max_degree,hal_max_knots_1d,hal_max_knots_2d,hal_screen_features,hal_max_2d_basis,hal_n_lambda,hal_penalty
+#'   Tuning parameters for `"hal"` and `"six_fam_hal"` (screened zero-order
+#'   Highly Adaptive Lasso). `hal_penalty` is used when `hal_n_lambda = 0L`
+#'   (fixed-penalty mode).
 #' @return An unnamed list of candidate learner specifications.
 #' @export
 margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart",
@@ -38,10 +39,11 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
                              n_rounds = 80L, xbart_trees = 25L, xbart_burn_in = 6L,
                              xbart_sweeps = 12L, xbart_prior_beta = 1.25,
                              xbart_leaf_prior_scale = NULL,
+                             glm_penalty = NULL, glm_standardize = TRUE,
                              hal_max_degree = 2L, hal_max_knots_1d = 16L,
                              hal_max_knots_2d = 5L, hal_screen_features = 12L,
                              hal_max_2d_basis = 384L, hal_n_lambda = 20L,
-                             glm_penalty = NULL, glm_standardize = TRUE) {
+                             hal_penalty = 1e-4) {
   # reject ambiguous or abbreviated selectors in a saved analysis specification
   if (missing(preset)) preset <- preset[[1L]]
   if (!is.character(preset) || length(preset) != 1L || !is.null(dim(preset)) || is.na(preset)) {
@@ -81,7 +83,8 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
     hal_max_knots_2d = !has_hal && !missing(hal_max_knots_2d),
     hal_screen_features = !has_hal && !missing(hal_screen_features),
     hal_max_2d_basis = !has_hal && !missing(hal_max_2d_basis),
-    hal_n_lambda = !has_hal && !missing(hal_n_lambda)
+    hal_n_lambda = !has_hal && !missing(hal_n_lambda),
+    hal_penalty = !has_hal && !missing(hal_penalty)
   )
   if (any(unused)) {
     stop("unused tuning arguments for ", preset, ": ", paste(names(unused)[unused], collapse = ", "), call. = FALSE)
@@ -166,12 +169,17 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
       stop("hal_max_degree must be 1 or 2", call. = FALSE)
     }
     .margotrs_count(hal_max_knots_1d, "hal_max_knots_1d", 1L)
-    .margotrs_count(hal_max_knots_2d, "hal_max_knots_2d", 1L)
-    .margotrs_count(hal_screen_features, "hal_screen_features", 1L)
     .margotrs_count(hal_max_2d_basis, "hal_max_2d_basis", 0L)
+    .margotrs_count(hal_max_knots_2d, "hal_max_knots_2d",
+                    if (as.integer(hal_max_degree) == 2L && as.integer(hal_max_2d_basis) > 0L) 1L else 0L)
+    .margotrs_count(hal_screen_features, "hal_screen_features", 0L)
     .margotrs_count(hal_n_lambda, "hal_n_lambda", 0L)
     if (as.integer(hal_n_lambda) == 1L) {
       stop("hal_n_lambda must be 0 (fixed penalty) or at least 2", call. = FALSE)
+    }
+    if (!is.numeric(hal_penalty) || length(hal_penalty) != 1L || !is.null(dim(hal_penalty)) ||
+        !is.finite(hal_penalty) || hal_penalty <= 0) {
+      stop("hal_penalty must be a single finite positive number", call. = FALSE)
     }
     hal <- list(
       max_degree = as.integer(hal_max_degree),
@@ -186,7 +194,7 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
     )
     candidates[[length(candidates) + 1L]] <- list(
       algorithm = list(hal = hal),
-      controls = list(penalty = 1e-4, tolerance = 1e-5, max_iterations = 400L, standardize = FALSE)
+      controls = list(penalty = as.numeric(hal_penalty), tolerance = 1e-5, max_iterations = 400L, standardize = FALSE)
     )
   }
   candidates
@@ -197,7 +205,7 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
   trees <- c("n_trees", "n_rounds")
   xbart <- c("xbart_trees", "xbart_burn_in", "xbart_sweeps", "xbart_prior_beta", "xbart_leaf_prior_scale")
   hal <- c("hal_max_degree", "hal_max_knots_1d", "hal_max_knots_2d",
-           "hal_screen_features", "hal_max_2d_basis", "hal_n_lambda")
+           "hal_screen_features", "hal_max_2d_basis", "hal_n_lambda", "hal_penalty")
   if (preset %in% c("linear", "exposure_linear", "observation_linear", "density_ratio_linear")) {
     base
   } else if (preset == "hal") {
@@ -275,7 +283,7 @@ margotrs_lmtp_learners <- function(
   known <- c("glm_penalty", "glm_standardize", "n_trees", "n_rounds", "xbart_trees",
              "xbart_burn_in", "xbart_sweeps", "xbart_prior_beta", "xbart_leaf_prior_scale",
              "hal_max_degree", "hal_max_knots_1d", "hal_max_knots_2d",
-             "hal_screen_features", "hal_max_2d_basis", "hal_n_lambda")
+             "hal_screen_features", "hal_max_2d_basis", "hal_n_lambda", "hal_penalty")
   if (length(learner_args)) {
     if (!is.list(learner_args) || is.null(names(learner_args)) || anyNA(names(learner_args)) ||
         any(!nzchar(names(learner_args))) || anyDuplicated(names(learner_args))) {

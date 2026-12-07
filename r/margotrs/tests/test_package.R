@@ -85,6 +85,14 @@ test_presets_and_learners <- function(root) {
   expect_error(margotrs_library("trees_4fam", "continuous", hal_n_lambda = 10L), "unused tuning arguments")
   expect_error(margotrs_library("hal", "continuous", hal_n_lambda = 1L), "0 (fixed penalty) or at least 2")
   expect_error(margotrs_lmtp_learners(exposure = list(list(algorithm = list(hal = list())))), "incompatible algorithm")
+  expect_error(margotrs_lmtp_learners(continuous_outcome = list(list(algorithm = "hal"))), "tagged configuration list")
+  # Existing positional callers to five_fam_xbart remain valid after appending HAL formals
+  pos_xb <- margotrs_library("five_fam_xbart", "continuous", 20L, 20L, 10L, 2L, 4L, 1.25, 0.5, 1e-3, FALSE)
+  stopifnot(identical(pos_xb[[2L]]$controls$penalty, 1e-3), isFALSE(pos_xb[[2L]]$controls$standardize))
+  # Degree-1 HAL permits 0 2D knots and 0 screened features, and exposes hal_penalty
+  hal_d1 <- margotrs_library("hal", "continuous", hal_max_degree = 1L, hal_max_knots_2d = 0L,
+                             hal_screen_features = 0L, hal_n_lambda = 0L, hal_penalty = 5e-3)
+  stopifnot(identical(hal_d1[[3L]]$controls$penalty, 5e-3))
 
   lrn_hal <- margotrs_lmtp_learners(
     preset = "six_fam_hal",
@@ -1006,7 +1014,16 @@ test_live_workflows <- function(root) {
     all(is.finite(fit_t1_paired$diagnostics$support$contrast_n_var))
   )
 
-  # Stage 4 pure-Rust screened HAL live paired fits (continuous & binary)
+  # Stage 4 pure-Rust screened HAL live paired fits (continuous & binary, 2-wave with auto-CV)
+  df_hal <- make_synthetic_cohort(n = 240L, seed = 101L)
+  df_hal$r3_y <- df_hal$r2 & (seq_len(nrow(df_hal)) %% 5L != 0L)
+  df_hal$y_cont <- ifelse(df_hal$r3_y, 2.0 + 0.8 * df_hal$a1 + 1.1 * df_hal$a2 + 0.5 * df_hal$W1, NA_real_)
+  spec_hal <- margotrs_lmtp_spec(
+    data = df_hal, id = "id", cluster = "unit", weight = "w",
+    weight_dependencies = "W1", weight_mechanism = "known_baseline_rule",
+    exposures = c("a1", "a2"), exposure_domain = 0:1,
+    baseline = c("W1", "W2"), time_varying = list("L2"), censoring = "r2"
+  )
   lrn_hal_live <- margotrs_lmtp_learners(
     preset = "hal",
     exposure_preset = "exposure_linear",
@@ -1014,15 +1031,21 @@ test_live_workflows <- function(root) {
     learner_args = list(hal_max_knots_1d = 6L, hal_max_knots_2d = 3L, hal_max_2d_basis = 24L, hal_n_lambda = 6L)
   )
   fit_hal_live <- margotrs_lmtp_paired(
-    spec = spec, outcomes = c("y_cont", "y_bin"),
+    spec = spec_hal, outcomes = c("y_cont", "y_bin"),
     outcome_kinds = c(y_cont = "continuous", y_bin = "binary"),
     policies = list(always_1 = margotrs_lmtp_policy_static(1L)),
     final_masks = c(y_cont = "r3_y", y_bin = "r3_b"), learners = lrn_hal_live,
     folds = 2L, inner_folds = 2L, trim = 0.99, seed = 42L, threads = 1L,
-    out_dir = file.path(root, "hal_live"), bin = bin
+    out_dir = file.path(root, "hal_live"), report_detail = "full", bin = bin
   )
-  eff_hal <- margotrs_effects(fit_hal_live)
+  eff_hal <- margotrs_effects(fit_hal_live, estimand = "difference")
   stopifnot(nrow(eff_hal) == 2L, all(is.finite(eff_hal$estimate)), all(is.finite(eff_hal$std_error)))
+  hal_rep <- jsonlite::read_json(file.path(root, "hal_live", "always_1", "report.json"))
+  hal_learning <- hal_rep$outcomes$y_cont$learning
+  saw_hal_tuning <- any(vapply(hal_learning, function(rec) {
+    any(vapply(rec$candidates, function(cnd) length(cnd$tuning) > 0L && is.null(cnd$failure), logical(1L)))
+  }, logical(1L)))
+  stopifnot(saw_hal_tuning)
 }
 
 run_all <- function() {

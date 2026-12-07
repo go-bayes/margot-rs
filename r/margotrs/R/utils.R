@@ -209,11 +209,15 @@ NULL
     if (!is.list(candidate) || is.null(candidate[["algorithm"]])) {
       stop("missing algorithm for ", role, " candidate ", j, call. = FALSE)
     }
-    algorithm <- candidate[["algorithm"]]
-    if (is.list(algorithm) && length(algorithm) == 1L) algorithm <- names(algorithm)
+    raw_alg <- candidate[["algorithm"]]
+    is_tagged <- is.list(raw_alg) && length(raw_alg) == 1L
+    algorithm <- if (is_tagged) names(raw_alg) else raw_alg
     if (!is.character(algorithm) || length(algorithm) != 1L || !is.null(dim(algorithm)) ||
         is.na(algorithm) || !nzchar(algorithm)) {
       stop("expected one algorithm name for ", role, " candidate ", j, call. = FALSE)
+    }
+    if (identical(algorithm, "hal") && (!is_tagged || !is.list(raw_alg[[1L]]))) {
+      stop("algorithm 'hal' requires a tagged configuration list, e.g. list(hal = list())", call. = FALSE)
     }
     if (!algorithm %in% allowed) {
       stop("incompatible algorithm '", algorithm, "' for ", role,

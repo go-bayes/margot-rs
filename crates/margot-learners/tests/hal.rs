@@ -421,3 +421,143 @@ fn rejects_invalid_configs_categorical_one_class_and_tiny_workspace() {
         Failure::WorkspaceExceeded
     );
 }
+
+#[test]
+fn distinct_collinear_predictors_remain_order_independent_under_shift() {
+    let n = 80;
+    let mut rows_az = Vec::with_capacity(n);
+    let mut rows_za = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    let w = vec![1.0; n];
+    for i in 0..n {
+        let v = f64::from(u8::from(i % 2 == 1));
+        rows_az.push(vec![v, v]);
+        rows_za.push(vec![v, v]);
+        y.push(v);
+    }
+    let x_az = make_design(rows_az, &["A", "Z"]);
+    let x_za = make_design(rows_za, &["Z", "A"]);
+    let learner = WeightedHalLearner {
+        config: HalConfig {
+            max_degree: 1,
+            max_knots_1d: 4,
+            l2_stabilizer: 1e-4,
+            n_lambda: 0,
+            ..Default::default()
+        },
+    };
+    let controls = Controls {
+        penalty: 0.05,
+        tolerance: 1e-10,
+        max_iterations: 400,
+        standardize: false,
+    };
+    let m_az = learner
+        .fit(
+            FitRequest::unchecked_for_benchmark("az", &ResponseKind::Real, &x_az, &y, &w)
+                .with_controls(controls),
+        )
+        .unwrap();
+    let m_za = learner
+        .fit(
+            FitRequest::unchecked_for_benchmark("za", &ResponseKind::Real, &x_za, &y, &w)
+                .with_controls(controls),
+        )
+        .unwrap();
+    assert_eq!(m_az.diagnostics.hal.as_ref().unwrap().basis_1d_count, 2);
+    assert_eq!(m_za.diagnostics.hal.as_ref().unwrap().basis_1d_count, 2);
+    let p_az = predict_vec(&m_az, &make_design(vec![vec![1.0, 0.0]], &["A", "Z"]))[0];
+    let p_za = predict_vec(&m_za, &make_design(vec![vec![0.0, 1.0]], &["Z", "A"]))[0];
+    assert!((p_az - p_za).abs() < 1e-6, "p_az={p_az}, p_za={p_za}");
+}
+
+#[test]
+fn zero_inflated_feature_retains_positive_indicator() {
+    let n = 200;
+    let mut rows = Vec::with_capacity(n);
+    let mut y = Vec::with_capacity(n);
+    let w = vec![1.0; n];
+    for i in 0..n {
+        let x0 = if i < 190 { 0.0 } else { (i - 189) as f64 };
+        rows.push(vec![x0]);
+        y.push(if x0 > 0.0 { 5.0 } else { 0.0 });
+    }
+    let x = make_design(rows, &["x0"]);
+    let learner = WeightedHalLearner {
+        config: HalConfig {
+            max_degree: 1,
+            max_knots_1d: 16,
+            min_support: 0.01,
+            n_lambda: 0,
+            ..Default::default()
+        },
+    };
+    let model = learner
+        .fit(
+            FitRequest::unchecked_for_benchmark("zi", &ResponseKind::Real, &x, &y, &w)
+                .with_controls(Controls {
+                    penalty: 1e-3,
+                    tolerance: 1e-9,
+                    max_iterations: 400,
+                    standardize: false,
+                }),
+        )
+        .unwrap();
+    let diag = model.diagnostics.hal.as_ref().unwrap();
+    assert!(
+        diag.basis_1d_count >= 1,
+        "zero-inflated positive indicator should not be dropped"
+    );
+    let preds = predict_vec(&model, &x);
+    assert!(preds[195] > 4.0 && preds[10] < 0.5);
+}
+
+#[test]
+fn empty_basis_checks_finite_objective_and_exact_rare_binary_intercept() {
+    let n = 20;
+    let x = make_design(vec![vec![1.0]; n], &["const_x"]);
+    let learner = WeightedHalLearner {
+        config: HalConfig {
+            max_degree: 1,
+            n_lambda: 0,
+            ..Default::default()
+        },
+    };
+    let y_huge: Vec<f64> = (0..n)
+        .map(|i| if i % 2 == 0 { 1e200 } else { -1e200 })
+        .collect();
+    let w = vec![1.0; n];
+    let err = learner
+        .fit(FitRequest::unchecked_for_benchmark(
+            "huge",
+            &ResponseKind::Real,
+            &x,
+            &y_huge,
+            &w,
+        ))
+        .unwrap_err();
+    assert_eq!(err.failure, Failure::NumericalFailure);
+
+    let mut y_bin = vec![0.0; n];
+    y_bin[0] = 1.0;
+    let mut w_rare = vec![1.0; n];
+    w_rare[0] = 1e-12;
+    let m = learner
+        .fit(
+            FitRequest::unchecked_for_benchmark("rare", &ResponseKind::Binary, &x, &y_bin, &w_rare)
+                .with_controls(Controls {
+                    penalty: 1e-3,
+                    tolerance: 1e-12,
+                    max_iterations: 100,
+                    standardize: false,
+                }),
+        )
+        .unwrap();
+    assert!(m.diagnostics.relative_gradient_norm < 1e-12);
+    let p0 = predict_vec(&m, &x)[0];
+    let expected = 1e-12 / (19.0 + 1e-12);
+    assert!(
+        (p0 - expected).abs() / expected < 1e-9,
+        "p0={p0}, expected={expected}"
+    );
+}

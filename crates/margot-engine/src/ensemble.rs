@@ -130,17 +130,11 @@ pub struct Candidate {
 impl Candidate {
     pub(crate) fn uses_penalty_cv(&self) -> bool {
         self.penalty_grid.is_some()
-            || matches!(self.algorithm, Algorithm::Hal(cfg) if cfg.n_lambda >= 2)
     }
 
-    pub(crate) fn penalty_cv_folds(&self, default_inner_folds: u16) -> Option<u16> {
-        if let Some(grid) = &self.penalty_grid {
-            Some(grid.folds)
-        } else if matches!(self.algorithm, Algorithm::Hal(cfg) if cfg.n_lambda >= 2) {
-            Some(default_inner_folds)
-        } else {
-            None
-        }
+    pub(crate) fn uses_auto_hal_path(&self) -> bool {
+        self.penalty_grid.is_none()
+            && matches!(self.algorithm, Algorithm::Hal(cfg) if cfg.n_lambda >= 2)
     }
 }
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -510,6 +504,9 @@ pub struct PenaltySelection {
     pub context: String,
     #[serde(deserialize_with = "crate::checkpoint::compact_fold_map")]
     pub fold_membership: CompactFoldMap,
+    /// Optional explicit grid or auto-ratio values corresponding 1-to-1 with `losses`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penalties: Option<Vec<f64>>,
     /// Grid order. A failed penalty has infinite loss (JSON null), with its cause below.
     #[serde(deserialize_with = "penalty_losses")]
     pub losses: Vec<f64>,
@@ -1068,8 +1065,11 @@ pub(crate) fn fit_fixed_target(
     let [candidate] = spec.library else {
         return Err(DataError("expected one fixed target learner").into());
     };
-    if candidate.uses_penalty_cv() {
-        return Err(DataError("a fixed target learner cannot select a penalty").into());
+    if candidate.uses_penalty_cv() || candidate.uses_auto_hal_path() {
+        return Err(DataError(
+            "a fixed target learner cannot select a penalty (set hal n_lambda = 0 or omit penalty_grid)",
+        )
+        .into());
     }
     let matrix = DesignMatrix::from_view(view.predictors())?;
     let id = format!("{task}/candidate/0");
@@ -1215,56 +1215,12 @@ impl CandidateFit<'_> {
         identity: &str,
         prepare: &mut Prepare<'_, 'a, C>,
         out: &mut CandidateRecord,
-    ) -> Result<Controls> {
+    ) -> Result<(Controls, Option<usize>)> {
         let cand = self.candidate;
         let kind = self.spec.kind;
         let mut controls = cand.controls;
-        let auto_grid = if cand.penalty_grid.is_none() {
-            if let Algorithm::Hal(cfg) = cand.algorithm {
-                if cfg.n_lambda >= 2 {
-                    let x = split
-                        .matrix
-                        .get_or_init(|| DesignMatrix::from_view(split.train.predictors()))
-                        .as_ref()
-                        .map_err(|f| EngineError::Invalid(f.to_string()))?;
-                    let fit_id = format!("{identity}/auto_grid");
-                    let mut r = FitRequest::from_training(&fit_id, kind, x, split.train)?
-                        .with_controls(controls)
-                        .with_random_stream(seed(&(self.spec.root_seed, &fit_id)))
-                        .with_training_diagnostics(false);
-                    if let Some(flag) = split.cancel {
-                        r = r.with_cancellation(flag);
-                    }
-                    match (WeightedHalLearner { config: cfg })
-                        .auto_penalty_grid(r, self.spec.inner_folds)
-                    {
-                        Ok(Some(grid)) => Some(grid),
-                        Ok(None) => {
-                            if !controls.penalty.is_finite() || controls.penalty <= 0.0 {
-                                controls.penalty = 1.0;
-                            }
-                            None
-                        }
-                        Err(e) if e.failure == Failure::Cancelled => {
-                            return Err(EngineError::Cancelled);
-                        }
-                        Err(e) => {
-                            return Err(EngineError::Invalid(format!(
-                                "{}: {}",
-                                e.task_identity, e.failure
-                            )));
-                        }
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        if let Some(grid) = cand.penalty_grid.as_ref().or(auto_grid.as_ref()) {
+        let mut selected_index = None;
+        if let Some(grid) = &cand.penalty_grid {
             if matches!(
                 cand.algorithm,
                 Algorithm::Forest(_) | Algorithm::HistGbm(_) | Algorithm::Xbart(_)
@@ -1352,7 +1308,9 @@ impl CandidateFit<'_> {
                         Err(e)
                             if matches!(
                                 e.failure,
-                                Failure::DidNotConverge | Failure::LineSearchStalled
+                                Failure::DidNotConverge
+                                    | Failure::LineSearchStalled
+                                    | Failure::NumericalFailure
                             ) =>
                         {
                             *sum = f64::INFINITY;
@@ -1416,26 +1374,29 @@ impl CandidateFit<'_> {
             for s in &mut scores {
                 *s /= total;
             }
-            let selected = scores
+            let best = scores
                 .iter()
                 .enumerate()
                 .filter(|(_, loss)| loss.is_finite())
                 .min_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, _)| grid.penalties[i]);
+                .map(|(i, _)| i);
+            let selected = best.map(|i| grid.penalties[i]);
             out.tuning.push(PenaltySelection {
                 context,
                 fold_membership: membership(&splits, self.detail),
+                penalties: None,
                 losses: scores,
                 selected,
                 failed_penalties,
             });
+            selected_index = best;
             controls.penalty = selected.ok_or_else(|| {
                 EngineError::Invalid(
                     "no penalty has finite validation loss across all folds".into(),
                 )
             })?;
         }
-        Ok(controls)
+        Ok((controls, selected_index))
     }
 }
 
@@ -1688,6 +1649,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
     fn fits<'b, T: Send>(
         &'b self,
         jobs: &mut [(&CandidateFit<'_>, &mut CandidateRecord)],
+        hal_refit_targets: &[Option<(Vec<f64>, usize)>],
         prepare: &mut Prepare<'_, 'a, C>,
         threads: usize,
         budget: Option<&ThreadBudget>,
@@ -1709,7 +1671,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
             threads,
             budget,
             |(candidate, out, identity, controls)| {
-                controls.and_then(|controls| {
+                controls.and_then(|(controls, selected_grid_idx)| {
                     let inputs = self.inputs()?;
                     let r = inputs
                         .request
@@ -1717,7 +1679,23 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
                         .with_controls(controls)
                         .with_random_stream(seed(&(candidate.spec.root_seed, &identity)));
                     let algorithm = candidate.candidate.algorithm;
-                    let model = algorithm.fit(r, inputs.bins(algorithm)).map_err(|e| {
+                    let outcome = if let Some(hal) = algorithm.hal() {
+                        if let (Some(grid), Some(idx)) =
+                            (&candidate.candidate.penalty_grid, selected_grid_idx)
+                        {
+                            hal.fit_to_penalty_index(r, &grid.penalties, idx)
+                        } else if let Some((ratios, idx)) = hal_refit_targets
+                            .get(candidate.index)
+                            .and_then(|t| t.as_ref())
+                        {
+                            hal.fit_to_ratio_index(r, ratios, *idx)
+                        } else {
+                            algorithm.fit(r, None)
+                        }
+                    } else {
+                        algorithm.fit(r, inputs.bins(algorithm))
+                    };
+                    let model = outcome.map_err(|e| {
                         if e.failure == Failure::Cancelled {
                             EngineError::Cancelled
                         } else {
@@ -1864,6 +1842,169 @@ fn select_combination(
     }
 }
 
+struct AutoHalState {
+    ratios: Vec<f64>,
+    disqualified: Vec<bool>,
+    valid_preds: Vec<Vec<f64>>,
+    failed_penalties: Vec<FailedPenalty>,
+}
+
+impl AutoHalState {
+    fn new(ratios: Vec<f64>) -> Self {
+        let k = ratios.len();
+        Self {
+            ratios,
+            disqualified: vec![false; k],
+            valid_preds: vec![Vec::new(); k],
+            failed_penalties: Vec::new(),
+        }
+    }
+}
+
+enum AutoHalFoldOutcome {
+    Ok {
+        fit_recs: Vec<FitRecord>,
+        ratios: Vec<std::result::Result<Vec<f64>, String>>,
+    },
+    CandidateErr(EngineError),
+    TaskErr(EngineError),
+}
+
+fn eval_auto_hal_fold<O: Copy>(
+    hal: WeightedHalLearner,
+    r: FitRequest<'_>,
+    ratios: &[f64],
+    scoring: &ScoringView<'_, O>,
+    width: usize,
+    keep_audit: bool,
+    training_digest: &str,
+) -> AutoHalFoldOutcome {
+    let path: Vec<FitOutcome> = match hal.auto_ratio_fits(r, ratios) {
+        Ok(iter) => iter.collect(),
+        Err(e) if e.failure == Failure::Cancelled => {
+            return AutoHalFoldOutcome::TaskErr(EngineError::Cancelled);
+        }
+        Err(e) => {
+            return AutoHalFoldOutcome::CandidateErr(EngineError::Invalid(format!(
+                "{}: {}",
+                e.task_identity, e.failure
+            )));
+        }
+    };
+    if path.len() != ratios.len() {
+        return AutoHalFoldOutcome::CandidateErr(EngineError::Invalid(format!(
+            "HAL ratio path returned {} fits for {} ratios",
+            path.len(),
+            ratios.len()
+        )));
+    }
+    let mut fit_recs = Vec::new();
+    let mut fitted = Vec::with_capacity(path.len());
+    let mut ratio_res: Vec<std::result::Result<Vec<f64>, String>> = (0..path.len())
+        .map(|_| Ok(Vec::with_capacity(scoring.predictors().len() * width)))
+        .collect();
+    for (j, outcome) in path.into_iter().enumerate() {
+        match outcome {
+            Ok(model) => {
+                if keep_audit {
+                    fit_recs.push(make_fit_record(&model, training_digest));
+                }
+                fitted.push((j, model));
+            }
+            Err(e)
+                if matches!(
+                    e.failure,
+                    Failure::DidNotConverge
+                        | Failure::LineSearchStalled
+                        | Failure::NumericalFailure
+                ) =>
+            {
+                ratio_res[j] = Err(e.failure.to_string());
+            }
+            Err(e) if e.failure == Failure::Cancelled => {
+                return AutoHalFoldOutcome::TaskErr(EngineError::Cancelled);
+            }
+            Err(e) => {
+                return AutoHalFoldOutcome::CandidateErr(EngineError::Invalid(format!(
+                    "{}: {}",
+                    e.task_identity, e.failure
+                )));
+            }
+        }
+    }
+    for batch in prediction_batches(scoring.predictors(), None) {
+        let valid = match batch {
+            Ok(v) => v,
+            Err(e) => return AutoHalFoldOutcome::TaskErr(e),
+        };
+        for (j, model) in &fitted {
+            let Ok(preds) = &mut ratio_res[*j] else {
+                continue;
+            };
+            if let Err(e) = append_predictions(model, &valid, width, preds) {
+                if is_fatal_control_error(&e) {
+                    return AutoHalFoldOutcome::TaskErr(e);
+                }
+                ratio_res[*j] = Err(e.to_string());
+            }
+        }
+    }
+    for (j, _) in &fitted {
+        if let Ok(preds) = &ratio_res[*j] {
+            if let Err(e) =
+                check_prediction_count(preds.len(), 0, scoring.predictors().len(), width)
+            {
+                return AutoHalFoldOutcome::TaskErr(e);
+            }
+        }
+    }
+    AutoHalFoldOutcome::Ok {
+        fit_recs,
+        ratios: ratio_res,
+    }
+}
+
+fn apply_auto_hal_fold(
+    fold: u16,
+    label: &str,
+    out: &mut CandidateRecord,
+    state: &mut AutoHalState,
+    outcome: AutoHalFoldOutcome,
+) -> Result<()> {
+    match outcome {
+        AutoHalFoldOutcome::Ok { fit_recs, ratios } => {
+            out.fits.extend(fit_recs);
+            for (j, res) in ratios.into_iter().enumerate() {
+                match res {
+                    Ok(preds) => {
+                        if !state.disqualified[j] {
+                            state.valid_preds[j].extend(preds);
+                        }
+                    }
+                    Err(cause) => {
+                        state.disqualified[j] = true;
+                        state.valid_preds[j].clear();
+                        state.failed_penalties.push(FailedPenalty {
+                            penalty: state.ratios[j],
+                            fold,
+                            cause,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        }
+        AutoHalFoldOutcome::CandidateErr(err) => {
+            if is_fatal_control_error(&err) {
+                return Err(err);
+            }
+            out.failure = Some(format!("{label}: {err}"));
+            Ok(())
+        }
+        AutoHalFoldOutcome::TaskErr(e) => Err(e),
+    }
+}
+
 pub(crate) fn fit_with<'a, C: CohortIdentity>(
     part: &Partition<'a, C>,
     spec: EnsembleSpec<'_>,
@@ -1895,6 +2036,30 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         .iter()
         .map(|_| CandidateRecord::default())
         .collect();
+    let mut auto_hal: Vec<Option<AutoHalState>> = candidates
+        .iter()
+        .zip(&mut records)
+        .map(|(c, rec)| {
+            if c.candidate.uses_auto_hal_path() {
+                let Algorithm::Hal(cfg) = c.candidate.algorithm else {
+                    unreachable!();
+                };
+                match cfg.ratio_grid() {
+                    Ok(ratios) => Some(AutoHalState::new(ratios)),
+                    Err(e) => {
+                        rec.failure = Some(e.to_string());
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        })
+        .collect();
+    let auto_hal_ratios: Vec<Option<Vec<f64>>> = auto_hal
+        .iter()
+        .map(|s| s.as_ref().map(|st| st.ratios.clone()))
+        .collect();
     let width = response_width(spec.kind);
     let mut validation = Validation {
         width,
@@ -1913,6 +2078,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         const MAX_FLATTENED_INNER_BYTES: u64 = 256 * 1024 * 1024;
         const MAX_FLATTENED_PAIRED_INNER_BYTES: u64 = 128 * 1024 * 1024;
         struct PreparedInner<'a, C: CohortIdentity> {
+            fold: u16,
             split: Partition<'a, C>,
             label: String,
             child_context: String,
@@ -1925,6 +2091,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                 fit_rec: Option<FitRecord>,
                 preds: Vec<f64>,
             },
+            AutoHal(AutoHalFoldOutcome),
             CandidateErr {
                 fit_rec: Option<FitRecord>,
                 err: EngineError,
@@ -1933,6 +2100,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         }
         let flush_chunk = |prepared_folds: &mut Vec<PreparedInner<'a, C>>,
                            records: &mut [CandidateRecord],
+                           auto_hal: &mut [Option<AutoHalState>],
                            validation: &mut Validation<'a>|
          -> Result<()> {
             if prepared_folds.is_empty() {
@@ -1996,6 +2164,19 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                         .with_controls(candidate.candidate.controls)
                         .with_random_stream(seed(&(candidate.spec.root_seed, &identity)));
                     let algorithm = candidate.candidate.algorithm;
+                    if let (Some(hal), Some(ratios)) =
+                        (algorithm.hal(), auto_hal_ratios[cand_idx].as_deref())
+                    {
+                        return FlatOutcome::AutoHal(eval_auto_hal_fold(
+                            hal,
+                            r,
+                            ratios,
+                            &pf.scoring,
+                            width,
+                            keep_audit,
+                            &inputs.digest,
+                        ));
+                    }
                     let model = match algorithm.fit(r, inputs.bins(algorithm)) {
                         Ok(m) => m,
                         Err(e) if e.failure == Failure::Cancelled => {
@@ -2039,7 +2220,9 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                     let out = &mut records[cand_idx];
                     let res = iter.next().expect("matching flat result");
                     if out.failure.is_some() {
-                        if let FlatOutcome::TaskErr(e) = res {
+                        if let FlatOutcome::TaskErr(e)
+                        | FlatOutcome::AutoHal(AutoHalFoldOutcome::TaskErr(e)) = res
+                        {
                             if is_fatal_control_error(&e) {
                                 return Err(e);
                             }
@@ -2052,6 +2235,11 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                                 out.fits.push(rec);
                             }
                             validation.predictions[cand_idx].extend(preds);
+                        }
+                        FlatOutcome::AutoHal(outcome) => {
+                            let state =
+                                auto_hal[cand_idx].as_mut().expect("auto HAL state present");
+                            apply_auto_hal_fold(pf.fold, &pf.label, out, state, outcome)?;
                         }
                         FlatOutcome::CandidateErr { fit_rec, err } => {
                             if is_fatal_control_error(&err) {
@@ -2101,7 +2289,12 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             };
             if !prepared_folds.is_empty() && chunk_bytes.saturating_add(est_bytes) > max_chunk_bytes
             {
-                flush_chunk(&mut prepared_folds, &mut records, &mut validation)?;
+                flush_chunk(
+                    &mut prepared_folds,
+                    &mut records,
+                    &mut auto_hal,
+                    &mut validation,
+                )?;
                 chunk_bytes = 0;
             }
             let scoring = views.score.unwrap();
@@ -2117,6 +2310,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             }
             chunk_bytes = chunk_bytes.saturating_add(est_bytes);
             prepared_folds.push(PreparedInner {
+                fold,
                 split,
                 label,
                 child_context,
@@ -2125,7 +2319,12 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                 matrix: OnceLock::new(),
             });
         }
-        flush_chunk(&mut prepared_folds, &mut records, &mut validation)?;
+        flush_chunk(
+            &mut prepared_folds,
+            &mut records,
+            &mut auto_hal,
+            &mut validation,
+        )?;
         if let Some((label, err)) = prepare_failed {
             for r in &mut records {
                 if r.failure.is_none() {
@@ -2134,6 +2333,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             }
         }
     } else {
+        let empty_refit_targets: Vec<Option<(Vec<f64>, usize)>> = Vec::new();
         for fold in 0..spec.inner_folds {
             let split = splits.partition(fold)?;
             let label = format!("{task}/inner/{fold}");
@@ -2168,6 +2368,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                 });
             }
             let mut fitted = Vec::with_capacity(candidates.len());
+            let mut hal_outcomes: Vec<(usize, AutoHalFoldOutcome)> = Vec::new();
             {
                 let matrix = OnceLock::new();
                 let training = TrainingSplit::new(
@@ -2183,10 +2384,11 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                 let mut jobs: Vec<_> = candidates
                     .iter()
                     .zip(&mut records)
-                    .filter(|(_, r)| r.failure.is_none())
+                    .filter(|(c, r)| r.failure.is_none() && auto_hal_ratios[c.index].is_none())
                     .collect();
                 let fits = training.fits(
                     &mut jobs,
+                    &empty_refit_targets,
                     prepare,
                     threads,
                     budget.as_deref(),
@@ -2204,6 +2406,58 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                         Err(e) => out.failure = Some(format!("{label}: {e}")),
                     }
                 }
+                let hal_indices: Vec<usize> = candidates
+                    .iter()
+                    .filter_map(|c| {
+                        (records[c.index].failure.is_none() && auto_hal_ratios[c.index].is_some())
+                            .then_some(c.index)
+                    })
+                    .collect();
+                if !hal_indices.is_empty() {
+                    let results = map_ordered_budgeted(
+                        hal_indices.clone(),
+                        threads,
+                        budget.as_deref(),
+                        |cand_idx| {
+                            let candidate = &candidates[cand_idx];
+                            let identity = format!("{label}/candidate/{cand_idx}");
+                            let inputs = match training.inputs() {
+                                Ok(inputs) => inputs,
+                                Err(err) => {
+                                    let e: EngineError = err.into();
+                                    return if is_fatal_control_error(&e) {
+                                        AutoHalFoldOutcome::TaskErr(e)
+                                    } else {
+                                        AutoHalFoldOutcome::CandidateErr(e)
+                                    };
+                                }
+                            };
+                            let r = inputs
+                                .request
+                                .with_task_identity(&identity)
+                                .with_controls(candidate.candidate.controls)
+                                .with_random_stream(seed(&(candidate.spec.root_seed, &identity)));
+                            let hal = candidate.candidate.algorithm.hal().expect("HAL candidate");
+                            let ratios = auto_hal_ratios[cand_idx].as_deref().expect("HAL ratios");
+                            eval_auto_hal_fold(
+                                hal,
+                                r,
+                                ratios,
+                                &scoring,
+                                width,
+                                keep_audit,
+                                &inputs.digest,
+                            )
+                        },
+                    )?;
+                    for (cand_idx, outcome) in hal_indices.into_iter().zip(results) {
+                        hal_outcomes.push((cand_idx, outcome));
+                    }
+                }
+            }
+            for (cand_idx, outcome) in hal_outcomes {
+                let state = auto_hal[cand_idx].as_mut().expect("auto HAL state present");
+                apply_auto_hal_fold(fold, &label, &mut records[cand_idx], state, outcome)?;
             }
             drop(views.train);
             for batch in prediction_batches(scoring.predictors(), None) {
@@ -2254,6 +2508,66 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         .iter()
         .map(|r| r.weight / scale)
         .sum::<f64>();
+    // Finalise inner-fold ratio-path selection for auto-tuned HAL candidates before stacking.
+    let mut hal_refit_targets: Vec<Option<(Vec<f64>, usize)>> = vec![None; candidates.len()];
+    for (cand_idx, maybe_state) in auto_hal.into_iter().enumerate() {
+        let Some(mut state) = maybe_state else {
+            continue;
+        };
+        if records[cand_idx].failure.is_some() {
+            continue;
+        }
+        let mut scores = vec![f64::INFINITY; state.ratios.len()];
+        for (j, ratio_preds) in state.valid_preds.iter().enumerate() {
+            if state.disqualified[j] || total <= 0.0 {
+                continue;
+            }
+            let mut sum = 0.0;
+            let mut zero_prob = false;
+            for row in &validation.rows {
+                let Some(loss) = penalty_loss(
+                    spec.kind,
+                    row.response,
+                    &ratio_preds[row.offset..row.offset + width],
+                )?
+                else {
+                    zero_prob = true;
+                    break;
+                };
+                sum += (row.weight / scale / total) * loss;
+            }
+            if zero_prob {
+                state.failed_penalties.push(FailedPenalty {
+                    penalty: state.ratios[j],
+                    fold: 0,
+                    cause: "zero predicted probability for observed class".into(),
+                });
+            } else if sum.is_finite() {
+                scores[j] = sum;
+            }
+        }
+        let best_idx = scores
+            .iter()
+            .enumerate()
+            .filter(|(_, loss)| loss.is_finite())
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(i, _)| i);
+        records[cand_idx].tuning.push(PenaltySelection {
+            context: format!("{split_context}/hal_ratio/{}", spec.inner_folds),
+            fold_membership: membership(&splits, detail),
+            penalties: Some(state.ratios.clone()),
+            losses: scores,
+            selected: best_idx.map(|i| state.ratios[i]),
+            failed_penalties: state.failed_penalties,
+        });
+        if let Some(best) = best_idx {
+            validation.predictions[cand_idx] = std::mem::take(&mut state.valid_preds[best]);
+            hal_refit_targets[cand_idx] = Some((state.ratios, best));
+        } else {
+            records[cand_idx].failure =
+                Some("no HAL lambda ratio has finite validation loss across all folds".into());
+        }
+    }
     for (out, values) in records
         .iter_mut()
         .zip(&validation.predictions)
@@ -2341,6 +2655,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         'refit: for batch in jobs.chunks_mut(batch_size) {
             let fits = training.fits(
                 batch,
+                &hal_refit_targets,
                 prepare,
                 threads,
                 budget.as_deref(),

@@ -1331,6 +1331,8 @@ struct CompactCandidateView<'a> {
 #[derive(Serialize)]
 struct CompactPenaltyView<'a> {
     context: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    penalties: &'a Option<Vec<f64>>,
     losses: &'a [f64],
     selected: Option<f64>,
     failed_penalties: &'a [FailedPenalty],
@@ -1343,6 +1345,7 @@ impl Serialize for CompactTuning<'_> {
         for penalty in self.0 {
             seq.serialize_element(&CompactPenaltyView {
                 context: &penalty.context,
+                penalties: &penalty.penalties,
                 losses: &penalty.losses,
                 selected: penalty.selected,
                 failed_penalties: &penalty.failed_penalties,
@@ -1395,6 +1398,8 @@ struct CompactPenaltyDef {
     context: String,
     #[serde(default)]
     fold_membership: CompactFoldMap,
+    #[serde(default)]
+    penalties: Option<Vec<f64>>,
     #[serde(deserialize_with = "penalty_losses")]
     losses: Vec<f64>,
     selected: Option<f64>,
@@ -1484,6 +1489,7 @@ fn read_learning_row(
                     .map(|p| PenaltySelection {
                         context: p.context,
                         fold_membership: p.fold_membership,
+                        penalties: p.penalties,
                         losses: p.losses,
                         selected: p.selected,
                         failed_penalties: p.failed_penalties,
@@ -1952,7 +1958,11 @@ struct TargetPlan {
 
 impl TargetPlan {
     fn fixed_tail(self, config: &PipelineConfig) -> bool {
-        self.depth == 0 && matches!(config.stage_one.as_slice(), [c] if !c.uses_penalty_cv())
+        self.depth == 0
+            && matches!(
+                config.stage_one.as_slice(),
+                [c] if !c.uses_penalty_cv() && !c.uses_auto_hal_path()
+            )
     }
 
     fn child(self, waves: usize) -> Option<Self> {
@@ -1974,8 +1984,8 @@ fn planned_chain_count(config: &PipelineConfig, depth: usize) -> usize {
     let penalty: usize = config
         .stage_one
         .iter()
-        .filter_map(|c| c.penalty_cv_folds(config.inner_folds))
-        .map(usize::from)
+        .filter_map(|c| c.penalty_grid.as_ref())
+        .map(|g| usize::from(g.folds))
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .sum();

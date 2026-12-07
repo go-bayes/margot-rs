@@ -943,6 +943,7 @@ impl Growth {
             charge(&[p, size_of::<Vec<f64>>() + 6 * size_of::<usize>()])?; // offsets, feature order, recount and diagnostics
             charge(&[n, size_of::<Totals>() + size_of::<[u64; 8]>()])?; // weights, labels, indices, sort scratch and margins
             charge(&[self.depth + 1, p, bins, size_of::<Totals>()])?;
+            charge(&[256, size_of::<Totals>()])?; // fixed stack suffix scan
             let tile = n.min(256);
             charge(&[tile, size_of::<Totals>()])?; // lazy block_terms gather scratch
             if self.forest {
@@ -2973,17 +2974,20 @@ mod tests {
             .predict_add_block_validated(&x, 0, &mut err_buf, false, |dst, v| *dst += v)
             .is_err());
 
-        // Public FittedModel::predict rejects ID-free DesignMatrix::new_scoring.
+        // Public ID-keyed prediction APIs reject ID-free DesignMatrix::new_scoring.
+        use crate::Learner;
         let y: Vec<f64> = (0..11).map(|i| i as f64 * 0.2).collect();
         let w = vec![1.0; 11];
         let req = FitRequest::unchecked_for_benchmark("t", &ResponseKind::Real, &x, &y, &w);
-        let fitted = crate::WeightedForestLearner::new(crate::ForestConfig {
-            n_trees: 4,
-            max_depth: 3,
-            min_node_size: 2,
-            max_bins: 8,
-            ..crate::ForestConfig::default()
-        })
+        let fitted = crate::WeightedForestLearner {
+            config: crate::ForestConfig {
+                n_trees: 4,
+                max_depth: 3,
+                min_node_size: 2,
+                max_bins: 8,
+                ..crate::ForestConfig::default()
+            },
+        }
         .fit(req)
         .unwrap();
         let scoring = DesignMatrix::new_scoring(vec!["x0".into(), "x1".into()], 11, data).unwrap();
@@ -2993,6 +2997,25 @@ mod tests {
                 .unwrap_err(),
             Failure::InvalidDesign
         );
+        assert_eq!(
+            fitted
+                .predict_slices(crate::PredictRequest { features: &scoring }, |_, _| Ok(()))
+                .unwrap_err(),
+            Failure::InvalidDesign
+        );
+        let mut pos_vals = Vec::with_capacity(11);
+        fitted
+            .predict_positional_slices(crate::PredictRequest { features: &scoring }, |_, row| {
+                pos_vals.push(row[0]);
+                Ok(())
+            })
+            .unwrap();
+        let full = fitted
+            .predict(crate::PredictRequest { features: &x })
+            .unwrap();
+        for (a, b) in pos_vals.iter().zip(&full.values) {
+            assert_eq!(a.to_bits(), b[0].to_bits());
+        }
     }
 
     #[test]
@@ -3036,8 +3059,10 @@ mod tests {
             for &t in &terms {
                 parent.add(t);
             }
-            let mut sc_ref = TreeScratch::default();
-            sc_ref.features = (0..4).collect();
+            let mut sc_ref = TreeScratch {
+                features: (0..4).collect(),
+                ..Default::default()
+            };
             let mut rng_ref = SplitMix64::for_tree(1234, 0);
             let mut hist = Histogram::default();
             let mut builder_ref = TreeBuilder {
@@ -3052,8 +3077,10 @@ mod tests {
             builder_ref.histogram(&positive, &mut hist).unwrap();
             let split_ref = builder_ref.split(&hist, parent).unwrap();
 
-            let mut sc_fast = TreeScratch::default();
-            sc_fast.features = (0..4).collect();
+            let mut sc_fast = TreeScratch {
+                features: (0..4).collect(),
+                ..Default::default()
+            };
             let mut rng_fast = SplitMix64::for_tree(1234, 0);
             let mut builder_fast = TreeBuilder {
                 scratch: &mut sc_fast,

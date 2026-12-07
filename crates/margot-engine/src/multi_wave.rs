@@ -1601,6 +1601,8 @@ impl<'a, const A: usize> Runner<'a, A> {
     fn partition_digest(&self, path: &str, part: &MultiWavePartition<'_>) -> String {
         self.shared_cache.partition_digest(
             path,
+            self.config.root_seed,
+            self.config.inner_folds,
             part.row_ids(Side::Training).len(),
             part.row_ids(Side::Validation).len(),
             || ordered_digest(&SIDES.map(|s| ordered_sequence(part.row_ids(s)))),
@@ -1614,10 +1616,15 @@ impl<'a, const A: usize> Runner<'a, A> {
         occasion: usize,
         view: &PredictionView<'_>,
     ) -> String {
-        self.shared_cache
-            .risk_row_digest(path, side, occasion, view.len(), || {
-                ordered_digest(&ordered_sequence(view.row_ids()))
-            })
+        self.shared_cache.risk_row_digest(
+            path,
+            self.config.root_seed,
+            self.config.inner_folds,
+            side,
+            occasion,
+            view.len(),
+            || ordered_digest(&ordered_sequence(view.row_ids())),
+        )
     }
 
     fn arm_wave_is_identity(&self, a: usize, t: usize) -> bool {

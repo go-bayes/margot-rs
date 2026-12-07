@@ -409,7 +409,11 @@ impl TransitionKernel {
                 &self.domain,
                 matrix
                     .iter()
-                    .map(|row| row.iter().map(|v| v.to_bits()).collect::<Vec<_>>())
+                    .map(|row| {
+                        row.iter()
+                            .map(|v| canonical_f64(*v).to_bits())
+                            .collect::<Vec<_>>()
+                    })
                     .collect::<Vec<_>>(),
             )),
         }

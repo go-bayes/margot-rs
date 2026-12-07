@@ -435,10 +435,26 @@ impl FittedModel {
         self.predict_slices(req, |id, row| emit(id, row.to_vec()))
     }
     /// Emit one validated row slice at a time without per-row heap allocations.
+    /// Rejects ID-free scoring matrices created with [`DesignMatrix::new_scoring`].
     pub fn predict_slices(
         &self,
         req: PredictRequest<'_>,
         mut emit: impl FnMut(&str, &[f64]) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let features = req.features;
+        if features.ids.len() != features.rows() {
+            return Err(Failure::InvalidDesign);
+        }
+        self.predict_positional_slices(PredictRequest { features }, |i, slice| {
+            emit(&features.ids[i], slice)
+        })
+    }
+    /// Emit one validated row slice at a time by row index, accepting both ID-bearing
+    /// and ID-free [`DesignMatrix::new_scoring`] matrices.
+    pub fn predict_positional_slices(
+        &self,
+        req: PredictRequest<'_>,
+        mut emit: impl FnMut(usize, &[f64]) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         if req.features.names() != self.names {
             return Err(Failure::FeatureSchemaMismatch);
@@ -468,7 +484,7 @@ impl FittedModel {
         if let ModelForm::Trees(trees) = &self.form {
             return trees.predict_batch_slices(req.features, |i, slice| {
                 validate(slice)?;
-                emit(req.features.ids.get(i).map_or("", String::as_str), slice)
+                emit(i, slice)
             });
         }
         let mut buf = Vec::with_capacity(width.max(2));
@@ -542,7 +558,7 @@ impl FittedModel {
                 raw_slice
             };
             validate(slice)?;
-            emit(req.features.ids.get(i).map_or("", String::as_str), slice)?;
+            emit(i, slice)?;
         }
         Ok(())
     }

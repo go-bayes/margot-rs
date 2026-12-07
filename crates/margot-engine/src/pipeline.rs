@@ -582,8 +582,8 @@ struct SharedLawKey {
 #[derive(Default)]
 pub(crate) struct SharedLawCache {
     fits: BTreeMap<SharedLawKey, CachedLawFit>,
-    partition_digests: HashMap<(String, usize, usize), String>,
-    risk_row_digests: HashMap<(String, usize, usize, usize), String>,
+    partition_digests: HashMap<(String, u64, u16, usize, usize), String>,
+    risk_row_digests: HashMap<(String, u64, u16, usize, usize, usize), String>,
     pub(crate) fit_attempts: usize,
     pub(crate) fit_seconds: f64,
 }
@@ -600,6 +600,8 @@ impl FoldSharedCache {
     pub(crate) fn partition_digest(
         &self,
         path: &str,
+        root_seed: u64,
+        inner_folds: u16,
         n_train: usize,
         n_valid: usize,
         compute: impl FnOnce() -> String,
@@ -607,7 +609,7 @@ impl FoldSharedCache {
         if path.contains("/penalty/") {
             return compute();
         }
-        let key = (path.to_owned(), n_train, n_valid);
+        let key = (path.to_owned(), root_seed, inner_folds, n_train, n_valid);
         if let Some(hit) = self
             .cache
             .read()
@@ -626,9 +628,12 @@ impl FoldSharedCache {
         guard.partition_digests.entry(key).or_insert(digest).clone()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn risk_row_digest(
         &self,
         path: &str,
+        root_seed: u64,
+        inner_folds: u16,
         side: usize,
         occasion: usize,
         view_len: usize,
@@ -637,7 +642,14 @@ impl FoldSharedCache {
         if path.contains("/penalty/") {
             return compute();
         }
-        let key = (path.to_owned(), side, occasion, view_len);
+        let key = (
+            path.to_owned(),
+            root_seed,
+            inner_folds,
+            side,
+            occasion,
+            view_len,
+        );
         if let Some(hit) = self
             .cache
             .read()

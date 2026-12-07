@@ -760,7 +760,7 @@ fn append_predictions(
 ) -> Result<()> {
     let start = values.len();
     values.reserve(x.rows() * width);
-    model.predict_slices(PredictRequest { features: x }, |_, row| {
+    model.predict_positional_slices(PredictRequest { features: x }, |_, row| {
         if row.len() != width {
             return Err(Failure::InvalidResponse);
         }
@@ -795,7 +795,7 @@ impl Ensemble {
             for (idx, (model, weight)) in self.models.iter().enumerate() {
                 weight_sum += *weight;
                 let mut row_idx = 0usize;
-                model.predict_slices(PredictRequest { features: x }, |_, values| {
+                model.predict_positional_slices(PredictRequest { features: x }, |_, values| {
                     if values.len() != 1 || row_idx >= x.rows() {
                         return Err(Failure::InvalidResponse);
                     }
@@ -822,7 +822,7 @@ impl Ensemble {
         } else {
             for (model, weight) in &self.models {
                 let mut rows = result.chunks_exact_mut(width);
-                model.predict_slices(PredictRequest { features: x }, |_, values| {
+                model.predict_positional_slices(PredictRequest { features: x }, |_, values| {
                     if values.len() != width {
                         return Err(Failure::InvalidResponse);
                     }

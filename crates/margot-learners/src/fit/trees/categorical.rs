@@ -103,10 +103,8 @@ impl CategoricalModel {
                 let k = base_margins.len();
                 let mut margins = vec![0.0_f64; BLOCK * k];
                 let mut probs = vec![0.0_f64; k];
-                let mut full_probs = vec![
-                    0.0_f64;
-                    active_classes.as_ref().map_or(0, |(full_k, _)| *full_k)
-                ];
+                let mut full_probs =
+                    vec![0.0_f64; active_classes.as_ref().map_or(0, |(full_k, _)| *full_k)];
                 for start in (0..n).step_by(BLOCK) {
                     let len = (n - start).min(BLOCK);
                     for row in 0..len {

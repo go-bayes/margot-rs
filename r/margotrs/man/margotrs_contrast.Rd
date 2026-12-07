@@ -21,7 +21,8 @@ margotrs_contrast(x, ...)
   allow_partial = FALSE,
   allow_degraded = FALSE,
   bin = NULL,
-  ...
+  ...,
+  cluster = NULL
 )
 }
 \arguments{
@@ -49,6 +50,10 @@ common outcomes).}
 \item{allow_partial}{Logical scalar (default \code{FALSE}).}
 
 \item{allow_degraded}{Logical scalar (default \code{FALSE}).}
+
+\item{cluster}{Optional participant-to-cluster mapping forwarded to
+\code{\link{margotrs_eif}} when contrasting legacy \code{participant_d}-only
+clustered reports.}
 }
 \value{
 A 23-column tidy \code{data.frame}.

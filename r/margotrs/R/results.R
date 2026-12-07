@@ -140,9 +140,9 @@ margotrs_read <- function(path, bin = NULL) {
     package_version = .margotrs_pkg_version(),
     estimation_mode = if (single_arm) "single_arm" else "paired",
     waves = as.integer(.margotrs_or(summary_rep$waves, .margotrs_or(first_o$occasions, 2L))),
-    n_participants = NA_integer_,
-    independent_units = NA_integer_,
-    sampling_unit = NA_character_,
+    n_participants = as.integer(.margotrs_or(first_o$n_participants, NA_integer_)),
+    independent_units = as.integer(.margotrs_or(first_o$independent_units, NA_integer_)),
+    sampling_unit = as.character(.margotrs_or(first_o$sampling_unit, NA_character_)),
     outcomes = names(outcomes_map),
     outcome_kinds = NULL,
     policies = p_label,
@@ -548,6 +548,22 @@ print.margotrs_eif <- function(x, ...) {
   sqrt(stats::var(unit_eif) / n_units)
 }
 
+.margotrs_align_unit_eif <- function(e) {
+  if (identical(e$sampling_unit, "cluster") && !identical(e$representation, "unit_d")) {
+    n <- length(e$eif)
+    sums <- tapply(e$eif, e$id, sum)
+    ord <- order(names(sums), method = "radix")
+    sums <- sums[ord]
+    n_units <- length(sums)
+    u <- as.numeric(sums) * (n_units / n)
+    e$eif <- u - mean(u)
+    e$id <- names(sums)
+    e$weights <- rep(1.0, n_units)
+    e$representation <- "unit_d"
+  }
+  e
+}
+
 .margotrs_contrast_row_from_eifs <- function(a, b, scale, conf_level) {
   scope_a <- .margotrs_normalise_trim_scope(a$trim, a$trim_scope)
   scope_b <- .margotrs_normalise_trim_scope(b$trim, b$trim_scope)
@@ -556,8 +572,20 @@ print.margotrs_eif <- function(x, ...) {
       !identical(scope_a, scope_b)) {
     stop("cannot contrast fits from different cohorts, folds, sampling units, or trim settings", call. = FALSE)
   }
+  if (!identical(a$representation, b$representation)) {
+    a <- .margotrs_align_unit_eif(a)
+    b <- .margotrs_align_unit_eif(b)
+  }
   if (!identical(a$id, b$id)) {
-    stop("independent unit IDs do not match between policy and reference fits", call. = FALSE)
+    if (length(a$id) == length(b$id) && !anyDuplicated(a$id) && !anyDuplicated(b$id) &&
+        setequal(a$id, b$id)) {
+      ord <- match(a$id, b$id)
+      b$id <- b$id[ord]
+      b$eif <- b$eif[ord]
+      if (!is.null(b$weights)) b$weights <- b$weights[ord]
+    } else {
+      stop("independent unit IDs do not match between policy and reference fits", call. = FALSE)
+    }
   }
   z <- stats::qnorm(1 - (1 - conf_level) / 2)
   con_status <- if (identical(a$interval_status, "approximate_binding_trim") ||
@@ -714,7 +742,8 @@ margotrs_contrast.margotrs_fit <- function(
   allow_partial = FALSE,
   allow_degraded = FALSE,
   bin = NULL,
-  ...
+  ...,
+  cluster = NULL
 ) {
   scale <- match.arg(scale)
   .margotrs_flag(allow_partial, "allow_partial")
@@ -942,13 +971,13 @@ margotrs_contrast.margotrs_fit <- function(
       ref_lbl <- if (ref_is_natural_label) as.character(ref_obj$metadata$reference) else resolved_ref_pol
       row_i <- if (scale == "ratio") {
         tryCatch({
-          ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, allow_degraded = allow_degraded, bin = bin)
-          eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, allow_degraded = allow_degraded, bin = bin)
+          ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
+          eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
           .margotrs_contrast_row_from_eifs(ea, eb, scale = scale, conf_level = conf_level)
         }, margotrs_eif_unavailable = function(e) make_eif_unavail_row(p, y, ref_lbl, conditionMessage(e)))
       } else {
-        ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, allow_degraded = allow_degraded, bin = bin)
-        eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, allow_degraded = allow_degraded, bin = bin)
+        ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
+        eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
         .margotrs_contrast_row_from_eifs(ea, eb, scale = scale, conf_level = conf_level)
       }
       parts[[length(parts) + 1L]] <- row_i

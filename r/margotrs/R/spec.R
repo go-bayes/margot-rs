@@ -323,6 +323,12 @@ margotrs_lmtp_spec <- function(
       n_participants = as.integer(n),
       independent_units = as.integer(independent_units),
       sampling_unit = sampling_unit,
+      cluster_sizes = if (!is.null(cluster_ids)) {
+        cs <- as.integer(table(cluster_ids))
+        list(min = as.integer(min(cs)), median = as.numeric(stats::median(cs)), max = as.integer(max(cs)))
+      } else {
+        NULL
+      },
       participant_ids = participant_ids,
       cluster_ids = cluster_ids,
       last_shared_mask = last_shared_mask
@@ -344,7 +350,16 @@ print.margotrs_lmtp_spec <- function(x, ...) {
   }
   cat("margotrs LMTP spec (", mode_label, ")\n", sep = "")
   cat("  participants: ", x$n_participants, "  independent units: ", x$independent_units,
-      " (", x$sampling_unit, ")\n", sep = "")
+      " (", x$sampling_unit, ")",
+      if (!is.null(x$cluster_sizes)) {
+        paste0("  rows/cluster: ", x$cluster_sizes[["min"]], "/",
+               format(x$cluster_sizes[["median"]]), "/", x$cluster_sizes[["max"]])
+      } else "",
+      "\n", sep = "")
+  if (!is.null(x$nested)) {
+    cat("  nested trial: ", x$nested$trial, " (", x$nested$n_trials, " origins; weighting = ",
+        x$nested$trial_weighting, ")\n", sep = "")
+  }
   if (!isTRUE(x$censoring_only)) {
     if (identical(et, "continuous")) {
       cat("  exposures:    ", paste(x$exposures, collapse = ", "), "  (continuous)\n", sep = "")
@@ -412,10 +427,17 @@ print.margotrs_lmtp_spec <- function(x, ...) {
     if (!is.data.frame(outcome_data) || !nrow(outcome_data) || anyDuplicated(names(outcome_data))) {
       stop("outcome_data must be a nonempty data.frame with unique column names", call. = FALSE)
     }
-    if (!spec$id %in% names(outcome_data)) {
+    if (spec$id %in% names(outcome_data)) {
+      out_ids <- .margotrs_format_ids(outcome_data[[spec$id]], paste0("outcome_data$", spec$id))
+    } else if (!is.null(spec$nested) && isTRUE(spec$nested$auto_id) &&
+               all(c(spec$nested$person, spec$nested$trial) %in% names(outcome_data))) {
+      out_ids <- .margotrs_nested_row_id(
+        outcome_data[[spec$nested$person]],
+        outcome_data[[spec$nested$trial]]
+      )
+    } else {
       stop("outcome_data must contain participant id column '", spec$id, "'", call. = FALSE)
     }
-    out_ids <- .margotrs_format_ids(outcome_data[[spec$id]], paste0("outcome_data$", spec$id))
     if (anyDuplicated(out_ids)) stop("duplicate participant identifiers in outcome_data", call. = FALSE)
     if (length(out_ids) != spec$n_participants || !setequal(out_ids, spec$participant_ids)) {
       stop("outcome_data participant IDs must match margotrs_lmtp_spec participant IDs 1-to-1", call. = FALSE)

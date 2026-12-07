@@ -8,6 +8,22 @@ NULL
 
 .margotrs_or <- function(a, b) if (is.null(a)) b else a
 
+.margotrs_col <- function(data, col, label) {
+  if (!is.character(col) || length(col) != 1L || is.na(col) || !nzchar(col)) {
+    stop(label, " must be a nonempty character column name", call. = FALSE)
+  }
+  if (!col %in% names(data)) {
+    stop(label, " column '", col, "' not found in data", call. = FALSE)
+  }
+  invisible(col)
+}
+
+.margotrs_nested_row_id <- function(person_vals, trial_vals) {
+  p_chr <- .margotrs_format_ids(person_vals, "person")
+  t_chr <- .margotrs_format_ids(trial_vals, "trial")
+  sprintf("%d:%s|%d:%s", nchar(p_chr, type = "bytes"), p_chr, nchar(t_chr, type = "bytes"), t_chr)
+}
+
 .margotrs_normalise_trim_scope <- function(trim, trim_scope = NULL) {
   if (is.null(trim_scope) || (length(trim_scope) == 1L && is.na(trim_scope))) {
     return("pooled_all")

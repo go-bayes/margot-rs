@@ -166,12 +166,32 @@ run_part_a <- function() {
   est_csv <- file.path(out_dir, "part_a_estimates.csv")
 
   done_reps <- integer(0)
+  cfg_path <- file.path(out_dir, "part_a_config.json")
+  cur_cfg <- list(
+    n_part_a = as.integer(n_part_a),
+    threads_matched = as.integer(threads_matched),
+    r_workers = as.integer(r_workers),
+    lmtp = as.character(packageVersion("lmtp")),
+    margotrs = as.character(packageVersion("margotrs"))
+  )
   if (file.exists(est_csv)) {
+    if (!file.exists(cfg_path)) {
+      stop("Existing part_a_estimates.csv lacks part_a_config.json; use a fresh --out-dir.", call. = FALSE)
+    }
+    prev_cfg <- jsonlite::fromJSON(cfg_path)
+    for (nm in names(cur_cfg)) {
+      if (!identical(as.character(prev_cfg[[nm]]), as.character(cur_cfg[[nm]]))) {
+        stop(sprintf("Part A resume config mismatch on '%s' (%s vs %s); use a fresh --out-dir.",
+                     nm, as.character(prev_cfg[[nm]]), as.character(cur_cfg[[nm]])), call. = FALSE)
+      }
+    }
     prev <- read.csv(est_csv, stringsAsFactors = FALSE)
     if (nrow(prev)) {
       counts <- table(prev$rep)
       done_reps <- as.integer(names(counts)[counts >= 9L])
     }
+  } else {
+    jsonlite::write_json(cur_cfg, cfg_path, auto_unbox = TRUE, pretty = TRUE)
   }
 
   future::plan(future::multisession, workers = r_workers)
@@ -253,7 +273,7 @@ run_part_a <- function() {
       estimate = c_lin[["estimate"]], se = c_lin[["se"]],
       ci_low = c_lin[["ci_low"]], ci_high = c_lin[["ci_high"]],
       nat = c_lin[["nat"]], shf = c_lin[["shf"]],
-      wall_seconds = t_rc + t_rb, interval_status = "nominal", degraded = 0L,
+      wall_seconds = t_rc + t_rb, interval_status = "nominal", degraded = NA_integer_,
       stringsAsFactors = FALSE
     )
     rows[[length(rows) + 1L]] <- data.frame(
@@ -261,7 +281,7 @@ run_part_a <- function() {
       estimate = b_rd[["estimate"]], se = b_rd[["se"]],
       ci_low = b_rd[["ci_low"]], ci_high = b_rd[["ci_high"]],
       nat = b_rd[["nat"]], shf = b_rd[["shf"]],
-      wall_seconds = t_rc + t_rb, interval_status = "nominal", degraded = 0L,
+      wall_seconds = t_rc + t_rb, interval_status = "nominal", degraded = NA_integer_,
       stringsAsFactors = FALSE
     )
     rows[[length(rows) + 1L]] <- data.frame(
@@ -269,7 +289,7 @@ run_part_a <- function() {
       estimate = b_lrr[["estimate"]], se = b_lrr[["se"]],
       ci_low = b_lrr[["ci_low"]], ci_high = b_lrr[["ci_high"]],
       nat = b_lrr[["nat"]], shf = b_lrr[["shf"]],
-      wall_seconds = t_rc + t_rb, interval_status = "nominal", degraded = 0L,
+      wall_seconds = t_rc + t_rb, interval_status = "nominal", degraded = NA_integer_,
       stringsAsFactors = FALSE
     )
 
@@ -353,10 +373,24 @@ run_part_a <- function() {
     unlink(rep_dir, recursive = TRUE)
 
     batch_df <- do.call(rbind, rows)
-    write.table(
-      batch_df, est_csv, sep = ",", row.names = FALSE,
-      col.names = !file.exists(est_csv), append = file.exists(est_csv)
+    expected_keys <- expand.grid(
+      arm = c("r_lmtp", "margotrs_trees4", "margotrs_xbart5"),
+      pair = c("zscore_continuous::difference", "binary_rr::difference", "binary_rr::log_risk_ratio"),
+      stringsAsFactors = FALSE
     )
+    got_keys <- paste(batch_df$arm, batch_df$outcome, batch_df$estimand, sep = "::")
+    want_keys <- paste(expected_keys$arm, expected_keys$pair, sep = "::")
+    stopifnot(nrow(batch_df) == 9L, setequal(got_keys, want_keys))
+    # Atomic replicate commit: replace any partial rows for rep r and rename into place
+    combined <- if (file.exists(est_csv)) {
+      prev_df <- read.csv(est_csv, stringsAsFactors = FALSE)
+      rbind(prev_df[prev_df$rep != r, , drop = FALSE], batch_df)
+    } else {
+      batch_df
+    }
+    tmp_csv <- paste0(est_csv, ".tmp")
+    write.csv(combined, tmp_csv, row.names = FALSE)
+    stopifnot(file.rename(tmp_csv, est_csv))
     cat(sprintf("[Part A] rep %d/%d done (r_lmtp=%.2fs, trees4=%.2fs, xbart5=%.2fs)\n",
                 r, replicates, t_rc + t_rb,
                 batch_df$wall_seconds[batch_df$arm == "margotrs_trees4"][1L],
@@ -371,8 +405,8 @@ run_part_a <- function() {
 run_part_b <- function() {
   suppressPackageStartupMessages(library(jsonlite))
   py_bin <- Sys.which("python3")
-  r_bin <- "/usr/local/bin/Rscript"
-  if (!file.exists(r_bin)) r_bin <- file.path(R.home("bin"), "Rscript")
+  r_bin <- file.path(R.home("bin"), "Rscript")
+  stopifnot(nzchar(py_bin), file.exists(r_bin))
   measure_py <- file.path(script_dir, "measure_rss.py")
   run_script <- file.path(script_dir, "run.R")
 
@@ -402,10 +436,31 @@ run_part_b <- function() {
   )
 
   scale_csv <- file.path(out_dir, "part_b_scaling.csv")
+  cfg_b_path <- file.path(out_dir, "part_b_config.json")
+  cur_cfg_b <- list(
+    is_test = isTRUE(is_test),
+    r_workers = as.integer(r_workers),
+    threads_matched = as.integer(threads_matched),
+    threads_full = as.integer(threads_full),
+    lmtp = as.character(packageVersion("lmtp")),
+    margotrs = as.character(packageVersion("margotrs"))
+  )
   done_keys <- character(0)
   if (file.exists(scale_csv)) {
+    if (!file.exists(cfg_b_path)) {
+      stop("Existing part_b_scaling.csv lacks part_b_config.json; use a fresh --out-dir.", call. = FALSE)
+    }
+    prev_cfg_b <- jsonlite::fromJSON(cfg_b_path)
+    for (nm in names(cur_cfg_b)) {
+      if (!identical(as.character(prev_cfg_b[[nm]]), as.character(cur_cfg_b[[nm]]))) {
+        stop(sprintf("Part B resume config mismatch on '%s' (%s vs %s); use a fresh --out-dir.",
+                     nm, as.character(prev_cfg_b[[nm]]), as.character(cur_cfg_b[[nm]])), call. = FALSE)
+      }
+    }
     prev <- read.csv(scale_csv, stringsAsFactors = FALSE)
     done_keys <- paste(prev$cell, prev$arm, sep = "::")
+  } else {
+    jsonlite::write_json(cur_cfg_b, cfg_b_path, auto_unbox = TRUE, pretty = TRUE)
   }
 
   work_b <- file.path(out_dir, "work_part_b")
@@ -428,10 +483,15 @@ run_part_b <- function() {
         "--threads-b", as.character(configs$threads[j]),
         "--work-dir", cell_dir
       )
-      rc <- system2(py_bin, args = cmd_args)
+      rc <- system2(py_bin, args = vapply(cmd_args, shQuote, character(1)))
       stopifnot(rc == 0L, file.exists(metrics_json))
       met <- jsonlite::fromJSON(metrics_json)
-      stopifnot(identical(as.integer(met$returncode), 0L))
+      stopifnot(
+        identical(as.integer(met$returncode), 0L),
+        isTRUE(met$measurement_ok),
+        is.numeric(met$samples) && met$samples > 0,
+        !is.null(met$peak_tree_rss_mib) && is.finite(as.numeric(met$peak_tree_rss_mib))
+      )
       row_df <- data.frame(
         cell = grid$cell[i],
         n = grid$n[i],
@@ -457,10 +517,16 @@ run_part_b <- function() {
 }
 
 # Save provenance snapshot
+lmtp_desc <- utils::packageDescription("lmtp")
+lmtp_src <- if (!is.null(lmtp_desc$RemoteSha)) lmtp_desc$RemoteSha else {
+  if (!is.null(lmtp_desc$Repository)) lmtp_desc$Repository else "unknown"
+}
+ife_ver <- if (requireNamespace("ife", quietly = TRUE)) as.character(packageVersion("ife")) else "NA"
 writeLines(c(
   paste("date:", format(Sys.time(), "%Y-%m-%d %H:%M:%S %Z")),
   paste("R:", R.version.string),
-  paste("lmtp:", as.character(packageVersion("lmtp"))),
+  sprintf("lmtp: %s (%s)", as.character(packageVersion("lmtp")), lmtp_src),
+  sprintf("ife: %s", ife_ver),
   paste("SuperLearner:", as.character(packageVersion("SuperLearner"))),
   paste("glmnet:", as.character(packageVersion("glmnet"))),
   paste("ranger:", as.character(packageVersion("ranger"))),

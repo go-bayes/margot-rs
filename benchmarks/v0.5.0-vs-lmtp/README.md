@@ -12,6 +12,8 @@ Reproducible synthetic benchmark comparing `margotrs 0.5.0` (`margot-rs 0.5.0`) 
 
 ## Reproducing
 
+The published numbers in `results/` were recorded under R `4.6.2` with CRAN `lmtp 1.5.4`, `ife 0.2.5`, `SuperLearner 2.0.42`, `glmnet 5.2`, `ranger 0.18.0`, `xgboost 3.2.1.1`, `margotrs 0.5.0`, and `margot-rs 0.5.0 (schema 1)` (see `results/provenance.txt`).
+
 Export single-threaded learner environment variables before starting R so `future::multisession` outer-fold workers do not oversubscribe CPU cores:
 
 ```sh
@@ -24,4 +26,10 @@ Rscript run.R --test --out-dir /tmp/bench-smoke
 # Full Part A and Part B runs
 Rscript run.R --part a --replicates 100 --n-a 2000 --threads-matched 5 --r-workers 5 --out-dir /tmp/bench-part-a
 Rscript run.R --part b --threads-matched 5 --threads-full 14 --r-workers 5 --out-dir /tmp/bench-part-b
+
+# Summarise and render figures from Part A and Part B outputs
+Rscript summarise_and_plot.R \
+  --part-a-dir /tmp/bench-part-a \
+  --part-b-dir /tmp/bench-part-b \
+  --out-dir /tmp/bench-summary
 ```

@@ -4,10 +4,14 @@ import json
 import subprocess
 import sys
 import time
+from typing import Optional
 
 
-def group_and_tree_rss_kb(root_pid: int) -> int:
-    """Sum RSS (in KiB) of root_pid, its descendants, and all processes in its process group."""
+def group_and_tree_rss_kb(root_pid: int) -> Optional[int]:
+    """Sum RSS (in KiB) of root_pid, all descendants, and all processes in its process group.
+
+    Returns None when ps polling fails so callers never treat failed polls as 0 MiB.
+    """
     try:
         out = subprocess.check_output(
             ["ps", "-eo", "pid=,ppid=,pgid=,rss="],
@@ -15,7 +19,7 @@ def group_and_tree_rss_kb(root_pid: int) -> int:
             stderr=subprocess.DEVNULL,
         )
     except Exception:
-        return 0
+        return None
     children = {}
     rss = {}
     in_pgid = set()
@@ -32,16 +36,19 @@ def group_and_tree_rss_kb(root_pid: int) -> int:
         if pgid == root_pid:
             in_pgid.add(pid)
 
-    matched = set(in_pgid)
-    stack = [root_pid]
+    # Keep traversal state (visited) separate from process-group membership (in_pgid)
+    # so children of already-matched processes are always traversed, then deduplicate PIDs.
+    visited = set()
+    stack = [root_pid] + list(in_pgid)
     while stack:
         p = stack.pop()
-        if p in matched:
-            pass
-        matched.add(p)
+        if p in visited:
+            continue
+        visited.add(p)
         for ch in children.get(p, []):
-            if ch not in matched:
+            if ch not in visited:
                 stack.append(ch)
+    matched = visited | in_pgid
     return sum(rss.get(p, 0) for p in matched)
 
 
@@ -63,26 +70,35 @@ def main() -> int:
     # R parallelly/PSOCK workers (ppid == 1) remain accounted for cleanly.
     proc = subprocess.Popen(cmd, start_new_session=True)
     peak_kb = 0
-    samples = 0
+    poll_attempts = 0
+    successful_samples = 0
     while proc.poll() is None:
+        poll_attempts += 1
         cur = group_and_tree_rss_kb(proc.pid)
-        if cur > peak_kb:
-            peak_kb = cur
-        samples += 1
+        if cur is not None:
+            successful_samples += 1
+            if cur > peak_kb:
+                peak_kb = cur
         time.sleep(0.05)
     rc = proc.wait()
     wall = time.perf_counter() - t0
+    measurement_ok = successful_samples > 0
     with open(out_path, "w") as f:
         json.dump(
             {
                 "returncode": rc,
                 "wall_seconds": round(wall, 4),
-                "peak_tree_rss_mib": round(peak_kb / 1024.0, 2),
-                "samples": samples,
+                "peak_tree_rss_mib": round(peak_kb / 1024.0, 2) if measurement_ok else None,
+                "poll_attempts": poll_attempts,
+                "samples": successful_samples,
+                "measurement_ok": measurement_ok,
             },
             f,
             indent=2,
         )
+    if not measurement_ok:
+        sys.stderr.write("measure_rss.py: no RSS poll succeeded; refusing to report 0 MiB\n")
+        return rc if rc != 0 else 3
     return rc
 
 

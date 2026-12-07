@@ -6,7 +6,8 @@
 \usage{
 margotrs_library(
   preset = c("linear", "trees_4fam", "five_fam_xbart", "exposure_linear",
-    "exposure_nonlinear", "observation_linear", "observation_nonlinear"),
+    "exposure_nonlinear", "observation_linear", "observation_nonlinear",
+    "density_ratio_linear", "density_ratio_nonlinear"),
   outcome_kind = NULL,
   n_trees = 80L,
   n_rounds = 80L,
@@ -22,8 +23,8 @@ margotrs_library(
 \arguments{
 \item{preset}{Character scalar preset name: one of \code{"linear"},
 \code{"trees_4fam"}, \code{"five_fam_xbart"}, \code{"exposure_linear"},
-\code{"exposure_nonlinear"}, \code{"observation_linear"}, or
-\code{"observation_nonlinear"}.}
+\code{"exposure_nonlinear"}, \code{"observation_linear"}, \code{"observation_nonlinear"},
+\code{"density_ratio_linear"}, or \code{"density_ratio_nonlinear"}.}
 
 \item{outcome_kind}{Required (\code{"continuous"} or \code{"binary"}) for outcome
 presets (\code{"linear"}, \code{"trees_4fam"}, \code{"five_fam_xbart"}); must be \code{NULL}

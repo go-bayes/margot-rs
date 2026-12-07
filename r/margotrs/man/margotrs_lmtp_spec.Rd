@@ -17,7 +17,8 @@ margotrs_lmtp_spec(
   weight_dependencies = NULL,
   cluster = NULL,
   original_missingness = NULL,
-  observation_reason = NULL
+  observation_reason = NULL,
+  exposure_type = c("discrete", "continuous")
 )
 }
 \arguments{
@@ -65,6 +66,10 @@ identical digests.}
 
 \item{observation_reason}{Optional list of length \code{T - 1} of transition
 reason character vectors. Omitted on the wire when \code{NULL} (default).}
+
+\item{exposure_type}{Character scalar: \code{"discrete"} (default, preserving
+finite-domain integer exposures) or \code{"continuous"} (real-valued scalar
+exposures estimated via paired binary density-ratio classification).}
 }
 \value{
 An object of class \code{"margotrs_lmtp_spec"}.

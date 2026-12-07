@@ -649,6 +649,118 @@ test_live_workflows <- function(root) {
     ),
     "arg"
   )
+
+  # 14. Continuous-exposure LMTP workflows: paired, single-arm, policy_fn temporal guard, positivity warm reuse & trim_scope
+  set.seed(2026)
+  n_c <- 180L
+  w_c <- rbinom(n_c, 1L, 0.5)
+  a1_c <- pmin(pmax(0.1 + 0.75 * runif(n_c) + 0.08 * w_c, 0), 1)
+  r2_c <- as.integer(runif(n_c) < (0.9 - 0.1 * w_c))
+  l2_c <- ifelse(r2_c == 1L, rbinom(n_c, 1L, 0.3 + 0.25 * a1_c), NA_real_)
+  a2_c <- ifelse(r2_c == 1L, pmin(pmax(0.1 + 0.7 * runif(n_c) + 0.1 * l2_c, 0), 1), NA_real_)
+  r3_c <- ifelse(r2_c == 1L, as.integer(runif(n_c) < 0.85), 0L)
+  y_c <- ifelse(r3_c == 1L, 0.3 * w_c + 0.4 * l2_c + a1_c^2 + 0.5 * a2_c + rnorm(n_c, 0, 0.15), NA_real_)
+  df_c <- data.frame(
+    id = sprintf("c%04d", seq_len(n_c)),
+    w = w_c, a1 = a1_c, r2 = r2_c, l2 = l2_c, a2 = a2_c, r3 = r3_c, y = y_c,
+    stringsAsFactors = FALSE
+  )
+  spec_c <- margotrs_lmtp_spec(
+    data = df_c, id = "id", exposures = c("a1", "a2"),
+    baseline = "w", time_varying = list("l2"), censoring = "r2",
+    exposure_type = "continuous"
+  )
+  stopifnot(identical(spec_c$exposure_type, "continuous"))
+  expect_error(
+    margotrs_lmtp_spec(data = df_c, id = "id", exposures = c("a1", "a2"),
+                       exposure_domain = 0:1, baseline = "w", exposure_type = "continuous"),
+    "exposure_domain = NULL"
+  )
+  pol_guarded <- margotrs_lmtp_policy_shift_continuous(delta = 0.15, min = 0, max = 1, boundary = "keep")
+  pol_dyn <- margotrs_lmtp_policy_fn(function(d, trt) {
+    # verify temporal order: wave 1 sees only w + a1, NOT l2/a2/y!
+    if (identical(trt, "a1")) {
+      stopifnot(!any(c("l2", "a2", "y") %in% names(d)))
+      ifelse(d[[trt]] + 0.15 <= 1, d[[trt]] + 0.15, d[[trt]])
+    } else {
+      stopifnot("l2" %in% names(d), !"y" %in% names(d))
+      delta2 <- 0.10 + 0.05 * d$l2
+      ifelse(d[[trt]] + delta2 <= 1, d[[trt]] + delta2, d[[trt]])
+    }
+  }, label = "dynamic_guarded")
+  lrn_c <- margotrs_lmtp_learners(
+    preset = "linear",
+    observation_preset = "observation_linear",
+    density_ratio_preset = "density_ratio_nonlinear",
+    learner_args = list(n_trees = 20L, n_rounds = 15L)
+  )
+  law_store_c <- file.path(root, "law_store_cont")
+  pos_c <- margotrs_lmtp_positivity(
+    spec = spec_c,
+    policies = list(guarded = pol_guarded, natural = margotrs_lmtp_policy_natural()),
+    learners = lrn_c, folds = 2L, inner_folds = 2L, trim = 0.95, seed = 42L,
+    threads = 1L, out_dir = file.path(root, "pos_cont"),
+    law_store_dir = law_store_c, record_timings = TRUE, bin = bin
+  )
+  stopifnot(inherits(pos_c, "margotrs_positivity"), length(pos_c$status$blocking_policies) == 0L)
+
+  fit_c_paired <- margotrs_lmtp_paired(
+    spec = spec_c, outcomes = "y", outcome_kinds = "continuous",
+    policies = list(guarded = pol_guarded, dyn = pol_dyn),
+    final_masks = "r3", learners = lrn_c, folds = 2L, inner_folds = 2L,
+    trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "paired_cont"), law_store_dir = law_store_c,
+    record_timings = TRUE, bin = bin
+  )
+  eff_c <- margotrs_effects(fit_c_paired)
+  stopifnot(nrow(eff_c) >= 4L, all(is.finite(eff_c$estimate)))
+
+  fit_c_single <- margotrs_lmtp_policy_mean(
+    spec = spec_c, outcomes = "y", outcome_kinds = "continuous",
+    policies = list(guarded = pol_guarded),
+    final_masks = "r3", learners = lrn_c, folds = 2L, inner_folds = 2L,
+    trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "single_cont"), law_store_dir = law_store_c, bin = bin
+  )
+  eff_s <- margotrs_effects(fit_c_single)
+  eff_p_shift <- eff_c[eff_c$policy == "guarded" & eff_c$estimand == "policy_mean", ]
+  stopifnot(abs(eff_s$estimate[[1L]] - eff_p_shift$estimate[[1L]]) < 1e-12)
+
+  # singular hard clamp must fail closed by default on atomless continuous data
+  pol_clamp <- margotrs_lmtp_policy_shift_continuous(delta = 0.30, min = 0, max = 1, boundary = "clamp")
+  expect_error(
+    margotrs_lmtp_policy_mean(
+      spec = spec_c, outcomes = "y", outcome_kinds = "continuous",
+      policies = list(clamp = pol_clamp),
+      final_masks = "r3", learners = lrn_c, folds = 2L, inner_folds = 2L,
+      trim = 1.0, seed = 42L, threads = 1L,
+      out_dir = file.path(root, "clamp_fail"), bin = bin
+    ),
+    "singular"
+  )
+
+  # Continuous positivity + policy_mean also honour per_occasion_positive trim_scope
+  pos_c_occ <- margotrs_lmtp_positivity(
+    spec = spec_c,
+    policies = list(guarded = pol_guarded),
+    learners = lrn_c, folds = 2L, inner_folds = 2L, trim = 0.90, seed = 42L,
+    threads = 1L, out_dir = file.path(root, "pos_cont_occ"),
+    law_store_dir = law_store_c, bin = bin, trim_scope = "per_occasion_positive"
+  )
+  stopifnot(
+    identical(pos_c_occ$metadata$trim_scope, "per_occasion_positive"),
+    identical(as.character(pos_c_occ$diagnostics$policies$trim_scope[[1L]]), "per_occasion_positive"),
+    nzchar(as.character(pos_c_occ$diagnostics$policies$thresholds_by_occasion[[1L]]))
+  )
+  fit_c_occ <- margotrs_lmtp_policy_mean(
+    spec = spec_c, outcomes = "y", outcome_kinds = "continuous",
+    policies = list(guarded = pol_guarded),
+    final_masks = "r3", learners = lrn_c, folds = 2L, inner_folds = 2L,
+    trim = 0.90, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "single_cont_occ"), law_store_dir = law_store_c,
+    bin = bin, trim_scope = "per_occasion_positive"
+  )
+  stopifnot(all(is.finite(margotrs_effects(fit_c_occ)$estimate)))
 }
 
 run_all <- function() {
@@ -660,7 +772,7 @@ run_all <- function() {
   test_spec_and_streaming(root)
   test_external_dir_and_lock_recovery(root)
   test_live_workflows(root)
-  cat("All margotrs v0.5.0 package tests passed.\n")
+  cat("All margotrs package tests passed.\n")
 }
 
 run_all()

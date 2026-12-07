@@ -37,6 +37,10 @@ pub enum Algorithm {
     ElasticNet { alpha: f64, standardize: bool },
 }
 impl Algorithm {
+    pub(crate) fn is_categorical_only(self) -> bool {
+        matches!(self, Self::Multinomial | Self::ProportionalOdds)
+    }
+
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Mean => "mean",
@@ -1810,11 +1814,12 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             .all(|c| c.candidate.penalty_grid.is_none())
         && (threads > 1 || budget.as_deref().is_some_and(|b| b.available() > 0));
     if can_flatten_inner {
-        // Prepare inner folds in memory-bounded chunks (<= 256 MiB of materialized matrices per
-        // chunk), dispatching all (chunk_fold × active_candidate) fits + held-out scoring in one
-        // work-stealing pool. Results are replayed in exact (fold, candidate) order with identical
-        // error, audit, and prediction semantics to the serial path.
+        // Prepare inner folds in memory-bounded chunks (<= 256 MiB ordinarily, or <= 128 MiB
+        // for paired 2n continuous exposure stacks), dispatching all (chunk_fold × active_candidate)
+        // fits + held-out scoring in one work-stealing pool. Results are replayed in exact
+        // (fold, candidate) order with identical error, audit, and prediction semantics to the serial path.
         const MAX_FLATTENED_INNER_BYTES: u64 = 256 * 1024 * 1024;
+        const MAX_FLATTENED_PAIRED_INNER_BYTES: u64 = 128 * 1024 * 1024;
         struct PreparedInner<'a, C: CohortIdentity> {
             split: Partition<'a, C>,
             label: String,
@@ -1997,8 +2002,13 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             let est_bytes = (views.train.predictors().len() as u64)
                 .saturating_mul(views.train.predictors().names().len().max(1) as u64)
                 .saturating_mul(10);
+            let max_chunk_bytes = if views.train.is_paired_exposure() {
+                MAX_FLATTENED_PAIRED_INNER_BYTES
+            } else {
+                MAX_FLATTENED_INNER_BYTES
+            };
             if !prepared_folds.is_empty()
-                && chunk_bytes.saturating_add(est_bytes) > MAX_FLATTENED_INNER_BYTES
+                && chunk_bytes.saturating_add(est_bytes) > max_chunk_bytes
             {
                 flush_chunk(&mut prepared_folds, &mut records, &mut validation)?;
                 chunk_bytes = 0;

@@ -1,4 +1,4 @@
-use crate::{DataError, RawExposureRatio, Result, TransitionKernel};
+use crate::{ArmPolicy, DataError, PolicyRatioState, RawExposureRatio, Result, TransitionKernel};
 use margot_core::{Trim, TrimScope};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -427,10 +427,17 @@ impl<C> PooledCap<C> {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Law {
-    /// Ordered fitted probabilities. Empty when both policies use the exact identity ratio.
+    /// Ordered fitted probabilities. Empty when both policies use the exact identity ratio or for continuous exposures.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub g: Vec<f64>,
+    /// Continuous density-ratio classifier probability P(Lambda = 1 | H_t, A_t) on factual rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p_shift: Option<f64>,
     pub q: f64,
+}
+
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -445,6 +452,8 @@ pub struct Support {
     pub unreached: usize,
     pub reached_censored: usize,
     pub policy_zero_on_observed: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub estimated_zero_on_observed: usize,
     pub positive: usize,
     pub cap_threshold: Option<f64>,
     pub positive_above_cap: usize,
@@ -453,6 +462,9 @@ pub struct Support {
     pub retained_factor_mass_fraction: Option<f64>,
     /// Fraction among reached rows with raw exposure ratio outside [0.1,10].
     pub exposure_ratio_outside_fraction: Option<f64>,
+    /// Weighted mean of raw exposure ratios among reached rows (continuous exposures).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weighted_mean_exposure_ratio: Option<f64>,
     /// All baseline rows, including structural zeros.
     pub raw_joint_outside_fraction: f64,
     /// Kish ESS of baseline weights times the cumulative uncapped joint factor.
@@ -521,7 +533,11 @@ pub fn occasion_support_with_caps<
                 ObservationState::TransitionObserved => {
                     stats.observed += 1;
                     if v == 0.0 {
-                        stats.policy_zero_on_observed += 1;
+                        if ratio[t].is_some_and(|r| r.state() == PolicyRatioState::EstimatedZero) {
+                            stats.estimated_zero_on_observed += 1;
+                        } else {
+                            stats.policy_zero_on_observed += 1;
+                        }
                     } else {
                         stats.positive += 1;
                         max_joint[t] = max_joint[t].max(v);
@@ -725,4 +741,120 @@ pub fn multi_wave_factor_window<'a>(
         support,
         cap,
     })
+}
+
+pub fn multi_wave_arm_factor_window<'a>(
+    rows: &[crate::MultiWaveRow<'_>],
+    laws: &BTreeMap<String, Vec<Option<Law>>>,
+    policy: &ArmPolicy,
+    skip: &[bool],
+    arm: &'a str,
+    scope: &'a CapScope,
+    window: FactorWindow,
+) -> Result<MultiWaveArmFactors<'a>> {
+    match policy {
+        ArmPolicy::Discrete(kernels) => {
+            multi_wave_factor_window(rows, laws, kernels, skip, arm, scope, window)
+        }
+        ArmPolicy::Continuous(cont) => {
+            let (start, trim) = match window {
+                FactorWindow::Whole { trim } => (0, Trim::try_from(trim).map_err(DataError)?),
+                FactorWindow::WholeTrim(trim) => (0, trim),
+                FactorWindow::UncappedFrom(start) => (start, Trim::UNTRIMMED),
+            };
+            let waves = cont.waves().len();
+            if !(1..=crate::MAX_OCCASIONS).contains(&waves)
+                || start >= waves
+                || skip.len() != waves
+                || rows.is_empty()
+                || rows.len() != laws.len()
+            {
+                return Err(DataError("factor dimensions differ from the cohort"));
+            }
+            if rows.iter().map(|row| row.id).collect::<BTreeSet<_>>().len() != rows.len() {
+                return Err(DataError("duplicate factor participant ID"));
+            }
+            let mut steps = Vec::with_capacity(rows.len());
+            let mut ratios = Vec::with_capacity(rows.len());
+            let mut ratio_w_sum = vec![0.0_f64; waves - start];
+            let mut reached_w_sum = vec![0.0_f64; waves - start];
+            for row in rows {
+                let law = laws
+                    .get(row.id)
+                    .ok_or(DataError("missing participant law"))?;
+                if row.observed.len() != waves + 1
+                    || row.exposure_continuous.len() != waves
+                    || law.len() != waves
+                    || !row.observed[0]
+                    || row.observed.windows(2).any(|w| !w[0] && w[1])
+                {
+                    return Err(DataError("invalid factor row dimensions or masks"));
+                }
+                let mut joint = Vec::with_capacity(waves - start);
+                let mut exposure = Vec::with_capacity(waves - start);
+                for t in start..waves {
+                    if !row.observed[t] {
+                        exposure.push(None);
+                        joint.push(RawJointStepFactor::unreached(arm, scope));
+                        continue;
+                    }
+                    let law = law[t].as_ref().ok_or(DataError("missing reached law"))?;
+                    let wave = &cont.waves()[t];
+                    let ratio = if skip[t] || wave.is_identity() {
+                        wave.identity_ratio()
+                    } else {
+                        let p = law
+                            .p_shift
+                            .ok_or(DataError("missing continuous density-ratio probability"))?;
+                        wave.ratio(row.row_index, p)?
+                    };
+                    let idx = t - start;
+                    reached_w_sum[idx] += row.weight;
+                    ratio_w_sum[idx] += row.weight * ratio.value();
+                    exposure.push(Some(ratio));
+                    joint.push(if row.observed[t + 1] {
+                        RawJointStepFactor::observed(arm, scope, ratio, law.q)?
+                    } else {
+                        RawJointStepFactor::censored(arm, scope)
+                    });
+                }
+                steps.push(joint);
+                ratios.push(exposure);
+            }
+            let cap = MultiWaveCap::fit_multi_wave_with_trim(arm, scope.clone(), &steps, trim)?;
+            let caps = cap.as_ref().map_or_else(
+                || vec![None; waves - start],
+                |c| c.thresholds_for_waves(waves - start),
+            );
+            let mut support = occasion_support_with_caps(
+                rows.iter().map(|r| r.weight),
+                &steps,
+                &ratios,
+                &skip[start..],
+                &caps,
+            )?;
+            for (idx, stats) in support.iter_mut().enumerate() {
+                if reached_w_sum[idx] > 0.0 {
+                    let mean = ratio_w_sum[idx] / reached_w_sum[idx];
+                    if mean.is_finite() {
+                        stats.weighted_mean_exposure_ratio = Some(mean);
+                    }
+                }
+            }
+            let raw_exposure_ratios = ratios
+                .into_iter()
+                .map(|row| {
+                    row.into_iter()
+                        .map(|r| r.map(RawExposureRatio::value))
+                        .collect()
+                })
+                .collect();
+            Ok(MultiWaveArmFactors {
+                steps,
+                raw_exposure_ratios,
+                support,
+                cap,
+            })
+        }
+    }
 }

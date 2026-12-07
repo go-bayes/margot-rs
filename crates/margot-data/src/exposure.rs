@@ -1,6 +1,8 @@
 //! Outcome-free columns and fold views for pre-outcome positivity audits.
 use crate::cohort::split;
-use crate::multi_wave::{reserved_exposure_name, ExposurePrefix};
+use crate::multi_wave::{
+    build_paired_ids, canonicalise_continuous_exposures, reserved_exposure_name, ExposurePrefix,
+};
 use crate::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -59,8 +61,12 @@ pub struct ExposureCohortColumns {
     pub participant_id: Vec<String>,
     pub cluster_id: Option<Vec<String>>,
     pub baseline_population_weight: Vec<f64>,
+    #[serde(default)]
     pub exposure_domain: Vec<i32>,
+    #[serde(default)]
     pub exposure: Vec<Vec<Option<i32>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_continuous: Option<Vec<Vec<Option<f64>>>>,
     pub covariates: BTreeMap<String, MultiWaveCovariate>,
     pub history_map: Vec<Vec<String>>,
     pub weight_dependencies: Vec<String>,
@@ -72,9 +78,22 @@ pub struct ExposureCohortColumns {
 }
 
 impl ExposureCohortColumns {
+    pub fn waves(&self) -> usize {
+        self.exposure_continuous
+            .as_ref()
+            .map_or(self.exposure.len(), Vec::len)
+    }
+
     /// Validate the pre-outcome boundary before any values are fitted.
     pub fn validate_boundary(&self) -> Result<()> {
-        let waves = self.exposure.len();
+        if self.exposure_continuous.is_some()
+            && (!self.exposure_domain.is_empty() || !self.exposure.is_empty())
+        {
+            return Err(DataError(
+                "continuous exposure cohort must omit discrete exposure and exposure_domain",
+            ));
+        }
+        let waves = self.waves();
         if !(1..=MAX_OCCASIONS).contains(&waves) || self.history_map.len() != waves {
             return Err(DataError(
                 "expected 1 to 64 exposures and one history per occasion",
@@ -112,14 +131,17 @@ pub struct ExposureCohort {
     complete_reasons: Vec<Vec<ObservationReason>>,
     canonical_rows: Vec<usize>,
     exposure_index: BTreeMap<String, usize>,
+    paired_ids: [Vec<String>; 2],
 }
 
 pub struct ExposureRow<'a> {
+    pub row_index: usize,
     pub id: &'a str,
     pub cluster: Option<&'a str>,
     pub weight: f64,
     pub observed: Vec<bool>,
     pub exposure: Vec<Option<i32>>,
+    pub exposure_continuous: Vec<Option<f64>>,
 }
 
 pub type ExposurePartition<'a> = Partition<'a, ExposureCohort>;
@@ -136,8 +158,9 @@ impl CohortIdentity for ExposureCohort {
 
 impl ExposureCohort {
     pub fn new(mut columns: ExposureCohortColumns) -> Result<Self> {
+        canonicalise_continuous_exposures(&mut columns.exposure_continuous);
         columns.validate_boundary()?;
-        let waves = columns.exposure.len();
+        let waves = columns.waves();
         let n = columns.participant_id.len();
         if let ObservationMasks::Explicit { masks } = &columns.observation_masks {
             if columns.observation_reason.is_empty()
@@ -150,10 +173,18 @@ impl ExposureCohort {
             }
         }
         if columns.original_missingness.is_empty() {
-            for (t, col) in columns.exposure.iter().enumerate() {
-                columns
-                    .original_missingness
-                    .insert(format!("A{}", t + 1), default_missingness(col));
+            if let Some(cont) = &columns.exposure_continuous {
+                for (t, col) in cont.iter().enumerate() {
+                    columns
+                        .original_missingness
+                        .insert(format!("A{}", t + 1), default_missingness(col));
+                }
+            } else {
+                for (t, col) in columns.exposure.iter().enumerate() {
+                    columns
+                        .original_missingness
+                        .insert(format!("A{}", t + 1), default_missingness(col));
+                }
             }
             for (name, col) in &columns.covariates {
                 columns
@@ -168,12 +199,17 @@ impl ExposureCohort {
             ),
             ObservationMasks::Explicit { .. } => (Vec::new(), Vec::new()),
         };
+        let paired_ids = build_paired_ids(
+            &columns.participant_id,
+            columns.exposure_continuous.is_some(),
+        );
         let mut cohort = Self {
             columns,
             complete_masks,
             complete_reasons,
             canonical_rows: Vec::new(),
             exposure_index: BTreeMap::new(),
+            paired_ids,
         };
         (cohort.canonical_rows, cohort.exposure_index) = cohort.prefix().validate(false)?;
         Ok(cohort)
@@ -191,6 +227,7 @@ impl ExposureCohort {
             baseline_population_weight: &c.baseline_population_weight,
             exposure_domain: &c.exposure_domain,
             exposure: &c.exposure,
+            exposure_continuous: c.exposure_continuous.as_deref(),
             covariates: &c.covariates,
             history_map: &c.history_map,
             weight_dependencies: &c.weight_dependencies,
@@ -204,10 +241,34 @@ impl ExposureCohort {
         matches!(self.columns.observation_masks, ObservationMasks::Complete)
     }
     pub fn occasions(&self) -> usize {
-        self.columns.exposure.len()
+        self.columns.waves()
+    }
+    pub fn is_continuous(&self) -> bool {
+        self.columns.exposure_continuous.is_some()
     }
     pub fn exposure_domain(&self) -> &[i32] {
         &self.columns.exposure_domain
+    }
+    pub fn exposure_continuous(&self) -> Option<&[Vec<Option<f64>>]> {
+        self.columns.exposure_continuous.as_deref()
+    }
+    pub fn resolve_continuous_policy(&self, input: &PolicyInput) -> Result<ContinuousPolicy> {
+        let cont = self
+            .columns
+            .exposure_continuous
+            .as_deref()
+            .ok_or(DataError("cohort does not have continuous exposures"))?;
+        let masks = match &self.columns.observation_masks {
+            ObservationMasks::Complete => &self.complete_masks,
+            ObservationMasks::Explicit { masks } => masks,
+        };
+        ContinuousPolicy::resolve(
+            cont,
+            masks,
+            &self.columns.baseline_population_weight,
+            &self.canonical_rows,
+            input,
+        )
     }
     pub fn content_digest(&self) -> String {
         self.prefix().digest(&self.canonical_rows)
@@ -268,5 +329,38 @@ impl<'a> Partition<'a, ExposureCohort> {
     }
     pub fn score_rows(&self, role: MultiWaveRole) -> Result<ScoringView<'a, usize>> {
         self.labels(Side::Validation, role).map(ScoringView)
+    }
+
+    pub fn paired_exposure_training(
+        &self,
+        t: usize,
+        shifted: &'a [Option<f64>],
+    ) -> Result<TrainingView<'a, usize>> {
+        self.cohort.prefix().paired_exposure_view(
+            self.rows(Side::Training),
+            &self.cohort.exposure_index,
+            t,
+            shifted,
+            &self.cohort.paired_ids,
+            true,
+        )
+    }
+
+    pub fn paired_exposure_scoring(
+        &self,
+        t: usize,
+        shifted: &'a [Option<f64>],
+    ) -> Result<ScoringView<'a, usize>> {
+        self.cohort
+            .prefix()
+            .paired_exposure_view(
+                self.rows(Side::Validation),
+                &self.cohort.exposure_index,
+                t,
+                shifted,
+                &self.cohort.paired_ids,
+                false,
+            )
+            .map(ScoringView)
     }
 }

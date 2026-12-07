@@ -182,6 +182,7 @@ NULL
   real <- c("mean", "ridge", "lasso", "elastic_net", "forest", "hist_gbm", "xbart")
   allowed <- switch(role,
     exposure = c("mean", "multinomial", "proportional_odds", "forest", "hist_gbm"),
+    density_ratio = binary,
     observation = , observation_r3 = , observation_final = binary,
     stage_one = real,
     terminal = if (is.null(outcome_kind)) union(real, binary) else switch(outcome_kind, binary = binary, continuous = real),

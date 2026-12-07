@@ -10,8 +10,8 @@
 #'
 #' @param preset Character scalar preset name: one of `"linear"`,
 #'   `"trees_4fam"`, `"five_fam_xbart"`, `"exposure_linear"`,
-#'   `"exposure_nonlinear"`, `"observation_linear"`, or
-#'   `"observation_nonlinear"`.
+#'   `"exposure_nonlinear"`, `"observation_linear"`, `"observation_nonlinear"`,
+#'   `"density_ratio_linear"`, or `"density_ratio_nonlinear"`.
 #' @param outcome_kind Required (`"continuous"` or `"binary"`) for outcome
 #'   presets (`"linear"`, `"trees_4fam"`, `"five_fam_xbart"`); must be `NULL`
 #'   for exposure and observation presets.
@@ -27,7 +27,8 @@
 #' @export
 margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart",
                                         "exposure_linear", "exposure_nonlinear",
-                                        "observation_linear", "observation_nonlinear"),
+                                        "observation_linear", "observation_nonlinear",
+                                        "density_ratio_linear", "density_ratio_nonlinear"),
                              outcome_kind = NULL, n_trees = 80L,
                              n_rounds = 80L, xbart_trees = 25L, xbart_burn_in = 6L,
                              xbart_sweeps = 12L, xbart_prior_beta = 1.25,
@@ -47,13 +48,14 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
   } else {
     regression <- switch(preset,
       exposure_linear = , exposure_nonlinear = "proportional_odds",
-      observation_linear = , observation_nonlinear = "logistic",
+      observation_linear = , observation_nonlinear = ,
+      density_ratio_linear = , density_ratio_nonlinear = "logistic",
       stop("unknown preset: ", preset, call. = FALSE)
     )
     if (!is.null(outcome_kind)) stop("role preset ", preset, " does not take outcome_kind", call. = FALSE)
   }
 
-  linear <- preset %in% c("linear", "exposure_linear", "observation_linear")
+  linear <- preset %in% c("linear", "exposure_linear", "observation_linear", "density_ratio_linear")
   has_xbart <- preset == "five_fam_xbart"
   unused <- c(
     n_trees = linear && !missing(n_trees),
@@ -69,7 +71,8 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
   }
 
   is_propensity <- preset %in% c("exposure_linear", "exposure_nonlinear",
-                                 "observation_linear", "observation_nonlinear")
+                                 "observation_linear", "observation_nonlinear",
+                                 "density_ratio_linear", "density_ratio_nonlinear")
   if (is.null(glm_penalty)) {
     glm_penalty <- if (is_propensity) 1e-2 else 1e-4
   }
@@ -104,10 +107,14 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
 
   .margotrs_count(n_trees, "n_trees", 1L)
   .margotrs_count(n_rounds, "n_rounds", 1L)
-  forest <- list(n_trees = as.integer(n_trees), mtry = NULL, min_node_size = 5L,
-                 max_depth = 12L, max_bins = 64L, sample_fraction = 1)
+  is_density_ratio <- identical(preset, "density_ratio_nonlinear")
+  forest <- list(n_trees = as.integer(n_trees), mtry = NULL,
+                 min_node_size = if (is_density_ratio) 20L else 5L,
+                 max_depth = if (is_density_ratio) 10L else 12L,
+                 max_bins = 64L, sample_fraction = 1)
   hist_gbm <- list(n_rounds = as.integer(n_rounds), learning_rate = 0.05, max_depth = 4L,
-                   max_bins = 64L, l2_leaf = 0.01, min_child_weight = 0.001, min_split_gain = 0)
+                   max_bins = 64L, l2_leaf = if (is_density_ratio) 0.1 else 0.01,
+                   min_child_weight = 0.001, min_split_gain = 0)
   candidates <- c(
     candidates,
     list(list(algorithm = list(forest = forest)),
@@ -141,7 +148,7 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
   base <- c("glm_penalty", "glm_standardize")
   known <- c(base, "n_trees", "n_rounds", "xbart_trees", "xbart_burn_in", "xbart_sweeps",
              "xbart_prior_beta", "xbart_leaf_prior_scale")
-  if (preset %in% c("linear", "exposure_linear", "observation_linear")) {
+  if (preset %in% c("linear", "exposure_linear", "observation_linear", "density_ratio_linear")) {
     base
   } else if (preset == "five_fam_xbart") {
     known
@@ -186,6 +193,10 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
 #' @param binary_outcome Optional explicit candidate list for binary outcomes.
 #' @param stage_one Optional explicit candidate list for backward pseudo-outcome
 #'   regressions.
+#' @param density_ratio_preset Continuous-exposure density-ratio classifier
+#'   preset: `"density_ratio_nonlinear"` (default) or `"density_ratio_linear"`.
+#' @param density_ratio Optional explicit binary candidate list for continuous
+#'   exposure density-ratio classification (overrides `density_ratio_preset`).
 #' @return An object of class `"margotrs_lmtp_learners"`.
 #' @export
 margotrs_lmtp_learners <- function(
@@ -198,11 +209,14 @@ margotrs_lmtp_learners <- function(
   observation_final = NULL,
   continuous_outcome = NULL,
   binary_outcome = NULL,
-  stage_one = NULL
+  stage_one = NULL,
+  density_ratio_preset = c("density_ratio_nonlinear", "density_ratio_linear"),
+  density_ratio = NULL
 ) {
   preset <- match.arg(preset)
   exposure_preset <- match.arg(exposure_preset)
   observation_preset <- match.arg(observation_preset)
+  density_ratio_preset <- match.arg(density_ratio_preset)
   known <- c("glm_penalty", "glm_standardize", "n_trees", "n_rounds", "xbart_trees",
              "xbart_burn_in", "xbart_sweeps", "xbart_prior_beta", "xbart_leaf_prior_scale")
   if (length(learner_args)) {
@@ -248,10 +262,18 @@ margotrs_lmtp_learners <- function(
   } else {
     .margotrs_check_library(stage_one, "stage_one")
   }
+  dr_lib <- if (is.null(density_ratio)) {
+    .margotrs_role_library(density_ratio_preset, NULL, learner_args)
+  } else if (identical(density_ratio, list())) {
+    list()
+  } else {
+    .margotrs_check_library(density_ratio, "density_ratio")
+  }
 
   if (length(learner_args)) {
     active_allowed <- unique(c(
       if (is.null(exposure)) .margotrs_allowed_learner_args(exposure_preset),
+      if (is.null(density_ratio)) .margotrs_allowed_learner_args(density_ratio_preset),
       if (is.null(observation)) .margotrs_allowed_learner_args(observation_preset),
       if (is.null(continuous_outcome) || is.null(binary_outcome) || is.null(stage_one)) {
         .margotrs_allowed_learner_args(preset)
@@ -266,6 +288,7 @@ margotrs_lmtp_learners <- function(
   structure(
     list(
       exposure = exp_lib,
+      density_ratio = dr_lib,
       observation = obs_lib,
       observation_final = obs_final_lib,
       continuous_outcome = cont_lib,
@@ -274,6 +297,7 @@ margotrs_lmtp_learners <- function(
       presets = list(
         outcome = preset,
         exposure = exposure_preset,
+        density_ratio = density_ratio_preset,
         observation = observation_preset
       )
     ),
@@ -293,6 +317,9 @@ margotrs_lmtp_learners <- function(
 print.margotrs_lmtp_learners <- function(x, ...) {
   cat("margotrs LMTP learners\n")
   cat("  exposure:           ", paste(.margotrs_cand_names(x$exposure), collapse = ", "), "\n", sep = "")
+  if (!is.null(x$density_ratio)) {
+    cat("  density_ratio:      ", paste(.margotrs_cand_names(x$density_ratio), collapse = ", "), "\n", sep = "")
+  }
   cat("  observation:        ", paste(.margotrs_cand_names(x$observation), collapse = ", "), "\n", sep = "")
   if (!is.null(x$observation_final)) {
     cat("  observation_final:  ", paste(.margotrs_cand_names(x$observation_final), collapse = ", "), "\n", sep = "")

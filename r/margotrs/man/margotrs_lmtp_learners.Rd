@@ -14,7 +14,9 @@ margotrs_lmtp_learners(
   observation_final = NULL,
   continuous_outcome = NULL,
   binary_outcome = NULL,
-  stage_one = NULL
+  stage_one = NULL,
+  density_ratio_preset = c("density_ratio_nonlinear", "density_ratio_linear"),
+  density_ratio = NULL
 )
 }
 \arguments{
@@ -45,6 +47,12 @@ outcomes.}
 
 \item{stage_one}{Optional explicit candidate list for backward pseudo-outcome
 regressions.}
+
+\item{density_ratio_preset}{Continuous-exposure density-ratio classifier
+preset: \code{"density_ratio_nonlinear"} (default) or \code{"density_ratio_linear"}.}
+
+\item{density_ratio}{Optional explicit binary candidate list for continuous
+exposure density-ratio classification (overrides \code{density_ratio_preset}).}
 }
 \value{
 An object of class \code{"margotrs_lmtp_learners"}.

@@ -168,6 +168,165 @@ margotrs_lmtp_policy_risk_ratio_ipsi <- function(treated_level, delta, waves = N
   )
 }
 
+#' Construct a natural-course (identity) policy for continuous exposures
+#'
+#' Evaluates the observed exposure without modification across all occasions.
+#'
+#' @return A `"margotrs_lmtp_policy"` object.
+#' @export
+margotrs_lmtp_policy_natural <- function() {
+  structure(list(kind = "natural", waves = NULL), class = c("margotrs_lmtp_policy", "list"))
+}
+
+#' Construct an additive continuous-exposure shift policy
+#'
+#' Shifts a continuous exposure by `delta` on selected `waves` (or all
+#' occasions). By default (`boundary = "keep"`), a guarded shift is applied:
+#' observations whose shifted value would fall outside `[min, max]` retain
+#' their natural exposure value, avoiding artificial singular boundary atoms.
+#' Set `boundary = "clamp"` only when natural boundary atoms exist or when
+#' paired with `allow_singular_shift = TRUE`.
+#'
+#' @param delta Single finite numeric shift or a numeric vector of length `T`
+#'   (one per occasion).
+#' @param min,max Numeric lower and upper feasibility bounds (default `-Inf`,
+#'   `Inf`).
+#' @param boundary `"keep"` (default guarded shift) or `"clamp"`.
+#' @param waves Optional vector of positive integer occasion indices (1-based)
+#'   when `delta` is scalar; unshifted occasions remain at identity.
+#' @param allow_singular_shift Logical flag (default `FALSE`) overriding the
+#'   engine's empirical singular-mass check when clamping onto an unoccupied
+#'   boundary point.
+#' @param label Optional character label recorded in compact reports.
+#' @return A `"margotrs_lmtp_policy"` object.
+#' @export
+margotrs_lmtp_policy_shift_continuous <- function(
+  delta,
+  min = -Inf,
+  max = Inf,
+  boundary = c("keep", "clamp"),
+  waves = NULL,
+  allow_singular_shift = FALSE,
+  label = NULL
+) {
+  if (!is.numeric(delta) || !is.null(dim(delta)) || !length(delta) || any(!is.finite(delta))) {
+    stop("delta must contain finite numeric values", call. = FALSE)
+  }
+  if (!is.numeric(min) || length(min) != 1L || is.na(min) ||
+      !is.numeric(max) || length(max) != 1L || is.na(max) || min > max) {
+    stop("min and max must be non-missing scalars with min <= max", call. = FALSE)
+  }
+  boundary <- match.arg(boundary)
+  waves <- .margotrs_check_waves_subset(waves)
+  if (!is.null(waves) && length(delta) != 1L) {
+    stop("waves requires a scalar delta", call. = FALSE)
+  }
+  .margotrs_flag(allow_singular_shift, "allow_singular_shift")
+  if (!is.null(label) && (!is.character(label) || length(label) != 1L || is.na(label) || !nzchar(label))) {
+    stop("label must be NULL or a nonempty character scalar", call. = FALSE)
+  }
+  structure(
+    list(
+      kind = "shift_continuous",
+      delta = as.numeric(unname(delta)),
+      min = as.numeric(min),
+      max = as.numeric(max),
+      boundary = boundary,
+      waves = waves,
+      allow_singular_shift = isTRUE(allow_singular_shift),
+      label = label
+    ),
+    class = c("margotrs_lmtp_policy", "list")
+  )
+}
+
+#' Construct a continuous-exposure threshold policy
+#'
+#' Truncates exposure into `[lower, upper]` (`pmin(pmax(a, lower), upper)`) and
+#' marks observations outside `[lower, upper]` as structural zeros (`r = 0`).
+#' Note that a threshold onto a point with zero natural probability mass is
+#' singular and is refused by default unless `allow_singular_shift = TRUE`.
+#'
+#' @param lower,upper Numeric threshold bounds (default `-Inf`, `Inf`); at
+#'   least one must be finite.
+#' @param waves Optional vector of positive integer occasion indices (1-based).
+#' @param allow_singular_shift Logical flag (default `FALSE`).
+#' @param label Optional character label recorded in compact reports.
+#' @return A `"margotrs_lmtp_policy"` object.
+#' @export
+margotrs_lmtp_policy_threshold <- function(
+  lower = -Inf,
+  upper = Inf,
+  waves = NULL,
+  allow_singular_shift = FALSE,
+  label = NULL
+) {
+  if (!is.numeric(lower) || length(lower) != 1L || is.na(lower) ||
+      !is.numeric(upper) || length(upper) != 1L || is.na(upper) || lower > upper) {
+    stop("lower and upper must be non-missing scalars with lower <= upper", call. = FALSE)
+  }
+  if (!is.finite(lower) && !is.finite(upper)) {
+    stop("supply at least one finite lower or upper threshold", call. = FALSE)
+  }
+  waves <- .margotrs_check_waves_subset(waves)
+  .margotrs_flag(allow_singular_shift, "allow_singular_shift")
+  if (!is.null(label) && (!is.character(label) || length(label) != 1L || is.na(label) || !nzchar(label))) {
+    stop("label must be NULL or a nonempty character scalar", call. = FALSE)
+  }
+  structure(
+    list(
+      kind = "threshold",
+      lower = as.numeric(lower),
+      upper = as.numeric(upper),
+      waves = waves,
+      allow_singular_shift = isTRUE(allow_singular_shift),
+      label = label
+    ),
+    class = c("margotrs_lmtp_policy", "list")
+  )
+}
+
+#' Construct a custom `lmtp`-style continuous policy function
+#'
+#' Wraps a deterministic row-local function `fn(data, trt)` for continuous
+#' exposures. At each active occasion `t`, `fn` receives a data frame restricted
+#' strictly to the reached rows, declared pre-exposure history columns `H_t`,
+#' and the current exposure column `trt`, structurally enforcing temporal
+#' ordering.
+#'
+#' @param fn Function with signature `function(data, trt)` returning a finite
+#'   numeric vector of length `nrow(data)`.
+#' @param waves Optional vector of positive integer occasion indices (1-based).
+#' @param allow_singular_shift Logical flag (default `FALSE`).
+#' @param label Optional character label recorded in compact reports.
+#' @return A `"margotrs_lmtp_policy"` object.
+#' @export
+margotrs_lmtp_policy_fn <- function(
+  fn,
+  waves = NULL,
+  allow_singular_shift = FALSE,
+  label = NULL
+) {
+  if (!is.function(fn)) {
+    stop("fn must be a function(data, trt)", call. = FALSE)
+  }
+  waves <- .margotrs_check_waves_subset(waves)
+  .margotrs_flag(allow_singular_shift, "allow_singular_shift")
+  if (!is.null(label) && (!is.character(label) || length(label) != 1L || is.na(label) || !nzchar(label))) {
+    stop("label must be NULL or a nonempty character scalar", call. = FALSE)
+  }
+  structure(
+    list(
+      kind = "policy_fn",
+      fn = fn,
+      waves = waves,
+      allow_singular_shift = isTRUE(allow_singular_shift),
+      label = label
+    ),
+    class = c("margotrs_lmtp_policy", "list")
+  )
+}
+
 #' @export
 print.margotrs_lmtp_policy <- function(x, ...) {
   w_str <- if (is.null(x$waves)) "all occasions" else paste0("waves ", paste(x$waves, collapse = ","))
@@ -183,6 +342,14 @@ print.margotrs_lmtp_policy <- function(x, ...) {
     risk_ratio_ipsi = cat("margotrs LMTP policy: risk_ratio_ipsi (treated = ", x$treated_level,
                           ", delta = ", paste(format(x$delta), collapse = ","),
                           if (!is.null(x$waves)) paste0("; ", w_str) else "", ")\n", sep = ""),
+    natural = cat("margotrs LMTP policy: natural (identity)\n"),
+    shift_continuous = cat("margotrs LMTP policy: shift_continuous (delta = ",
+                           paste(format(x$delta), collapse = ","), ", boundary = ", x$boundary,
+                           "; ", w_str, ")\n", sep = ""),
+    threshold = cat("margotrs LMTP policy: threshold ([", format(x$lower), ", ", format(x$upper),
+                    "]; ", w_str, ")\n", sep = ""),
+    policy_fn = cat("margotrs LMTP policy: policy_fn (",
+                    if (!is.null(x$label)) paste0(x$label, "; ") else "", w_str, ")\n", sep = ""),
     cat("margotrs LMTP policy: ", x$kind, "\n", sep = "")
   )
   invisible(x)
@@ -297,10 +464,115 @@ print.margotrs_lmtp_policy <- function(x, ...) {
       delta = if (length(policy$delta) == 1L) policy$delta[[1L]] else I(policy$delta)
     ))
   }
+  if (policy$kind %in% c("natural", "shift_continuous", "threshold", "policy_fn")) {
+    stop("continuous policy '", policy$kind, "' cannot be used with a discrete exposure spec", call. = FALSE)
+  }
   stop("unknown policy kind: ", policy$kind, call. = FALSE)
 }
 
+.margotrs_compile_continuous_policy <- function(policy, spec) {
+  if (!inherits(policy, "margotrs_lmtp_policy")) {
+    stop("policies must be constructed with margotrs_lmtp_policy_*()", call. = FALSE)
+  }
+  if (!policy$kind %in% c("natural", "shift_continuous", "threshold", "policy_fn")) {
+    stop("discrete policy '", policy$kind, "' cannot be used with a continuous exposure spec", call. = FALSE)
+  }
+  waves <- spec$waves
+  n <- spec$n_participants
+  if (!is.null(policy$waves) && any(policy$waves > waves)) {
+    stop("policy waves exceed occasion count T = ", waves, call. = FALSE)
+  }
+  if (identical(policy$kind, "natural")) {
+    return(list(kind = "natural"))
+  }
+  active_waves <- if (is.null(policy$waves)) seq_len(waves) else policy$waves
+  data <- spec$data
+  reached_list <- vector("list", waves)
+  for (t in seq_len(waves)) {
+    reached_list[[t]] <- if (t == 1L || is.null(spec$censoring)) {
+      rep(TRUE, n)
+    } else {
+      as.logical(data[[spec$censoring[[t - 1L]]]])
+    }
+  }
+  values <- vector("list", waves)
+  sz_list <- vector("list", waves)
+  any_sz <- FALSE
+  for (t in seq_len(waves)) {
+    if (!t %in% active_waves) {
+      values[t] <- list(NULL)
+      sz_list[t] <- list(NULL)
+      next
+    }
+    reached <- reached_list[[t]]
+    trt_col <- spec$exposures[[t]]
+    obs <- as.numeric(data[[trt_col]])
+    a_r <- obs[reached]
+    sz_r <- NULL
+    if (identical(policy$kind, "shift_continuous")) {
+      if (!length(policy$delta) %in% c(1L, waves)) {
+        stop("shift_continuous delta must be scalar or length T = ", waves, call. = FALSE)
+      }
+      d_t <- if (length(policy$delta) == 1L) policy$delta[[1L]] else policy$delta[[t]]
+      cand <- a_r + d_t
+      if (identical(policy$boundary, "keep")) {
+        in_bounds <- cand >= policy$min & cand <= policy$max
+        sh_r <- ifelse(in_bounds, cand, a_r)
+      } else {
+        sh_r <- pmin(pmax(cand, policy$min), policy$max)
+      }
+    } else if (identical(policy$kind, "threshold")) {
+      sh_r <- pmin(pmax(a_r, policy$lower), policy$upper)
+      sz_r <- (a_r < policy$lower) | (a_r > policy$upper)
+    } else if (identical(policy$kind, "policy_fn")) {
+      # restrict data strictly to reached rows, declared H_t, and current trt
+      hist_cols <- character(0)
+      if (t > 1L) hist_cols <- c(hist_cols, spec$exposures[seq_len(t - 1L)])
+      for (k in seq_len(t)) hist_cols <- c(hist_cols, spec$covariates_by_occasion[[k]])
+      allowed_cols <- unique(c(hist_cols, trt_col))
+      sub_df <- data[reached, allowed_cols, drop = FALSE]
+      sh_r <- policy$fn(sub_df, trt_col)
+      if (!is.numeric(sh_r) || !is.null(dim(sh_r)) || length(sh_r) != sum(reached) || any(!is.finite(sh_r))) {
+        stop("policy_fn must return a finite numeric vector of length sum(reached) at occasion ", t, call. = FALSE)
+      }
+      sh_r <- as.numeric(unname(sh_r))
+    }
+    if (any(!is.finite(sh_r))) {
+      stop("continuous policy produced non-finite values at occasion ", t, call. = FALSE)
+    }
+    has_sz_t <- !is.null(sz_r) && any(sz_r)
+    if (all(sh_r == a_r) && !has_sz_t) {
+      values[t] <- list(NULL)
+      sz_list[t] <- list(NULL)
+    } else {
+      full_v <- rep(NA_real_, n)
+      full_v[reached] <- sh_r
+      values[[t]] <- full_v
+      if (has_sz_t) {
+        full_sz <- rep(FALSE, n)
+        full_sz[reached] <- sz_r
+        sz_list[[t]] <- full_sz
+        any_sz <- TRUE
+      } else {
+        sz_list[t] <- list(NULL)
+      }
+    }
+  }
+  out <- list(
+    kind = "shifted_exposure",
+    values = values,
+    allow_singular_shift = isTRUE(policy$allow_singular_shift)
+  )
+  if (any_sz) out$structural_zero <- sz_list
+  if (!is.null(policy$label)) out$label <- policy$label
+  out
+}
+
 .margotrs_is_identity_wire <- function(wire, domain) {
+  if (identical(wire$kind, "natural")) return(TRUE)
+  if (identical(wire$kind, "shifted_exposure")) {
+    return(all(vapply(wire$values, is.null, logical(1L))))
+  }
   domain <- as.integer(unname(domain))
   switch(wire$kind,
     deterministic_map = {

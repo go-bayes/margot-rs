@@ -152,7 +152,8 @@ impl<'a> FitRequest<'a> {
     ) -> Result<Self, Failure> {
         match (view.role(), kind) {
             (Role::Exposure(_), ResponseKind::Categorical(domain))
-                if domain == view.exposure_domain() => {}
+                if !domain.is_empty() && domain == view.exposure_domain() => {}
+            (Role::Exposure(_), ResponseKind::Binary) if view.is_paired_exposure() => {}
             (Role::Observation(_), ResponseKind::Binary)
             | (Role::Outcome(_), ResponseKind::Real) => {}
             (Role::Outcome(_), ResponseKind::Binary) if view.is_terminal() => {}

@@ -1197,8 +1197,12 @@ pub struct MultiWaveBatchSharedCohort {
     pub participant_id: Vec<String>,
     pub cluster_id: Option<Vec<String>>,
     pub baseline_population_weight: Vec<f64>,
+    #[serde(default)]
     pub exposure_domain: Vec<i32>,
+    #[serde(default)]
     pub exposure: Vec<Vec<Option<i32>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_continuous: Option<Vec<Vec<Option<f64>>>>,
     pub covariates: BTreeMap<String, MultiWaveCovariate>,
     pub history_map: Vec<Vec<String>>,
     pub weight_dependencies: Vec<String>,
@@ -1539,6 +1543,12 @@ impl Serialize for MultiWaveSingleArmBatchRunReport {
 }
 
 impl MultiWaveBatchSharedCohort {
+    fn waves(&self) -> usize {
+        self.exposure_continuous
+            .as_ref()
+            .map_or(self.exposure.len(), Vec::len)
+    }
+
     fn reorder(&mut self, rows: &[usize]) -> Result<()> {
         reorder_column(&mut self.participant_id, rows)?;
         if let Some(clusters) = &mut self.cluster_id {
@@ -1547,6 +1557,11 @@ impl MultiWaveBatchSharedCohort {
         reorder_column(&mut self.baseline_population_weight, rows)?;
         for values in &mut self.exposure {
             reorder_column(values, rows)?;
+        }
+        if let Some(cont) = &mut self.exposure_continuous {
+            for values in cont {
+                reorder_column(values, rows)?;
+            }
         }
         for col in self.covariates.values_mut() {
             reorder_column(&mut col.values, rows)?;
@@ -1575,6 +1590,7 @@ impl MultiWaveBatchSharedCohort {
             baseline_population_weight: self.baseline_population_weight,
             exposure_domain: self.exposure_domain,
             exposure: self.exposure,
+            exposure_continuous: self.exposure_continuous,
             covariates: self.covariates,
             history_map: self.history_map,
             weight_dependencies: self.weight_dependencies,
@@ -1614,6 +1630,7 @@ trait MultiWaveBatchDriver<const A: usize> {
         waves: usize,
     ) -> Result<()>;
 
+    fn reorder_policies(&mut self, rows: &[usize]) -> Result<()>;
     fn checkpoint_policies(&self) -> Self::Policies<'_>;
     fn make_plan<'a>(
         &'a self,
@@ -1729,6 +1746,10 @@ impl MultiWaveBatchDriver<2> for PairedBatchDriver {
         _waves: usize,
     ) -> Result<()> {
         validate_outcome(config, spec.outcome.iter().flatten().copied())
+    }
+    fn reorder_policies(&mut self, rows: &[usize]) -> Result<()> {
+        self.natural.reorder(rows)?;
+        self.shift.reorder(rows)
     }
     fn checkpoint_policies(&self) -> Self::Policies<'_> {
         [&self.natural, &self.shift]
@@ -1905,6 +1926,9 @@ impl MultiWaveBatchDriver<1> for SingleArmBatchDriver {
         }
         validate_outcome_for_waves(config, waves >= 2, spec.outcome.iter().flatten().copied())
     }
+    fn reorder_policies(&mut self, rows: &[usize]) -> Result<()> {
+        self.policy.reorder(rows)
+    }
     fn checkpoint_policies(&self) -> Self::Policies<'_> {
         ("single_arm", &self.policy)
     }
@@ -2073,7 +2097,7 @@ impl MultiWaveBatchRunInput {
         spill: Option<&mut FullOutcomeSpill>,
         #[cfg(test)] test_faults: Option<TestFaults>,
     ) -> Result<MultiWaveBatchRunReport> {
-        let driver = PairedBatchDriver {
+        let mut driver = PairedBatchDriver {
             natural: self.natural,
             shift: self.shift,
         };
@@ -2082,7 +2106,7 @@ impl MultiWaveBatchRunInput {
             self.shared,
             self.config,
             self.outcomes,
-            &driver,
+            &mut driver,
             options,
             spill,
             #[cfg(test)]
@@ -2166,7 +2190,7 @@ impl MultiWaveSingleArmBatchRunInput {
         spill: Option<&mut FullOutcomeSpill>,
         #[cfg(test)] test_faults: Option<TestFaults>,
     ) -> Result<MultiWaveSingleArmBatchRunReport> {
-        let driver = SingleArmBatchDriver {
+        let mut driver = SingleArmBatchDriver {
             policy: self.policy,
         };
         let done = run_multi_wave_batch_internal(
@@ -2174,7 +2198,7 @@ impl MultiWaveSingleArmBatchRunInput {
             self.shared,
             self.config,
             self.outcomes,
-            &driver,
+            &mut driver,
             options,
             spill,
             #[cfg(test)]
@@ -2206,7 +2230,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
     mut shared: MultiWaveBatchSharedCohort,
     base_config: D::Config,
     outcomes: Vec<MultiWaveBatchOutcomeSpec>,
-    driver: &D,
+    driver: &mut D,
     options: &PipelineOptions,
     mut spill: Option<&mut FullOutcomeSpill>,
     #[cfg(test)] test_faults: Option<TestFaults>,
@@ -2227,7 +2251,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
             "shared original_missingness must exclude Y".into(),
         ));
     }
-    let waves = shared.exposure.len();
+    let waves = shared.waves();
     if !D::SINGLE_ARM && !(2..=margot_data::MAX_OCCASIONS).contains(&waves) {
         return Err(EngineError::Invalid(
             "expected 2 to 64 exposure occasions for paired estimation".into(),
@@ -2260,10 +2284,18 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
             .collect();
     }
     if shared.original_missingness.is_empty() {
-        for (t, col) in shared.exposure.iter().enumerate() {
-            shared
-                .original_missingness
-                .insert(format!("A{}", t + 1), default_missingness(col));
+        if let Some(cont) = &shared.exposure_continuous {
+            for (t, col) in cont.iter().enumerate() {
+                shared
+                    .original_missingness
+                    .insert(format!("A{}", t + 1), default_missingness(col));
+            }
+        } else {
+            for (t, col) in shared.exposure.iter().enumerate() {
+                shared
+                    .original_missingness
+                    .insert(format!("A{}", t + 1), default_missingness(col));
+            }
         }
         for (name, col) in &shared.covariates {
             shared
@@ -2345,6 +2377,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
     let rows = canonical_participant_rows(&shared.participant_id);
     if !rows.iter().copied().eq(0..rows.len()) {
         shared.reorder(&rows)?;
+        driver.reorder_policies(&rows)?;
         for spec in &mut valid_outcomes {
             reorder_column(&mut spec.final_mask, &rows)?;
             reorder_column(&mut spec.final_observation_reason, &rows)?;
@@ -3639,6 +3672,7 @@ mod fault_tests {
             baseline_population_weight: base.cohort.baseline_population_weight,
             exposure_domain: base.cohort.exposure_domain,
             exposure: base.cohort.exposure.into_iter().collect(),
+            exposure_continuous: None,
             covariates: base
                 .cohort
                 .covariates

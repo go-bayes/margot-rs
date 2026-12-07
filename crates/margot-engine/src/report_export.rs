@@ -1024,6 +1024,8 @@ pub struct Summary(Value);
 struct PositivityView {
     status: String,
     report_detail: crate::ReportDetail,
+    #[serde(default)]
+    exposure_type: Option<String>,
     cohort_digest: String,
     fold_digest: String,
     domain: Vec<i32>,
@@ -1042,7 +1044,7 @@ struct PositivityView {
 
 #[derive(Deserialize, Serialize)]
 struct PositivityPolicyView {
-    policy: margot_data::PolicyInput,
+    policy: margot_data::ResolvedPolicy,
     policy_kind: String,
     blocking_reasons: Vec<String>,
     occasions: Vec<Value>,
@@ -1051,7 +1053,7 @@ struct PositivityPolicyView {
 
 impl PositivityView {
     fn summary(self) -> io::Result<Value> {
-        Ok(json!({
+        let mut out = json!({
             "report_type": "positivity", "schema_version": 1, "status": self.status,
             "report_detail": self.report_detail, "cohort_digest": self.cohort_digest,
             "fold_digest": self.fold_digest, "domain": self.domain, "baseline": self.baseline,
@@ -1061,7 +1063,11 @@ impl PositivityView {
             "degraded_exposure_laws": self.degraded_exposure_laws,
             "degraded_nuisance_laws": self.degraded_nuisance_laws,
             "learning": learning_rows(&self.learning, &[], LearningMode::SharedOnly)?, "timings": self.timings,
-        }))
+        });
+        if let Some(et) = self.exposure_type {
+            out["exposure_type"] = Value::String(et);
+        }
+        Ok(out)
     }
 }
 

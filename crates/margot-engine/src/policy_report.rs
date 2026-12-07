@@ -1,6 +1,9 @@
 //! Tagged policy decoding and aggregate exposure-policy support for estimation.
 use crate::Result;
-use margot_data::{DataError, Law, PolicyInput, PolicyRatioState, TransitionKernel};
+use margot_data::{
+    ContinuousPolicy, DataError, Law, MultiWaveRow, PolicyInput, PolicyRatioState, ResolvedPolicy,
+    TransitionKernel,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,7 +44,7 @@ pub(crate) fn fraction(a: usize, b: usize) -> Option<f64> {
 // Estimation reports retain the original support fields and add kernel-specific summaries.
 #[derive(Debug, Serialize, Deserialize)]
 pub struct RunPolicySummary {
-    pub policy: PolicyInput,
+    pub policy: ResolvedPolicy,
     pub occasions: Vec<RunPolicyOccasion>,
 }
 #[derive(Debug, Serialize, Deserialize)]
@@ -53,6 +56,10 @@ pub struct RunPolicyOccasion {
     pub estimated_positive_count: usize,
     pub upper_tail_gt_10_fraction: Option<f64>,
     pub lower_tail_lt_0_1_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_fraction: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub singular_shift_fraction: Option<f64>,
 }
 
 pub(crate) fn policy_kinds(
@@ -208,12 +215,83 @@ pub(crate) fn run_policy_summaries_for_arms<
                     estimated_positive_count: estimated,
                     upper_tail_gt_10_fraction: fraction(upper, estimated),
                     lower_tail_lt_0_1_fraction: fraction(lower, estimated),
+                    changed_fraction: None,
+                    singular_shift_fraction: None,
                 });
             }
             Ok((
                 arm.to_owned(),
                 RunPolicySummary {
-                    policy: PolicyInput::resolved(kernels),
+                    policy: PolicyInput::resolved(kernels).into(),
+                    occasions,
+                },
+            ))
+        })
+        .collect()
+}
+
+pub(crate) fn continuous_run_policy_summaries_for_arms<'a, const A: usize>(
+    arms: [&str; A],
+    policies: [&ContinuousPolicy; A],
+    rows: &[MultiWaveRow<'a>],
+    laws: impl Fn(&str, usize) -> Option<&'a Law>,
+) -> Result<BTreeMap<String, RunPolicySummary>> {
+    arms.into_iter()
+        .zip(policies)
+        .map(|(arm, policy)| {
+            let mut occasions = Vec::with_capacity(policy.waves().len());
+            for (t, wave) in policy.waves().iter().enumerate() {
+                let mut zeros = 0usize;
+                let mut mechanical = 0usize;
+                let mut estimated = 0usize;
+                let mut upper = 0usize;
+                let mut lower = 0usize;
+                for row in rows {
+                    if !row.observed[t] {
+                        continue;
+                    }
+                    let ratio = if wave.is_identity() {
+                        wave.identity_ratio()
+                    } else {
+                        let law = laws(row.id, t).ok_or(DataError("missing reached law"))?;
+                        let p = law
+                            .p_shift
+                            .ok_or(DataError("missing continuous density-ratio probability"))?;
+                        wave.ratio(row.row_index, p)?
+                    };
+                    match ratio.state() {
+                        PolicyRatioState::PolicyZero => zeros += 1,
+                        PolicyRatioState::Identity | PolicyRatioState::Mechanical => {
+                            mechanical += 1
+                        }
+                        PolicyRatioState::Positive => {
+                            estimated += 1;
+                            upper += usize::from(ratio.value() > 10.0);
+                            lower += usize::from(ratio.value() < 0.1);
+                        }
+                        PolicyRatioState::EstimatedZero => {}
+                        PolicyRatioState::ZeroDenominator | PolicyRatioState::NonFinite => {
+                            return Err(DataError("invalid continuous exposure ratio").into())
+                        }
+                    }
+                }
+                let audit = wave.audit();
+                occasions.push(RunPolicyOccasion {
+                    occasion: t + 1,
+                    prevalence: Vec::new(),
+                    policy_zero_count: zeros,
+                    mechanical_branch_count: mechanical,
+                    estimated_positive_count: estimated,
+                    upper_tail_gt_10_fraction: fraction(upper, estimated),
+                    lower_tail_lt_0_1_fraction: fraction(lower, estimated),
+                    changed_fraction: Some(audit.changed_fraction),
+                    singular_shift_fraction: Some(audit.singular_shift_fraction),
+                });
+            }
+            Ok((
+                arm.to_owned(),
+                RunPolicySummary {
+                    policy: ResolvedPolicy::Continuous(policy.to_report()),
                     occasions,
                 },
             ))

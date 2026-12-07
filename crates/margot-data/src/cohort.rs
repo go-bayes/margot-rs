@@ -554,6 +554,43 @@ pub(crate) enum Column<'a> {
     Exposure(&'a [Option<i32>]),
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum ViewMode<'a> {
+    Standard,
+    Paired {
+        shifted: &'a [Option<f64>],
+        copy0_ids: &'a [String],
+        copy1_ids: &'a [String],
+    },
+}
+
+#[derive(Clone)]
+pub struct ViewRowIds<'v, 'a> {
+    view: &'v PredictionView<'a>,
+    pos: usize,
+    end: usize,
+}
+
+impl<'a> Iterator for ViewRowIds<'_, 'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.pos >= self.end {
+            return None;
+        }
+        let id = self.view.row_id(self.pos);
+        self.pos += 1;
+        id
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.end - self.pos;
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for ViewRowIds<'_, '_> {}
+
 /// Contains predictor columns and selected rows only.
 /// ```compile_fail
 /// fn leak(view: &margot_data::PredictionView<'_>) { let _ = view.response(0); }
@@ -565,8 +602,44 @@ pub struct PredictionView<'a> {
     pub(crate) rows: Vec<usize>,
     pub(crate) columns: Vec<Column<'a>>,
     pub(crate) names: Vec<String>,
+    pub(crate) mode: ViewMode<'a>,
 }
 impl<'a> PredictionView<'a> {
+    pub fn is_paired(&self) -> bool {
+        matches!(self.mode, ViewMode::Paired { .. })
+    }
+
+    /// Evaluate Q at a continuous shifted exposure while retaining the observed history.
+    pub fn shifted_continuous_features(
+        &self,
+        position: usize,
+        shifted: &[Option<f64>],
+    ) -> Result<Vec<f64>> {
+        if !self.is_outcome || !self.domain.is_empty() {
+            return Err(DataError(
+                "continuous shift requires an outcome regression on a continuous exposure cohort",
+            ));
+        }
+        let i = *self
+            .rows
+            .get(position)
+            .ok_or(DataError("unknown prediction row"))?;
+        let shifted_val = shifted
+            .get(i)
+            .copied()
+            .flatten()
+            .filter(|v| v.is_finite())
+            .ok_or(DataError("missing or nonfinite shifted exposure"))?;
+        let mut features = self
+            .features(position)
+            .ok_or(DataError("unknown prediction row"))?;
+        let current = features
+            .last_mut()
+            .expect("outcome history includes current exposure");
+        *current = shifted_val;
+        Ok(features)
+    }
+
     /// Evaluate Q at the shifted exposure while retaining the observed history.
     pub fn shifted_features(&self, position: usize, policy: &TransitionKernel) -> Result<Vec<f64>> {
         if !self.is_outcome || self.domain != policy.domain() {
@@ -593,7 +666,10 @@ impl<'a> PredictionView<'a> {
             .ok_or(DataError("unknown prediction row"))
     }
     pub fn len(&self) -> usize {
-        self.rows.len()
+        match self.mode {
+            ViewMode::Standard => self.rows.len(),
+            ViewMode::Paired { .. } => self.rows.len() * 2,
+        }
     }
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
@@ -602,20 +678,56 @@ impl<'a> PredictionView<'a> {
         &self.names
     }
     pub fn row_id(&self, position: usize) -> Option<&'a str> {
-        self.rows.get(position).map(|&i| self.ids[i].as_str())
+        match self.mode {
+            ViewMode::Standard => self.rows.get(position).map(|&i| self.ids[i].as_str()),
+            ViewMode::Paired {
+                copy0_ids,
+                copy1_ids,
+                ..
+            } => {
+                let m = self.rows.len();
+                if position < m {
+                    Some(copy0_ids[self.rows[position]].as_str())
+                } else {
+                    self.rows.get(position - m).map(|&i| copy1_ids[i].as_str())
+                }
+            }
+        }
     }
-    pub fn row_ids(&self) -> impl ExactSizeIterator<Item = &'a str> + Clone + '_ {
-        self.rows.iter().map(|&i| self.ids[i].as_str())
+    pub fn row_ids(&self) -> ViewRowIds<'_, 'a> {
+        ViewRowIds {
+            view: self,
+            pos: 0,
+            end: self.len(),
+        }
     }
     pub fn features(&self, position: usize) -> Option<Vec<f64>> {
-        let i = *self.rows.get(position)?;
-        self.columns
-            .iter()
-            .map(|col| match col {
-                Column::Real(v) => v[i],
-                Column::Exposure(v) => v[i].map(f64::from),
-            })
-            .collect()
+        let (i, override_last) = match self.mode {
+            ViewMode::Standard => (*self.rows.get(position)?, None),
+            ViewMode::Paired { shifted, .. } => {
+                let m = self.rows.len();
+                if position < m {
+                    (self.rows[position], None)
+                } else {
+                    let i = *self.rows.get(position - m)?;
+                    (i, Some(shifted.get(i).copied().flatten()?))
+                }
+            }
+        };
+        let p = self.columns.len();
+        let mut out = Vec::with_capacity(p);
+        for (idx, col) in self.columns.iter().enumerate() {
+            let val = if idx + 1 == p && override_last.is_some() {
+                override_last
+            } else {
+                match col {
+                    Column::Real(v) => v[i],
+                    Column::Exposure(v) => v[i].map(f64::from),
+                }
+            }?;
+            out.push(val);
+        }
+        Some(out)
     }
 }
 
@@ -635,6 +747,9 @@ impl<'a, S: Copy> TrainingView<'a, S> {
     }
     pub fn exposure_domain(&self) -> &[i32] {
         self.predictors.domain
+    }
+    pub fn is_paired_exposure(&self) -> bool {
+        self.predictors.is_paired()
     }
     pub fn predictors(&self) -> &PredictionView<'a> {
         &self.predictors
@@ -712,6 +827,7 @@ impl<'a> Partition<'a> {
             rows,
             columns: cols,
             names,
+            mode: ViewMode::Standard,
         })
     }
     pub fn prediction(&self, role: Role) -> Result<PredictionView<'a>> {

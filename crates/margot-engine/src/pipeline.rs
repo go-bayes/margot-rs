@@ -426,6 +426,29 @@ pub(crate) fn predict(
     }
     Ok(values)
 }
+
+pub(crate) fn predict_continuous_shift(
+    model: &Ensemble,
+    view: &PredictionView<'_>,
+    shifted: &[Option<f64>],
+) -> Result<Vec<f64>> {
+    if model.prediction_width() != 1 {
+        return Err(DataError("continuous shift requires scalar outcome predictions").into());
+    }
+    let mut values = Vec::with_capacity(view.len());
+    for start in (0..view.len()).step_by(1024) {
+        let end = (start + 1024).min(view.len());
+        let mut ids = Vec::with_capacity(end - start);
+        let mut data = Vec::with_capacity((end - start) * view.names().len());
+        for i in start..end {
+            ids.push(view.row_id(i).expect("prediction row").to_owned());
+            data.extend(view.shifted_continuous_features(i, shifted)?);
+        }
+        let batch = DesignMatrix::new(ids, view.names().to_vec(), data)?;
+        values.extend(model.predict_dense(&batch)?);
+    }
+    Ok(values)
+}
 // Predict at discrete destinations in domain order and average the fitted predictions.
 fn predict_kernel(
     model: &Ensemble,
@@ -1163,7 +1186,11 @@ impl Runner<'_> {
                             .to_vec(),
                         None => Vec::new(),
                     };
-                    slots[t] = Some(Law { g, q: prob });
+                    slots[t] = Some(Law {
+                        g,
+                        p_shift: None,
+                        q: prob,
+                    });
                 }
                 if probabilities.len() != 0 {
                     return Err(DataError("extra law predictions outside the risk set").into());
@@ -2408,6 +2435,7 @@ mod tests {
                 [
                     Some(Law {
                         g: vec![1.0 - q, q],
+                        p_shift: None,
                         q,
                     }),
                     None,

@@ -1,5 +1,7 @@
-//! Fixed exogenous policies over an ordered discrete exposure domain.
-use crate::{DataError, Result};
+//! Fixed exogenous policies over discrete and continuous exposures.
+use crate::cohort::CanonicalColumn;
+use crate::{reorder_column, DataError, Result};
+use margot_core::encoding::ordered_digest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -45,6 +47,67 @@ pub enum PolicyInput {
         )]
         by_occasion: Option<Vec<Vec<Vec<f64>>>>,
     },
+    Natural,
+    ShiftedExposure {
+        values: Vec<Option<Vec<Option<f64>>>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structural_zero: Option<Vec<Option<Vec<bool>>>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_singular_shift: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ContinuousPolicyReport {
+    Natural,
+    ShiftedExposure {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        allow_singular_shift: bool,
+        wave_digests: Vec<Option<String>>,
+        identity_waves: Vec<bool>,
+        changed_counts: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        structural_zero_counts: Vec<usize>,
+    },
+}
+
+impl ContinuousPolicyReport {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Natural => "natural",
+            Self::ShiftedExposure { .. } => "shifted_exposure",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ResolvedPolicy {
+    Continuous(ContinuousPolicyReport),
+    Discrete(PolicyInput),
+}
+
+impl ResolvedPolicy {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Continuous(report) => report.kind(),
+            Self::Discrete(policy) => policy.kind(),
+        }
+    }
+}
+
+impl From<PolicyInput> for ResolvedPolicy {
+    fn from(policy: PolicyInput) -> Self {
+        match policy {
+            PolicyInput::Natural => Self::Continuous(ContinuousPolicyReport::Natural),
+            other => Self::Discrete(other),
+        }
+    }
 }
 
 fn policy_field<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -118,7 +181,28 @@ impl PolicyInput {
             Self::DeterministicMap { .. } => "deterministic_map",
             Self::RiskRatioIpsi { .. } => "risk_ratio_ipsi",
             Self::Kernel { .. } => "kernel",
+            Self::Natural => "natural",
+            Self::ShiftedExposure { .. } => "shifted_exposure",
         }
+    }
+
+    pub fn reorder(&mut self, rows: &[usize]) -> Result<()> {
+        if let Self::ShiftedExposure {
+            values,
+            structural_zero,
+            ..
+        } = self
+        {
+            for wave in values.iter_mut().flatten() {
+                reorder_column(wave, rows)?;
+            }
+            if let Some(masks) = structural_zero {
+                for mask in masks.iter_mut().flatten() {
+                    reorder_column(mask, rows)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub fn resolve(&self, domain: &[i32], waves: usize) -> Result<Vec<TransitionKernel>> {
@@ -155,6 +239,9 @@ impl PolicyInput {
                     .map(|d| TransitionKernel::risk_ratio_ipsi(domain, *treated_level, d))
                     .collect()
             }
+            Self::Natural | Self::ShiftedExposure { .. } => Err(DataError(
+                "continuous policy cannot be used with a discrete exposure cohort",
+            )),
         }
     }
 }
@@ -538,5 +625,499 @@ impl RawExposureRatio {
     }
     pub fn observed_mass_zero(self) -> bool {
         self.observed_mass_zero
+    }
+}
+
+pub(crate) fn canonical_f64(value: f64) -> f64 {
+    if value == 0.0 {
+        0.0
+    } else {
+        value
+    }
+}
+
+/// Empirical O(n log n) audit for singular point masses created by a continuous shift.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SingularShiftAudit {
+    pub reached_count: usize,
+    pub changed_count: usize,
+    pub changed_fraction: f64,
+    pub singular_shift_fraction: f64,
+    pub is_singular: bool,
+    pub shift_deltas: Vec<f64>,
+}
+
+fn collect_atoms(mut bits: Vec<u64>, min_count: usize) -> BTreeSet<u64> {
+    bits.sort_unstable();
+    let mut atoms = BTreeSet::new();
+    let mut i = 0;
+    while i < bits.len() {
+        let mut j = i + 1;
+        while j < bits.len() && bits[j] == bits[i] {
+            j += 1;
+        }
+        if j - i >= min_count {
+            atoms.insert(bits[i]);
+        }
+        i = j;
+    }
+    atoms
+}
+
+fn audit_continuous_wave(
+    observed: &[Option<f64>],
+    shifted: Option<&[Option<f64>]>,
+    reached: &[bool],
+    weights: &[f64],
+) -> SingularShiftAudit {
+    let mut reached_count = 0usize;
+    let mut changed_count = 0usize;
+    let mut total_w = 0.0;
+    let mut changed_w = 0.0;
+    let mut obs_bits = Vec::new();
+    let mut shift_bits = Vec::new();
+    let mut shift_deltas = Vec::new();
+    for (i, &is_reached) in reached.iter().enumerate() {
+        if !is_reached {
+            continue;
+        }
+        let a = canonical_f64(observed[i].expect("reached continuous exposure"));
+        let d = shifted.map_or(a, |v| canonical_f64(v[i].expect("reached shifted exposure")));
+        reached_count += 1;
+        total_w += weights[i];
+        obs_bits.push(a.to_bits());
+        shift_bits.push(d.to_bits());
+        shift_deltas.push(d - a);
+        if d.to_bits() != a.to_bits() {
+            changed_count += 1;
+            changed_w += weights[i];
+        }
+    }
+    let changed_fraction = if total_w > 0.0 {
+        changed_w / total_w
+    } else {
+        0.0
+    };
+    let singular_shift_fraction = if changed_count == 0 || total_w == 0.0 {
+        0.0
+    } else {
+        let atom_min = reached_count.div_ceil(1000).max(5);
+        let obs_atoms = collect_atoms(obs_bits, atom_min);
+        let shift_atoms = collect_atoms(shift_bits, atom_min);
+        let mut singular_w = 0.0;
+        if let Some(shifted) = shifted {
+            for (i, &is_reached) in reached.iter().enumerate() {
+                if !is_reached {
+                    continue;
+                }
+                let a = canonical_f64(observed[i].expect("reached continuous exposure"));
+                let d = canonical_f64(shifted[i].expect("reached shifted exposure"));
+                let db = d.to_bits();
+                if db != a.to_bits() && shift_atoms.contains(&db) && !obs_atoms.contains(&db) {
+                    singular_w += weights[i];
+                }
+            }
+        }
+        singular_w / total_w
+    };
+    SingularShiftAudit {
+        reached_count,
+        changed_count,
+        changed_fraction,
+        singular_shift_fraction,
+        is_singular: singular_shift_fraction > 0.05,
+        shift_deltas,
+    }
+}
+
+/// Validated continuous exposure policy for a single occasion.
+#[derive(Clone, Debug)]
+pub struct ShiftedWave {
+    values: Option<Vec<Option<f64>>>,
+    structural_zero: Option<Vec<bool>>,
+    digest: Option<String>,
+    audit: SingularShiftAudit,
+}
+
+impl ShiftedWave {
+    pub fn is_identity(&self) -> bool {
+        self.values.is_none()
+    }
+
+    pub fn values(&self) -> Option<&[Option<f64>]> {
+        self.values.as_deref()
+    }
+
+    pub fn structural_zero_at(&self, row_index: usize) -> bool {
+        self.structural_zero
+            .as_ref()
+            .is_some_and(|mask| mask[row_index])
+    }
+
+    pub fn structural_zero_count(&self) -> usize {
+        self.structural_zero
+            .as_ref()
+            .map_or(0, |mask| mask.iter().filter(|&&v| v).count())
+    }
+
+    pub fn digest(&self) -> Option<&str> {
+        self.digest.as_deref()
+    }
+
+    pub fn audit(&self) -> &SingularShiftAudit {
+        &self.audit
+    }
+
+    pub fn identity_ratio(&self) -> RawExposureRatio {
+        RawExposureRatio {
+            value: 1.0,
+            state: PolicyRatioState::Identity,
+            observed_mass_zero: false,
+        }
+    }
+
+    /// Convert a held-out classifier probability `p = P(Lambda = 1 | H_t, A_t)` into a raw density ratio.
+    pub fn diagnostic_ratio(&self, row_index: usize, p: f64) -> RawExposureRatio {
+        if self.is_identity() {
+            return self.identity_ratio();
+        }
+        if self.structural_zero_at(row_index) {
+            return RawExposureRatio {
+                value: 0.0,
+                state: PolicyRatioState::PolicyZero,
+                observed_mass_zero: false,
+            };
+        }
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            return RawExposureRatio {
+                value: 0.0,
+                state: PolicyRatioState::NonFinite,
+                observed_mass_zero: false,
+            };
+        }
+        if p == 0.0 {
+            return RawExposureRatio {
+                value: 0.0,
+                state: PolicyRatioState::EstimatedZero,
+                observed_mass_zero: false,
+            };
+        }
+        let denom = 1.0 - p;
+        if denom <= 0.0 {
+            return RawExposureRatio {
+                value: 0.0,
+                state: PolicyRatioState::ZeroDenominator,
+                observed_mass_zero: true,
+            };
+        }
+        let ratio = p / denom;
+        if !ratio.is_finite() {
+            RawExposureRatio {
+                value: 0.0,
+                state: PolicyRatioState::NonFinite,
+                observed_mass_zero: false,
+            }
+        } else {
+            RawExposureRatio {
+                value: ratio,
+                state: PolicyRatioState::Positive,
+                observed_mass_zero: false,
+            }
+        }
+    }
+
+    pub fn ratio(&self, row_index: usize, p: f64) -> Result<RawExposureRatio> {
+        let diag = self.diagnostic_ratio(row_index, p);
+        match diag.state {
+            PolicyRatioState::ZeroDenominator => Err(DataError(
+                "saturated continuous density-ratio classifier probability (p = 1)",
+            )),
+            PolicyRatioState::NonFinite => Err(DataError("nonfinite continuous exposure ratio")),
+            _ => Ok(diag),
+        }
+    }
+}
+
+/// Validated continuous policy across all occasions.
+#[derive(Clone, Debug)]
+pub struct ContinuousPolicy {
+    waves: Vec<ShiftedWave>,
+    natural: bool,
+    allow_singular_shift: bool,
+    label: Option<String>,
+}
+
+impl ContinuousPolicy {
+    pub fn resolve(
+        observed: &[Vec<Option<f64>>],
+        masks: &[Vec<bool>],
+        weights: &[f64],
+        canonical_rows: &[usize],
+        input: &PolicyInput,
+    ) -> Result<Self> {
+        let waves = observed.len();
+        let n = weights.len();
+        match input {
+            PolicyInput::Natural => {
+                let shifted_waves = (0..waves)
+                    .map(|t| ShiftedWave {
+                        values: None,
+                        structural_zero: None,
+                        digest: None,
+                        audit: audit_continuous_wave(&observed[t], None, &masks[t], weights),
+                    })
+                    .collect();
+                Ok(Self {
+                    waves: shifted_waves,
+                    natural: true,
+                    allow_singular_shift: false,
+                    label: None,
+                })
+            }
+            PolicyInput::ShiftedExposure {
+                values,
+                structural_zero,
+                allow_singular_shift,
+                label,
+            } => {
+                if values.len() != waves {
+                    return Err(DataError(
+                        "shifted_exposure values length differs from number of occasions",
+                    ));
+                }
+                if let Some(sz) = structural_zero {
+                    if sz.len() != waves {
+                        return Err(DataError(
+                            "structural_zero length differs from number of occasions",
+                        ));
+                    }
+                }
+                let mut resolved = Vec::with_capacity(waves);
+                for t in 0..waves {
+                    let sz_wave = structural_zero
+                        .as_ref()
+                        .and_then(|s| s[t].as_ref());
+                    match &values[t] {
+                        None => {
+                            if let Some(sz) = sz_wave {
+                                if sz.len() != n || sz.iter().any(|&v| v) {
+                                    return Err(DataError(
+                                        "identity wave cannot specify structural_zero rows",
+                                    ));
+                                }
+                            }
+                            resolved.push(ShiftedWave {
+                                values: None,
+                                structural_zero: None,
+                                digest: None,
+                                audit: audit_continuous_wave(
+                                    &observed[t],
+                                    None,
+                                    &masks[t],
+                                    weights,
+                                ),
+                            });
+                        }
+                        Some(raw_vals) => {
+                            if raw_vals.len() != n {
+                                return Err(DataError(
+                                    "shifted_exposure wave length differs from participant count",
+                                ));
+                            }
+                            if let Some(sz) = sz_wave {
+                                if sz.len() != n {
+                                    return Err(DataError(
+                                        "structural_zero wave length differs from participant count",
+                                    ));
+                                }
+                            }
+                            let mut canon = Vec::with_capacity(n);
+                            let mut any_change = false;
+                            let mut any_sz = false;
+                            let mut clean_sz = sz_wave.map(|_| vec![false; n]);
+                            for i in 0..n {
+                                let reached = masks[t][i];
+                                match (reached, raw_vals[i]) {
+                                    (true, Some(v)) if v.is_finite() => {
+                                        let cv = canonical_f64(v);
+                                        let obs = canonical_f64(
+                                            observed[t][i].expect("reached continuous exposure"),
+                                        );
+                                        if cv.to_bits() != obs.to_bits() {
+                                            any_change = true;
+                                        }
+                                        canon.push(Some(cv));
+                                        if let (Some(sz), Some(dst)) = (sz_wave, clean_sz.as_mut())
+                                        {
+                                            if sz[i] {
+                                                dst[i] = true;
+                                                any_sz = true;
+                                            }
+                                        }
+                                    }
+                                    (false, None) => {
+                                        canon.push(None);
+                                    }
+                                    (false, Some(_)) => {
+                                        return Err(DataError(
+                                            "shifted_exposure must be null on unreached rows",
+                                        ));
+                                    }
+                                    (true, _) => {
+                                        return Err(DataError(
+                                            "shifted_exposure must be finite on all reached rows",
+                                        ));
+                                    }
+                                }
+                            }
+                            let audit = audit_continuous_wave(
+                                &observed[t],
+                                Some(&canon),
+                                &masks[t],
+                                weights,
+                            );
+                            if !any_change && !any_sz {
+                                resolved.push(ShiftedWave {
+                                    values: None,
+                                    structural_zero: None,
+                                    digest: None,
+                                    audit,
+                                });
+                            } else {
+                                let digest = ordered_digest(&(
+                                    "continuous_shift_v1",
+                                    t,
+                                    CanonicalColumn(&canon, canonical_rows),
+                                ));
+                                resolved.push(ShiftedWave {
+                                    values: Some(canon),
+                                    structural_zero: any_sz.then(|| clean_sz.unwrap()),
+                                    digest: Some(digest),
+                                    audit,
+                                });
+                            }
+                        }
+                    }
+                }
+                Ok(Self {
+                    waves: resolved,
+                    natural: false,
+                    allow_singular_shift: *allow_singular_shift,
+                    label: label.clone(),
+                })
+            }
+            _ => Err(DataError(
+                "continuous exposure cohort requires a natural or shifted_exposure policy",
+            )),
+        }
+    }
+
+    pub fn waves(&self) -> &[ShiftedWave] {
+        &self.waves
+    }
+
+    pub fn is_natural(&self) -> bool {
+        self.natural
+    }
+
+    pub fn is_all_identity(&self) -> bool {
+        self.waves.iter().all(ShiftedWave::is_identity)
+    }
+
+    pub fn allow_singular_shift(&self) -> bool {
+        self.allow_singular_shift
+    }
+
+    pub fn has_singular_shift(&self) -> bool {
+        self.waves.iter().any(|w| w.audit.is_singular)
+    }
+
+    pub fn check_singular(&self) -> Result<()> {
+        if !self.allow_singular_shift && self.has_singular_shift() {
+            return Err(DataError(
+                "singular continuous shift creates a new point mass absent from the natural exposure distribution; use a guarded shift or set allow_singular_shift = true explicitly",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_report(&self) -> ContinuousPolicyReport {
+        if self.natural {
+            ContinuousPolicyReport::Natural
+        } else {
+            let sz_counts: Vec<usize> = self
+                .waves
+                .iter()
+                .map(ShiftedWave::structural_zero_count)
+                .collect();
+            ContinuousPolicyReport::ShiftedExposure {
+                label: self.label.clone(),
+                allow_singular_shift: self.allow_singular_shift,
+                wave_digests: self
+                    .waves
+                    .iter()
+                    .map(|w| w.digest.clone())
+                    .collect(),
+                identity_waves: self.waves.iter().map(ShiftedWave::is_identity).collect(),
+                changed_counts: self
+                    .waves
+                    .iter()
+                    .map(|w| w.audit.changed_count)
+                    .collect(),
+                structural_zero_counts: if sz_counts.iter().any(|&c| c > 0) {
+                    sz_counts
+                } else {
+                    Vec::new()
+                },
+            }
+        }
+    }
+}
+
+/// Unified per-arm resolved policy for discrete or continuous cohorts.
+#[derive(Clone, Debug)]
+pub enum ArmPolicy {
+    Discrete(Vec<TransitionKernel>),
+    Continuous(ContinuousPolicy),
+}
+
+impl ArmPolicy {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Discrete(k) => k.len(),
+            Self::Continuous(c) => c.waves().len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn is_identity_at(&self, t: usize) -> bool {
+        match self {
+            Self::Discrete(k) => k[t].is_identity(),
+            Self::Continuous(c) => c.waves()[t].is_identity(),
+        }
+    }
+
+    pub fn is_all_identity(&self) -> bool {
+        match self {
+            Self::Discrete(k) => k.iter().all(TransitionKernel::is_identity),
+            Self::Continuous(c) => c.is_all_identity(),
+        }
+    }
+
+    pub fn as_discrete(&self) -> Option<&[TransitionKernel]> {
+        match self {
+            Self::Discrete(k) => Some(k),
+            Self::Continuous(_) => None,
+        }
+    }
+
+    pub fn as_continuous(&self) -> Option<&ContinuousPolicy> {
+        match self {
+            Self::Continuous(c) => Some(c),
+            Self::Discrete(_) => None,
+        }
     }
 }

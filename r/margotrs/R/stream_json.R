@@ -164,19 +164,28 @@
     .margotrs_stream_num_vec(con, data[[spec$weight]])
   }
 
-  .margotrs_write_raw(con, ',"exposure_domain":')
-  .margotrs_stream_int_vec(con, exposure_domain)
-
-  .margotrs_write_raw(con, ',"exposure":[')
-  if (isTRUE(spec$censoring_only)) {
-    .margotrs_stream_const_int(con, 0L, n)
-  } else {
+  if (identical(spec$exposure_type, "continuous")) {
+    .margotrs_write_raw(con, ',"exposure_domain":[],"exposure":[],"exposure_continuous":[')
     for (t in seq_len(waves)) {
       if (t > 1L) .margotrs_write_raw(con, ",")
-      .margotrs_stream_int_vec(con, data[[spec$exposures[[t]]]])
+      .margotrs_stream_num_vec(con, data[[spec$exposures[[t]]]])
     }
+    .margotrs_write_raw(con, "]")
+  } else {
+    .margotrs_write_raw(con, ',"exposure_domain":')
+    .margotrs_stream_int_vec(con, exposure_domain)
+
+    .margotrs_write_raw(con, ',"exposure":[')
+    if (isTRUE(spec$censoring_only)) {
+      .margotrs_stream_const_int(con, 0L, n)
+    } else {
+      for (t in seq_len(waves)) {
+        if (t > 1L) .margotrs_write_raw(con, ",")
+        .margotrs_stream_int_vec(con, data[[spec$exposures[[t]]]])
+      }
+    }
+    .margotrs_write_raw(con, "]")
   }
-  .margotrs_write_raw(con, "]")
 
   .margotrs_write_raw(con, ',"covariates":{')
   first_cov <- TRUE
@@ -308,14 +317,68 @@
   invisible(body_path)
 }
 
-# splice a ~2 KB per-policy header onto the pre-serialised shared+outcomes body via chunked binary copy
+# stream one compiled policy directly to disk (avoids stringifying 60k-row continuous shifts)
+.margotrs_stream_policy <- function(con, wire) {
+  if (!identical(wire$kind, "shifted_exposure")) {
+    .margotrs_write_raw(
+      con,
+      as.character(jsonlite::toJSON(wire, auto_unbox = TRUE, digits = I(17L), na = "null", null = "null"))
+    )
+    return(invisible(NULL))
+  }
+  .margotrs_write_raw(con, '{"kind":"shifted_exposure","values":[')
+  vals <- wire$values
+  for (t in seq_along(vals)) {
+    if (t > 1L) .margotrs_write_raw(con, ",")
+    if (is.null(vals[[t]])) {
+      .margotrs_write_raw(con, "null")
+    } else {
+      .margotrs_stream_num_vec(con, vals[[t]])
+    }
+  }
+  .margotrs_write_raw(con, "]")
+  if (!is.null(wire$structural_zero)) {
+    .margotrs_write_raw(con, ',"structural_zero":[')
+    szs <- wire$structural_zero
+    for (t in seq_along(szs)) {
+      if (t > 1L) .margotrs_write_raw(con, ",")
+      if (is.null(szs[[t]])) {
+        .margotrs_write_raw(con, "null")
+      } else {
+        .margotrs_stream_bool_vec(con, szs[[t]])
+      }
+    }
+    .margotrs_write_raw(con, "]")
+  }
+  if (isTRUE(wire$allow_singular_shift)) {
+    .margotrs_write_raw(con, ',"allow_singular_shift":true')
+  }
+  if (!is.null(wire$label)) {
+    .margotrs_write_raw(con, paste0(',"label":', .margotrs_json_key(wire$label)))
+  }
+  .margotrs_write_raw(con, "}")
+  invisible(NULL)
+}
+
+# splice a per-policy header onto the pre-serialised shared+outcomes body via chunked binary copy
 .margotrs_splice_batch_input <- function(dest_path, header_list, body_path, copy_chunk = 1024L * 1024L) {
-  hdr <- as.character(jsonlite::toJSON(header_list, auto_unbox = TRUE, digits = I(17L), na = "null", null = "null"))
-  # strip trailing '}' so body_path's leading ',"shared":...}' completes the JSON object
-  hdr_prefix <- substr(hdr, 1L, nchar(hdr) - 1L)
   out_con <- file(dest_path, open = "wb")
   on.exit(close(out_con), add = TRUE)
-  .margotrs_write_raw(out_con, hdr_prefix)
+  .margotrs_write_raw(out_con, paste0('{"schema_version":', as.integer(header_list$schema_version)))
+  if (!is.null(header_list$policy)) {
+    .margotrs_write_raw(out_con, ',"policy":')
+    .margotrs_stream_policy(out_con, header_list$policy)
+  } else {
+    .margotrs_write_raw(out_con, ',"natural":')
+    .margotrs_stream_policy(out_con, header_list$natural)
+    .margotrs_write_raw(out_con, ',"shift":')
+    .margotrs_stream_policy(out_con, header_list$shift)
+  }
+  .margotrs_write_raw(out_con, ',"config":')
+  .margotrs_write_raw(
+    out_con,
+    as.character(jsonlite::toJSON(header_list$config, auto_unbox = TRUE, digits = I(17L), na = "null", null = "null"))
+  )
   in_con <- file(body_path, open = "rb")
   on.exit(close(in_con), add = TRUE)
   repeat {
@@ -330,10 +393,18 @@
 .margotrs_stream_positivity_input <- function(dest_path, spec, exposure_domain, compiled_policies, config) {
   con <- file(dest_path, open = "wb")
   on.exit(close(con), add = TRUE)
-  pol_obj <- if (length(compiled_policies)) compiled_policies else structure(list(), names = character())
-  hdr <- list(schema_version = 1L, policies = pol_obj, config = config)
-  hdr_txt <- as.character(jsonlite::toJSON(hdr, auto_unbox = TRUE, digits = I(17L), na = "null", null = "null"))
-  .margotrs_write_raw(con, substr(hdr_txt, 1L, nchar(hdr_txt) - 1L))
+  .margotrs_write_raw(con, '{"schema_version":1,"policies":{')
+  pnames <- names(compiled_policies)
+  for (i in seq_along(compiled_policies)) {
+    if (i > 1L) .margotrs_write_raw(con, ",")
+    .margotrs_write_raw(con, paste0(.margotrs_json_key(pnames[[i]]), ":"))
+    .margotrs_stream_policy(con, compiled_policies[[i]])
+  }
+  .margotrs_write_raw(con, '},"config":')
+  .margotrs_write_raw(
+    con,
+    as.character(jsonlite::toJSON(config, auto_unbox = TRUE, digits = I(17L), na = "null", null = "null"))
+  )
   .margotrs_write_raw(con, ',"cohort":')
   .margotrs_stream_shared_cohort(con, spec, exposure_domain, for_positivity = TRUE)
   .margotrs_write_raw(con, "}")

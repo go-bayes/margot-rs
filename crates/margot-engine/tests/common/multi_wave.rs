@@ -28,6 +28,7 @@ pub fn input_atoms(
         baseline_population_weight: Vec::new(),
         exposure_domain: vec![0, 1],
         exposure: vec![Vec::new(); waves],
+        exposure_continuous: None,
         covariates: BTreeMap::new(),
         history_map: Vec::new(),
         weight_dependencies: vec!["W".into()],

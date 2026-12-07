@@ -1,7 +1,9 @@
 //! Indexed cohort and fold-local views for schema version two.
 use crate::cohort::{
     canonical_columns, check_transition, split, CanonicalCohortColumns, CanonicalColumn, Column,
+    ViewMode,
 };
+use crate::policy::canonical_f64;
 use crate::*;
 use margot_core::encoding::ordered_digest;
 use serde::{Deserialize, Serialize};
@@ -24,8 +26,12 @@ pub struct MultiWaveCohortColumns {
     pub participant_id: Vec<String>,
     pub cluster_id: Option<Vec<String>>,
     pub baseline_population_weight: Vec<f64>,
+    #[serde(default)]
     pub exposure_domain: Vec<i32>,
+    #[serde(default)]
     pub exposure: Vec<Vec<Option<i32>>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_continuous: Option<Vec<Vec<Option<f64>>>>,
     pub covariates: BTreeMap<String, MultiWaveCovariate>,
     pub history_map: Vec<Vec<String>>,
     pub weight_dependencies: Vec<String>,
@@ -43,12 +49,32 @@ pub(crate) struct ExposurePrefix<'a> {
     pub baseline_population_weight: &'a [f64],
     pub exposure_domain: &'a [i32],
     pub exposure: &'a [Vec<Option<i32>>],
+    pub exposure_continuous: Option<&'a [Vec<Option<f64>>]>,
     pub covariates: &'a BTreeMap<String, MultiWaveCovariate>,
     pub history_map: &'a [Vec<String>],
     pub weight_dependencies: &'a [String],
     pub observation_masks: &'a [Vec<bool>],
     pub original_missingness: &'a BTreeMap<String, Vec<Missingness>>,
     pub observation_reason: &'a [Vec<ObservationReason>],
+}
+
+pub(crate) fn canonicalise_continuous_exposures(cols: &mut Option<Vec<Vec<Option<f64>>>>) {
+    if let Some(waves) = cols.as_mut() {
+        for wave in waves {
+            for value in wave.iter_mut().flatten() {
+                *value = canonical_f64(*value);
+            }
+        }
+    }
+}
+
+pub(crate) fn build_paired_ids(ids: &[String], continuous: bool) -> [Vec<String>; 2] {
+    if !continuous {
+        return [Vec::new(), Vec::new()];
+    }
+    let copy0 = ids.iter().map(|id| format!("0:{id}")).collect();
+    let copy1 = ids.iter().map(|id| format!("1:{id}")).collect();
+    [copy0, copy1]
 }
 
 #[derive(Serialize)]
@@ -76,9 +102,18 @@ pub(crate) fn reserved_exposure_name(name: &str) -> bool {
 }
 
 impl<'a> ExposurePrefix<'a> {
+    pub fn waves(&self) -> usize {
+        self.exposure_continuous
+            .map_or(self.exposure.len(), |v| v.len())
+    }
+
+    pub fn is_continuous(&self) -> bool {
+        self.exposure_continuous.is_some()
+    }
+
     pub fn validate(&self, terminal: bool) -> Result<(Vec<usize>, ExposureIndex)> {
         let c = self;
-        let waves = c.exposure.len();
+        let waves = c.waves();
         let n = c.participant_id.len();
         let canonical_rows = canonical_participant_rows(c.participant_id);
         if n == 0
@@ -103,7 +138,17 @@ impl<'a> ExposurePrefix<'a> {
             return Err(DataError("invalid baseline population weight"));
         }
         let domain: BTreeSet<_> = c.exposure_domain.iter().collect();
-        if domain.len() != c.exposure_domain.len() || domain.len() < if terminal { 1 } else { 2 } {
+        if let Some(cont) = c.exposure_continuous {
+            if !c.exposure_domain.is_empty() || !c.exposure.is_empty() {
+                return Err(DataError(
+                    "continuous exposure cohort must omit discrete exposure and exposure_domain",
+                ));
+            }
+            if !(1..=MAX_OCCASIONS).contains(&cont.len()) || cont.iter().any(|v| v.len() != n) {
+                return Err(DataError("incomplete continuous exposure columns"));
+            }
+        } else if domain.len() != c.exposure_domain.len() || domain.len() < if terminal { 1 } else { 2 }
+        {
             return Err(DataError("empty or duplicate exposure domain"));
         }
         let exposure_index: BTreeMap<_, _> =
@@ -129,7 +174,7 @@ impl<'a> ExposurePrefix<'a> {
         }
         if !sources.iter().eq(c.original_missingness.keys())
             || c.original_missingness.values().any(|v| v.len() != n)
-            || c.exposure.iter().any(|v| v.len() != n)
+            || (!c.is_continuous() && c.exposure.iter().any(|v| v.len() != n))
             || c.observation_masks.iter().any(|v| v.len() != n)
             || c.observation_reason.iter().any(|v| v.len() != n)
         {
@@ -179,7 +224,14 @@ impl<'a> ExposurePrefix<'a> {
                         check_transition(reached, observed, reasons[i])?;
                     }
                 }
-                if c.exposure[t][i].is_some_and(|v| !domain.contains(&v))
+                if let Some(cont) = c.exposure_continuous {
+                    if cont[t][i].is_some_and(|v| !v.is_finite())
+                        || reached
+                            && (cont[t][i].is_none() || missing[i] != Missingness::Recorded)
+                    {
+                        return Err(DataError("invalid or missing reached continuous exposure"));
+                    }
+                } else if c.exposure[t][i].is_some_and(|v| !domain.contains(&v))
                     || reached
                         && (c.exposure[t][i].is_none() || missing[i] != Missingness::Recorded)
                 {
@@ -195,8 +247,27 @@ impl<'a> ExposurePrefix<'a> {
     }
 
     pub fn digest(&self, rows: &[usize]) -> String {
-        let waves = self.exposure.len();
+        let waves = self.waves();
         let columns = self.canonical(rows);
+        if let Some(cont) = self.exposure_continuous {
+            return ordered_digest(&(
+                "continuous_exposure_v1",
+                columns.participant_id,
+                columns.cluster_id,
+                columns.baseline_population_weight,
+                canonical_columns(cont, rows),
+                columns.covariates,
+                columns.history_map,
+                columns.weight_dependencies,
+                &columns.observation_masks[..waves],
+                columns
+                    .original_missingness
+                    .into_iter()
+                    .filter(|(name, _)| *name != "Y")
+                    .collect::<BTreeMap<_, _>>(),
+                &columns.observation_reason[..self.observation_reason.len().min(waves - 1)],
+            ));
+        }
         ordered_digest(&(
             columns.participant_id,
             columns.cluster_id,
@@ -268,13 +339,16 @@ impl<'a> ExposurePrefix<'a> {
             .get(t)
             .ok_or(DataError("unknown occasion"))?
             .clone();
-        if !matches!(role, Role::Exposure(_)) {
+        if !matches!(role, Role::Exposure(_)) || self.is_continuous() {
             names.push(format!("A{}", t + 1));
         }
         let columns = names
             .iter()
             .map(|name| match exposure_index.get(name) {
-                Some(&j) => Column::Exposure(&self.exposure[j]),
+                Some(&j) => match self.exposure_continuous {
+                    Some(cont) => Column::Real(&cont[j]),
+                    None => Column::Exposure(&self.exposure[j]),
+                },
                 None => Column::Real(&self.covariates[name].values),
             })
             .collect();
@@ -288,11 +362,66 @@ impl<'a> ExposurePrefix<'a> {
             names,
             columns,
             rows,
+            mode: ViewMode::Standard,
+        })
+    }
+
+    pub fn paired_exposure_view(
+        &self,
+        indices: &[usize],
+        exposure_index: &ExposureIndex,
+        t: usize,
+        shifted: &'a [Option<f64>],
+        paired_ids: &'a [Vec<String>; 2],
+        require_nonempty: bool,
+    ) -> Result<TrainingView<'a, usize>> {
+        if !self.is_continuous() {
+            return Err(DataError(
+                "paired exposure view requires a continuous exposure cohort",
+            ));
+        }
+        if shifted.len() != self.participant_id.len() {
+            return Err(DataError(
+                "shifted exposure length differs from participant count",
+            ));
+        }
+        let mut predictors = self.view(indices, exposure_index, Role::Exposure(t), false)?;
+        if require_nonempty && predictors.is_empty() {
+            return Err(DataError("empty training risk set"));
+        }
+        let m = predictors.rows.len();
+        for &i in &predictors.rows {
+            if !shifted[i].is_some_and(f64::is_finite) {
+                return Err(DataError("missing or nonfinite shifted exposure"));
+            }
+        }
+        predictors.mode = ViewMode::Paired {
+            shifted,
+            copy0_ids: &paired_ids[0],
+            copy1_ids: &paired_ids[1],
+        };
+        let mut response = Vec::with_capacity(m * 2);
+        response.resize(m, 0.0);
+        response.resize(m * 2, 1.0);
+        let mut weights = Vec::with_capacity(m * 2);
+        for &i in &predictors.rows {
+            weights.push(self.baseline_population_weight[i]);
+        }
+        for &i in &predictors.rows {
+            weights.push(self.baseline_population_weight[i]);
+        }
+        Ok(TrainingView {
+            role: Role::Exposure(t),
+            terminal: false,
+            predictors,
+            response,
+            weights,
         })
     }
 
     pub fn row(&self, i: usize) -> ExposureRow<'a> {
         ExposureRow {
+            row_index: i,
             id: &self.participant_id[i],
             cluster: self.cluster_id.map(|v| v[i].as_str()),
             weight: self.baseline_population_weight[i],
@@ -303,11 +432,26 @@ impl<'a> ExposurePrefix<'a> {
                 .zip(self.observation_masks)
                 .map(|(x, r)| x[i].filter(|_| r[i]))
                 .collect(),
+            exposure_continuous: self
+                .exposure_continuous
+                .map(|cols| {
+                    cols.iter()
+                        .zip(self.observation_masks)
+                        .map(|(x, r)| x[i].filter(|_| r[i]))
+                        .collect()
+                })
+                .unwrap_or_default(),
         }
     }
 }
 
 impl MultiWaveCohortColumns {
+    pub fn waves(&self) -> usize {
+        self.exposure_continuous
+            .as_ref()
+            .map_or(self.exposure.len(), Vec::len)
+    }
+
     fn prefix(&self) -> ExposurePrefix<'_> {
         ExposurePrefix {
             participant_id: &self.participant_id,
@@ -315,6 +459,7 @@ impl MultiWaveCohortColumns {
             baseline_population_weight: &self.baseline_population_weight,
             exposure_domain: &self.exposure_domain,
             exposure: &self.exposure,
+            exposure_continuous: self.exposure_continuous.as_deref(),
             covariates: &self.covariates,
             history_map: &self.history_map,
             weight_dependencies: &self.weight_dependencies,
@@ -330,6 +475,7 @@ pub struct MultiWaveCohort {
     columns: MultiWaveCohortColumns,
     canonical_rows: Vec<usize>,
     exposure_index: BTreeMap<String, usize>,
+    paired_ids: [Vec<String>; 2],
 }
 
 impl CohortIdentity for MultiWaveCohort {
@@ -344,7 +490,8 @@ impl CohortIdentity for MultiWaveCohort {
 
 impl MultiWaveCohort {
     pub fn new(mut c: MultiWaveCohortColumns) -> Result<Self> {
-        let waves = c.exposure.len();
+        canonicalise_continuous_exposures(&mut c.exposure_continuous);
+        let waves = c.waves();
         let n = c.participant_id.len();
         if !(1..=MAX_OCCASIONS).contains(&waves)
             || c.history_map.len() != waves
@@ -361,9 +508,16 @@ impl MultiWaveCohort {
                 .collect();
         }
         if c.original_missingness.is_empty() {
-            for (t, col) in c.exposure.iter().enumerate() {
-                c.original_missingness
-                    .insert(format!("A{}", t + 1), default_missingness(col));
+            if let Some(cont) = &c.exposure_continuous {
+                for (t, col) in cont.iter().enumerate() {
+                    c.original_missingness
+                        .insert(format!("A{}", t + 1), default_missingness(col));
+                }
+            } else {
+                for (t, col) in c.exposure.iter().enumerate() {
+                    c.original_missingness
+                        .insert(format!("A{}", t + 1), default_missingness(col));
+                }
             }
             for (name, col) in &c.covariates {
                 c.original_missingness
@@ -386,10 +540,12 @@ impl MultiWaveCohort {
                 ));
             }
         }
+        let paired_ids = build_paired_ids(&c.participant_id, c.exposure_continuous.is_some());
         Ok(Self {
             columns: c,
             canonical_rows,
             exposure_index,
+            paired_ids,
         })
     }
 
@@ -436,10 +592,30 @@ impl MultiWaveCohort {
     }
 
     pub fn occasions(&self) -> usize {
-        self.columns.exposure.len()
+        self.columns.waves()
+    }
+    pub fn is_continuous(&self) -> bool {
+        self.columns.exposure_continuous.is_some()
     }
     pub fn exposure_domain(&self) -> &[i32] {
         &self.columns.exposure_domain
+    }
+    pub fn exposure_continuous(&self) -> Option<&[Vec<Option<f64>>]> {
+        self.columns.exposure_continuous.as_deref()
+    }
+    pub fn resolve_continuous_policy(&self, input: &PolicyInput) -> Result<ContinuousPolicy> {
+        let cont = self
+            .columns
+            .exposure_continuous
+            .as_deref()
+            .ok_or(DataError("cohort does not have continuous exposures"))?;
+        ContinuousPolicy::resolve(
+            cont,
+            &self.columns.observation_masks[..self.occasions()],
+            &self.columns.baseline_population_weight,
+            &self.canonical_rows,
+            input,
+        )
     }
     pub fn observed_outcomes(&self) -> impl Iterator<Item = f64> + '_ {
         self.columns.outcome.iter().flatten().copied()
@@ -448,6 +624,22 @@ impl MultiWaveCohort {
         let prefix = self.columns.prefix();
         let mut columns = prefix.canonical(&self.canonical_rows);
         columns.outcome = CanonicalColumn(&self.columns.outcome, &self.canonical_rows);
+        if let Some(cont) = self.columns.exposure_continuous.as_deref() {
+            return ordered_digest(&(
+                "continuous_cohort_v1",
+                columns.participant_id,
+                columns.cluster_id,
+                columns.baseline_population_weight,
+                canonical_columns(cont, &self.canonical_rows),
+                columns.covariates,
+                columns.history_map,
+                columns.weight_dependencies,
+                columns.observation_masks,
+                columns.original_missingness,
+                columns.observation_reason,
+                columns.outcome,
+            ));
+        }
         ordered_digest(&columns)
     }
 
@@ -482,18 +674,22 @@ impl MultiWaveCohort {
     }
     fn row(&self, i: usize) -> MultiWaveRow<'_> {
         let ExposureRow {
+            row_index,
             id,
             cluster,
             weight,
             observed,
             exposure,
+            exposure_continuous,
         } = self.columns.prefix().row(i);
         MultiWaveRow {
+            row_index,
             id,
             cluster,
             weight,
             observed,
             exposure,
+            exposure_continuous,
             outcome: self.columns.outcome[i],
         }
     }
@@ -503,11 +699,13 @@ impl MultiWaveCohort {
 }
 
 pub struct MultiWaveRow<'a> {
+    pub row_index: usize,
     pub id: &'a str,
     pub cluster: Option<&'a str>,
     pub weight: f64,
     pub observed: Vec<bool>,
     pub exposure: Vec<Option<i32>>,
+    pub exposure_continuous: Vec<Option<f64>>,
     pub outcome: Option<f64>,
 }
 
@@ -591,6 +789,40 @@ impl<'a> Partition<'a, MultiWaveCohort> {
         targets: Option<&BTreeMap<String, f64>>,
     ) -> Result<ScoringView<'a, usize>> {
         self.labels(Side::Validation, role, targets)
+            .map(ScoringView)
+    }
+
+    pub fn paired_exposure_training(
+        &self,
+        t: usize,
+        shifted: &'a [Option<f64>],
+    ) -> Result<TrainingView<'a, usize>> {
+        self.cohort.columns.prefix().paired_exposure_view(
+            self.rows(Side::Training),
+            &self.cohort.exposure_index,
+            t,
+            shifted,
+            &self.cohort.paired_ids,
+            true,
+        )
+    }
+
+    pub fn paired_exposure_scoring(
+        &self,
+        t: usize,
+        shifted: &'a [Option<f64>],
+    ) -> Result<ScoringView<'a, usize>> {
+        self.cohort
+            .columns
+            .prefix()
+            .paired_exposure_view(
+                self.rows(Side::Validation),
+                &self.cohort.exposure_index,
+                t,
+                shifted,
+                &self.cohort.paired_ids,
+                false,
+            )
             .map(ScoringView)
     }
 }

@@ -561,3 +561,67 @@ fn empty_basis_checks_finite_objective_and_exact_rare_binary_intercept() {
         "p0={p0}, expected={expected}"
     );
 }
+
+#[test]
+fn workspace_budget_bounds_reported_bytes_and_large_max_knots_2d_succeeds() {
+    let (x, y, _, w) = step_dataset(120);
+    let learner = WeightedHalLearner {
+        config: HalConfig {
+            max_degree: 2,
+            max_knots_1d: 10,
+            max_knots_2d: 3,
+            screen_features: 3,
+            max_2d_basis: 64,
+            min_support: 0.02,
+            l2_stabilizer: 1e-6,
+            n_lambda: 0,
+            lambda_min_ratio: 1e-3,
+        },
+    };
+    let controls = Controls {
+        penalty: 1e-3,
+        tolerance: 1e-8,
+        max_iterations: 400,
+        standardize: false,
+    };
+    let req = FitRequest::unchecked_for_benchmark("ws", &ResponseKind::Real, &x, &y, &w)
+        .with_controls(controls);
+    let baseline = learner.fit(req).unwrap();
+    let bound = baseline.diagnostics.workspace_bound_bytes;
+    assert!(bound > 0);
+
+    // Exact bound succeeds and never exceeds the configured workspace budget.
+    let exact = learner.fit(req.with_workspace_bytes(bound)).unwrap();
+    assert!(exact.diagnostics.workspace_bound_bytes <= bound);
+
+    // Strictly below the bound must fail with WorkspaceExceeded rather than reporting > budget.
+    let under = learner
+        .fit(req.with_workspace_bytes(bound.saturating_sub(8)))
+        .unwrap_err();
+    assert_eq!(under.failure, Failure::WorkspaceExceeded);
+
+    // Configured max_knots_2d larger than the realised cut count should not spuriously exceed budget.
+    let (x_small, y_small, _, w_small) = step_dataset(40);
+    let huge_k2d = WeightedHalLearner {
+        config: HalConfig {
+            max_knots_2d: 2048,
+            max_2d_basis: 16,
+            ..learner.config
+        },
+    };
+    let req_small = FitRequest::unchecked_for_benchmark(
+        "ws_k2d",
+        &ResponseKind::Real,
+        &x_small,
+        &y_small,
+        &w_small,
+    )
+    .with_controls(Controls {
+        penalty: 1e-2,
+        tolerance: 1e-6,
+        max_iterations: 400,
+        standardize: false,
+    });
+    let ok = huge_k2d.fit(req_small).unwrap();
+    assert!(ok.diagnostics.workspace_bound_bytes <= 256 * 1024 * 1024);
+}

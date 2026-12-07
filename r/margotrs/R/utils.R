@@ -216,8 +216,17 @@ NULL
         is.na(algorithm) || !nzchar(algorithm)) {
       stop("expected one algorithm name for ", role, " candidate ", j, call. = FALSE)
     }
-    if (identical(algorithm, "hal") && (!is_tagged || !is.list(raw_alg[[1L]]))) {
-      stop("algorithm 'hal' requires a tagged configuration list, e.g. list(hal = list())", call. = FALSE)
+    if (identical(algorithm, "hal")) {
+      if (!is_tagged || !is.list(raw_alg[[1L]])) {
+        stop("algorithm 'hal' requires a tagged configuration list, e.g. list(hal = list())", call. = FALSE)
+      }
+      hal_cfg <- raw_alg[[1L]]
+      if (length(hal_cfg) > 0L) {
+        nms <- names(hal_cfg)
+        if (is.null(nms) || anyNA(nms) || any(!nzchar(nms)) || anyDuplicated(nms)) {
+          stop("algorithm 'hal' configuration must use unique field names", call. = FALSE)
+        }
+      }
     }
     if (!algorithm %in% allowed) {
       stop("incompatible algorithm '", algorithm, "' for ", role,

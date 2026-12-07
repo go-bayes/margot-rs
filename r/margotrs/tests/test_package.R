@@ -86,6 +86,7 @@ test_presets_and_learners <- function(root) {
   expect_error(margotrs_library("hal", "continuous", hal_n_lambda = 1L), "0 (fixed penalty) or at least 2")
   expect_error(margotrs_lmtp_learners(exposure = list(list(algorithm = list(hal = list())))), "incompatible algorithm")
   expect_error(margotrs_lmtp_learners(continuous_outcome = list(list(algorithm = "hal"))), "tagged configuration list")
+  expect_error(margotrs_lmtp_learners(continuous_outcome = list(list(algorithm = list(hal = list(1L))))), "unique field names")
   # Existing positional callers to five_fam_xbart remain valid after appending HAL formals
   pos_xb <- margotrs_library("five_fam_xbart", "continuous", 20L, 20L, 10L, 2L, 4L, 1.25, 0.5, 1e-3, FALSE)
   stopifnot(identical(pos_xb[[2L]]$controls$penalty, 1e-3), isFALSE(pos_xb[[2L]]$controls$standardize))

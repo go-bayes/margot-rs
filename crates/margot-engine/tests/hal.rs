@@ -131,90 +131,118 @@ fn hal_supports_clustered_auto_cv_and_law_store_replay() {
 }
 
 #[test]
-fn hal_auto_ratio_cv_has_zero_holdout_leakage_into_lambda_max() {
+fn hal_auto_ratio_cv_has_zero_holdout_leakage_into_lambda_max_or_stacking_prediction() {
     let mut base = serde_json::to_value(common::multi_wave::input(1, false, 20)).unwrap();
     base["config"]["report_detail"] = json!("full");
     base["config"]["terminal"] = json!([{"algorithm": "mean"}, hal_candidate(6)]);
 
-    let rep_a = serde_json::to_value(
-        serde_json::from_value::<MultiWaveRunInput>(base.clone())
-            .unwrap()
-            .run()
-            .unwrap(),
-    )
-    .unwrap();
-
-    // Find a participant held out in outer/0/m1's inner fold 0 (so it is in inner/0's
-    // validation split and NOT in inner/0's training split), then mutate its outcome.
-    let rec_a = rep_a["learning"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| {
-            r["task"]
-                .as_str()
-                .is_some_and(|t| t.starts_with("outer/0/"))
-                && r["library"]
-                    .as_array()
-                    .is_some_and(|l| l.len() > 1 && l[1]["algorithm"].get("hal").is_some())
-        })
-        .expect("outer/0 HAL outcome learning record");
-    let task_name = rec_a["task"].as_str().unwrap().to_owned();
-    let pids = base["cohort"]["participant_id"].as_array().unwrap();
-    let outcomes = base["cohort"]["outcome"].as_array().unwrap();
-    let row_pos = rec_a["inner_membership"]
-        .as_object()
-        .unwrap()
-        .iter()
-        .filter(|(_, f)| f.as_u64() == Some(0))
-        .find_map(|(id, _)| {
-            let idx = pids.iter().position(|p| p.as_str() == Some(id.as_str()))?;
-            outcomes[idx].is_number().then_some(idx)
-        })
-        .expect("observed participant in inner fold 0");
-    base["cohort"]["outcome"][row_pos] = json!(999.0);
-
-    let rep_b = serde_json::to_value(
-        serde_json::from_value::<MultiWaveRunInput>(base)
-            .unwrap()
-            .run()
-            .unwrap(),
-    )
-    .unwrap();
-    let rec_b = rep_b["learning"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|r| r["task"].as_str() == Some(task_name.as_str()))
+    let mut serial_pred_a = None;
+    for threads in [1usize, 4usize] {
+        base["config"]["max_threads"] = json!(threads);
+        let rep_a = serde_json::to_value(
+            serde_json::from_value::<MultiWaveRunInput>(base.clone())
+                .unwrap()
+                .run()
+                .unwrap(),
+        )
         .unwrap();
 
-    // Every HAL fit on inner fold 0 (whose training split excludes held_out_id) must have
-    // identical lambda_max, penalty, and coefficient_digest despite the huge holdout mutation.
-    let inner0_fits = |rec: &Value| -> Vec<(f64, f64, String)> {
-        rec["candidates"][1]["fits"]
+        // Find a participant held out in outer/0/m1's inner fold 0 (so it is in inner/0's
+        // validation split and NOT in inner/0's training split), then mutate its outcome.
+        let rec_a = rep_a["learning"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|f| {
-                f["diagnostics"]["task_identity"]
+            .find(|r| {
+                r["task"]
                     .as_str()
-                    .unwrap_or("")
-                    .contains("inner/0/candidate/1")
+                    .is_some_and(|t| t.starts_with("outer/0/"))
+                    && r["library"]
+                        .as_array()
+                        .is_some_and(|l| l.len() > 1 && l[1]["algorithm"].get("hal").is_some())
             })
-            .map(|f| {
-                (
-                    f["diagnostics"]["hal"]["lambda_max"].as_f64().unwrap(),
-                    f["diagnostics"]["controls"]["penalty"].as_f64().unwrap(),
-                    f["coefficient_digest"].as_str().unwrap().to_owned(),
-                )
+            .expect("outer/0 HAL outcome learning record");
+        let task_name = rec_a["task"].as_str().unwrap().to_owned();
+        let pids = base["cohort"]["participant_id"].as_array().unwrap();
+        let outcomes = base["cohort"]["outcome"].as_array().unwrap();
+        let (held_out_id, row_pos) = rec_a["inner_membership"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .filter(|(_, f)| f.as_u64() == Some(0))
+            .find_map(|(id, _)| {
+                let idx = pids.iter().position(|p| p.as_str() == Some(id.as_str()))?;
+                outcomes[idx].is_number().then_some((id.clone(), idx))
             })
-            .collect()
-    };
-    let fa = inner0_fits(rec_a);
-    let fb = inner0_fits(rec_b);
-    assert_eq!(fa.len(), 6);
-    assert_eq!(
-        fa, fb,
-        "holdout outcome mutated inner fold 0 lambda_max/fits!"
-    );
+            .expect("observed participant in inner fold 0");
+        let mut mutated = base.clone();
+        mutated["cohort"]["outcome"][row_pos] = json!(999.0);
+
+        let rep_b = serde_json::to_value(
+            serde_json::from_value::<MultiWaveRunInput>(mutated)
+                .unwrap()
+                .run()
+                .unwrap(),
+        )
+        .unwrap();
+        let rec_b = rep_b["learning"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["task"].as_str() == Some(task_name.as_str()))
+            .unwrap();
+
+        // Every HAL fit on inner fold 0 (nested sub-folds + inner-fold refit) excludes
+        // held_out_id, so lambda_max, penalty, and coefficient_digest must be invariant.
+        let inner0_fits = |rec: &Value| -> Vec<(f64, f64, String)> {
+            rec["candidates"][1]["fits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|f| {
+                    f["diagnostics"]["task_identity"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("inner/0/candidate/1")
+                })
+                .map(|f| {
+                    (
+                        f["diagnostics"]["hal"]["lambda_max"].as_f64().unwrap(),
+                        f["diagnostics"]["controls"]["penalty"].as_f64().unwrap(),
+                        f["coefficient_digest"].as_str().unwrap().to_owned(),
+                    )
+                })
+                .collect()
+        };
+        let fa = inner0_fits(rec_a);
+        let fb = inner0_fits(rec_b);
+        assert!(fa.len() > 6, "expected nested sub-fold fits plus refit");
+        assert_eq!(
+            fa, fb,
+            "holdout outcome mutated inner fold 0 lambda_max/fits (threads={threads})!"
+        );
+
+        // The held-out participant's stacking validation prediction must also be bit-for-bit
+        // invariant to mutating its own outcome (no leakage via ratio selection).
+        let pred_a = rec_a["candidates"][1]["validation_predictions"][&held_out_id][0]
+            .as_f64()
+            .expect("held-out validation prediction A");
+        let pred_b = rec_b["candidates"][1]["validation_predictions"][&held_out_id][0]
+            .as_f64()
+            .expect("held-out validation prediction B");
+        assert_eq!(
+            pred_a.to_bits(),
+            pred_b.to_bits(),
+            "holdout outcome leaked into its own HAL stacking prediction (threads={threads}): {pred_a} vs {pred_b}"
+        );
+        if let Some(prev) = serial_pred_a {
+            assert_eq!(
+                prev,
+                pred_a.to_bits(),
+                "serial vs threaded HAL validation prediction diverged"
+            );
+        } else {
+            serial_pred_a = Some(pred_a.to_bits());
+        }
+    }
 }

@@ -622,7 +622,7 @@ impl HalBasis {
             .saturating_mul(std::mem::size_of::<f64>())
             .saturating_add(self.cols.len().saturating_mul(64));
         let model_bytes = output_models
-            .saturating_mul(self.cols.len().min(256))
+            .saturating_mul(self.cols.len())
             .saturating_mul(std::mem::size_of::<HalTerm>());
         bitset_bytes
             .saturating_add(solver_bytes)
@@ -813,9 +813,14 @@ impl HalBasis {
                 weight_sum: f64,
                 nnz: usize,
             }
-            let max_cands_est = coarse.len().saturating_mul(coarse.len()) / 2
-                * cfg.max_knots_2d.saturating_mul(cfg.max_knots_2d);
-            let cand_bytes = max_cands_est.saturating_mul(std::mem::size_of::<Cand2D>());
+            let mut actual_pairs = 0usize;
+            for ii in 0..coarse.len() {
+                let la = coarse[ii].1.len();
+                for (_, cols_b) in &coarse[ii + 1..] {
+                    actual_pairs = actual_pairs.saturating_add(la.saturating_mul(cols_b.len()));
+                }
+            }
+            let cand_bytes = actual_pairs.saturating_mul(std::mem::size_of::<Cand2D>());
             if live_bytes.saturating_add(cand_bytes) > r.workspace_bytes {
                 return Err(Failure::WorkspaceExceeded);
             }
@@ -1103,7 +1108,12 @@ impl ActiveGram {
         r.active()?;
         let a = self.cols.len();
         let gram_add = (2 * a + 1).saturating_mul(std::mem::size_of::<f64>());
-        if live_bytes.saturating_add(gram_add) > r.workspace_bytes {
+        let idx_add = if basis.cols[k].indices.is_none() {
+            basis.cols[k].nnz.saturating_mul(std::mem::size_of::<u32>())
+        } else {
+            0
+        };
+        if live_bytes.saturating_add(gram_add).saturating_add(idx_add) > r.workspace_bytes {
             return Err(Failure::WorkspaceExceeded);
         }
         basis.cols[k].ensure_indices(live_bytes, r.workspace_bytes)?;

@@ -230,6 +230,32 @@ impl<'a> FitRequest<'a> {
         self.task_identity = identity;
         self
     }
+    /// Derive a sub-split fit request for nested tuning while preserving request provenance,
+    /// response kind, controls, workspace budget, and cancellation state.
+    pub fn with_subsplit<'b>(
+        &self,
+        task_identity: &'b str,
+        features: &'b DesignMatrix,
+        response: &'b [f64],
+        case_weights: &'b [f64],
+    ) -> FitRequest<'b>
+    where
+        'a: 'b,
+    {
+        FitRequest {
+            task_identity,
+            response_kind: self.response_kind,
+            features,
+            response,
+            case_weights,
+            controls: self.controls,
+            workspace_bytes: self.workspace_bytes,
+            request_source: self.request_source,
+            random_stream: self.random_stream,
+            cancel: self.cancel,
+            compute_training_diagnostics: self.compute_training_diagnostics,
+        }
+    }
     pub fn with_controls(mut self, controls: Controls) -> Self {
         self.controls = controls;
         self

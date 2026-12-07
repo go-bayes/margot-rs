@@ -1054,8 +1054,7 @@ fn minimise(
         if let Some(memory) = &mut lbfgs {
             memory.update(&beta, &trial, &state.gradient, &value.gradient);
             state = value;
-        } else if value.relative_gradient <= request.controls.tolerance
-            || !value.hessian.is_empty()
+        } else if value.relative_gradient <= request.controls.tolerance || !value.hessian.is_empty()
         {
             state = value;
         } else {

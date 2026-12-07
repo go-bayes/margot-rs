@@ -457,32 +457,47 @@ fn predict_kernel(
     if model.prediction_width() != 1 {
         return Err(DataError("policy pushforward requires scalar outcome predictions").into());
     }
+    let p = view.names().len();
     let mut result = vec![0.0; view.len()];
+    let mut chunk_data = Vec::new();
+    let mut sources = Vec::new();
     for start in (0..view.len()).step_by(1024) {
         let end = (start + 1024).min(view.len());
-        let rows = (start..end)
-            .map(|i| view.kernel_features(i, kernel))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let sources = rows
-            .iter()
-            .map(|row| kernel.index(*row.last().expect("current exposure") as i32))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let count = end - start;
+        chunk_data.clear();
+        chunk_data.reserve(count * p);
+        sources.clear();
+        sources.reserve(count);
+        for i in start..end {
+            // Validate outcome/domain contract on the first row and stream without per-row Vecs.
+            if i == start {
+                let row = view.kernel_features(i, kernel)?;
+                sources.push(kernel.index(*row.last().expect("current exposure") as i32)?);
+                chunk_data.extend_from_slice(&row);
+            } else {
+                view.push_features_into(i, &mut chunk_data)
+                    .ok_or(DataError("unknown prediction row"))?;
+                let current = *chunk_data
+                    .last()
+                    .expect("outcome history includes current exposure");
+                sources.push(kernel.index(current as i32)?);
+            }
+        }
         for (d, &level) in kernel.domain().iter().enumerate() {
             let mut rows_and_weights = Vec::new();
-            let mut ids = Vec::new();
             let mut data = Vec::new();
-            for (j, (&source, row)) in sources.iter().zip(&rows).enumerate() {
+            for (j, &source) in sources.iter().enumerate() {
                 let weight = kernel.probability(source, d);
                 if weight > 0.0 {
-                    let i = start + j;
-                    rows_and_weights.push((i, weight));
-                    ids.push(view.row_id(i).expect("prediction row").to_owned());
-                    data.extend_from_slice(&row[..row.len() - 1]);
+                    rows_and_weights.push((start + j, weight));
+                    let row = &chunk_data[j * p..(j + 1) * p];
+                    data.extend_from_slice(&row[..p - 1]);
                     data.push(f64::from(level));
                 }
             }
-            if !ids.is_empty() {
-                let batch = DesignMatrix::new(ids, view.names().to_vec(), data)?;
+            if !rows_and_weights.is_empty() {
+                let batch =
+                    DesignMatrix::new_scoring(view.names().to_vec(), rows_and_weights.len(), data)?;
                 for ((i, weight), value) in rows_and_weights
                     .into_iter()
                     .zip(model.predict_dense(&batch)?)

@@ -325,9 +325,9 @@ impl TreeModel {
                         let len = (n - start).min(BLOCK);
                         sums[..len].fill(0.0);
                         for tree in &model.trees {
-                            for (offset, dst) in sums[..len].iter_mut().enumerate() {
-                                *dst += tree.predict(features.row(start + offset))?;
-                            }
+                            tree.predict_add_block(features, start, &mut sums[..len], |dst, v| {
+                                *dst += v;
+                            })?;
                         }
                         for (offset, &sum) in sums[..len].iter().enumerate() {
                             let pred = anchor + (delta_mean + sum / inv_count);
@@ -349,9 +349,14 @@ impl TreeModel {
                         let len = (n - start).min(BLOCK);
                         scores[..len].fill(initial);
                         for tree in &model.trees {
-                            for (offset, dst) in scores[..len].iter_mut().enumerate() {
-                                *dst += rate.increment(tree.predict(features.row(start + offset))?);
-                            }
+                            tree.predict_add_block(
+                                features,
+                                start,
+                                &mut scores[..len],
+                                |dst, v| {
+                                    *dst += rate.increment(v);
+                                },
+                            )?;
                         }
                         for (offset, &score) in scores[..len].iter().enumerate() {
                             super::finite(&[score])?;
@@ -389,9 +394,14 @@ impl TreeModel {
                             for sweep in model.trees.chunks_exact(n_trees) {
                                 logits[..len].fill(centre);
                                 for tree in sweep {
-                                    for (offset, dst) in logits[..len].iter_mut().enumerate() {
-                                        *dst += tree.predict(features.row(start + offset))?;
-                                    }
+                                    tree.predict_add_block(
+                                        features,
+                                        start,
+                                        &mut logits[..len],
+                                        |dst, v| {
+                                            *dst += v;
+                                        },
+                                    )?;
                                 }
                                 for (p, &logit) in prob_sum[..len].iter_mut().zip(&logits[..len]) {
                                     *p += link::probabilities(logit).0;

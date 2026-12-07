@@ -667,13 +667,22 @@ impl<'a> PredictionView<'a> {
                 "shift requires an outcome regression and a matching policy domain",
             ));
         }
+        let start = out.len();
         self.push_features_into(position, out)
             .ok_or(DataError("unknown prediction row"))?;
         let current = out
             .last_mut()
             .expect("outcome history includes current exposure");
-        *current = f64::from(policy.assign(*current as i32)?);
-        Ok(())
+        match policy.assign(*current as i32) {
+            Ok(assigned) => {
+                *current = f64::from(assigned);
+                Ok(())
+            }
+            Err(err) => {
+                out.truncate(start);
+                Err(err)
+            }
+        }
     }
 
     /// Evaluate Q at the shifted exposure while retaining the observed history.
@@ -727,20 +736,24 @@ impl<'a> PredictionView<'a> {
             end: self.len(),
         }
     }
-    /// Append this row's predictor values into `out` without a per-row allocation.
-    pub fn push_features_into(&self, position: usize, out: &mut Vec<f64>) -> Option<()> {
-        let (i, override_last) = match self.mode {
-            ViewMode::Standard => (*self.rows.get(position)?, None),
+    fn resolve(&self, position: usize) -> Option<(usize, Option<f64>)> {
+        match self.mode {
+            ViewMode::Standard => self.rows.get(position).map(|&i| (i, None)),
             ViewMode::Paired { shifted, .. } => {
                 let m = self.rows.len();
                 if position < m {
-                    (self.rows[position], None)
+                    Some((self.rows[position], None))
                 } else {
                     let i = *self.rows.get(position - m)?;
-                    (i, Some(shifted.get(i).copied().flatten()?))
+                    Some((i, Some(shifted.get(i).copied().flatten()?)))
                 }
             }
-        };
+        }
+    }
+
+    /// Append this row's predictor values into `out` without a per-row allocation.
+    pub fn push_features_into(&self, position: usize, out: &mut Vec<f64>) -> Option<()> {
+        let (i, override_last) = self.resolve(position)?;
         let p = self.columns.len();
         let start = out.len();
         for (idx, col) in self.columns.iter().enumerate() {
@@ -767,19 +780,7 @@ impl<'a> PredictionView<'a> {
         if row.len() != p {
             return false;
         }
-        let Some((i, override_last)) = (match self.mode {
-            ViewMode::Standard => self.rows.get(position).map(|&i| (i, None)),
-            ViewMode::Paired { shifted, .. } => {
-                let m = self.rows.len();
-                if position < m {
-                    Some((self.rows[position], None))
-                } else {
-                    self.rows
-                        .get(position - m)
-                        .and_then(|&i| Some((i, Some(shifted.get(i).copied().flatten()?))))
-                }
-            }
-        }) else {
+        let Some((i, override_last)) = self.resolve(position) else {
             return false;
         };
         for (idx, (col, &expected)) in self.columns.iter().zip(row).enumerate() {

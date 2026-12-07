@@ -233,10 +233,7 @@ impl LawRequest<'_, '_> {
                     )
                 })?;
                 let ctx = self.context_digest.ok_or_else(|| {
-                    failure(
-                        self.task,
-                        "stage-one law requires a target context digest",
-                    )
+                    failure(self.task, "stage-one law requires a target context digest")
                 })?;
                 if let Some(shift) = self.shift_digest {
                     (
@@ -283,7 +280,8 @@ impl LawRequest<'_, '_> {
         if fit.record.task != self.task || fit.record.skipped_identity_exposure_law.is_some() {
             return Err(failure(name, "learning record differs from the law task"));
         }
-        for (idx, (view, predictions)) in self.views.iter().zip(fit.predictions.iter()).enumerate() {
+        for (idx, (view, predictions)) in self.views.iter().zip(fit.predictions.iter()).enumerate()
+        {
             let Some(view) = view else {
                 if !predictions.values.is_empty() || !predictions.row_digest.is_empty() {
                     return Err(failure(name, "unexpected prediction side"));

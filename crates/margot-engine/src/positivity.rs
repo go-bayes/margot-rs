@@ -518,9 +518,7 @@ fn fit_positivity_task(
             },
         )?;
         if model.prediction_width() != width {
-            return Err(
-                DataError("positivity prediction width differs from the law role").into(),
-            );
+            return Err(DataError("positivity prediction width differs from the law role").into());
         }
         request.predict(record, |view| predict(&model, view, None))
     };

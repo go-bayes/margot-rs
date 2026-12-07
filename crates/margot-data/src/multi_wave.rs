@@ -149,7 +149,8 @@ impl<'a> ExposurePrefix<'a> {
             if !(1..=MAX_OCCASIONS).contains(&cont.len()) || cont.iter().any(|v| v.len() != n) {
                 return Err(DataError("incomplete continuous exposure columns"));
             }
-        } else if domain.len() != c.exposure_domain.len() || domain.len() < if terminal { 1 } else { 2 }
+        } else if domain.len() != c.exposure_domain.len()
+            || domain.len() < if terminal { 1 } else { 2 }
         {
             return Err(DataError("empty or duplicate exposure domain"));
         }
@@ -228,8 +229,7 @@ impl<'a> ExposurePrefix<'a> {
                 }
                 if let Some(cont) = c.exposure_continuous {
                     if cont[t][i].is_some_and(|v| !v.is_finite())
-                        || reached
-                            && (cont[t][i].is_none() || missing[i] != Missingness::Recorded)
+                        || reached && (cont[t][i].is_none() || missing[i] != Missingness::Recorded)
                     {
                         return Err(DataError("invalid or missing reached continuous exposure"));
                     }
@@ -553,10 +553,7 @@ impl SharedMultiWavePrefix {
                     )
                 })
                 .collect();
-            let cluster_id = self
-                .cluster_id
-                .as_deref()
-                .map(|v| CanonicalColumn(v, rows));
+            let cluster_id = self.cluster_id.as_deref().map(|v| CanonicalColumn(v, rows));
             let mut h = OrderedHasher::new();
             if let Some(cont) = self.exposure_continuous.as_deref() {
                 h.write_bytes(b"[\"continuous_cohort_v1\",");
@@ -679,8 +676,14 @@ impl MultiWaveCohort {
             }
         }
         let paired_ids = build_paired_ids(&c.participant_id, c.exposure_continuous.is_some());
-        let observed = c.observation_masks.pop().expect("terminal observation mask");
-        let reason = c.observation_reason.pop().expect("terminal observation reason");
+        let observed = c
+            .observation_masks
+            .pop()
+            .expect("terminal observation mask");
+        let reason = c
+            .observation_reason
+            .pop()
+            .expect("terminal observation reason");
         let missingness = c
             .original_missingness
             .remove("Y")
@@ -1134,7 +1137,10 @@ mod tests {
             outcome: vec![Some(1.25), None, None],
         };
         let cohort_d = MultiWaveCohort::new(discrete.clone()).unwrap();
-        assert_eq!(cohort_d.content_digest(), reference_content_digest(&discrete));
+        assert_eq!(
+            cohort_d.content_digest(),
+            reference_content_digest(&discrete)
+        );
 
         let mut discrete2 = discrete.clone();
         discrete2.observation_masks[2] = vec![true, false, true];

@@ -2009,8 +2009,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             } else {
                 MAX_FLATTENED_INNER_BYTES
             };
-            if !prepared_folds.is_empty()
-                && chunk_bytes.saturating_add(est_bytes) > max_chunk_bytes
+            if !prepared_folds.is_empty() && chunk_bytes.saturating_add(est_bytes) > max_chunk_bytes
             {
                 flush_chunk(&mut prepared_folds, &mut records, &mut validation)?;
                 chunk_bytes = 0;

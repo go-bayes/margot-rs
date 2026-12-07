@@ -39,8 +39,7 @@ pub struct DesignMatrix {
 impl DesignMatrix {
     pub fn new(ids: Vec<String>, names: Vec<String>, data: Vec<f64>) -> Result<Self, Failure> {
         let rows = ids.len();
-        if rows.checked_mul(names.len()) != Some(data.len())
-            || data.iter().any(|v| !v.is_finite())
+        if rows.checked_mul(names.len()) != Some(data.len()) || data.iter().any(|v| !v.is_finite())
         {
             return Err(Failure::InvalidDesign);
         }
@@ -59,11 +58,7 @@ impl DesignMatrix {
         })
     }
     /// Construct a scoring-only design matrix without cloning row IDs or building an ID set.
-    pub fn new_scoring(
-        names: Vec<String>,
-        rows: usize,
-        data: Vec<f64>,
-    ) -> Result<Self, Failure> {
+    pub fn new_scoring(names: Vec<String>, rows: usize, data: Vec<f64>) -> Result<Self, Failure> {
         if rows.checked_mul(names.len()) != Some(data.len())
             || data.iter().any(|v| !v.is_finite())
             || names.iter().any(String::is_empty)
@@ -93,6 +88,14 @@ impl DesignMatrix {
         {
             return Err(Failure::InvalidDesign);
         }
+        debug_assert!(
+            names.iter().all(|s| !s.is_empty())
+                && names.iter().collect::<BTreeSet<_>>().len() == names.len()
+        );
+        debug_assert!(
+            ids.iter().all(|s| !s.is_empty())
+                && ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
+        );
         Ok(Self {
             ids,
             names,
@@ -407,6 +410,9 @@ impl FittedModel {
         &self.names
     }
     pub fn predict(&self, req: PredictRequest<'_>) -> Result<Prediction, Failure> {
+        if req.features.ids.len() != req.features.rows() {
+            return Err(Failure::InvalidDesign);
+        }
         let mut values = Vec::with_capacity(req.features.rows());
         let row_ids = req.features.ids.clone();
         self.predict_rows(req, |_, prediction| {
@@ -467,7 +473,14 @@ impl FittedModel {
         }
         let mut buf = Vec::with_capacity(width.max(2));
         let mut scratch = Vec::with_capacity(width.max(2));
-        let mut expanded = vec![0.0; if self.active_classes.is_some() { width } else { 0 }];
+        let mut expanded = vec![
+            0.0;
+            if self.active_classes.is_some() {
+                width
+            } else {
+                0
+            }
+        ];
         let mut scaled_x = vec![
             0.0;
             if self.standardized.is_some() {

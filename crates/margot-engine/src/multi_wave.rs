@@ -104,20 +104,16 @@ impl MultiWavePolicyImages {
     fn resolve_arm(&self, cohort: &MultiWaveCohort) -> Result<ArmPolicy> {
         if cohort.is_continuous() {
             match self {
-                Self::CompactContinuous(ContinuousPolicyReport::Natural) => {
-                    Ok(ArmPolicy::Continuous(
-                        cohort.resolve_continuous_policy(&PolicyInput::Natural)?,
-                    ))
-                }
-                Self::Tagged(policy) => {
-                    Ok(ArmPolicy::Continuous(cohort.resolve_continuous_policy(policy)?))
-                }
-                Self::CompactContinuous(ContinuousPolicyReport::ShiftedExposure { .. }) => {
-                    Err(DataError(
-                        "continuous shifted_exposure input requires evaluated shift values",
-                    )
-                    .into())
-                }
+                Self::CompactContinuous(ContinuousPolicyReport::Natural) => Ok(
+                    ArmPolicy::Continuous(cohort.resolve_continuous_policy(&PolicyInput::Natural)?),
+                ),
+                Self::Tagged(policy) => Ok(ArmPolicy::Continuous(
+                    cohort.resolve_continuous_policy(policy)?,
+                )),
+                Self::CompactContinuous(ContinuousPolicyReport::ShiftedExposure { .. }) => Err(
+                    DataError("continuous shifted_exposure input requires evaluated shift values")
+                        .into(),
+                ),
                 Self::Shared(_) | Self::ByOccasion(_) => Err(DataError(
                     "continuous exposure cohort requires a natural or shifted_exposure policy",
                 )
@@ -1666,10 +1662,10 @@ impl<'a, const A: usize> Runner<'a, A> {
         };
         if let Some(sh) = assigned {
             if sh.len() != view.len() {
-                return Err(
-                    DataError("stage-one shifted prediction count differs from the risk set")
-                        .into(),
-                );
+                return Err(DataError(
+                    "stage-one shifted prediction count differs from the risk set",
+                )
+                .into());
             }
             let mut interleaved = Vec::with_capacity(view.len() * 2);
             for (o, s) in obs.into_iter().zip(sh) {
@@ -2297,33 +2293,36 @@ impl<const A: usize> Runner<'_, A> {
                 let fits = if missed.len() == 1 {
                     let a = missed[0];
                     vec![self.fit_earlier_arm(
-                        part, path, plan, t, a, &names[a], train, children, options.clone(),
+                        part,
+                        path,
+                        plan,
+                        t,
+                        a,
+                        &names[a],
+                        train,
+                        children,
+                        options.clone(),
                     )?]
                 } else {
                     let slots = options.threads.min(missed.len());
                     let jobs: Vec<(usize, usize)> = missed.iter().copied().enumerate().collect();
-                    map_ordered_budgeted(
-                        jobs,
-                        slots,
-                        options.budget.as_deref(),
-                        |(idx, a)| {
-                            let arm_threads = thread_budget(options.threads, slots, idx);
-                            self.fit_earlier_arm(
-                                part,
-                                path,
-                                plan,
-                                t,
-                                a,
-                                &names[a],
-                                train,
-                                children,
-                                FitOptions {
-                                    threads: arm_threads,
-                                    ..options.clone()
-                                },
-                            )
-                        },
-                    )?
+                    map_ordered_budgeted(jobs, slots, options.budget.as_deref(), |(idx, a)| {
+                        let arm_threads = thread_budget(options.threads, slots, idx);
+                        self.fit_earlier_arm(
+                            part,
+                            path,
+                            plan,
+                            t,
+                            a,
+                            &names[a],
+                            train,
+                            children,
+                            FitOptions {
+                                threads: arm_threads,
+                                ..options.clone()
+                            },
+                        )
+                    })?
                     .into_iter()
                     .collect::<Result<Vec<_>>>()?
                 };
@@ -2439,7 +2438,9 @@ impl<const A: usize> Runner<'_, A> {
         let row_digests = [train_row_digest.as_deref(), Some(valid_row_digest.as_str())];
         if self.is_continuous {
             let active_wave = self.active_continuous_wave(waves - 1);
-            let ctx = active_wave.and_then(ShiftedWave::digest).unwrap_or("natural");
+            let ctx = active_wave
+                .and_then(ShiftedWave::digest)
+                .unwrap_or("natural");
             let request = LawRequest {
                 role,
                 task,
@@ -2978,7 +2979,9 @@ impl<'a> MultiWavePlan<'a, 2> {
         ];
         if is_continuous {
             if !policies[0].is_all_identity() {
-                return Err(DataError("paired estimation requires an identity natural policy").into());
+                return Err(
+                    DataError("paired estimation requires an identity natural policy").into(),
+                );
             }
             policies[1]
                 .as_continuous()

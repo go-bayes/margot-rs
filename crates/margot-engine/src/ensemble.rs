@@ -909,6 +909,7 @@ pub fn fit_ensemble(
             threads: 1,
             budget: None,
             cancel: None,
+            recursive_targets: false,
         },
     )
 }
@@ -1037,6 +1038,7 @@ pub(crate) struct FitOptions {
     pub threads: usize,
     pub budget: Option<Arc<ThreadBudget>>,
     pub cancel: Option<Arc<AtomicBool>>,
+    pub recursive_targets: bool,
 }
 
 pub(crate) fn fit_ensemble_budgeted(
@@ -1215,12 +1217,19 @@ impl CandidateFit<'_> {
         identity: &str,
         prepare: &mut Prepare<'_, 'a, C>,
         out: &mut CandidateRecord,
-    ) -> Result<(Controls, Option<usize>)> {
+    ) -> Result<(Controls, Option<usize>, Option<Vec<f64>>)> {
         let cand = self.candidate;
         let kind = self.spec.kind;
         let mut controls = cand.controls;
         let mut selected_index = None;
-        if let Some(grid) = &cand.penalty_grid {
+        let mut selected_ratios = None;
+
+        enum PenaltySpec<'g> {
+            Explicit(&'g margot_learners::CvPenaltyGrid),
+            AutoHalRatio { folds: u16, ratios: Vec<f64> },
+        }
+
+        let tuning_spec = if let Some(grid) = &cand.penalty_grid {
             if matches!(
                 cand.algorithm,
                 Algorithm::Forest(_) | Algorithm::HistGbm(_) | Algorithm::Xbart(_)
@@ -1228,15 +1237,34 @@ impl CandidateFit<'_> {
                 return Err(EngineError::Invalid("tree candidates use their configured split and leaf controls; a regression penalty grid is unsupported".into()));
             }
             grid.validate()?;
-            let context = format!("{}/penalty/{}", split.context, grid.folds);
-            let splits =
-                assign_nested_folds(split.part, grid.folds, self.spec.root_seed, &context)?;
-            let mut scores = vec![0.0; grid.penalties.len()];
+            Some(PenaltySpec::Explicit(grid))
+        } else if split.recursive_targets && cand.uses_auto_hal_path() {
+            let hal = cand.algorithm.hal().expect("HAL candidate");
+            let ratios = hal
+                .config
+                .ratio_grid()
+                .map_err(|e| EngineError::Invalid(format!("{identity}: {e}")))?;
+            Some(PenaltySpec::AutoHalRatio {
+                folds: self.spec.inner_folds,
+                ratios,
+            })
+        } else {
+            None
+        };
+
+        if let Some(tuning_spec) = tuning_spec {
+            let (folds, values_slice, is_auto_ratio) = match &tuning_spec {
+                PenaltySpec::Explicit(grid) => (grid.folds, grid.penalties.as_slice(), false),
+                PenaltySpec::AutoHalRatio { folds, ratios } => (*folds, ratios.as_slice(), true),
+            };
+            let context = format!("{}/penalty/{folds}", split.context);
+            let splits = assign_nested_folds(split.part, folds, self.spec.root_seed, &context)?;
+            let mut scores = vec![0.0; values_slice.len()];
             let mut failed_penalties = Vec::new();
             let mut total = 0.0;
             // Normalisation uses a common scale across folds, including unequally sized risk sets.
             let scale = split.train.weights().iter().copied().fold(0.0, f64::max);
-            for fold in 0..grid.folds {
+            for fold in 0..folds {
                 let penalty_split = splits.partition(fold)?;
                 let label = format!("{context}/{fold}");
                 let views = prepare(&penalty_split, &label, true)?;
@@ -1256,9 +1284,22 @@ impl CandidateFit<'_> {
                 } else {
                     String::new()
                 };
-                let path: Vec<FitOutcome> = if let Some(elastic) = cand.algorithm.elastic() {
+                let path: Vec<FitOutcome> = if is_auto_ratio {
+                    cand.algorithm
+                        .hal()
+                        .expect("HAL candidate")
+                        .auto_ratio_fits(r, values_slice)
+                        .map_err(|e| {
+                            if e.failure == Failure::Cancelled {
+                                EngineError::Cancelled
+                            } else {
+                                EngineError::Invalid(format!("{}: {}", e.task_identity, e.failure))
+                            }
+                        })?
+                        .collect()
+                } else if let Some(elastic) = cand.algorithm.elastic() {
                     elastic
-                        .penalty_fits(r, &grid.penalties)
+                        .penalty_fits(r, values_slice)
                         .map_err(|e| {
                             if e.failure == Failure::Cancelled {
                                 EngineError::Cancelled
@@ -1268,7 +1309,7 @@ impl CandidateFit<'_> {
                         })?
                         .collect()
                 } else if let Some(hal) = cand.algorithm.hal() {
-                    hal.penalty_fits(r, &grid.penalties)
+                    hal.penalty_fits(r, values_slice)
                         .map_err(|e| {
                             if e.failure == Failure::Cancelled {
                                 EngineError::Cancelled
@@ -1278,7 +1319,7 @@ impl CandidateFit<'_> {
                         })?
                         .collect()
                 } else {
-                    grid.penalties
+                    values_slice
                         .iter()
                         .map(|&penalty| {
                             cand.algorithm.fit(
@@ -1291,11 +1332,11 @@ impl CandidateFit<'_> {
                         })
                         .collect()
                 };
-                if path.len() != grid.penalties.len() {
+                if path.len() != values_slice.len() {
                     return Err(EngineError::Invalid(format!(
                         "penalty path returned {} fits for {} penalties",
                         path.len(),
-                        grid.penalties.len()
+                        values_slice.len()
                     )));
                 }
                 drop(x);
@@ -1360,7 +1401,7 @@ impl CandidateFit<'_> {
                     start = end;
                 }
                 check_prediction_count(start, 0, scoring.predictors().len(), 1)?;
-                for (&penalty, failure) in grid.penalties.iter().zip(fold_failures) {
+                for (&penalty, failure) in values_slice.iter().zip(fold_failures) {
                     if let Some(cause) = failure {
                         failed_penalties.push(FailedPenalty {
                             penalty,
@@ -1380,23 +1421,35 @@ impl CandidateFit<'_> {
                 .filter(|(_, loss)| loss.is_finite())
                 .min_by(|a, b| a.1.total_cmp(b.1))
                 .map(|(i, _)| i);
-            let selected = best.map(|i| grid.penalties[i]);
+            let selected = best.map(|i| values_slice[i]);
             out.tuning.push(PenaltySelection {
                 context,
                 fold_membership: membership(&splits, self.detail),
-                penalties: None,
+                penalties: is_auto_ratio.then(|| values_slice.to_vec()),
                 losses: scores,
                 selected,
                 failed_penalties,
             });
             selected_index = best;
-            controls.penalty = selected.ok_or_else(|| {
-                EngineError::Invalid(
-                    "no penalty has finite validation loss across all folds".into(),
-                )
-            })?;
+            if is_auto_ratio {
+                let PenaltySpec::AutoHalRatio { ratios, .. } = tuning_spec else {
+                    unreachable!();
+                };
+                if best.is_none() {
+                    return Err(EngineError::Invalid(
+                        "no HAL lambda ratio has finite validation loss across all folds".into(),
+                    ));
+                }
+                selected_ratios = Some(ratios);
+            } else {
+                controls.penalty = selected.ok_or_else(|| {
+                    EngineError::Invalid(
+                        "no penalty has finite validation loss across all folds".into(),
+                    )
+                })?;
+            }
         }
-        Ok((controls, selected_index))
+        Ok((controls, selected_index, selected_ratios))
     }
 }
 
@@ -1579,6 +1632,7 @@ struct TrainingSplit<'s, 'a, C: CohortIdentity> {
     spec: EnsembleSpec<'s>,
     detail: ReportDetail,
     cancel: Option<&'s AtomicBool>,
+    recursive_targets: bool,
     inputs: OnceLock<std::result::Result<FitInputs<'s>, Failure>>,
 }
 
@@ -1593,6 +1647,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
         task: &'s str,
         context: &'s str,
         cancel: Option<&'s AtomicBool>,
+        recursive_targets: bool,
     ) -> Self {
         Self {
             part,
@@ -1603,6 +1658,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
             spec,
             detail,
             cancel,
+            recursive_targets,
             inputs: OnceLock::new(),
         }
     }
@@ -1675,8 +1731,8 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
                     tuning: None,
                     outcome: Err(err),
                 },
-                Ok((controls, selected_grid_idx)) => {
-                    if candidate.candidate.uses_auto_hal_path() {
+                Ok((controls, selected_grid_idx, selected_ratios)) => {
+                    if !self.recursive_targets && candidate.candidate.uses_auto_hal_path() {
                         let hal = candidate.candidate.algorithm.hal().expect("HAL candidate");
                         let auto = fit_auto_hal_nested(self, candidate, &identity, hal, budget);
                         let outcome = auto.result.and_then(|model| {
@@ -1698,7 +1754,11 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
                             .with_random_stream(seed(&(candidate.spec.root_seed, &identity)));
                         let algorithm = candidate.candidate.algorithm;
                         let outcome = if let Some(hal) = algorithm.hal() {
-                            if let (Some(grid), Some(idx)) =
+                            if let (Some(ratios), Some(idx)) =
+                                (selected_ratios.as_deref(), selected_grid_idx)
+                            {
+                                hal.fit_to_ratio_index(r, ratios, idx)
+                            } else if let (Some(grid), Some(idx)) =
                                 (&candidate.candidate.penalty_grid, selected_grid_idx)
                             {
                                 hal.fit_to_penalty_index(r, &grid.penalties, idx)
@@ -1873,27 +1933,9 @@ struct AutoHalOutcome {
     result: Result<FittedModel>,
 }
 
-fn slice_design_matrix(
-    x: &DesignMatrix,
-    rows: &[usize],
-    scoring_only: bool,
-) -> std::result::Result<DesignMatrix, Failure> {
-    let p = x.names().len();
-    let mut data = Vec::with_capacity(rows.len() * p);
-    for &r in rows {
-        data.extend_from_slice(x.row(r));
-    }
-    if scoring_only {
-        DesignMatrix::new_scoring(x.names().to_vec(), rows.len(), data)
-    } else {
-        let ids: Vec<String> = rows.iter().map(|&r| x.row_ids()[r].clone()).collect();
-        DesignMatrix::new(ids, x.names().to_vec(), data)
-    }
-}
-
-/// Strictly nested cluster-disjoint ratio-path CV inside a single `TrainingSplit`.
-/// Holding out the outer inner-fold validation rows completely ensures a participant's
-/// outcome can never influence the selected lambda ratio or its own stacking prediction.
+/// Strictly nested cluster-disjoint ratio-path CV inside a single `TrainingSplit` for
+/// observed-response tasks (`g`, `q`, terminal `m`). Earlier-stage recursive targets use
+/// `CandidateFit::controls` so downstream targets are rebuilt inside each ratio split.
 fn fit_auto_hal_nested<C: CohortIdentity>(
     training: &TrainingSplit<'_, '_, C>,
     candidate: &CandidateFit<'_>,
@@ -1940,7 +1982,6 @@ fn fit_auto_hal_nested<C: CohortIdentity>(
         }
     };
     let x_full = inputs.request.features();
-    let y_full = inputs.request.response();
     let w_full = inputs.request.case_weights();
     let fold_by_pid: std::collections::HashMap<&str, u16> = splits.membership().collect();
     let predictors = training.train.predictors();
@@ -2002,16 +2043,13 @@ fn fit_auto_hal_nested<C: CohortIdentity>(
                     "{identity}/hal_ratio/{sub_fold}: empty nested training fold"
                 )));
             }
-            let x_tr = match slice_design_matrix(x_full, &tr_rows, !keep_audit) {
-                Ok(x) => x,
+            let tr_split = match inputs.request.subset_rows(&tr_rows, !keep_audit) {
+                Ok(s) => s,
                 Err(e) => return SubFoldRes::Err(e.into()),
             };
-            let y_tr: Vec<f64> = tr_rows.iter().map(|&i| y_full[i]).collect();
-            let w_tr: Vec<f64> = tr_rows.iter().map(|&i| w_full[i]).collect();
             let sub_id = format!("{identity}/hal_ratio/{sub_fold}");
-            let sub_req = inputs
-                .request
-                .with_subsplit(&sub_id, &x_tr, &y_tr, &w_tr)
+            let sub_req = tr_split
+                .request(&sub_id)
                 .with_controls(candidate.candidate.controls)
                 .with_random_stream(seed(&(candidate.spec.root_seed, &sub_id)));
             let sub_digest = if keep_audit {
@@ -2037,7 +2075,7 @@ fn fit_auto_hal_nested<C: CohortIdentity>(
                     path.len()
                 )));
             }
-            drop(x_tr);
+            drop(tr_split);
             let mut fit_recs = Vec::new();
             let mut fitted = Vec::with_capacity(k);
             let mut fold_scores = vec![0.0; k];
@@ -2078,12 +2116,13 @@ fn fit_auto_hal_nested<C: CohortIdentity>(
             }
             let mut weight_sum = 0.0;
             if !va_rows.is_empty() && scale > 0.0 {
-                let x_va = match slice_design_matrix(x_full, &va_rows, true) {
-                    Ok(x) => x,
+                let va_split = match inputs.request.subset_rows(&va_rows, true) {
+                    Ok(s) => s,
                     Err(e) => return SubFoldRes::Err(e.into()),
                 };
-                let y_va: Vec<f64> = va_rows.iter().map(|&i| y_full[i]).collect();
-                let w_va: Vec<f64> = va_rows.iter().map(|&i| w_full[i]).collect();
+                let x_va = va_split.features();
+                let y_va = va_split.response();
+                let w_va = va_split.case_weights();
                 weight_sum = w_va.iter().map(|&w| w / scale).sum();
                 for (j, model) in &fitted {
                     let mut loss_sum = 0.0;
@@ -2091,7 +2130,7 @@ fn fit_auto_hal_nested<C: CohortIdentity>(
                     let mut bad_loss: Option<EngineError> = None;
                     let mut scored = 0usize;
                     let pred_res = model.predict_positional_slices(
-                        PredictRequest { features: &x_va },
+                        PredictRequest { features: x_va },
                         |i, p| {
                             if p.len() != width {
                                 return Err(Failure::InvalidResponse);
@@ -2276,6 +2315,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         threads,
         budget,
         cancel,
+        recursive_targets,
     } = options;
     let cancel_ref = cancel.as_deref();
     let splits = assign_nested_folds(part, spec.inner_folds, spec.root_seed, split_context)?;
@@ -2302,7 +2342,9 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
     };
     let keep_audit = detail.keeps_audit();
     let can_flatten_inner = spec.inner_folds > 1
-        && candidates.iter().all(|c| !c.candidate.uses_penalty_cv())
+        && !candidates.iter().any(|c| {
+            c.candidate.uses_penalty_cv() || (recursive_targets && c.candidate.uses_auto_hal_path())
+        })
         && (threads > 1 || budget.as_deref().is_some_and(|b| b.available() > 0));
     if can_flatten_inner {
         // Prepare inner folds in memory-bounded chunks (<= 256 MiB ordinarily, or <= 128 MiB
@@ -2351,6 +2393,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                         &pf.label,
                         &pf.child_context,
                         cancel_ref,
+                        false,
                     )
                 })
                 .collect();
@@ -2625,6 +2668,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                     &label,
                     &child_context,
                     cancel_ref,
+                    recursive_targets,
                 );
                 let mut jobs: Vec<_> = candidates
                     .iter()
@@ -2760,6 +2804,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         task,
         split_context,
         cancel_ref,
+        recursive_targets,
     );
     let keep_audit = detail.keeps_audit();
     loop {
@@ -2781,7 +2826,9 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             .collect();
         // Tuning can prepare recursive targets and append fits to the report.
         // Only speculate on untuned fits, and record results up to the first failure.
-        let batch_size = if jobs.iter().any(|(c, _)| c.candidate.uses_penalty_cv()) {
+        let batch_size = if jobs.iter().any(|(c, _)| {
+            c.candidate.uses_penalty_cv() || (recursive_targets && c.candidate.uses_auto_hal_path())
+        }) {
             1
         } else if budget.is_some() {
             jobs.len().max(1)
@@ -3015,6 +3062,7 @@ mod tests {
                     threads,
                     budget: None,
                     cancel: None,
+                    recursive_targets: false,
                 },
                 &mut |p, _, inner| {
                     Ok(Views {

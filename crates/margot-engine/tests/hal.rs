@@ -246,3 +246,96 @@ fn hal_auto_ratio_cv_has_zero_holdout_leakage_into_lambda_max_or_stacking_predic
         }
     }
 }
+
+#[test]
+fn hal_earlier_stage_ratio_cv_reconstructs_nested_targets_without_leakage() {
+    let mut base = serde_json::to_value(common::multi_wave::input(2, false, 32)).unwrap();
+    base["config"]["report_detail"] = json!("full");
+    base["config"]["stage_one"] = json!([{"algorithm": "mean"}, hal_candidate(4)]);
+    base["config"]["terminal"] = json!([{"algorithm": "mean"}, hal_candidate(4)]);
+
+    let rep_a = serde_json::to_value(
+        serde_json::from_value::<MultiWaveRunInput>(base.clone())
+            .unwrap()
+            .run()
+            .unwrap(),
+    )
+    .unwrap();
+
+    let rec_a = rep_a["learning"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| {
+            r["task"]
+                .as_str()
+                .is_some_and(|t| t == "outer/0/m1/natural")
+        })
+        .expect("outer/0/m1/natural record");
+    let tune = rec_a["candidates"][1]["tuning"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| {
+            t["context"]
+                .as_str()
+                .is_some_and(|c| c.contains("/inner/0/penalty/"))
+        })
+        .expect("inner/0 recursive HAL penalty tuning");
+    let pids = base["cohort"]["participant_id"].as_array().unwrap();
+    let outcomes = base["cohort"]["outcome"].as_array().unwrap();
+    let row_pos = tune["fold_membership"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(_, f)| f.as_u64() == Some(0))
+        .find_map(|(id, _)| {
+            let idx = pids.iter().position(|p| p.as_str() == Some(id.as_str()))?;
+            outcomes[idx].is_number().then_some(idx)
+        })
+        .expect("observed participant held out of recursive penalty sub-fold 0");
+    let orig = base["cohort"]["outcome"][row_pos].as_f64().unwrap();
+    base["cohort"]["outcome"][row_pos] = json!(orig + 10.0);
+
+    let rep_b = serde_json::to_value(
+        serde_json::from_value::<MultiWaveRunInput>(base)
+            .unwrap()
+            .run()
+            .unwrap(),
+    )
+    .unwrap();
+    let rec_b = rep_b["learning"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["task"].as_str() == Some("outer/0/m1/natural"))
+        .unwrap();
+
+    let sub0_fits = |rec: &Value| -> Vec<(String, f64, String)> {
+        rec["candidates"][1]["fits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| {
+                f["diagnostics"]["task_identity"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("/inner/0/candidate/1/penalty/0")
+            })
+            .map(|f| {
+                (
+                    f["training_digest"].as_str().unwrap().to_owned(),
+                    f["diagnostics"]["hal"]["lambda_max"].as_f64().unwrap(),
+                    f["coefficient_digest"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    };
+    let fa = sub0_fits(rec_a);
+    let fb = sub0_fits(rec_b);
+    assert_eq!(fa.len(), 4);
+    assert_eq!(
+        fa, fb,
+        "held-out terminal outcome leaked into earlier-stage HAL ratio sub-fold 0!"
+    );
+}

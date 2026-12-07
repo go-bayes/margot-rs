@@ -230,31 +230,42 @@ impl<'a> FitRequest<'a> {
         self.task_identity = identity;
         self
     }
-    /// Derive a sub-split fit request for nested tuning while preserving request provenance,
-    /// response kind, controls, workspace budget, and cancellation state.
-    pub fn with_subsplit<'b>(
+    /// Derive a validated row subset from checked parent-row indices while preserving
+    /// provenance, response kind, controls, workspace budget, and cancellation state.
+    pub fn subset_rows(
         &self,
-        task_identity: &'b str,
-        features: &'b DesignMatrix,
-        response: &'b [f64],
-        case_weights: &'b [f64],
-    ) -> FitRequest<'b>
-    where
-        'a: 'b,
-    {
-        FitRequest {
-            task_identity,
-            response_kind: self.response_kind,
+        rows: &[usize],
+        scoring_only: bool,
+    ) -> Result<FitSubsplit<'a>, Failure> {
+        let n = self.features.rows();
+        let mut seen = vec![false; n];
+        for &i in rows {
+            if i >= n || seen[i] {
+                return Err(Failure::InvalidDesign);
+            }
+            seen[i] = true;
+        }
+        let p = self.features.names().len();
+        let mut data = Vec::with_capacity(rows.len().saturating_mul(p));
+        let mut response = Vec::with_capacity(rows.len());
+        let mut case_weights = Vec::with_capacity(rows.len());
+        for &i in rows {
+            data.extend_from_slice(self.features.row(i));
+            response.push(self.response[i]);
+            case_weights.push(self.case_weights[i]);
+        }
+        let features = if scoring_only || self.features.ids.len() != n {
+            DesignMatrix::new_scoring(self.features.names().to_vec(), rows.len(), data)?
+        } else {
+            let ids: Vec<String> = rows.iter().map(|&i| self.features.ids[i].clone()).collect();
+            DesignMatrix::new(ids, self.features.names().to_vec(), data)?
+        };
+        Ok(FitSubsplit {
+            parent: *self,
             features,
             response,
             case_weights,
-            controls: self.controls,
-            workspace_bytes: self.workspace_bytes,
-            request_source: self.request_source,
-            random_stream: self.random_stream,
-            cancel: self.cancel,
-            compute_training_diagnostics: self.compute_training_diagnostics,
-        }
+        })
     }
     pub fn with_controls(mut self, controls: Controls) -> Self {
         self.controls = controls;
@@ -315,6 +326,45 @@ impl<'a> FitRequest<'a> {
         }
     }
 }
+
+/// Owned row subset derived strictly from checked parent indices of a [`FitRequest`].
+pub struct FitSubsplit<'a> {
+    parent: FitRequest<'a>,
+    features: DesignMatrix,
+    response: Vec<f64>,
+    case_weights: Vec<f64>,
+}
+
+impl<'a> FitSubsplit<'a> {
+    pub fn request<'b>(&'b self, task_identity: &'b str) -> FitRequest<'b>
+    where
+        'a: 'b,
+    {
+        FitRequest {
+            task_identity,
+            response_kind: self.parent.response_kind,
+            features: &self.features,
+            response: &self.response,
+            case_weights: &self.case_weights,
+            controls: self.parent.controls,
+            workspace_bytes: self.parent.workspace_bytes,
+            request_source: self.parent.request_source,
+            random_stream: self.parent.random_stream,
+            cancel: self.parent.cancel,
+            compute_training_diagnostics: self.parent.compute_training_diagnostics,
+        }
+    }
+    pub fn features(&self) -> &DesignMatrix {
+        &self.features
+    }
+    pub fn response(&self) -> &[f64] {
+        &self.response
+    }
+    pub fn case_weights(&self) -> &[f64] {
+        &self.case_weights
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub enum Failure {
     InvalidDesign,

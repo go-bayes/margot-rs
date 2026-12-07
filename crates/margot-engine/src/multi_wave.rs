@@ -1981,14 +1981,16 @@ impl TargetPlan {
 /// candidate scoring and the final refit. Different penalties share each split.
 fn planned_chain_count(config: &PipelineConfig, depth: usize) -> usize {
     let inner = usize::from(config.inner_folds);
-    let penalty: usize = config
+    let mut penalty_folds: std::collections::BTreeSet<usize> = config
         .stage_one
         .iter()
         .filter_map(|c| c.penalty_grid.as_ref())
         .map(|g| usize::from(g.folds))
-        .collect::<std::collections::BTreeSet<_>>()
-        .into_iter()
-        .sum();
+        .collect();
+    if config.stage_one.iter().any(Candidate::uses_auto_hal_path) {
+        penalty_folds.insert(inner);
+    }
+    let penalty: usize = penalty_folds.into_iter().sum();
     let mut previous = 1usize;
     let mut count = 1usize; // the outer partition
     for _ in 0..depth {
@@ -2231,7 +2233,10 @@ impl<const A: usize> Runner<'_, A> {
         let options = self.options.clone();
         let untuned = plan.fixed_tail(config)
             || plan.depth == 0
-            || config.stage_one.iter().all(|c| !c.uses_penalty_cv());
+            || config
+                .stage_one
+                .iter()
+                .all(|c| !c.uses_penalty_cv() && !c.uses_auto_hal_path());
 
         if let Some((store, cohort)) = self.law_store.filter(|_| untuned) {
             let partition_digest = self.partition_digest(path, part);
@@ -2392,7 +2397,10 @@ impl<const A: usize> Runner<'_, A> {
                     spec,
                     path,
                     name,
-                    options.clone(),
+                    FitOptions {
+                        recursive_targets: true,
+                        ..options.clone()
+                    },
                     &mut |p, key, score| {
                         if !score {
                             return task_views(p, t, a, train, None);
@@ -3198,6 +3206,7 @@ fn run_outer_fold_arms<const A: usize>(
             threads,
             budget,
             cancel,
+            recursive_targets: false,
         },
         learning: Vec::new(),
         thresholds: Vec::new(),

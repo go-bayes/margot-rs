@@ -607,6 +607,7 @@ struct HalBasis {
     basis_1d_count: usize,
     basis_2d_count: usize,
     words: usize,
+    build_peak_bytes: usize,
 }
 
 impl HalBasis {
@@ -651,6 +652,7 @@ impl HalBasis {
                 basis_1d_count: 0,
                 basis_2d_count: 0,
                 words,
+                build_peak_bytes: 0,
             });
         }
 
@@ -662,6 +664,7 @@ impl HalBasis {
         if live_bytes > r.workspace_bytes {
             return Err(Failure::WorkspaceExceeded);
         }
+        let mut build_peak_bytes = live_bytes;
 
         let pos_rows: Vec<usize> = (0..n).filter(|&i| w.values[i] > 0.0).collect();
         let w_total: f64 = pos_rows.iter().map(|&i| w.values[i]).sum();
@@ -821,9 +824,11 @@ impl HalBasis {
                 }
             }
             let cand_bytes = actual_pairs.saturating_mul(std::mem::size_of::<Cand2D>());
-            if live_bytes.saturating_add(cand_bytes) > r.workspace_bytes {
+            let screen_peak = live_bytes.saturating_add(cand_bytes);
+            if screen_peak > r.workspace_bytes {
                 return Err(Failure::WorkspaceExceeded);
             }
+            build_peak_bytes = build_peak_bytes.max(screen_peak);
             let mut cands: Vec<Cand2D> = Vec::new();
             let uniform_w = {
                 let first = pos_rows.first().map(|&i| w.values[i]).unwrap_or(0.0);
@@ -914,9 +919,12 @@ impl HalBasis {
             cands.truncate(cfg.max_2d_basis);
 
             let needed_2d_bytes = cands.len().saturating_mul(bitset_col_bytes);
-            if live_bytes.saturating_add(needed_2d_bytes) > r.workspace_bytes {
+            let post_2d = live_bytes.saturating_add(needed_2d_bytes);
+            if post_2d > r.workspace_bytes {
                 return Err(Failure::WorkspaceExceeded);
             }
+            live_bytes = post_2d;
+            build_peak_bytes = build_peak_bytes.max(live_bytes);
             basis_2d_count = cands.len();
             cols.reserve(basis_2d_count);
             for c in cands {
@@ -940,11 +948,13 @@ impl HalBasis {
             }
         }
 
+        build_peak_bytes = build_peak_bytes.max(live_bytes);
         Ok(Self {
             cols,
             basis_1d_count,
             basis_2d_count,
             words,
+            build_peak_bytes,
         })
     }
 }
@@ -1043,7 +1053,7 @@ fn build_fitted_hal(
             missing_classes,
             weight_scale: w.scale,
             scaled_weight_total: w.scaled_total,
-            workspace_bound_bytes: workspace_bound,
+            workspace_bound_bytes: workspace_bound.max(basis.build_peak_bytes),
             elapsed_seconds: started.elapsed().as_secs_f64(),
             random_stream: r.random_stream,
             threads: 1,

@@ -624,4 +624,49 @@ fn workspace_budget_bounds_reported_bytes_and_large_max_knots_2d_succeeds() {
     });
     let ok = huge_k2d.fit(req_small).unwrap();
     assert!(ok.diagnostics.workspace_bound_bytes <= 256 * 1024 * 1024);
+
+    // 8-feature 2D screening peak must also be included in reported workspace_bound_bytes so
+    // rerunning with exactly the reported bound always succeeds.
+    let n8 = 120;
+    let rows8: Vec<Vec<f64>> = (0..n8)
+        .map(|i| {
+            (0..8)
+                .map(|j| ((i * (17 + 6 * j) + 5 * j + 3) % n8) as f64 / n8 as f64)
+                .collect()
+        })
+        .collect();
+    let y8: Vec<f64> = rows8
+        .iter()
+        .map(|r| 1.0 + 2.0 * f64::from(u8::from(r[0] >= 0.5 && r[1] >= 0.4)) - r[2])
+        .collect();
+    let w8 = vec![1.0; n8];
+    let x8 = make_design(rows8, &["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]);
+    let learner8 = WeightedHalLearner {
+        config: HalConfig {
+            max_degree: 2,
+            max_knots_1d: 8,
+            max_knots_2d: 3,
+            screen_features: 8,
+            max_2d_basis: 24,
+            min_support: 0.02,
+            l2_stabilizer: 1e-6,
+            n_lambda: 0,
+            lambda_min_ratio: 1e-3,
+        },
+    };
+    let req8 = FitRequest::unchecked_for_benchmark("ws8", &ResponseKind::Real, &x8, &y8, &w8)
+        .with_controls(Controls {
+            penalty: 1e-2,
+            tolerance: 1e-7,
+            max_iterations: 400,
+            standardize: false,
+        });
+    let base8 = learner8.fit(req8).unwrap();
+    let bound8 = base8.diagnostics.workspace_bound_bytes;
+    let exact8 = learner8.fit(req8.with_workspace_bytes(bound8)).unwrap();
+    assert!(exact8.diagnostics.workspace_bound_bytes <= bound8);
+    let under8 = learner8
+        .fit(req8.with_workspace_bytes(bound8.saturating_sub(8)))
+        .unwrap_err();
+    assert_eq!(under8.failure, Failure::WorkspaceExceeded);
 }

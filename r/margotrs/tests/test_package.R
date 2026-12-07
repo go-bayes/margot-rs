@@ -1018,7 +1018,9 @@ test_live_workflows <- function(root) {
   # Stage 4 pure-Rust screened HAL live paired fits (continuous & binary, 2-wave with auto-CV)
   df_hal <- make_synthetic_cohort(n = 240L, seed = 101L)
   df_hal$r3_y <- df_hal$r2 & (seq_len(nrow(df_hal)) %% 5L != 0L)
+  df_hal$r3_b <- df_hal$r2 & (seq_len(nrow(df_hal)) %% 4L != 0L)
   df_hal$y_cont <- ifelse(df_hal$r3_y, 2.0 + 0.8 * df_hal$a1 + 1.1 * df_hal$a2 + 0.5 * df_hal$W1, NA_real_)
+  df_hal$y_bin <- ifelse(df_hal$r3_b, as.integer((seq_len(nrow(df_hal)) + df_hal$a1 + df_hal$a2) %% 2L == 0L), NA_integer_)
   spec_hal <- margotrs_lmtp_spec(
     data = df_hal, id = "id", cluster = "unit", weight = "w",
     weight_dependencies = "W1", weight_mechanism = "known_baseline_rule",

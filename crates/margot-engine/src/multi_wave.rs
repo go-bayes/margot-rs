@@ -11,8 +11,8 @@ use crate::ensemble::{
     FitRecord, LearningRecord, PenaltySelection, ThreadBudget, Views,
 };
 use crate::pipeline::{
-    ensemble_spec, predict, thread_budget, validate_outcome, validate_outcome_for_waves,
-    FoldSharedCache, LawFit, LawPredictions, TerminalObsCache,
+    ensemble_spec, predict, predict_continuous_shift, thread_budget, validate_outcome,
+    validate_outcome_for_waves, FoldSharedCache, LawFit, LawPredictions, TerminalObsCache,
 };
 use crate::{EngineError, Estimate, PipelineConfig, PipelineOptions, ReportDetail, Result};
 use margot_core::{
@@ -68,9 +68,17 @@ fn empty_step_rows<const A: usize>() -> StepRows<A> {
 pub enum MultiWavePolicyImages {
     Shared(Vec<i32>),
     ByOccasion(Vec<Vec<i32>>),
+    CompactContinuous(ContinuousPolicyReport),
     Tagged(#[serde(deserialize_with = "crate::policy_report::tagged_policy")] PolicyInput),
 }
 impl MultiWavePolicyImages {
+    pub(crate) fn reorder(&mut self, rows: &[usize]) -> Result<()> {
+        if let Self::Tagged(policy) = self {
+            policy.reorder(rows)?;
+        }
+        Ok(())
+    }
+
     fn resolve(&self, domain: &[i32], waves: usize) -> Result<Vec<TransitionKernel>> {
         match self {
             Self::Shared(map) => Ok(vec![
@@ -85,7 +93,40 @@ impl MultiWavePolicyImages {
                 .map(|m| Ok(TransitionKernel::deterministic_map(domain, m.clone())?))
                 .collect(),
             Self::Tagged(policy) => Ok(policy.resolve(domain, waves)?),
+            Self::CompactContinuous(_) => Err(DataError(
+                "continuous policy cannot be used with a discrete exposure cohort",
+            )
+            .into()),
             _ => Err(DataError("expected one policy map per occasion").into()),
+        }
+    }
+
+    fn resolve_arm(&self, cohort: &MultiWaveCohort) -> Result<ArmPolicy> {
+        if cohort.is_continuous() {
+            match self {
+                Self::CompactContinuous(ContinuousPolicyReport::Natural) => {
+                    Ok(ArmPolicy::Continuous(
+                        cohort.resolve_continuous_policy(&PolicyInput::Natural)?,
+                    ))
+                }
+                Self::Tagged(policy) => {
+                    Ok(ArmPolicy::Continuous(cohort.resolve_continuous_policy(policy)?))
+                }
+                Self::CompactContinuous(ContinuousPolicyReport::ShiftedExposure { .. }) => {
+                    Err(DataError(
+                        "continuous shifted_exposure input requires evaluated shift values",
+                    )
+                    .into())
+                }
+                Self::Shared(_) | Self::ByOccasion(_) => Err(DataError(
+                    "continuous exposure cohort requires a natural or shifted_exposure policy",
+                )
+                .into()),
+            }
+        } else {
+            Ok(ArmPolicy::Discrete(
+                self.resolve(cohort.exposure_domain(), cohort.occasions())?,
+            ))
         }
     }
 }
@@ -1471,9 +1512,10 @@ struct Runner<'a, const A: usize> {
     law_recovery: LawRecovery,
     max_depth_built: usize,
     config: &'a PipelineConfig,
+    is_continuous: bool,
     domain: &'a [i32],
     arms: [&'static str; A],
-    policies: &'a [Vec<TransitionKernel>; A],
+    policies: &'a [ArmPolicy; A],
     skip: &'a [bool],
     options: FitOptions,
     learning: Vec<LearningRecord>,
@@ -1491,6 +1533,24 @@ fn ordinary_fit(
         Ok(Views {
             train: p.training(role, None)?,
             score: score.then(|| p.score_rows(role, None)).transpose()?,
+        })
+    })
+}
+
+fn paired_exposure_fit(
+    part: &MultiWavePartition<'_>,
+    t: usize,
+    shifted: &[Option<f64>],
+    spec: EnsembleSpec<'_>,
+    task: &str,
+    options: FitOptions,
+) -> Result<(Ensemble, LearningRecord)> {
+    fit_with(part, spec, task, task, options, &mut |p, _, score| {
+        Ok(Views {
+            train: p.paired_exposure_training(t, shifted)?,
+            score: score
+                .then(|| p.paired_exposure_scoring(t, shifted))
+                .transpose()?,
         })
     })
 }
@@ -1528,9 +1588,18 @@ pub(crate) fn exposure_law_digests<L>(
         .collect()
 }
 
-impl<const A: usize> Runner<'_, A> {
+impl<'a, const A: usize> Runner<'a, A> {
     fn task(&self, path: &str, role: &str, t: usize) -> String {
         indexed_task(self.skip.len(), path, role, t)
+    }
+
+    fn active_continuous_wave(&self, t: usize) -> Option<&'a ShiftedWave> {
+        if !self.is_continuous {
+            return None;
+        }
+        let active_arm = A - 1;
+        let wave = &self.policies[active_arm].as_continuous()?.waves()[t];
+        (!wave.is_identity()).then_some(wave)
     }
 
     fn laws(
@@ -1558,13 +1627,24 @@ impl<const A: usize> Runner<'_, A> {
             let g_task = self.task(path, "g", t);
             let q_task = self.task(path, "q", t);
             let mut masses = None;
+            let active_cont = self.active_continuous_wave(t);
             for role in [Role::Exposure(t), Role::Observation(t)] {
-                let (task, kind, library) = match role {
+                let (task, kind, library, context_digest) = match role {
                     Role::Exposure(_) if self.skip[t] => continue,
+                    Role::Exposure(_) if self.is_continuous => {
+                        let wave = active_cont.expect("active continuous wave");
+                        (
+                            &g_task,
+                            ResponseKind::Binary,
+                            &self.config.exposure,
+                            wave.digest(),
+                        )
+                    }
                     Role::Exposure(_) => (
                         &g_task,
                         ResponseKind::Categorical(domain.to_vec()),
                         &self.config.exposure,
+                        None,
                     ),
                     _ => (
                         &q_task,
@@ -1577,6 +1657,7 @@ impl<const A: usize> Runner<'_, A> {
                         } else {
                             &self.config.observation
                         },
+                        None,
                     ),
                 };
                 let spec = ensemble_spec(self.config, &kind, library);
@@ -1589,7 +1670,7 @@ impl<const A: usize> Runner<'_, A> {
                     task,
                     spec,
                     partition_digest: &partition_digest,
-                    context_digest: None,
+                    context_digest,
                     views: [
                         predict_training
                             .then(|| part.predict_on(Side::Training, role))
@@ -1598,11 +1679,21 @@ impl<const A: usize> Runner<'_, A> {
                     ],
                 };
                 let fit = || {
-                    let (model, record) =
-                        ordinary_fit(part, role, spec, task, self.options.clone())?;
+                    let (model, record) = if role == Role::Exposure(t) && self.is_continuous {
+                        let shifted = active_cont
+                            .and_then(ShiftedWave::values)
+                            .expect("continuous shift values");
+                        paired_exposure_fit(part, t, shifted, spec, task, self.options.clone())?
+                    } else {
+                        ordinary_fit(part, role, spec, task, self.options.clone())?
+                    };
                     request.predict(record, |view| predict(&model, view, None))
                 };
-                let spec_digest = ordered_digest(&spec);
+                let spec_digest = if let Some(ctx) = context_digest {
+                    ordered_digest(&(&spec, ctx))
+                } else {
+                    ordered_digest(&spec)
+                };
                 let wrap_shared = |err: EngineError| match err {
                     EngineError::Checkpoint { .. }
                     | EngineError::IncompatibleCheckpoint { .. }
@@ -1721,8 +1812,9 @@ impl<const A: usize> Runner<'_, A> {
                         let ids = ordered_digest(&ordered_sequence(view.row_ids()));
                         let q = &fit.predictions[s];
                         let g = masses.as_ref().map(|p| &p[s]);
+                        let exp_width = if self.is_continuous { 1 } else { domain.len() };
                         if g.is_some_and(|g| {
-                            g.row_digest != ids || g.values.len() != view.len() * domain.len()
+                            g.row_digest != ids || g.values.len() != view.len() * exp_width
                         }) {
                             return Err(EngineError::SharedLaw(Box::new(
                                 DataError("law predictions differ from the partition risk set")
@@ -1736,13 +1828,22 @@ impl<const A: usize> Runner<'_, A> {
                             ));
                         }
                         for (i, id) in view.row_ids().enumerate() {
-                            let g = g
-                                .map(|g| {
-                                    g.values[i * domain.len()..(i + 1) * domain.len()].to_vec()
-                                })
-                                .unwrap_or_default();
-                            laws[s].get_mut(id).expect("partition row")[t] =
-                                Some(Law { g, q: q.values[i] });
+                            let (g_vec, p_shift) = if self.is_continuous {
+                                (Vec::new(), g.map(|g| g.values[i]))
+                            } else {
+                                (
+                                    g.map(|g| {
+                                        g.values[i * domain.len()..(i + 1) * domain.len()].to_vec()
+                                    })
+                                    .unwrap_or_default(),
+                                    None,
+                                )
+                            };
+                            laws[s].get_mut(id).expect("partition row")[t] = Some(Law {
+                                g: g_vec,
+                                p_shift,
+                                q: q.values[i],
+                            });
                         }
                     }
                 }
@@ -1870,15 +1971,16 @@ impl<const A: usize> Runner<'_, A> {
         let scope = CapScope::Training(path.into());
         let mut steps: StepRows<A> = empty_step_rows();
         for (a, &arm) in self.arms.iter().enumerate() {
-            let pooled = self.config.trim.is_trimmed();
             let window = |trim: Trim| {
-                if pooled {
-                    FactorWindow::WholeTrim(trim)
-                } else {
+                if !self.config.trim.is_trimmed() {
                     FactorWindow::UncappedFrom(start)
+                } else if self.config.trim.scope().is_per_occasion() {
+                    FactorWindow::TrimFrom { start, trim }
+                } else {
+                    FactorWindow::WholeTrim(trim)
                 }
             };
-            let train = multi_wave_factor_window(
+            let train = multi_wave_arm_factor_window(
                 &rows[0],
                 &laws[0],
                 &self.policies[a],
@@ -1906,7 +2008,7 @@ impl<const A: usize> Runner<'_, A> {
                 steps[0][a] = apply(&train)?;
             }
             if !plan.outer {
-                let valid = multi_wave_factor_window(
+                let valid = multi_wave_arm_factor_window(
                     &rows[1],
                     &laws[1],
                     &self.policies[a],
@@ -2207,6 +2309,64 @@ impl<const A: usize> Runner<'_, A> {
         let waves = self.skip.len();
         let role = Role::Outcome(waves - 1);
         let partition_digest = ordered_digest(&SIDES.map(|s| ordered_sequence(part.row_ids(s))));
+        if self.is_continuous {
+            let active_wave = self.active_continuous_wave(waves - 1);
+            let ctx = active_wave.and_then(ShiftedWave::digest).unwrap_or("natural");
+            let request = LawRequest {
+                role,
+                task,
+                spec,
+                partition_digest: &partition_digest,
+                context_digest: Some(ctx),
+                views: [
+                    include_training
+                        .then(|| part.predict_on(Side::Training, role))
+                        .transpose()?,
+                    Some(part.predict_on(Side::Validation, role)?),
+                ],
+            };
+            let (fit, recovered) = store.get_or_fit(
+                cohort,
+                &request,
+                self.options.detail,
+                false,
+                self.options.budget.as_deref(),
+                || {
+                    let (model, record) =
+                        ordinary_fit(part, role, spec, task, self.options.clone())?;
+                    request.predict(record, |view| {
+                        let obs = predict(&model, view, None)?;
+                        if obs.len() != view.len() {
+                            return Err(DataError(
+                                "terminal prediction count differs from the risk set",
+                            )
+                            .into());
+                        }
+                        if let Some(shifted) = active_wave.and_then(ShiftedWave::values) {
+                            let sh = predict_continuous_shift(&model, view, shifted)?;
+                            if sh.len() != view.len() {
+                                return Err(DataError(
+                                    "terminal shifted prediction count differs from the risk set",
+                                )
+                                .into());
+                            }
+                            let mut interleaved = Vec::with_capacity(view.len() * 2);
+                            for (o, s) in obs.into_iter().zip(sh) {
+                                interleaved.push(o);
+                                interleaved.push(s);
+                            }
+                            Ok(interleaved)
+                        } else {
+                            Ok(obs)
+                        }
+                    })
+                },
+            )?;
+            if recovered {
+                self.law_recovery.record(role, waves);
+            }
+            return Ok(fit);
+        }
         let request = LawRequest {
             role,
             task,
@@ -2221,11 +2381,10 @@ impl<const A: usize> Runner<'_, A> {
             ],
         };
         let domain = self.domain;
-        if self
-            .policies
-            .iter()
-            .any(|arm| arm[waves - 1].domain() != domain)
-        {
+        if self.policies.iter().any(|arm| {
+            arm.as_discrete()
+                .is_none_or(|k| k[waves - 1].domain() != domain)
+        }) {
             return Err(
                 DataError("terminal grid domain differs from the cohort exposure domain").into(),
             );
@@ -2288,7 +2447,11 @@ impl<const A: usize> Runner<'_, A> {
                 "{path}: empty terminal training risk set"
             )));
         }
-        let law_start = if !config.trim.is_trimmed() { start } else { 0 };
+        let law_start = if !config.trim.is_trimmed() || config.trim.scope().is_per_occasion() {
+            start
+        } else {
+            0
+        };
         let need_steps = train_predictions || !outer;
         let mut laws = self.laws(part, path, need_steps, law_start)?;
         let steps = if need_steps {
@@ -2388,38 +2551,62 @@ impl<const A: usize> Runner<'_, A> {
                 }
                 let mut observed = Vec::new();
                 for a in 0..A {
-                    let kernel = &self.policies[a][t];
                     let assigned = if let Some(saved) = &saved_terminal {
-                        let width = self.domain.len();
-                        let grids = saved[s].values.chunks_exact(width);
-                        // The risk-set check above binds the source rows to the view.
-                        if grids.len() != view.len() || !grids.remainder().is_empty() {
-                            return Err(DataError(
-                                "terminal prediction grids differ from the risk set",
-                            )
-                            .into());
-                        }
-                        let source_indices = reached.clone().map(|(_, row)| {
-                            kernel.index(row.exposure[t].expect("reached exposure"))
-                        });
-                        if a == 0 {
-                            observed = grids
-                                .clone()
-                                .zip(source_indices.clone())
-                                .map(|(grid, source)| Ok(grid[source?]))
-                                .collect::<Result<_>>()?;
-                        }
-                        if kernel.is_identity() {
-                            None
-                        } else {
-                            Some(
-                                grids
-                                    .zip(source_indices)
-                                    .map(|(grid, source)| {
-                                        Ok(pushforward_terminal(grid, source?, kernel))
-                                    })
-                                    .collect::<Result<_>>()?,
-                            )
+                        match &self.policies[a] {
+                            ArmPolicy::Discrete(kernels) => {
+                                let kernel = &kernels[t];
+                                let width = self.domain.len();
+                                let grids = saved[s].values.chunks_exact(width);
+                                // The risk-set check above binds the source rows to the view.
+                                if grids.len() != view.len() || !grids.remainder().is_empty() {
+                                    return Err(DataError(
+                                        "terminal prediction grids differ from the risk set",
+                                    )
+                                    .into());
+                                }
+                                let source_indices = reached.clone().map(|(_, row)| {
+                                    kernel.index(row.exposure[t].expect("reached exposure"))
+                                });
+                                if a == 0 {
+                                    observed = grids
+                                        .clone()
+                                        .zip(source_indices.clone())
+                                        .map(|(grid, source)| Ok(grid[source?]))
+                                        .collect::<Result<_>>()?;
+                                }
+                                if kernel.is_identity() {
+                                    None
+                                } else {
+                                    Some(
+                                        grids
+                                            .zip(source_indices)
+                                            .map(|(grid, source)| {
+                                                Ok(pushforward_terminal(grid, source?, kernel))
+                                            })
+                                            .collect::<Result<_>>()?,
+                                    )
+                                }
+                            }
+                            ArmPolicy::Continuous(cont) => {
+                                let wave = &cont.waves()[t];
+                                let has_active_shift = self.active_continuous_wave(t).is_some();
+                                let width = if has_active_shift { 2 } else { 1 };
+                                let pairs = saved[s].values.chunks_exact(width);
+                                if pairs.len() != view.len() || !pairs.remainder().is_empty() {
+                                    return Err(DataError(
+                                        "terminal continuous predictions differ from the risk set",
+                                    )
+                                    .into());
+                                }
+                                if a == 0 {
+                                    observed = pairs.clone().map(|pair| pair[0]).collect();
+                                }
+                                if wave.is_identity() {
+                                    None
+                                } else {
+                                    Some(pairs.map(|pair| pair[1]).collect())
+                                }
+                            }
                         }
                     } else if let Some(saved_nat) = saved_natural.as_ref().filter(|_| a == 0) {
                         let saved = &saved_nat[s];
@@ -2440,10 +2627,23 @@ impl<const A: usize> Runner<'_, A> {
                         if !terminal || a == 0 {
                             observed = predict(model, &view, None)?;
                         }
-                        if kernel.is_identity() {
-                            None
-                        } else {
-                            Some(predict(model, &view, Some(kernel))?)
+                        match &self.policies[a] {
+                            ArmPolicy::Discrete(kernels) => {
+                                let kernel = &kernels[t];
+                                if kernel.is_identity() {
+                                    None
+                                } else {
+                                    Some(predict(model, &view, Some(kernel))?)
+                                }
+                            }
+                            ArmPolicy::Continuous(cont) => {
+                                let wave = &cont.waves()[t];
+                                if let Some(shifted) = wave.values() {
+                                    Some(predict_continuous_shift(model, &view, shifted)?)
+                                } else {
+                                    None
+                                }
+                            }
                         }
                     };
                     for (j, (i, row)) in reached.clone().enumerate() {
@@ -2601,9 +2801,25 @@ impl MultiWaveSingleArmRunInput {
 pub(crate) struct MultiWavePlan<'a, const A: usize = 2> {
     arms: [&'static str; A],
     images: [&'a MultiWavePolicyImages; A],
-    policies: [Vec<TransitionKernel>; A],
+    policies: [ArmPolicy; A],
+    is_continuous: bool,
     skip: Vec<bool>,
     depth: usize,
+}
+
+fn check_continuous_exposure_library(config: &PipelineConfig, skip: &[bool]) -> Result<()> {
+    if skip.contains(&false)
+        && config
+            .exposure
+            .iter()
+            .any(|c| c.algorithm.is_categorical_only())
+    {
+        return Err(DataError(
+            "continuous exposure density-ratio classification requires binary learners (multinomial and proportional_odds are unsupported)",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 impl<'a> MultiWavePlan<'a, 2> {
@@ -2623,20 +2839,37 @@ impl<'a> MultiWavePlan<'a, 2> {
         if depth >= waves {
             return Err(DataError("nesting depth must be between zero and T minus one").into());
         }
-        let domain = cohort.exposure_domain();
+        let is_continuous = cohort.is_continuous();
         let policies = [
-            images[0].resolve(domain, waves)?,
-            images[1].resolve(domain, waves)?,
+            images[0].resolve_arm(cohort)?,
+            images[1].resolve_arm(cohort)?,
         ];
-        if domain.len() < 2 || policies[0].iter().any(|p| !p.is_identity()) {
+        if is_continuous {
+            if !policies[0].is_all_identity() {
+                return Err(DataError("paired estimation requires an identity natural policy").into());
+            }
+            policies[1]
+                .as_continuous()
+                .expect("continuous policy")
+                .check_singular()?;
+        } else if cohort.exposure_domain().len() < 2 || !policies[0].is_all_identity() {
             return Err(
                 DataError("expected two or more levels and an identity natural policy").into(),
             );
         }
-        let skip: Vec<_> = policies[1]
-            .iter()
-            .map(|p| config.skip_identity_exposure_laws && p.is_identity())
+        let skip: Vec<_> = (0..waves)
+            .map(|t| {
+                let id = policies[1].is_identity_at(t);
+                if is_continuous {
+                    id
+                } else {
+                    config.skip_identity_exposure_laws && id
+                }
+            })
             .collect();
+        if is_continuous {
+            check_continuous_exposure_library(config, &skip)?;
+        }
         if config.max_threads == 0
             || config.inner_folds < 2
             || config.observation.is_empty()
@@ -2651,6 +2884,7 @@ impl<'a> MultiWavePlan<'a, 2> {
             arms: ARMS,
             images,
             policies,
+            is_continuous,
             skip,
             depth,
         })
@@ -2687,13 +2921,27 @@ impl<'a> MultiWavePlan<'a, 1> {
         if depth >= waves {
             return Err(DataError("nesting depth must be between zero and T minus one").into());
         }
-        let domain = cohort.exposure_domain();
-        let resolved = policy.resolve(domain, waves)?;
-        let skip: Vec<_> = resolved
-            .iter()
-            .map(|p| config.skip_identity_exposure_laws && p.is_identity())
+        let is_continuous = cohort.is_continuous();
+        let resolved = policy.resolve_arm(cohort)?;
+        if is_continuous {
+            resolved
+                .as_continuous()
+                .expect("continuous policy")
+                .check_singular()?;
+        }
+        let skip: Vec<_> = (0..waves)
+            .map(|t| {
+                let id = resolved.is_identity_at(t);
+                if is_continuous {
+                    id
+                } else {
+                    config.skip_identity_exposure_laws && id
+                }
+            })
             .collect();
-        if domain.len() < 2 && skip.contains(&false) {
+        if is_continuous {
+            check_continuous_exposure_library(config, &skip)?;
+        } else if cohort.exposure_domain().len() < 2 && skip.contains(&false) {
             return Err(DataError(
                 "expected two or more exposure levels unless all exposure laws are skipped",
             )
@@ -2713,6 +2961,7 @@ impl<'a> MultiWavePlan<'a, 1> {
             arms: ARMS_SINGLE,
             images: [policy],
             policies: [resolved],
+            is_continuous,
             skip,
             depth,
         })
@@ -2724,8 +2973,28 @@ impl<const A: usize> MultiWavePlan<'_, A> {
         self.depth
     }
 
+    pub(crate) fn continuous_policy_reports(&self) -> Option<[ContinuousPolicyReport; A]> {
+        self.is_continuous.then(|| {
+            std::array::from_fn(|a| {
+                self.policies[a]
+                    .as_continuous()
+                    .expect("continuous arm policy")
+                    .to_report()
+            })
+        })
+    }
+
     pub(crate) fn check_budget(&self, config: &PipelineConfig) -> Result<()> {
         check_chain_budget(config, self.depth)
+    }
+
+    fn report_policy_image(&self, arm: usize) -> MultiWavePolicyImages {
+        match &self.policies[arm] {
+            ArmPolicy::Discrete(_) => self.images[arm].clone(),
+            ArmPolicy::Continuous(cont) => {
+                MultiWavePolicyImages::CompactContinuous(cont.to_report())
+            }
+        }
     }
 }
 
@@ -2767,6 +3036,7 @@ fn run_outer_fold_arms<const A: usize>(
         law_recovery: LawRecovery::default(),
         max_depth_built: 0,
         config,
+        is_continuous: plan.is_continuous,
         domain,
         arms: plan.arms,
         policies: &plan.policies,
@@ -2954,27 +3224,60 @@ fn merge_folds<const A: usize>(
         learning.extend(out.learning);
         training_factors.extend(out.thresholds);
     }
-    let resolved_policies = crate::policy_report::run_policy_summaries_for_arms(
-        plan.arms,
-        plan.policies.each_ref().map(Vec::as_slice),
-        baseline
-            .iter()
-            .map(|r| (r.id, r.weight, r.exposure.as_slice())),
-        |id, t| laws[id][t].as_ref(),
-        folds.membership(),
-    )?;
+    let resolved_policies = if plan.is_continuous {
+        crate::policy_report::continuous_run_policy_summaries_for_arms(
+            plan.arms,
+            plan.policies
+                .each_ref()
+                .map(|p| p.as_continuous().expect("continuous policy")),
+            baseline,
+            |id, t| laws[id][t].as_ref(),
+        )?
+    } else {
+        crate::policy_report::run_policy_summaries_for_arms(
+            plan.arms,
+            plan.policies
+                .each_ref()
+                .map(|p| p.as_discrete().expect("discrete policy")),
+            baseline
+                .iter()
+                .map(|r| (r.id, r.weight, r.exposure.as_slice())),
+            |id, t| laws[id][t].as_ref(),
+            folds.membership(),
+        )?
+    };
     let policy_kind = crate::policy_report::policy_kinds(&resolved_policies);
-    let exposure_law_digests =
-        exposure_law_digests(&laws, waves, |law| law.as_ref().map(|law| law.g.as_slice()));
+    let exposure_law_digests = if plan.is_continuous {
+        (0..waves)
+            .map(|t| {
+                ordered_digest(&ordered_sequence(
+                    laws.iter()
+                        .map(|(id, row)| (id, row[t].as_ref().and_then(|l| l.p_shift))),
+                ))
+            })
+            .collect()
+    } else {
+        exposure_law_digests(&laws, waves, |law| law.as_ref().map(|law| law.g.as_slice()))
+    };
     let shared_law_digest = ordered_digest(&laws);
     let batch_digest = if is_batch {
-        ordered_digest(&ordered_sequence(laws.iter().map(|(id, row)| {
-            (
-                id,
-                &row[..waves - 1],
-                row[waves - 1].as_ref().map(|law| &law.g),
-            )
-        })))
+        if plan.is_continuous {
+            ordered_digest(&ordered_sequence(laws.iter().map(|(id, row)| {
+                (
+                    id,
+                    &row[..waves - 1],
+                    row[waves - 1].as_ref().and_then(|law| law.p_shift),
+                )
+            })))
+        } else {
+            ordered_digest(&ordered_sequence(laws.iter().map(|(id, row)| {
+                (
+                    id,
+                    &row[..waves - 1],
+                    row[waves - 1].as_ref().map(|law| &law.g),
+                )
+            })))
+        }
     } else {
         String::new()
     };
@@ -3021,15 +3324,18 @@ fn merge_folds<const A: usize>(
                     Some(cur) => cur.min(law.q),
                     None => law.q,
                 });
-                if !law.g.is_empty() {
+                if !plan.is_continuous && !law.g.is_empty() {
                     if let Some(obs_a) = row.exposure[t] {
-                        if let Ok(idx) = plan.policies[0][t].index(obs_a) {
+                        let nat_kernels = plan.policies[0].as_discrete().expect("discrete policy");
+                        if let Ok(idx) = nat_kernels[t].index(obs_a) {
                             let p = law.g[idx];
                             min_exposure_prob = Some(match min_exposure_prob {
                                 Some(cur) => cur.min(p),
                                 None => p,
                             });
-                            let kernel = &plan.policies[dest_arm][t];
+                            let kernel = &plan.policies[dest_arm]
+                                .as_discrete()
+                                .expect("discrete policy")[t];
                             for (d, &pd) in law.g.iter().enumerate().take(domain.len()) {
                                 if kernel.probability(idx, d) > 0.0 {
                                     min_policy_destination_prob =
@@ -3162,14 +3468,14 @@ impl MultiWaveRunConfig {
         )?;
         let scope = CapScope::FinalCohort;
         let factors = |a: usize| {
-            compute_multi_wave_factors_with_trim(
+            multi_wave_arm_factor_window(
                 &baseline,
                 &merged.laws,
                 &plan.policies[a],
                 &plan.skip,
                 ARMS[a],
                 &scope,
-                config.trim,
+                FactorWindow::WholeTrim(config.trim),
             )
         };
         let raw = [factors(0)?, factors(1)?];
@@ -3291,7 +3597,7 @@ impl MultiWaveRunConfig {
                 regularisation_note: config.trim.status().note().map(String::from),
                 cohort_digest: cohort.content_digest(),
                 domain: domain.to_vec(),
-                policy_images: plan.images.map(Clone::clone),
+                policy_images: [plan.report_policy_image(0), plan.report_policy_image(1)],
                 policy_kind: merged.policy_kind,
                 resolved_policies: merged.resolved_policies,
                 sampling_unit,
@@ -3450,14 +3756,14 @@ impl MultiWaveSingleArmRunConfig {
             is_batch,
         )?;
         let scope = CapScope::FinalCohort;
-        let raw = compute_multi_wave_factors_with_trim(
+        let raw = multi_wave_arm_factor_window(
             &baseline,
             &merged.laws,
             &plan.policies[0],
             &plan.skip,
             ARMS_SINGLE[0],
             &scope,
-            config.trim,
+            FactorWindow::WholeTrim(config.trim),
         )?;
         let sampling_unit = if baseline[0].cluster.is_some() {
             SamplingUnit::Cluster
@@ -3598,7 +3904,7 @@ impl MultiWaveSingleArmRunConfig {
                 regularisation_note: config.trim.status().note().map(String::from),
                 cohort_digest: cohort.content_digest(),
                 domain: domain.to_vec(),
-                policy_image: plan.images[0].clone(),
+                policy_image: plan.report_policy_image(0),
                 policy_kind: merged.policy_kind,
                 resolved_policies: merged.resolved_policies,
                 sampling_unit,

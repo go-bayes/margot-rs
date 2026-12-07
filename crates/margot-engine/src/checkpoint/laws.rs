@@ -149,15 +149,26 @@ pub(crate) struct LawRequest<'a, 'data> {
 #[derive(Serialize)]
 enum Binding<'a> {
     Exposure,
+    ContinuousExposure(&'a str),
     Observation,
     TerminalObservation(&'a str),
     TerminalOutcome(&'a str, OutcomeKind),
+    ContinuousTerminalOutcome(&'a str, OutcomeKind, &'a str),
     NaturalStageOne(&'a str, OutcomeKind, &'a str),
 }
 
 impl LawRequest<'_, '_> {
     fn identity(&self, cohort: &LawCohort) -> Result<(String, usize)> {
         let (occasion, binding, width) = match self.role {
+            Role::Exposure(t) if t < cohort.waves && cohort.domain_width == 0 => {
+                let ctx = self.context_digest.ok_or_else(|| {
+                    failure(
+                        self.task,
+                        "continuous exposure law requires a wave shift digest",
+                    )
+                })?;
+                (t, Binding::ContinuousExposure(ctx), 1)
+            }
             Role::Exposure(t) if t < cohort.waves => (t, Binding::Exposure, cohort.domain_width),
             Role::Observation(t) if t < cohort.waves - 1 => (t, Binding::Observation, 1),
             Role::Observation(t) if t == cohort.waves - 1 => {
@@ -168,6 +179,30 @@ impl LawRequest<'_, '_> {
                     )
                 })?;
                 (t, Binding::TerminalObservation(&terminal.observation), 1)
+            }
+            Role::Outcome(t) if t == cohort.waves - 1 && cohort.domain_width == 0 => {
+                let terminal = cohort.terminal.as_ref().ok_or_else(|| {
+                    failure(
+                        self.task,
+                        "terminal regression requires an outcome response binding",
+                    )
+                })?;
+                let ctx = self.context_digest.ok_or_else(|| {
+                    failure(
+                        self.task,
+                        "continuous terminal regression requires a policy shift context digest",
+                    )
+                })?;
+                let width = if ctx == "natural" { 1 } else { 2 };
+                (
+                    t,
+                    Binding::ContinuousTerminalOutcome(
+                        &terminal.response,
+                        terminal.outcome_kind,
+                        ctx,
+                    ),
+                    width,
+                )
             }
             Role::Outcome(t) if t == cohort.waves - 1 => {
                 let terminal = cohort.terminal.as_ref().ok_or_else(|| {

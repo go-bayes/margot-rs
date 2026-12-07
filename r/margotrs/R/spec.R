@@ -50,6 +50,9 @@
 #'   identical digests.
 #' @param observation_reason Optional list of length `T - 1` of transition
 #'   reason character vectors. Omitted on the wire when `NULL` (default).
+#' @param exposure_type Character scalar: `"discrete"` (default, preserving
+#'   finite-domain integer exposures) or `"continuous"` (real-valued scalar
+#'   exposures estimated via paired binary density-ratio classification).
 #' @return An object of class `"margotrs_lmtp_spec"`.
 #' @export
 margotrs_lmtp_spec <- function(
@@ -65,8 +68,10 @@ margotrs_lmtp_spec <- function(
   weight_dependencies = NULL,
   cluster = NULL,
   original_missingness = NULL,
-  observation_reason = NULL
+  observation_reason = NULL,
+  exposure_type = c("discrete", "continuous")
 ) {
+  exposure_type <- match.arg(exposure_type)
   if (!is.data.frame(data) || !nrow(data) || anyDuplicated(names(data))) {
     stop("expected a nonempty data.frame with unique column names", call. = FALSE)
   }
@@ -83,6 +88,9 @@ margotrs_lmtp_spec <- function(
 
   censoring_only <- is.null(exposures)
   if (censoring_only) {
+    if (identical(exposure_type, "continuous")) {
+      stop("exposure_type = 'continuous' requires declared exposure columns (not exposures = NULL)", call. = FALSE)
+    }
     waves <- 1L
     exposures <- character(0)
     if (!is.null(exposure_domain) && !identical(as.integer(exposure_domain), 0L)) {
@@ -97,7 +105,11 @@ margotrs_lmtp_spec <- function(
     }
     waves <- length(exposures)
     .margotrs_count(waves, "exposure occasions", 1L, 64L)
-    if (!is.null(exposure_domain)) {
+    if (identical(exposure_type, "continuous")) {
+      if (!is.null(exposure_domain)) {
+        stop("continuous exposure specs must leave exposure_domain = NULL", call. = FALSE)
+      }
+    } else if (!is.null(exposure_domain)) {
       if (!.margotrs_integer_levels(exposure_domain) || anyDuplicated(exposure_domain)) {
         stop("exposure_domain must contain distinct finite integers", call. = FALSE)
       }
@@ -293,6 +305,7 @@ margotrs_lmtp_spec <- function(
       data = data,
       id = id,
       exposures = exposures,
+      exposure_type = exposure_type,
       exposure_domain = exposure_domain,
       censoring_only = censoring_only,
       waves = as.integer(waves),
@@ -320,13 +333,24 @@ margotrs_lmtp_spec <- function(
 
 #' @export
 print.margotrs_lmtp_spec <- function(x, ...) {
-  mode_label <- if (isTRUE(x$censoring_only)) "censoring-only (T = 1)" else paste0("T = ", x$waves)
-  dom_label <- if (is.null(x$exposure_domain)) "<inferred for IPSI>" else paste(x$exposure_domain, collapse = ", ")
+  et <- .margotrs_or(x$exposure_type, "discrete")
+  mode_label <- if (isTRUE(x$censoring_only)) "censoring-only (T = 1)" else paste0("T = ", x$waves, ", ", et)
+  dom_label <- if (identical(et, "continuous")) {
+    "<continuous>"
+  } else if (is.null(x$exposure_domain)) {
+    "<inferred for IPSI>"
+  } else {
+    paste(x$exposure_domain, collapse = ", ")
+  }
   cat("margotrs LMTP spec (", mode_label, ")\n", sep = "")
   cat("  participants: ", x$n_participants, "  independent units: ", x$independent_units,
       " (", x$sampling_unit, ")\n", sep = "")
   if (!isTRUE(x$censoring_only)) {
-    cat("  exposures:    ", paste(x$exposures, collapse = ", "), "  domain: [", dom_label, "]\n", sep = "")
+    if (identical(et, "continuous")) {
+      cat("  exposures:    ", paste(x$exposures, collapse = ", "), "  (continuous)\n", sep = "")
+    } else {
+      cat("  exposures:    ", paste(x$exposures, collapse = ", "), "  domain: [", dom_label, "]\n", sep = "")
+    }
   }
   cat("  covariates:   ", length(x$covariate_names), " total (", length(x$baseline), " baseline)\n", sep = "")
   cat("  censoring:    ", if (is.null(x$censoring)) "complete through RT" else paste(x$censoring, collapse = ", "), "\n", sep = "")
@@ -336,6 +360,7 @@ print.margotrs_lmtp_spec <- function(x, ...) {
 
 # resolve exposure_domain for a set of policies (inferring only for level-based IPSI)
 .margotrs_resolve_domain <- function(spec, policies) {
+  if (identical(spec$exposure_type, "continuous")) return(integer(0))
   if (!is.null(spec$exposure_domain)) return(as.integer(spec$exposure_domain))
   has_positional <- any(vapply(policies, .margotrs_policy_is_positional, logical(1L)))
   if (has_positional) {

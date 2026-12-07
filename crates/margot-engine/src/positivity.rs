@@ -140,6 +140,8 @@ pub struct PositivityReport {
     pub status: &'static str,
     pub engine_version: &'static str,
     pub report_detail: ReportDetail,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_type: Option<&'static str>,
     pub cohort_digest: String,
     pub fold_digest: String,
     pub domain: Vec<i32>,
@@ -255,7 +257,7 @@ pub struct ObservationLawSummary {
 
 #[derive(Serialize)]
 pub struct PositivityPolicyReport {
-    pub policy: PolicyInput,
+    pub policy: ResolvedPolicy,
     pub policy_kind: &'static str,
     pub blocking_reasons: Vec<&'static str>,
     pub occasions: Vec<PolicyOccasion>,
@@ -263,6 +265,14 @@ pub struct PositivityPolicyReport {
     pub preview_cap: Option<PreviewCap>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub raw_exposure_ratios: BTreeMap<String, Vec<Option<RatioDiagnostic>>>,
+}
+
+#[derive(Serialize)]
+pub struct ContinuousShiftSummary {
+    pub changed_count: usize,
+    pub changed_fraction: f64,
+    pub singular_shift_fraction: f64,
+    pub shift_quantiles: Quantiles,
 }
 
 #[derive(Serialize)]
@@ -301,6 +311,10 @@ pub struct PolicyOccasion {
     pub exposure_only: Concentration,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pre_outcome_retention_adjusted: Option<Concentration>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub classifier_prob_quantiles: Option<Quantiles>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shift_summary: Option<ContinuousShiftSummary>,
 }
 
 #[derive(Default, Serialize)]
@@ -409,6 +423,142 @@ struct FoldFit {
     recovered_shared_laws: usize,
 }
 
+enum PositivityTaskStatus {
+    Skipped,
+    Failed(LearningRecord),
+    Fitted {
+        record: LearningRecord,
+        recovered: bool,
+    },
+}
+
+enum PositivityViews<'b> {
+    Ordinary,
+    ContinuousShift(usize, &'b [Option<f64>]),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_positivity_task(
+    part: &ExposurePartition<'_>,
+    config: &PositivityConfig,
+    role: MultiWaveRole,
+    task: &str,
+    kind: &ResponseKind,
+    library: &[Candidate],
+    width: usize,
+    partition_digest: &str,
+    context_digest: Option<&str>,
+    threads: usize,
+    store: Option<(&LawStore, &LawCohort)>,
+    allow_all_failed: bool,
+    views_mode: PositivityViews<'_>,
+    on_predictions: impl FnOnce(&PredictionView<'_>, &[f64]),
+) -> Result<PositivityTaskStatus> {
+    // Preserve the fold split when a risk set has no available training response.
+    if part.predict_on(Side::Training, role)?.is_empty() {
+        return Ok(PositivityTaskStatus::Skipped);
+    }
+    let inner = part.nested_folds(config.inner_folds, config.root_seed, task)?;
+    let mut empty = false;
+    for f in 0..config.inner_folds {
+        empty |= inner
+            .partition(f)?
+            .predict_on(Side::Training, role)?
+            .is_empty();
+    }
+    if empty {
+        return Ok(PositivityTaskStatus::Skipped);
+    }
+    let spec = EnsembleSpec {
+        kind,
+        library,
+        combiner: config.combiner,
+        all_zero_policy: config.all_zero_policy,
+        inner_folds: config.inner_folds,
+        root_seed: config.root_seed,
+    };
+    let request = LawRequest {
+        role,
+        task,
+        spec,
+        partition_digest,
+        context_digest,
+        views: [
+            store
+                .is_some()
+                .then(|| part.predict_on(Side::Training, role))
+                .transpose()?,
+            Some(part.predict_on(Side::Validation, role)?),
+        ],
+    };
+    let fit = || {
+        let (model, record) = fit_with(
+            part,
+            spec,
+            task,
+            task,
+            FitOptions {
+                detail: config.report_detail,
+                threads,
+                budget: None,
+                cancel: None,
+            },
+            &mut |p, _, score| match views_mode {
+                PositivityViews::Ordinary => Ok(Views {
+                    train: p.training(role)?,
+                    score: score.then(|| p.score_rows(role)).transpose()?,
+                }),
+                PositivityViews::ContinuousShift(t, shifted) => Ok(Views {
+                    train: p.paired_exposure_training(t, shifted)?,
+                    score: score
+                        .then(|| p.paired_exposure_scoring(t, shifted))
+                        .transpose()?,
+                }),
+            },
+        )?;
+        if model.prediction_width() != width {
+            return Err(
+                DataError("positivity prediction width differs from the law role").into(),
+            );
+        }
+        request.predict(record, |view| predict(&model, view, None))
+    };
+    let result = if let Some((store, cohort)) = store {
+        store.get_or_fit(cohort, &request, config.report_detail, true, None, fit)
+    } else {
+        fit().map(|fit| (fit, false))
+    };
+    match result {
+        Err(EngineError::AllCandidatesFailed { task, candidates }) if allow_all_failed => {
+            Ok(PositivityTaskStatus::Failed(LearningRecord {
+                task,
+                skipped_identity_exposure_law: None,
+                response_kind: kind.clone(),
+                library: library.to_vec(),
+                combiner: config.combiner,
+                inner_membership: if config.report_detail.is_full() {
+                    inner.membership().map(|(id, f)| (id.into(), f)).collect()
+                } else {
+                    crate::ensemble::CompactFoldMap::new()
+                },
+                candidates,
+                combination: EnsembleCombination::AllCandidatesFailed,
+                all_zero_fallback_reason: None,
+                validation_metric: "weighted_brier_score",
+            }))
+        }
+        Ok((fit, recovered)) => {
+            let view = request.views[1].as_ref().expect("validation view");
+            on_predictions(view, &fit.predictions[1].values);
+            Ok(PositivityTaskStatus::Fitted {
+                record: (*fit.record).clone(),
+                recovered,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn fit_fold(
     part: &ExposurePartition<'_>,
     config: &PositivityConfig,
@@ -441,111 +591,39 @@ fn fit_fold(
         for (role, code, kind, library) in tasks.into_iter().flatten() {
             let task = indexed_task(waves, &path, code, t);
             let width = if code == "g" { domain.len() } else { 1 };
-            // Preserve the fold split when a risk set has no available training response.
-            if part.predict_on(Side::Training, role)?.is_empty() {
-                continue;
-            }
-            let inner = part.nested_folds(config.inner_folds, config.root_seed, &task)?;
-            let mut empty = false;
-            for f in 0..config.inner_folds {
-                empty |= inner
-                    .partition(f)?
-                    .predict_on(Side::Training, role)?
-                    .is_empty();
-            }
-            if empty {
-                continue;
-            }
-            let spec = EnsembleSpec {
+            match fit_positivity_task(
+                part,
+                config,
+                role,
+                &task,
                 kind,
                 library,
-                combiner: config.combiner,
-                all_zero_policy: config.all_zero_policy,
-                inner_folds: config.inner_folds,
-                root_seed: config.root_seed,
-            };
-            let request = LawRequest {
-                role,
-                task: &task,
-                spec,
-                partition_digest: &partition_digest,
-                context_digest: None,
-                views: [
-                    store
-                        .is_some()
-                        .then(|| part.predict_on(Side::Training, role))
-                        .transpose()?,
-                    Some(part.predict_on(Side::Validation, role)?),
-                ],
-            };
-            let fit = || {
-                let (model, record) = fit_with(
-                    part,
-                    spec,
-                    &task,
-                    &task,
-                    FitOptions {
-                        detail: config.report_detail,
-                        threads,
-                        budget: None,
-                        cancel: None,
-                    },
-                    &mut |p, _, score| {
-                        Ok(Views {
-                            train: p.training(role)?,
-                            score: score.then(|| p.score_rows(role)).transpose()?,
-                        })
-                    },
-                )?;
-                if model.prediction_width() != width {
-                    return Err(
-                        DataError("positivity prediction width differs from the law role").into(),
-                    );
-                }
-                request.predict(record, |view| predict(&model, view, None))
-            };
-            let result = if let Some((store, cohort)) = store {
-                store.get_or_fit(cohort, &request, config.report_detail, true, None, fit)
-            } else {
-                fit().map(|fit| (fit, false))
-            };
-            let (fit, recovered) = match result {
-                Err(EngineError::AllCandidatesFailed { task, candidates }) if code == "g" => {
-                    learning.push(LearningRecord {
-                        task,
-                        skipped_identity_exposure_law: None,
-                        response_kind: kind.clone(),
-                        library: library.clone(),
-                        combiner: config.combiner,
-                        inner_membership: if config.report_detail.is_full() {
-                            inner.membership().map(|(id, f)| (id.into(), f)).collect()
+                width,
+                &partition_digest,
+                None,
+                threads,
+                store,
+                code == "g",
+                PositivityViews::Ordinary,
+                |view, values| {
+                    for (id, prediction) in view.row_ids().zip(values.chunks_exact(width)) {
+                        let entry = laws.get_mut(id).expect("held-out participant");
+                        let law = entry[t].get_or_insert_with(AuditLaw::default);
+                        if code == "g" {
+                            law.g = Some(prediction.to_vec());
                         } else {
-                            crate::ensemble::CompactFoldMap::new()
-                        },
-                        candidates,
-                        combination: EnsembleCombination::AllCandidatesFailed,
-                        all_zero_fallback_reason: None,
-                        validation_metric: "weighted_brier_score",
-                    });
-                    continue;
-                }
-                result => result?,
-            };
-            recovered_shared_laws += usize::from(recovered);
-            let view = request.views[1].as_ref().expect("validation view");
-            for (id, prediction) in view
-                .row_ids()
-                .zip(fit.predictions[1].values.chunks_exact(width))
-            {
-                let entry = laws.get_mut(id).expect("held-out participant");
-                let law = entry[t].get_or_insert_with(AuditLaw::default);
-                if code == "g" {
-                    law.g = Some(prediction.to_vec());
-                } else {
-                    law.q = Some(prediction[0]);
+                            law.q = Some(prediction[0]);
+                        }
+                    }
+                },
+            )? {
+                PositivityTaskStatus::Skipped => continue,
+                PositivityTaskStatus::Failed(record) => learning.push(record),
+                PositivityTaskStatus::Fitted { record, recovered } => {
+                    recovered_shared_laws += usize::from(recovered);
+                    learning.push(record);
                 }
             }
-            learning.push((*fit.record).clone());
         }
     }
     Ok(FoldFit {
@@ -731,7 +809,7 @@ fn observation_summary(data: &OccasionData<'_>, t: usize) -> ObservationLawSumma
     let mut retained = 0.0;
     let mut brier = 0.0;
     let mut log_loss = 0.0;
-    for (_, row, _) in data.reached(t) {
+    for row in data.rows.iter().filter(|row| row.observed[t]) {
         reached += 1;
         total += row.weight;
         let observed = row.observed[t + 1];
@@ -1002,124 +1080,138 @@ impl PolicyScore<'_> {
 
     fn preview_cap(&mut self, trim: Trim) -> PreviewCap {
         let steps = self.preview_steps.as_ref().expect("requested preview");
-        let preview_basis = if self.fit_q {
-            "pre_outcome_joint_through_q_T_minus_1"
-        } else {
-            "exposure_only"
-        };
-        if trim.scope().is_pooled_all() {
-            // Preserve the exact v0.5.0 sorted summation order for default pooled_all previews.
-            let mut values: Vec<_> = steps.iter().flatten().copied().collect();
-            values.sort_unstable_by(f64::total_cmp);
-            let threshold = quantile(&values, trim.value()).unwrap_or(0.0);
-            if threshold == 0.0 {
-                self.blocking.insert("empty_positive_support");
-            }
-            let positive = values.iter().filter(|&&v| v > 0.0).count();
-            let above = values.iter().filter(|&&v| v > threshold).count();
-            let max = values.last().copied().unwrap_or(0.0);
-            let retained_mass = values.iter().map(|v| v.min(threshold) / max).sum();
-            let total_mass = values.iter().map(|v| v / max).sum();
-            let logs = self
-                .data
-                .rows
-                .iter()
-                .enumerate()
-                .map(|(i, row)| {
-                    row.weight.ln() + steps.iter().map(|v| v[i].min(threshold).ln()).sum::<f64>()
-                })
-                .collect::<Vec<_>>();
-            return PreviewCap {
-                preview_basis,
-                trim: trim.value(),
-                trim_scope: TrimScope::PooledAll,
-                threshold: Some(threshold),
-                thresholds_by_occasion: None,
-                fraction_positive_above_cap: fraction(above, positive),
-                retained_factor_mass_fraction: divide(retained_mass, total_mass),
-                capped_ess: concentration(self.data.rows, &logs, Some(self.baseline)).ess,
-            };
+        compute_preview_cap(
+            self.data.rows,
+            self.baseline,
+            self.fit_q,
+            steps,
+            trim,
+            &mut self.blocking,
+        )
+    }
+}
+
+fn compute_preview_cap(
+    rows: &[ExposureRow<'_>],
+    baseline: &BaselineSummary,
+    fit_q: bool,
+    steps: &[Vec<f64>],
+    trim: Trim,
+    blocking: &mut BTreeSet<&'static str>,
+) -> PreviewCap {
+    let preview_basis = if fit_q {
+        "pre_outcome_joint_through_q_T_minus_1"
+    } else {
+        "exposure_only"
+    };
+    if trim.scope().is_pooled_all() {
+        // Preserve the exact v0.5.0 sorted summation order for default pooled_all previews.
+        let mut values: Vec<_> = steps.iter().flatten().copied().collect();
+        values.sort_unstable_by(f64::total_cmp);
+        let threshold = quantile(&values, trim.value()).unwrap_or(0.0);
+        if threshold == 0.0 {
+            blocking.insert("empty_positive_support");
         }
-        let (threshold, thresholds_by_occasion, per_wave) = match trim.scope() {
-            TrimScope::PooledAll => unreachable!("handled above"),
-            TrimScope::PooledPositive => {
-                let mut values: Vec<_> = steps
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&v| v > 0.0)
-                    .collect();
-                values.sort_unstable_by(f64::total_cmp);
-                let t = quantile(&values, trim.value());
-                if t.is_none() {
-                    self.blocking.insert("empty_positive_support");
-                }
-                (t, None, vec![t; steps.len()])
-            }
-            TrimScope::PerOccasionPositive => {
-                let mut buf = Vec::with_capacity(self.data.rows.len());
-                let mut per_wave = Vec::with_capacity(steps.len());
-                for wave in steps {
-                    buf.clear();
-                    buf.extend(wave.iter().copied().filter(|&v| v > 0.0));
-                    buf.sort_unstable_by(f64::total_cmp);
-                    per_wave.push(quantile(&buf, trim.value()));
-                }
-                if per_wave.iter().all(Option::is_none) {
-                    self.blocking.insert("empty_positive_support");
-                }
-                (None, Some(per_wave.clone()), per_wave)
-            }
-        };
-        let mut positive = 0usize;
-        let mut above = 0usize;
-        let max = steps.iter().flatten().copied().fold(0.0_f64, f64::max);
-        let mut retained_mass = 0.0;
-        let mut total_mass = 0.0;
-        for (wave, &cap) in steps.iter().zip(&per_wave) {
-            for &v in wave {
-                if v > 0.0 {
-                    positive += 1;
-                }
-                if cap.is_some_and(|c| v > c) {
-                    above += 1;
-                }
-                if max > 0.0 {
-                    total_mass += v / max;
-                    retained_mass += match cap {
-                        Some(c) => v.min(c) / max,
-                        None => v / max,
-                    };
-                }
-            }
-        }
-        let logs = self
-            .data
-            .rows
+        let positive = values.iter().filter(|&&v| v > 0.0).count();
+        let above = values.iter().filter(|&&v| v > threshold).count();
+        let max = values.last().copied().unwrap_or(0.0);
+        let retained_mass = values.iter().map(|v| v.min(threshold) / max).sum();
+        let total_mass = values.iter().map(|v| v / max).sum();
+        let logs = rows
             .iter()
             .enumerate()
             .map(|(i, row)| {
-                row.weight.ln()
-                    + steps
-                        .iter()
-                        .zip(&per_wave)
-                        .map(|(v, &cap)| match cap {
-                            Some(c) => v[i].min(c).ln(),
-                            None => v[i].ln(),
-                        })
-                        .sum::<f64>()
+                row.weight.ln() + steps.iter().map(|v| v[i].min(threshold).ln()).sum::<f64>()
             })
             .collect::<Vec<_>>();
-        PreviewCap {
+        return PreviewCap {
             preview_basis,
             trim: trim.value(),
-            trim_scope: trim.scope(),
-            threshold,
-            thresholds_by_occasion,
+            trim_scope: TrimScope::PooledAll,
+            threshold: Some(threshold),
+            thresholds_by_occasion: None,
             fraction_positive_above_cap: fraction(above, positive),
             retained_factor_mass_fraction: divide(retained_mass, total_mass),
-            capped_ess: concentration(self.data.rows, &logs, Some(self.baseline)).ess,
+            capped_ess: concentration(rows, &logs, Some(baseline)).ess,
+        };
+    }
+    let (threshold, thresholds_by_occasion, per_wave) = match trim.scope() {
+        TrimScope::PooledAll => unreachable!("handled above"),
+        TrimScope::PooledPositive => {
+            let mut values: Vec<_> = steps
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&v| v > 0.0)
+                .collect();
+            values.sort_unstable_by(f64::total_cmp);
+            let t = quantile(&values, trim.value());
+            if t.is_none() {
+                blocking.insert("empty_positive_support");
+            }
+            (t, None, vec![t; steps.len()])
         }
+        TrimScope::PerOccasionPositive => {
+            let mut buf = Vec::with_capacity(rows.len());
+            let mut per_wave = Vec::with_capacity(steps.len());
+            for wave in steps {
+                buf.clear();
+                buf.extend(wave.iter().copied().filter(|&v| v > 0.0));
+                buf.sort_unstable_by(f64::total_cmp);
+                per_wave.push(quantile(&buf, trim.value()));
+            }
+            if per_wave.iter().all(Option::is_none) {
+                blocking.insert("empty_positive_support");
+            }
+            (None, Some(per_wave.clone()), per_wave)
+        }
+    };
+    let mut positive = 0usize;
+    let mut above = 0usize;
+    let max = steps.iter().flatten().copied().fold(0.0_f64, f64::max);
+    let mut retained_mass = 0.0;
+    let mut total_mass = 0.0;
+    for (wave, &cap) in steps.iter().zip(&per_wave) {
+        for &v in wave {
+            if v > 0.0 {
+                positive += 1;
+            }
+            if cap.is_some_and(|c| v > c) {
+                above += 1;
+            }
+            if max > 0.0 {
+                total_mass += v / max;
+                retained_mass += match cap {
+                    Some(c) => v.min(c) / max,
+                    None => v / max,
+                };
+            }
+        }
+    }
+    let logs = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.weight.ln()
+                + steps
+                    .iter()
+                    .zip(&per_wave)
+                    .map(|(v, &cap)| match cap {
+                        Some(c) => v[i].min(c).ln(),
+                        None => v[i].ln(),
+                    })
+                    .sum::<f64>()
+        })
+        .collect::<Vec<_>>();
+    PreviewCap {
+        preview_basis,
+        trim: trim.value(),
+        trim_scope: trim.scope(),
+        threshold,
+        thresholds_by_occasion,
+        fraction_positive_above_cap: fraction(above, positive),
+        retained_factor_mass_fraction: divide(retained_mass, total_mass),
+        capped_ess: concentration(rows, &logs, Some(baseline)).ess,
     }
 }
 
@@ -1163,11 +1255,379 @@ fn score_policy(
     let policy = PolicyInput::resolved(kernels);
     PositivityPolicyReport {
         policy_kind: policy.kind(),
-        policy,
+        policy: policy.into(),
         occasions,
         preview_cap,
         blocking_reasons: score.blocking.into_iter().collect(),
         raw_exposure_ratios: score.ratios,
+    }
+}
+
+type FoldShiftProbs = BTreeMap<(usize, String), Vec<(usize, f64)>>;
+type ContinuousShiftLaws = BTreeMap<(usize, String), Vec<Option<f64>>>;
+
+struct ContinuousFoldFit {
+    q_laws: AuditLaws,
+    shift_probs: FoldShiftProbs,
+    failed_shifts: BTreeSet<(usize, String)>,
+    learning: Vec<LearningRecord>,
+    recovered_shared_laws: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_fold_continuous(
+    part: &ExposurePartition<'_>,
+    config: &PositivityConfig,
+    waves: usize,
+    unique_shifts: &BTreeMap<(usize, String), &ShiftedWave>,
+    fold: u16,
+    threads: usize,
+    store: Option<(&LawStore, &LawCohort)>,
+) -> Result<ContinuousFoldFit> {
+    let mut q_laws: AuditLaws = part
+        .row_ids(Side::Validation)
+        .map(|id| (id.into(), vec![None; waves]))
+        .collect();
+    let mut shift_probs: FoldShiftProbs = BTreeMap::new();
+    let mut failed_shifts: BTreeSet<(usize, String)> = BTreeSet::new();
+    let mut learning = Vec::new();
+    let mut recovered_shared_laws = 0;
+    let partition_digest = ordered_digest(
+        &[Side::Training, Side::Validation].map(|side| ordered_sequence(part.row_ids(side))),
+    );
+    let path = outer_path(waves, fold);
+
+    if let Some(obs_lib) = config.observation.as_ref() {
+        for t in 0..waves - 1 {
+            let role = Role::Observation(t);
+            let task = indexed_task(waves, &path, "q", t);
+            if let PositivityTaskStatus::Fitted { record, recovered } = fit_positivity_task(
+                part,
+                config,
+                role,
+                &task,
+                &ResponseKind::Binary,
+                obs_lib,
+                1,
+                &partition_digest,
+                None,
+                threads,
+                store,
+                false,
+                PositivityViews::Ordinary,
+                |view, values| {
+                    for (id, &prob) in view.row_ids().zip(values) {
+                        let entry = q_laws.get_mut(id).expect("held-out participant");
+                        let law = entry[t].get_or_insert_with(AuditLaw::default);
+                        law.q = Some(prob);
+                    }
+                },
+            )? {
+                recovered_shared_laws += usize::from(recovered);
+                learning.push(record);
+            }
+        }
+    }
+
+    for ((t, wave_digest), wave) in unique_shifts {
+        let t = *t;
+        let shifted = wave.values().expect("non-identity continuous wave");
+        let role = Role::Exposure(t);
+        let task = indexed_task(waves, &path, "g", t);
+        match fit_positivity_task(
+            part,
+            config,
+            role,
+            &task,
+            &ResponseKind::Binary,
+            &config.exposure,
+            1,
+            &partition_digest,
+            Some(wave_digest.as_str()),
+            threads,
+            store,
+            true,
+            PositivityViews::ContinuousShift(t, shifted),
+            |view, values| {
+                let entries = shift_probs.entry((t, wave_digest.clone())).or_default();
+                let indices = view.row_indices();
+                entries.reserve(indices.len());
+                for (&row_idx, &prob) in indices.iter().zip(values) {
+                    entries.push((row_idx, prob));
+                }
+            },
+        )? {
+            PositivityTaskStatus::Skipped => continue,
+            PositivityTaskStatus::Failed(record) => {
+                failed_shifts.insert((t, wave_digest.clone()));
+                learning.push(record);
+            }
+            PositivityTaskStatus::Fitted { record, recovered } => {
+                recovered_shared_laws += usize::from(recovered);
+                learning.push(record);
+            }
+        }
+    }
+
+    Ok(ContinuousFoldFit {
+        q_laws,
+        shift_probs,
+        failed_shifts,
+        learning,
+        recovered_shared_laws,
+    })
+}
+
+fn score_continuous_policy(
+    rows: &[ExposureRow<'_>],
+    q_laws: &AuditLaws,
+    shift_probs: &ContinuousShiftLaws,
+    failed_shifts: &BTreeSet<(usize, String)>,
+    baseline: &BaselineSummary,
+    policy: &ContinuousPolicy,
+    config: &PositivityConfig,
+) -> PositivityPolicyReport {
+    let full = config.report_detail.is_full();
+    let fit_q = config.observation.is_some();
+    let trim = config.trim.filter(|trim| trim.is_trimmed());
+    let waves = policy.waves().len();
+    let mut exposure_logs: Vec<f64> = rows.iter().map(|r| r.weight.ln()).collect();
+    let mut joint_logs = exposure_logs.clone();
+    let mut blocking = BTreeSet::<&'static str>::new();
+    let mut ratios: BTreeMap<String, Vec<Option<RatioDiagnostic>>> = if full {
+        rows.iter()
+            .map(|r| (r.id.into(), (0..waves).map(|_| None).collect()))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+    let mut preview_steps: Option<Vec<Vec<f64>>> = trim.map(|_| Vec::new());
+    let mut occasions = Vec::with_capacity(waves);
+
+    for (t, wave) in policy.waves().iter().enumerate() {
+        let mut report = PolicyOccasion {
+            occasion: t + 1,
+            ..Default::default()
+        };
+        let audit = wave.audit();
+        if audit.is_singular {
+            blocking.insert("singular_shift_mass");
+        }
+        if let Some(digest) = wave.digest() {
+            if failed_shifts.contains(&(t, digest.to_owned())) {
+                blocking.insert("exposure_law_fit_failed");
+            }
+        }
+        let prob_map = wave
+            .digest()
+            .and_then(|d| shift_probs.get(&(t, d.to_owned())));
+        let mut estimated = Vec::new();
+        let mut probs = Vec::new();
+        let mut weight_sum = 0.0;
+        let mut weighted_ratio = 0.0;
+        let mut adjusted = vec![f64::NEG_INFINITY; rows.len()];
+        let transition = fit_q && t + 1 < waves;
+        let mut step = preview_steps
+            .is_some()
+            .then(|| vec![0.0; rows.len()])
+            .filter(|_| !fit_q || transition);
+
+        for (i, row) in rows.iter().enumerate() {
+            if !row.observed[t] {
+                exposure_logs[i] = f64::NEG_INFINITY;
+                joint_logs[i] = f64::NEG_INFINITY;
+                continue;
+            }
+            report.reached += 1;
+            weight_sum += row.weight;
+            let mut ratio = 0.0;
+            if wave.is_identity() {
+                ratio = 1.0;
+                report.mechanical_branch_count += 1;
+                if !report.mechanical_constants.contains(&1.0) {
+                    report.mechanical_constants.push(1.0);
+                }
+                if full {
+                    ratios.get_mut(row.id).expect("audit row")[t] = Some(RatioDiagnostic {
+                        state: AuditRatioState::Evaluated(PolicyRatioState::Identity),
+                        value: Some(1.0),
+                    });
+                }
+            } else if let Some(p) = prob_map.and_then(|v| v[row.row_index]) {
+                probs.push(p);
+                let diagnostic = wave.diagnostic_ratio(row.row_index, p);
+                let state = diagnostic.state();
+                ratio = diagnostic.value();
+                let value = match state {
+                    PolicyRatioState::PolicyZero => {
+                        report.policy_zero_count += 1;
+                        Some(ratio)
+                    }
+                    PolicyRatioState::Identity | PolicyRatioState::Mechanical => {
+                        report.mechanical_branch_count += 1;
+                        if !report.mechanical_constants.contains(&ratio) {
+                            report.mechanical_constants.push(ratio);
+                        }
+                        Some(ratio)
+                    }
+                    PolicyRatioState::Positive => {
+                        estimated.push(ratio);
+                        Some(ratio)
+                    }
+                    PolicyRatioState::EstimatedZero => {
+                        report.estimated_zero_count += 1;
+                        Some(ratio)
+                    }
+                    PolicyRatioState::ZeroDenominator => {
+                        report.invalid_ratio_count += 1;
+                        blocking.insert("saturated_classifier_prob_one");
+                        None
+                    }
+                    PolicyRatioState::NonFinite => {
+                        report.invalid_ratio_count += 1;
+                        blocking.insert("non_finite_ratio");
+                        None
+                    }
+                };
+                if full {
+                    ratios.get_mut(row.id).expect("audit row")[t] = Some(RatioDiagnostic {
+                        state: AuditRatioState::Evaluated(state),
+                        value,
+                    });
+                }
+            } else {
+                report.invalid_ratio_count += 1;
+                blocking.insert("empty_positive_support");
+                if full {
+                    ratios.get_mut(row.id).expect("audit row")[t] = Some(RatioDiagnostic {
+                        state: AuditRatioState::Unavailable("unavailable"),
+                        value: None,
+                    });
+                }
+            }
+            weighted_ratio += row.weight * ratio;
+            exposure_logs[i] += ratio.ln();
+            adjusted[i] = joint_logs[i] + ratio.ln();
+            if transition {
+                if row.observed[t + 1] {
+                    let q = q_laws[row.id][t].as_ref().and_then(|l| l.q);
+                    if let Some(q) = q.filter(|q| *q > 0.0) {
+                        let joint = ratio / q;
+                        if joint.is_finite() {
+                            joint_logs[i] = adjusted[i] - q.ln();
+                            if let Some(step) = &mut step {
+                                step[i] = joint;
+                            }
+                        } else {
+                            blocking.insert("non_finite_ratio");
+                            joint_logs[i] = f64::NEG_INFINITY;
+                        }
+                    } else {
+                        blocking.insert(if q.is_some() {
+                            "zero_observation_denominator"
+                        } else {
+                            "empty_positive_support"
+                        });
+                        joint_logs[i] = f64::NEG_INFINITY;
+                    }
+                } else {
+                    joint_logs[i] = f64::NEG_INFINITY;
+                }
+            } else if !fit_q {
+                if let Some(step) = &mut step {
+                    step[i] = ratio;
+                }
+            }
+        }
+        if let Some(step) = step {
+            preview_steps
+                .as_mut()
+                .expect("requested preview")
+                .push(step);
+        }
+        report.policy_zero_fraction = fraction(report.policy_zero_count, report.reached);
+        report.mechanical_branch_fraction =
+            fraction(report.mechanical_branch_count, report.reached);
+        report.mechanical_constants.sort_unstable_by(f64::total_cmp);
+        report.estimated_positive_count = estimated.len();
+        report.upper_tail_gt_10_fraction = fraction(
+            estimated.iter().filter(|&&r| r > 10.0).count(),
+            estimated.len(),
+        );
+        report.lower_tail_lt_0_1_fraction = fraction(
+            estimated.iter().filter(|&&r| r < 0.1).count(),
+            estimated.len(),
+        );
+        report.ratio_quantiles = quantiles(
+            estimated,
+            [
+                ("p50", 0.50),
+                ("p90", 0.90),
+                ("p95", 0.95),
+                ("p99", 0.99),
+                ("max", 1.0),
+            ],
+        );
+        report.weighted_mean_ratio = (report.invalid_ratio_count == 0)
+            .then(|| divide(weighted_ratio, weight_sum))
+            .flatten();
+        report.exposure_only = concentration(rows, &exposure_logs, Some(baseline));
+        if fit_q {
+            report.pre_outcome_retention_adjusted =
+                Some(concentration(rows, &adjusted, Some(baseline)));
+        }
+        if !probs.is_empty() {
+            report.classifier_prob_quantiles = Some(quantiles(
+                probs,
+                [
+                    ("p01", 0.01),
+                    ("p05", 0.05),
+                    ("p50", 0.50),
+                    ("p95", 0.95),
+                    ("p99", 0.99),
+                    ("max", 1.0),
+                ],
+            ));
+        }
+        report.shift_summary = Some(ContinuousShiftSummary {
+            changed_count: audit.changed_count,
+            changed_fraction: audit.changed_fraction,
+            singular_shift_fraction: audit.singular_shift_fraction,
+            shift_quantiles: quantiles(
+                audit.shift_deltas.clone(),
+                [
+                    ("min", 0.0),
+                    ("p05", 0.05),
+                    ("p50", 0.50),
+                    ("p95", 0.95),
+                    ("max", 1.0),
+                ],
+            ),
+        });
+        if report.exposure_only.ess.is_none()
+            || report
+                .pre_outcome_retention_adjusted
+                .as_ref()
+                .is_some_and(|c| c.ess.is_none())
+        {
+            blocking.insert("empty_positive_support");
+        }
+        occasions.push(report);
+    }
+
+    let preview_cap = trim.map(|trim| {
+        let steps = preview_steps.as_ref().expect("requested preview");
+        compute_preview_cap(rows, baseline, fit_q, steps, trim, &mut blocking)
+    });
+
+    let report_policy = policy.to_report();
+    PositivityPolicyReport {
+        policy_kind: report_policy.kind(),
+        policy: ResolvedPolicy::Continuous(report_policy),
+        occasions,
+        preview_cap,
+        blocking_reasons: blocking.into_iter().collect(),
+        raw_exposure_ratios: ratios,
     }
 }
 
@@ -1185,7 +1645,6 @@ impl PositivityInput {
         if c.outer_folds < 2
             || c.inner_folds < 2
             || c.max_threads == 0
-            || c.exposure.is_empty()
             || c.observation.as_ref().is_some_and(Vec::is_empty)
         {
             return Err(DataError("expected at least two folds, a positive thread budget and nonempty learner libraries").into());
@@ -1197,6 +1656,214 @@ impl PositivityInput {
                 "observation fitting requires explicit masks and at least two exposure occasions",
             )
             .into());
+        }
+        if c.report_detail == ReportDetail::Eif {
+            return Err(EngineError::Invalid(
+                "report_detail = \"eif\" is not supported for outcome-free positivity audits"
+                    .into(),
+            ));
+        }
+        if options.continue_on_outcome_error {
+            return Err(EngineError::Invalid(
+                "--continue-on-outcome-error applies only to schema version 2 batches".into(),
+            ));
+        }
+        if cohort.is_continuous() {
+            let cont_policies = self
+                .policies
+                .into_iter()
+                .map(|(name, policy)| {
+                    if name.is_empty() || name.trim() != name || name.chars().any(char::is_control)
+                    {
+                        return Err(EngineError::Invalid(
+                            "policy names must be nonempty, trimmed and free of control characters"
+                                .into(),
+                        ));
+                    }
+                    Ok((name, cohort.resolve_continuous_policy(&policy)?))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?;
+            let mut unique_shifts = BTreeMap::<(usize, String), &ShiftedWave>::new();
+            for policy in cont_policies.values() {
+                for (t, wave) in policy.waves().iter().enumerate() {
+                    if let Some(digest) = wave.digest() {
+                        unique_shifts.entry((t, digest.to_owned())).or_insert(wave);
+                    }
+                }
+            }
+            if !unique_shifts.is_empty() {
+                if c.exposure.is_empty() {
+                    return Err(DataError(
+                        "expected nonempty exposure learner library for non-identity continuous policies",
+                    )
+                    .into());
+                }
+                if c.exposure
+                    .iter()
+                    .any(|cand| cand.algorithm.is_categorical_only())
+                {
+                    return Err(DataError(
+                        "continuous exposure density-ratio classification requires binary learners (multinomial and proportional_odds are unsupported)",
+                    )
+                    .into());
+                }
+            }
+            let rows: Vec<_> = cohort.baseline_rows().collect();
+            let folds = cohort.assign_folds(c.outer_folds, c.root_seed)?;
+            let workers = c.max_threads.min(usize::from(c.outer_folds));
+            let store = resolve_single_law_store_dir(
+                options.checkpoint_dir.as_deref(),
+                options.law_store_dir.as_deref(),
+            )?
+            .map(LawStore::open)
+            .transpose()?;
+            let law_cohort = store.as_ref().map(|_| LawCohort::positivity(&cohort));
+            let mut recovered_shared_laws = 0;
+            let mut q_laws = AuditLaws::new();
+            let mut shift_probs: ContinuousShiftLaws = BTreeMap::new();
+            let mut failed_shifts: BTreeSet<(usize, String)> = BTreeSet::new();
+            let mut learning = Vec::new();
+            let fold_indices: Vec<_> = (0..c.outer_folds).collect();
+            for group in fold_indices.chunks(workers) {
+                for result in map_ordered(group.to_vec(), group.len(), |f| {
+                    fit_fold_continuous(
+                        &folds.partition(f)?,
+                        &c,
+                        waves,
+                        &unique_shifts,
+                        f,
+                        thread_budget(c.max_threads, group.len(), usize::from(f) % workers),
+                        store.as_ref().zip(law_cohort.as_ref()),
+                    )
+                })? {
+                    let mut fit = result?;
+                    recovered_shared_laws += fit.recovered_shared_laws;
+                    q_laws.append(&mut fit.q_laws);
+                    for (key, vals) in fit.shift_probs {
+                        let buf = shift_probs
+                            .entry(key)
+                            .or_insert_with(|| vec![None; rows.len()]);
+                        for (row_idx, prob) in vals {
+                            buf[row_idx] = Some(prob);
+                        }
+                    }
+                    failed_shifts.extend(fit.failed_shifts);
+                    learning.append(&mut fit.learning);
+                }
+            }
+            let fitted = Instant::now();
+            let degraded_exposure = degraded_exposure_laws(&learning);
+            let degraded_nuisance = degraded_nuisance_laws(&learning);
+            if c.fail_on_degraded_exposure_law && !degraded_exposure.is_empty() {
+                let tasks: Vec<_> = degraded_exposure.iter().map(|d| d.task.clone()).collect();
+                return Err(EngineError::DegradedExposureLaw {
+                    tasks,
+                    records: degraded_exposure,
+                });
+            }
+            if c.fail_on_degraded_nuisance_law && !degraded_nuisance.is_empty() {
+                let tasks: Vec<_> = degraded_nuisance.iter().map(|d| d.task.clone()).collect();
+                return Err(EngineError::DegradedNuisanceLaw {
+                    tasks,
+                    records: degraded_nuisance,
+                });
+            }
+            let membership: BTreeMap<String, u16> = folds
+                .membership()
+                .map(|(id, f)| (id.to_owned(), f))
+                .collect();
+            let baseline_logs = rows.iter().map(|row| row.weight.ln()).collect::<Vec<_>>();
+            let baseline_concentration = concentration(&rows, &baseline_logs, None);
+            let baseline = BaselineSummary {
+                n_participants: rows.len(),
+                independent_units: if cohort.cluster_ids().is_some() {
+                    rows.iter()
+                        .filter_map(|r| r.cluster)
+                        .collect::<BTreeSet<_>>()
+                        .len()
+                } else {
+                    rows.len()
+                },
+                sampling_unit: if cohort.cluster_ids().is_some() {
+                    SamplingUnit::Cluster
+                } else {
+                    SamplingUnit::Participant
+                },
+                baseline_weight_sum: rows.iter().map(|row| row.weight).sum(),
+                baseline_ess: baseline_concentration
+                    .ess
+                    .expect("positive baseline weights"),
+                baseline_cluster_ess: baseline_concentration.cluster_ess,
+                censoring_mode: if cohort.complete() {
+                    "complete"
+                } else {
+                    "explicit"
+                },
+            };
+            let obs_data = OccasionData {
+                rows: &rows,
+                laws: &q_laws,
+                exposure_fit_failed: !failed_shifts.is_empty(),
+                domain: &[],
+                membership: &membership,
+                training_counts: Vec::new(),
+            };
+            let observation_laws = c.observation.as_ref().map(|_| {
+                (0..waves - 1)
+                    .map(|t| observation_summary(&obs_data, t))
+                    .collect()
+            });
+            let policies = cont_policies
+                .iter()
+                .map(|(name, policy)| {
+                    (
+                        name.clone(),
+                        score_continuous_policy(
+                            &rows,
+                            &q_laws,
+                            &shift_probs,
+                            &failed_shifts,
+                            &baseline,
+                            policy,
+                            &c,
+                        ),
+                    )
+                })
+                .collect();
+            let full = c.report_detail.is_full();
+            return Ok(PositivityReport {
+                schema_version: 1,
+                report_type: "positivity",
+                status: "completed",
+                engine_version: env!("CARGO_PKG_VERSION"),
+                report_detail: c.report_detail,
+                exposure_type: Some("continuous"),
+                cohort_digest: law_cohort
+                    .map_or_else(|| cohort.content_digest(), LawCohort::into_exposure_digest),
+                fold_digest: folds.row_digest().into(),
+                domain: Vec::new(),
+                baseline,
+                exposure_law_digests: Vec::new(),
+                exposure_laws: Vec::new(),
+                observation_laws,
+                policies,
+                degraded_exposure_laws: degraded_exposure,
+                degraded_nuisance_laws: degraded_nuisance,
+                timings: c.record_timings.then(|| PositivityTimings {
+                    fitting_seconds: fitted.duration_since(started).as_secs_f64(),
+                    scoring_seconds: fitted.elapsed().as_secs_f64(),
+                    recovered_shared_laws: store.as_ref().map(|_| recovered_shared_laws),
+                    total_seconds: started.elapsed().as_secs_f64(),
+                }),
+                audit: Audit {
+                    learning: (c.report_detail, learning),
+                    outer_membership: if full { membership } else { BTreeMap::new() },
+                    cross_fitted_laws: if full { q_laws } else { BTreeMap::new() },
+                },
+            });
+        }
+        if c.exposure.is_empty() {
+            return Err(DataError("expected at least two folds, a positive thread budget and nonempty learner libraries").into());
         }
         let domain = cohort.exposure_domain();
         let policies = self
@@ -1215,17 +1882,6 @@ impl PositivityInput {
         let rows: Vec<_> = cohort.baseline_rows().collect();
         let folds = cohort.assign_folds(c.outer_folds, c.root_seed)?;
         let workers = c.max_threads.min(usize::from(c.outer_folds));
-        if c.report_detail == ReportDetail::Eif {
-            return Err(EngineError::Invalid(
-                "report_detail = \"eif\" is not supported for outcome-free positivity audits"
-                    .into(),
-            ));
-        }
-        if options.continue_on_outcome_error {
-            return Err(EngineError::Invalid(
-                "--continue-on-outcome-error applies only to schema version 2 batches".into(),
-            ));
-        }
         let store = resolve_single_law_store_dir(
             options.checkpoint_dir.as_deref(),
             options.law_store_dir.as_deref(),
@@ -1336,6 +1992,7 @@ impl PositivityInput {
             status: "completed",
             engine_version: env!("CARGO_PKG_VERSION"),
             report_detail: c.report_detail,
+            exposure_type: None,
             cohort_digest: law_cohort
                 .map_or_else(|| cohort.content_digest(), LawCohort::into_exposure_digest),
             fold_digest: folds.row_digest().into(),

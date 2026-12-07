@@ -550,7 +550,7 @@ impl<T: Serialize> RunView<T> {
             ("shift", &self.shift_factors),
         ] {
             for (i, s) in factors.support.iter().enumerate() {
-                support.push(json!({
+                let mut row = json!({
                     "arm": arm,
                     "occasion": i + 1,
                     "reached": s.reached,
@@ -570,7 +570,15 @@ impl<T: Serialize> RunView<T> {
                         (!trim.is_trimmed() && s.positive > 0).then_some(1.0)
                     ),
                     "skipped_identity_exposure_law": s.skipped_identity_exposure_law,
-                }));
+                });
+                if s.estimated_zero_on_observed > 0 || s.weighted_mean_exposure_ratio.is_some() {
+                    let obj = row.as_object_mut().expect("support row object");
+                    obj.insert("estimated_zero".into(), json!(s.estimated_zero_on_observed));
+                    if let Some(mean) = s.weighted_mean_exposure_ratio {
+                        obj.insert("weighted_mean_exposure_ratio".into(), json!(mean));
+                    }
+                }
+                support.push(row);
             }
         }
         let ratio_absence = self.risk_ratio.is_none().then_some(
@@ -748,7 +756,7 @@ impl<T: Serialize> SingleArmRunView<T> {
         let estimates = vec![row];
         let mut support = Vec::with_capacity(waves);
         for (i, s) in self.policy_factors.support.iter().enumerate() {
-            support.push(json!({
+            let mut row = json!({
                 "arm": "policy",
                 "occasion": i + 1,
                 "reached": s.reached,
@@ -768,7 +776,15 @@ impl<T: Serialize> SingleArmRunView<T> {
                     (!trim.is_trimmed() && s.positive > 0).then_some(1.0)
                 ),
                 "skipped_identity_exposure_law": s.skipped_identity_exposure_law,
-            }));
+            });
+            if s.estimated_zero_on_observed > 0 || s.weighted_mean_exposure_ratio.is_some() {
+                let obj = row.as_object_mut().expect("support row object");
+                obj.insert("estimated_zero".into(), json!(s.estimated_zero_on_observed));
+                if let Some(mean) = s.weighted_mean_exposure_ratio {
+                    obj.insert("weighted_mean_exposure_ratio".into(), json!(mean));
+                }
+            }
+            support.push(row);
         }
         let mut learning = shared_learning_rows.to_vec();
         learning.extend(learning_rows(
@@ -1024,6 +1040,8 @@ pub struct Summary(Value);
 struct PositivityView {
     status: String,
     report_detail: crate::ReportDetail,
+    #[serde(default)]
+    exposure_type: Option<String>,
     cohort_digest: String,
     fold_digest: String,
     domain: Vec<i32>,
@@ -1042,7 +1060,7 @@ struct PositivityView {
 
 #[derive(Deserialize, Serialize)]
 struct PositivityPolicyView {
-    policy: margot_data::PolicyInput,
+    policy: margot_data::ResolvedPolicy,
     policy_kind: String,
     blocking_reasons: Vec<String>,
     occasions: Vec<Value>,
@@ -1051,7 +1069,7 @@ struct PositivityPolicyView {
 
 impl PositivityView {
     fn summary(self) -> io::Result<Value> {
-        Ok(json!({
+        let mut out = json!({
             "report_type": "positivity", "schema_version": 1, "status": self.status,
             "report_detail": self.report_detail, "cohort_digest": self.cohort_digest,
             "fold_digest": self.fold_digest, "domain": self.domain, "baseline": self.baseline,
@@ -1061,7 +1079,11 @@ impl PositivityView {
             "degraded_exposure_laws": self.degraded_exposure_laws,
             "degraded_nuisance_laws": self.degraded_nuisance_laws,
             "learning": learning_rows(&self.learning, &[], LearningMode::SharedOnly)?, "timings": self.timings,
-        }))
+        });
+        if let Some(et) = self.exposure_type {
+            out["exposure_type"] = Value::String(et);
+        }
+        Ok(out)
     }
 }
 

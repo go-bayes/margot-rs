@@ -10,6 +10,7 @@ fn complete(waves: usize) -> ExposureCohortColumns {
         baseline_population_weight: vec![1.0; n],
         exposure_domain: vec![1, 0],
         exposure: vec![vec![Some(0), Some(1), Some(0), Some(1)]; waves],
+        exposure_continuous: None,
         covariates: BTreeMap::new(),
         history_map: (0..waves)
             .map(|t| (1..=t).map(|j| format!("A{j}")).collect())

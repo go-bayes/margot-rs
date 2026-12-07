@@ -471,7 +471,7 @@
     report_detail = as.character(.margotrs_or(rep$report_detail, "compact")),
     n_participants = as.integer(.margotrs_or(rep$baseline$n_participants, .margotrs_or(metadata$n_participants, NA_integer_))),
     independent_units = as.integer(.margotrs_or(rep$baseline$independent_units, .margotrs_or(metadata$independent_units, NA_integer_))),
-    occasions = as.integer(length(rep$exposure_laws)),
+    occasions = as.integer(.margotrs_or(metadata$waves, length(rep$exposure_laws))),
     n_policies = as.integer(length(rep$policies)),
     degraded_exposure_laws = as.integer(nrow(deg_exp)),
     degraded_nuisance_laws = as.integer(nrow(deg_nuis)),
@@ -605,19 +605,24 @@
   reserved_pol <- if (single_arm) c(".", "..") else c(".", "..", "natural", "null", tolower(reference_name))
   policy_names <- .margotrs_validate_policy_names(policies, reserved = unique(reserved_pol))
 
+  is_continuous <- identical(spec$exposure_type, "continuous")
   all_pols_for_domain <- if (!is.null(reference_policy)) c(policies, list(reference_policy)) else policies
   exposure_domain <- .margotrs_resolve_domain(spec, all_pols_for_domain)
-  if (!single_arm && length(exposure_domain) < 2L) {
+  if (!is_continuous && !single_arm && length(exposure_domain) < 2L) {
     stop("paired estimation requires at least two distinct integer exposure levels", call. = FALSE)
   }
 
-  compiled_policies <- setNames(lapply(policies, .margotrs_compile_policy, domain = exposure_domain, waves = spec$waves),
-                                policy_names)
+  compile_one <- if (is_continuous) {
+    function(p) .margotrs_compile_continuous_policy(p, spec = spec)
+  } else {
+    function(p) .margotrs_compile_policy(p, domain = exposure_domain, waves = spec$waves)
+  }
+  compiled_policies <- setNames(lapply(policies, compile_one), policy_names)
   compiled_ref <- if (!single_arm) {
     if (is.null(reference_policy)) {
-      .margotrs_policy_natural_wire(exposure_domain)
+      if (is_continuous) list(kind = "natural") else .margotrs_policy_natural_wire(exposure_domain)
     } else {
-      ref_wire <- .margotrs_compile_policy(reference_policy, domain = exposure_domain, waves = spec$waves)
+      ref_wire <- compile_one(reference_policy)
       if (!.margotrs_is_identity_wire(ref_wire, exposure_domain)) {
         stop("margotrs_lmtp_paired() requires an identity natural reference policy; for contrasts between two non-identity policies use margotrs_lmtp_policy_mean() and margotrs_contrast()",
              call. = FALSE)
@@ -634,7 +639,13 @@
     }
   }
 
-  exp_lib <- if (isTRUE(spec$censoring_only)) list() else learners$exposure
+  exp_lib <- if (isTRUE(spec$censoring_only)) {
+    list()
+  } else if (is_continuous) {
+    if (!is.null(learners$density_ratio)) learners$density_ratio else margotrs_library("density_ratio_nonlinear")
+  } else {
+    learners$exposure
+  }
   if (identical(exp_lib, list())) {
     all_wires <- if (!single_arm) c(compiled_policies, list(compiled_ref)) else compiled_policies
     if (any(!vapply(all_wires, .margotrs_is_identity_wire, logical(1L), domain = exposure_domain))) {
@@ -815,6 +826,7 @@
     outcome_kinds = as.list(resolved_outcomes$outcome_kinds),
     policies = as.character(policy_names),
     reference = if (single_arm) NA_character_ else as.character(reference_name),
+    exposure_type = .margotrs_or(spec$exposure_type, "discrete"),
     exposure_domain = as.integer(exposure_domain),
     censoring_only = isTRUE(spec$censoring_only),
     trim = as.numeric(trim),
@@ -967,7 +979,13 @@ margotrs_lmtp_positivity <- function(
   .margotrs_flag(overwrite, "overwrite")
   .margotrs_flag(allow_in_repo, "allow_in_repo")
   if (!is.null(threads)) .margotrs_count(threads, "threads", 1L)
-  if (identical(learners$exposure, list())) {
+  is_continuous <- identical(spec$exposure_type, "continuous")
+  exp_lib <- if (is_continuous) {
+    if (!is.null(learners$density_ratio)) learners$density_ratio else margotrs_library("density_ratio_nonlinear")
+  } else {
+    learners$exposure
+  }
+  if (!is_continuous && identical(exp_lib, list())) {
     stop("margotrs_lmtp_positivity() requires a nonempty exposure learner library", call. = FALSE)
   }
 
@@ -975,7 +993,20 @@ margotrs_lmtp_positivity <- function(
     policies <- list(policy = policies)
   }
   if (!is.list(policies)) stop("policies must be a named list of margotrs_lmtp_policy objects", call. = FALSE)
-  if (length(policies)) {
+  if (is_continuous) {
+    exposure_domain <- integer(0)
+    if (length(policies)) {
+      pnames <- .margotrs_validate_policy_names(policies, reserved = c(".", ".."))
+      compiled_policies <- setNames(lapply(policies, .margotrs_compile_continuous_policy, spec = spec), pnames)
+    } else {
+      compiled_policies <- list()
+    }
+    has_non_identity <- length(compiled_policies) > 0L &&
+      any(!vapply(compiled_policies, .margotrs_is_identity_wire, logical(1L), domain = exposure_domain))
+    if (has_non_identity && identical(exp_lib, list())) {
+      stop("margotrs_lmtp_positivity() requires a nonempty density_ratio learner library for non-identity continuous policies", call. = FALSE)
+    }
+  } else if (length(policies)) {
     pnames <- .margotrs_validate_policy_names(policies, reserved = c(".", ".."))
     exposure_domain <- .margotrs_resolve_domain(spec, policies)
     compiled_policies <- setNames(lapply(policies, .margotrs_compile_policy, domain = exposure_domain, waves = spec$waves),
@@ -995,7 +1026,7 @@ margotrs_lmtp_positivity <- function(
     }
     compiled_policies <- list()
   }
-  if (length(exposure_domain) < 2L) {
+  if (!is_continuous && length(exposure_domain) < 2L) {
     stop("positivity audit requires at least two distinct integer exposure levels", call. = FALSE)
   }
 
@@ -1032,7 +1063,7 @@ margotrs_lmtp_positivity <- function(
     root_seed = seed,
     combiner = combiner,
     all_zero_policy = all_zero_policy,
-    exposure = learners$exposure,
+    exposure = exp_lib,
     record_timings = record_timings,
     report_detail = report_detail,
     fail_on_degraded_exposure_law = fail_on_degraded_exposure_law,
@@ -1073,6 +1104,7 @@ margotrs_lmtp_positivity <- function(
     independent_units = spec$independent_units,
     sampling_unit = spec$sampling_unit,
     policies = names(compiled_policies),
+    exposure_type = .margotrs_or(spec$exposure_type, "discrete"),
     exposure_domain = as.integer(exposure_domain),
     trim = trim,
     trim_scope = trim_scope,

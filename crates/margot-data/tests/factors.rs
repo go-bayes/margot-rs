@@ -37,16 +37,30 @@ fn occasion_support_requires_positive_finite_baseline_weights() {
 #[test]
 fn multi_wave_factors_reject_duplicate_ids_even_when_law_count_matches() {
     let rows = ["p", "p"].map(|id| MultiWaveRow {
+        row_index: 0,
         id,
         cluster: None,
         weight: 1.0,
         observed: vec![true; 3],
         exposure: vec![Some(0); 2],
+        exposure_continuous: Vec::new(),
         outcome: Some(1.0),
     });
     let laws = ["p", "q"]
         .into_iter()
-        .map(|id| (id.to_owned(), vec![Some(Law { g: vec![], q: 1.0 }); 2]))
+        .map(|id| {
+            (
+                id.to_owned(),
+                vec![
+                    Some(Law {
+                        g: vec![],
+                        p_shift: None,
+                        q: 1.0,
+                    });
+                    2
+                ],
+            )
+        })
         .collect();
     let policies = vec![PolicySpec::new(vec![0, 1], vec![0, 1]).unwrap(); 2];
     assert!(matches!(
@@ -186,11 +200,13 @@ fn multi_wave_type_seven_includes_structural_zeros_and_identity_mass() {
         .iter()
         .enumerate()
         .map(|(i, id)| MultiWaveRow {
+            row_index: i,
             id,
             cluster: None,
             weight: 1.0,
             observed: vec![true, i > 0, i > 0, i > 0],
             exposure: vec![Some(1), (i > 0).then_some(1), (i > 0).then_some(1)],
+            exposure_continuous: Vec::new(),
             outcome: (i > 0).then_some(1.),
         })
         .collect();
@@ -206,6 +222,7 @@ fn multi_wave_type_seven_includes_structural_zeros_and_identity_mass() {
                     .map(|t| {
                         r.observed[t].then(|| Law {
                             g: if t == 0 { vec![] } else { vec![1., 0.] },
+                            p_shift: None,
                             q: match (i, t) {
                                 (1, 1) => 0.25,
                                 (1, 2) => 0.125,

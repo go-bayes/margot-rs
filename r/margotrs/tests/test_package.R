@@ -768,8 +768,15 @@ test_live_workflows <- function(root) {
     margotrs:::.margotrs_compile_continuous_policy(pol_leak, spec_c),
     "strictly row-local"
   )
-  nat_disc <- margotrs:::.margotrs_compile_policy(margotrs_lmtp_policy_natural(), spec)
-  stopifnot(identical(nat_disc$kind, "natural"))
+  nat_disc <- margotrs:::.margotrs_compile_policy(
+    margotrs_lmtp_policy_natural(),
+    spec$exposure_domain,
+    spec$waves
+  )
+  stopifnot(
+    identical(nat_disc$kind, "deterministic_map"),
+    identical(as.integer(nat_disc$images), as.integer(spec$exposure_domain))
+  )
 }
 
 run_all <- function() {

@@ -260,11 +260,13 @@ pub(crate) fn continuous_run_policy_summaries_for_arms<'a, const A: usize>(
     arms.into_iter()
         .zip(policies)
         .map(|(arm, policy)| {
+            let mut positive_paths: BTreeSet<&str> = rows.iter().map(|r| r.id).collect();
             let mut occasions = Vec::with_capacity(policy.waves().len());
             for (t, wave) in policy.waves().iter().enumerate() {
                 let mut tally = RatioTally::default();
                 for row in rows {
                     if !row.observed[t] {
+                        positive_paths.remove(row.id);
                         continue;
                     }
                     let ratio = if wave.is_identity() {
@@ -276,7 +278,13 @@ pub(crate) fn continuous_run_policy_summaries_for_arms<'a, const A: usize>(
                             .ok_or(DataError("missing continuous density-ratio probability"))?;
                         wave.ratio(row.row_index, p)?
                     };
+                    if ratio.value() == 0.0 {
+                        positive_paths.remove(row.id);
+                    }
                     tally.record(ratio, "invalid continuous exposure ratio")?;
+                }
+                if positive_paths.is_empty() {
+                    return Err(DataError("empty cumulative positive policy support").into());
                 }
                 let audit = wave.audit();
                 occasions.push(RunPolicyOccasion {

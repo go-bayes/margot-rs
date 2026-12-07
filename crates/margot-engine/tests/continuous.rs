@@ -964,3 +964,74 @@ fn continuous_review_regressions_api_guards_permutation_and_structural_zero_dige
     );
     assert_ne!(pa.to_report(), pb.to_report());
 }
+
+#[test]
+fn continuous_estimation_rejects_empty_cumulative_positive_policy_support() {
+    let n = 120usize;
+    let mut rng = Lcg(909);
+    let ids: Vec<String> = (0..n).map(|i| format!("z{i:04}")).collect();
+    let w: Vec<Option<f64>> = (0..n).map(|i| Some((i % 2) as f64)).collect();
+    // First half has structural zero at wave 1; second half has structural zero at wave 2.
+    // Every wave has 60 supported rows, but ZERO rows have positive cumulative policy support.
+    let a1: Vec<Option<f64>> = (0..n)
+        .map(|i| Some(if i < n / 2 { 0.1 + 0.2 * rng.uniform() } else { 0.5 }))
+        .collect();
+    let a2: Vec<Option<f64>> = (0..n)
+        .map(|i| Some(if i >= n / 2 { 0.1 + 0.2 * rng.uniform() } else { 0.5 }))
+        .collect();
+    let sh1: Vec<Option<f64>> = a1.iter().map(|v| v.map(|x| x.max(0.5))).collect();
+    let sh2: Vec<Option<f64>> = a2.iter().map(|v| v.map(|x| x.max(0.5))).collect();
+    let sz1: Vec<bool> = a1.iter().map(|v| v.unwrap() < 0.5).collect();
+    let sz2: Vec<bool> = a2.iter().map(|v| v.unwrap() < 0.5).collect();
+    let y: Vec<Option<f64>> = (0..n)
+        .map(|i| {
+            Some(1.0 + 0.4 * a1[i].unwrap() + 0.3 * a2[i].unwrap() + 0.1 * (rng.uniform() - 0.5))
+        })
+        .collect();
+    let mut covariates = BTreeMap::new();
+    covariates.insert(
+        "W".into(),
+        MultiWaveCovariate {
+            available_occasion: 1,
+            values: w,
+        },
+    );
+    let cols = MultiWaveCohortColumns {
+        participant_id: ids,
+        cluster_id: None,
+        baseline_population_weight: vec![1.0; n],
+        exposure: Vec::new(),
+        exposure_continuous: Some(vec![a1, a2]),
+        exposure_domain: Vec::new(),
+        covariates,
+        history_map: vec![vec!["W".into()], vec!["W".into(), "A1".into()]],
+        weight_dependencies: vec!["W".into()],
+        observation_masks: vec![vec![true; n]; 3],
+        observation_reason: Vec::new(),
+        outcome: y,
+        original_missingness: BTreeMap::new(),
+    };
+    let err = MultiWaveSingleArmRunInput {
+        schema_version: 2,
+        cohort: cols,
+        policy: MultiWavePolicyImages::Tagged(PolicyInput::ShiftedExposure {
+            values: vec![Some(sh1), Some(sh2)],
+            structural_zero: Some(vec![Some(sz1), Some(sz2)]),
+            allow_singular_shift: true,
+            label: Some("disjoint_threshold".into()),
+        }),
+        config: MultiWaveSingleArmRunConfig {
+            base: MultiWaveRunConfig {
+                nesting_depth_limit: Some(0),
+                fitting: binary_config(1.0),
+            },
+            retain_stage_predictions: false,
+        },
+    }
+    .run()
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("empty cumulative positive policy support"),
+        "unexpected error: {err}"
+    );
+}

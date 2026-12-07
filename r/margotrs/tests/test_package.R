@@ -602,6 +602,11 @@ test_live_workflows <- function(root) {
   )
   stopifnot(identical(fit_occ$metadata$trim_scope, "per_occasion_positive"))
   stopifnot(identical(fit_all$metadata$trim_scope, "pooled_all"))
+  # Verify scope propagated into the Rust engine report (not just R metadata).
+  eif_occ <- margotrs_eif(fit_occ, outcome = "y_cont", policy = "static_1")
+  eif_all <- margotrs_eif(fit_all, outcome = "y_cont", policy = "natural")
+  stopifnot(identical(eif_occ$trim_scope, "per_occasion_positive"))
+  stopifnot(identical(eif_all$trim_scope, "pooled_all"))
   # Mismatched trim_scope must fail contrast check (even at identical trim = 0.95).
   expect_error(margotrs_contrast(fit_occ, ref = fit_all, scale = "difference", bin = bin), "cannot contrast fits")
   # Matching per_occasion_positive fits contrast cleanly.
@@ -625,7 +630,8 @@ test_live_workflows <- function(root) {
     report_detail = "eif", bin = bin, trim_scope = "per_occasion_positive"
   )
   stopifnot(identical(fit_untrim_occ$metadata$trim_scope, "pooled_all"))
-  # Positivity preview with per_occasion_positive succeeds and records scope.
+  stopifnot(identical(margotrs_eif(fit_untrim_occ, outcome = "y_cont", policy = "static_1")$trim_scope, "pooled_all"))
+  # Positivity preview with per_occasion_positive succeeds and records scope in engine output.
   pos_occ <- margotrs_lmtp_positivity(
     spec = spec, policies = list(static_1 = margotrs_lmtp_policy_static(1L)),
     learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 0.95, seed = 42L,
@@ -633,6 +639,8 @@ test_live_workflows <- function(root) {
     bin = bin, trim_scope = "per_occasion_positive"
   )
   stopifnot(identical(pos_occ$metadata$trim_scope, "per_occasion_positive"))
+  stopifnot(identical(as.character(pos_occ$diagnostics$policies$trim_scope[[1L]]), "per_occasion_positive"))
+  stopifnot(nzchar(as.character(pos_occ$diagnostics$policies$thresholds_by_occasion[[1L]])))
   expect_error(
     margotrs_lmtp_positivity(
       spec = spec, policies = list(), learners = fast_lrn, folds = 2L, inner_folds = 2L,

@@ -839,21 +839,140 @@ fn positivity_reports_and_gates_degraded_exposure_and_observation_laws() {
 
 #[test]
 fn positivity_preview_cap_supports_positive_and_per_occasion_trim_scopes() {
+    let type7 = |mut vals: Vec<f64>, p: f64| -> f64 {
+        vals.sort_unstable_by(f64::total_cmp);
+        let rank = (vals.len() - 1) as f64 * p;
+        let lo = rank.floor() as usize;
+        let hi = rank.ceil() as usize;
+        let h = rank.fract();
+        if vals[hi] == vals[lo] {
+            vals[lo]
+        } else {
+            (1.0 - h) * vals[lo] + h * vals[hi]
+        }
+    };
+    let kish_ess = |weights: &[f64]| -> f64 {
+        let max = weights.iter().copied().fold(0.0, f64::max);
+        let (s, q) = weights.iter().fold((0.0, 0.0), |(s, q), &w| {
+            let v = w / max;
+            (s + v, q + v * v)
+        });
+        s * s / q
+    };
+
     let run = serde_json::to_value(input(3, false, 16)).unwrap();
-    let mut req = audit(&run, false, true);
-    req["config"]["trim"] = json!(0.9);
-    req["config"]["trim_scope"] = json!("per_occasion_positive");
-    let rep = command_json("positivity", &[], &req);
-    let cap = &rep["policies"]["up"]["preview_cap"];
-    assert_eq!(cap["trim_scope"], "per_occasion_positive");
-    assert!(cap["threshold"].is_null());
-    let by_occ = cap["thresholds_by_occasion"].as_array().unwrap();
+    let trim_p = 0.8;
+    let mut req_occ = audit(&run, false, true);
+    req_occ["config"]["trim"] = json!(trim_p);
+    req_occ["config"]["trim_scope"] = json!("per_occasion_positive");
+    req_occ["config"]["report_detail"] = json!("full");
+    let rep_occ = command_json("positivity", &[], &req_occ);
+
+    let mut req_all = audit(&run, false, true);
+    req_all["config"]["trim"] = json!(trim_p);
+    let rep_all = command_json("positivity", &[], &req_all);
+
+    let mut req_pos = audit(&run, false, true);
+    req_pos["config"]["trim"] = json!(trim_p);
+    req_pos["config"]["trim_scope"] = json!("pooled_positive");
+    let rep_pos = command_json("positivity", &[], &req_pos);
+
+    // Independently reconstruct pre-outcome joint step factors for `static` (which has both
+    // structural policy zeros on A_t = 0 and dropout zeros, plus distinct wave-1/wave-2 laws).
+    let cohort_obj = &req_occ["cohort"];
+    let ids = cohort_obj["participant_id"].as_array().unwrap();
+    let base_w = cohort_obj["baseline_population_weight"].as_array().unwrap();
+    let masks = cohort_obj["observation_masks"]["masks"].as_array().unwrap();
+    let raw_ratios = rep_occ["policies"]["static"]["raw_exposure_ratios"]
+        .as_object()
+        .unwrap();
+    let laws = rep_occ["cross_fitted_laws"].as_object().unwrap();
+
+    let mut w_by_id = std::collections::BTreeMap::new();
+    let mut step_by_occ = [Vec::<f64>::new(), Vec::<f64>::new()];
+    let mut weights_canon = Vec::new();
+    for (i, id_v) in ids.iter().enumerate() {
+        let id = id_v.as_str().unwrap();
+        let w = base_w[i].as_f64().unwrap();
+        let m1 = masks[1][i].as_bool().unwrap();
+        let m2 = masks[2][i].as_bool().unwrap();
+        w_by_id.insert(id.to_owned(), (w, m1, m2));
+    }
+    for (id, (w, m1, m2)) in &w_by_id {
+        weights_canon.push(*w);
+        let r_arr = raw_ratios[id].as_array().unwrap();
+        let l_arr = laws[id].as_array().unwrap();
+        let j0 = if *m1 {
+            let r = r_arr[0]["value"].as_f64().unwrap();
+            let q = l_arr[0]["q"].as_f64().unwrap();
+            r / q
+        } else {
+            0.0
+        };
+        let j1 = if *m2 {
+            let r = r_arr[1]["value"].as_f64().unwrap();
+            let q = l_arr[1]["q"].as_f64().unwrap();
+            r / q
+        } else {
+            0.0
+        };
+        step_by_occ[0].push(j0);
+        step_by_occ[1].push(j1);
+    }
+    let all_vals: Vec<f64> = step_by_occ[0]
+        .iter()
+        .chain(&step_by_occ[1])
+        .copied()
+        .collect();
+    let pos_vals: Vec<f64> = all_vals.iter().copied().filter(|&v| v > 0.0).collect();
+    let pos_occ0: Vec<f64> = step_by_occ[0].iter().copied().filter(|&v| v > 0.0).collect();
+    let pos_occ1: Vec<f64> = step_by_occ[1].iter().copied().filter(|&v| v > 0.0).collect();
+
+    let exp_all = type7(all_vals, trim_p);
+    let exp_pos = type7(pos_vals, trim_p);
+    let exp_occ0 = type7(pos_occ0, trim_p);
+    let exp_occ1 = type7(pos_occ1, trim_p);
+    // Ensure zeros actually shift the quantile and the two occasions have distinct distributions.
+    assert!(exp_all < exp_pos, "expected zeros to lower pooled_all ({exp_all}) below pooled_positive ({exp_pos})");
+    assert!(
+        (exp_occ0 - exp_occ1).abs() > 1e-6,
+        "expected distinct occasion thresholds ({exp_occ0} vs {exp_occ1})"
+    );
+    let capped_ess_for = |caps: [f64; 2]| -> f64 {
+        let cw: Vec<f64> = weights_canon
+            .iter()
+            .enumerate()
+            .map(|(i, &w)| w * step_by_occ[0][i].min(caps[0]) * step_by_occ[1][i].min(caps[1]))
+            .collect();
+        kish_ess(&cw)
+    };
+    let exp_ess_all = capped_ess_for([exp_all, exp_all]);
+    let exp_ess_pos = capped_ess_for([exp_pos, exp_pos]);
+    let exp_ess_occ = capped_ess_for([exp_occ0, exp_occ1]);
+
+    let cap_all = &rep_all["policies"]["static"]["preview_cap"];
+    assert!(cap_all.get("trim_scope").is_none());
+    assert!((cap_all["threshold"].as_f64().unwrap() - exp_all).abs() < 1e-12);
+    assert!((cap_all["capped_ess"].as_f64().unwrap() - exp_ess_all).abs() < 1e-12);
+
+    let cap_pos = &rep_pos["policies"]["static"]["preview_cap"];
+    assert_eq!(cap_pos["trim_scope"], "pooled_positive");
+    assert!((cap_pos["threshold"].as_f64().unwrap() - exp_pos).abs() < 1e-12);
+    assert!(cap_pos.get("thresholds_by_occasion").is_none());
+    assert!((cap_pos["capped_ess"].as_f64().unwrap() - exp_ess_pos).abs() < 1e-12);
+
+    let cap_occ = &rep_occ["policies"]["static"]["preview_cap"];
+    assert_eq!(cap_occ["trim_scope"], "per_occasion_positive");
+    assert!(cap_occ["threshold"].is_null());
+    let by_occ = cap_occ["thresholds_by_occasion"].as_array().unwrap();
     assert_eq!(by_occ.len(), 2);
-    assert!(by_occ.iter().all(|v| v.as_f64().is_some_and(|x| x > 0.0)));
+    assert!((by_occ[0].as_f64().unwrap() - exp_occ0).abs() < 1e-12);
+    assert!((by_occ[1].as_f64().unwrap() - exp_occ1).abs() < 1e-12);
+    assert!((cap_occ["capped_ess"].as_f64().unwrap() - exp_ess_occ).abs() < 1e-12);
 
     // Exported positivity tables append scoped columns at the end and render text preview caps.
     let summary =
-        margot_engine::report_export::summary(&serde_json::to_vec(&rep).unwrap()).unwrap();
+        margot_engine::report_export::summary(&serde_json::to_vec(&rep_occ).unwrap()).unwrap();
     let mut text_out = Vec::new();
     margot_engine::report_export::write_text(&mut text_out, &summary).unwrap();
     let text = String::from_utf8(text_out).unwrap();
@@ -875,9 +994,6 @@ fn positivity_preview_cap_supports_positive_and_per_occasion_trim_scopes() {
     let _ = std::fs::remove_dir_all(&dir);
 
     // Default pooled_all export preserves exact v0.5.0 headers without appending scoped columns.
-    let mut req_all = audit(&run, false, true);
-    req_all["config"]["trim"] = json!(0.9);
-    let rep_all = command_json("positivity", &[], &req_all);
     let summary_all =
         margot_engine::report_export::summary(&serde_json::to_vec(&rep_all).unwrap()).unwrap();
     margot_engine::report_export::export(&dir, true, &summary_all).unwrap();
@@ -891,21 +1007,17 @@ fn positivity_preview_cap_supports_positive_and_per_occasion_trim_scopes() {
         .ends_with(",retention_cluster_ess_ratio"));
     let _ = std::fs::remove_dir_all(&dir);
 
-    // Pooled-positive preview keeps a numeric scalar threshold and omits thresholds_by_occasion.
-    req["config"]["trim_scope"] = json!("pooled_positive");
-    let rep_pos = command_json("positivity", &[], &req);
-    let cap_pos = &rep_pos["policies"]["up"]["preview_cap"];
-    assert_eq!(cap_pos["trim_scope"], "pooled_positive");
-    assert!(cap_pos["threshold"].as_f64().is_some_and(|x| x > 0.0));
-    assert!(cap_pos.get("thresholds_by_occasion").is_none());
-
     // Direct Rust PositivityInput honours embedded TrimScope on PositivityConfig::trim.
     let mut rust_req: margot_engine::PositivityInput = serde_json::from_value(req_all).unwrap();
     rust_req.config.trim =
-        Some(margot_core::Trim::with_scope(0.9, margot_core::TrimScope::PerOccasionPositive).unwrap());
+        Some(margot_core::Trim::with_scope(trim_p, margot_core::TrimScope::PerOccasionPositive).unwrap());
     let rust_rep = rust_req.run().unwrap();
-    let rust_cap = rust_rep.policies["up"].preview_cap.as_ref().unwrap();
+    let rust_cap = rust_rep.policies["static"].preview_cap.as_ref().unwrap();
     assert_eq!(rust_cap.trim_scope, margot_core::TrimScope::PerOccasionPositive);
     assert_eq!(rust_cap.threshold, None);
-    assert_eq!(rust_cap.thresholds_by_occasion.as_ref().unwrap().len(), 2);
+    let rust_by_occ = rust_cap.thresholds_by_occasion.as_ref().unwrap();
+    assert_eq!(rust_by_occ.len(), 2);
+    assert!((rust_by_occ[0].unwrap() - exp_occ0).abs() < 1e-12);
+    assert!((rust_by_occ[1].unwrap() - exp_occ1).abs() < 1e-12);
+    assert!((rust_cap.capped_ess.unwrap() - exp_ess_occ).abs() < 1e-12);
 }

@@ -625,8 +625,8 @@ fn workspace_budget_bounds_reported_bytes_and_large_max_knots_2d_succeeds() {
     let ok = huge_k2d.fit(req_small).unwrap();
     assert!(ok.diagnostics.workspace_bound_bytes <= 256 * 1024 * 1024);
 
-    // 8-feature 2D screening peak must also be included in reported workspace_bound_bytes so
-    // rerunning with exactly the reported bound always succeeds.
+    // 8-feature 2D screening-dominated fit: build_peak_bytes strictly exceeds solver peak and
+    // must be included in workspace_bound_bytes so rerunning with the exact bound succeeds.
     let n8 = 120;
     let rows8: Vec<Vec<f64>> = (0..n8)
         .map(|i| {
@@ -645,9 +645,9 @@ fn workspace_budget_bounds_reported_bytes_and_large_max_knots_2d_succeeds() {
         config: HalConfig {
             max_degree: 2,
             max_knots_1d: 8,
-            max_knots_2d: 3,
+            max_knots_2d: 8,
             screen_features: 8,
-            max_2d_basis: 24,
+            max_2d_basis: 1,
             min_support: 0.02,
             l2_stabilizer: 1e-6,
             n_lambda: 0,
@@ -669,4 +669,20 @@ fn workspace_budget_bounds_reported_bytes_and_large_max_knots_2d_succeeds() {
         .fit(req8.with_workspace_bytes(bound8.saturating_sub(8)))
         .unwrap_err();
     assert_eq!(under8.failure, Failure::WorkspaceExceeded);
+
+    // subset_rows rejects mismatched response/weight slices as well as duplicate/out-of-range indices.
+    let short_req =
+        FitRequest::unchecked_for_benchmark("short", &ResponseKind::Real, &x8, &y8[..10], &w8);
+    assert!(matches!(
+        short_req.subset_rows(&[0, 1], true),
+        Err(Failure::InvalidDesign)
+    ));
+    assert!(matches!(
+        req8.subset_rows(&[0, 0], true),
+        Err(Failure::InvalidDesign)
+    ));
+    assert!(matches!(
+        req8.subset_rows(&[n8], true),
+        Err(Failure::InvalidDesign)
+    ));
 }

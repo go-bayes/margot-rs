@@ -238,6 +238,9 @@ impl<'a> FitRequest<'a> {
         scoring_only: bool,
     ) -> Result<FitSubsplit<'a>, Failure> {
         let n = self.features.rows();
+        if self.response.len() != n || self.case_weights.len() != n {
+            return Err(Failure::InvalidDesign);
+        }
         let mut seen = vec![false; n];
         for &i in rows {
             if i >= n || seen[i] {

@@ -829,7 +829,7 @@ impl HalBasis {
                 return Err(Failure::WorkspaceExceeded);
             }
             build_peak_bytes = build_peak_bytes.max(screen_peak);
-            let mut cands: Vec<Cand2D> = Vec::new();
+            let mut cands: Vec<Cand2D> = Vec::with_capacity(actual_pairs);
             let uniform_w = {
                 let first = pos_rows.first().map(|&i| w.values[i]).unwrap_or(0.0);
                 pos_rows

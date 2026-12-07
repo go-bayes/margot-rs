@@ -1,5 +1,5 @@
 use crate::{DataError, RawExposureRatio, Result, TransitionKernel};
-use margot_core::Trim;
+use margot_core::{Trim, TrimScope};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -90,21 +90,37 @@ impl<'a> RawJointStepFactor<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct RegularisedJointStepFactor<'a> {
     raw: RawJointStepFactor<'a>,
-    threshold: f64,
+    threshold: Option<f64>,
+    occasion: Option<usize>,
     trim: Trim,
 }
 impl<'a> RegularisedJointStepFactor<'a> {
     pub fn raw(self) -> RawJointStepFactor<'a> {
         self.raw
     }
+    /// Legacy scalar threshold for pooled-all caps.
+    ///
+    /// # Panics
+    /// Panics if the cap had no shared scalar threshold (e.g. an empty positive-only pool).
+    /// Prefer [`Self::threshold_opt`] for scope-aware callers.
     pub fn threshold(self) -> f64 {
+        self.threshold.expect("scalar threshold")
+    }
+    pub fn threshold_opt(self) -> Option<f64> {
         self.threshold
+    }
+    /// Applied 0-based occasion index when created from a per-occasion cap.
+    pub fn occasion(self) -> Option<usize> {
+        self.occasion
     }
     pub fn trim(self) -> Trim {
         self.trim
     }
     pub fn value(self) -> f64 {
-        self.raw.value.min(self.threshold)
+        match self.threshold {
+            Some(cap) => self.raw.value.min(cap),
+            None => self.raw.value,
+        }
     }
 }
 
@@ -121,11 +137,39 @@ pub enum CapScope {
     Training(String),
     FinalCohort,
 }
+#[derive(Clone, Debug, PartialEq)]
+enum CapThresholds {
+    Shared(Option<f64>),
+    PerOccasion(Vec<Option<f64>>),
+}
+impl CapThresholds {
+    fn shared(&self) -> Option<f64> {
+        match self {
+            Self::Shared(t) => *t,
+            Self::PerOccasion(_) => None,
+        }
+    }
+    fn at(&self, occasion: usize) -> Result<Option<f64>> {
+        match self {
+            Self::Shared(t) => Ok(*t),
+            Self::PerOccasion(ts) => ts
+                .get(occasion)
+                .copied()
+                .ok_or(DataError("cap occasion index out of range")),
+        }
+    }
+    fn by_occasion(&self, waves: usize) -> Vec<Option<f64>> {
+        match self {
+            Self::Shared(t) => vec![*t; waves],
+            Self::PerOccasion(ts) => ts.clone(),
+        }
+    }
+}
 #[derive(Debug)]
 pub struct PooledCap<C = [FactorCounts; 2]> {
     arm: String,
     scope: CapScope,
-    threshold: f64,
+    thresholds: CapThresholds,
     trim: Trim,
     counts: C,
 }
@@ -138,14 +182,23 @@ impl PooledCap {
         trim: f64,
     ) -> Result<Option<Self>> {
         let trim = Trim::try_from(trim).map_err(DataError)?;
+        Self::fit_with_trim(arm, scope, rows, trim)
+    }
+
+    pub fn fit_with_trim(
+        arm: &str,
+        scope: CapScope,
+        rows: &[[RawJointStepFactor; 2]],
+        trim: Trim,
+    ) -> Result<Option<Self>> {
         if !trim.is_trimmed() {
             return Ok(None);
         }
-        let (threshold, counts) = pooled_threshold(arm, &scope, rows, 2, trim.value())?;
+        let (thresholds, counts) = fit_cap_thresholds(arm, &scope, rows, 2, trim)?;
         Ok(Some(Self {
             arm: arm.into(),
             scope,
-            threshold,
+            thresholds,
             trim,
             counts: counts.try_into().expect("two occasions"),
         }))
@@ -161,6 +214,15 @@ impl MultiWaveCap {
         trim: f64,
     ) -> Result<Option<Self>> {
         let trim = Trim::try_from(trim).map_err(DataError)?;
+        Self::fit_multi_wave_with_trim(arm, scope, rows, trim)
+    }
+
+    pub fn fit_multi_wave_with_trim(
+        arm: &str,
+        scope: CapScope,
+        rows: &[Vec<RawJointStepFactor>],
+        trim: Trim,
+    ) -> Result<Option<Self>> {
         if !trim.is_trimmed() {
             return Ok(None);
         }
@@ -168,24 +230,36 @@ impl MultiWaveCap {
         if !(1..=crate::MAX_OCCASIONS).contains(&waves) {
             return Err(DataError("invalid cap pool width"));
         }
-        let (threshold, counts) = pooled_threshold(arm, &scope, rows, waves, trim.value())?;
+        let (thresholds, counts) = fit_cap_thresholds(arm, &scope, rows, waves, trim)?;
         Ok(Some(Self {
             arm: arm.into(),
             scope,
-            threshold,
+            thresholds,
             trim,
             counts,
         }))
     }
 }
 
-fn pooled_threshold<'a, R: AsRef<[RawJointStepFactor<'a>]>>(
+fn type7_quantile(sorted: &[f64], p: f64) -> f64 {
+    let rank = (sorted.len() - 1) as f64 * p;
+    let lo = rank.floor() as usize;
+    let hi = rank.ceil() as usize;
+    let h = rank - rank.floor();
+    if h > 0.0 && sorted[hi] != sorted[lo] {
+        (1.0 - h) * sorted[lo] + h * sorted[hi]
+    } else {
+        sorted[lo]
+    }
+}
+
+fn fit_cap_thresholds<'a, R: AsRef<[RawJointStepFactor<'a>]>>(
     arm: &str,
     scope: &CapScope,
     rows: &[R],
     waves: usize,
-    trim: f64,
-) -> Result<(f64, Vec<FactorCounts>)> {
+    trim: Trim,
+) -> Result<(CapThresholds, Vec<FactorCounts>)> {
     if arm.is_empty() || rows.is_empty() {
         return Err(DataError("empty cap identity or pool"));
     }
@@ -207,43 +281,100 @@ fn pooled_threshold<'a, R: AsRef<[RawJointStepFactor<'a>]>>(
             reached = step.observation == ObservationState::TransitionObserved;
         }
     }
-    let mut values: Vec<_> = rows
-        .iter()
-        .flat_map(|r| r.as_ref())
-        .map(|raw| raw.value)
-        .collect();
-    values.sort_unstable_by(f64::total_cmp);
-    let rank = (values.len() - 1) as f64 * trim;
-    let lo = rank.floor() as usize;
-    let hi = rank.ceil() as usize;
-    let h = rank - rank.floor();
-    let threshold = if h > 0.0 && values[hi] != values[lo] {
-        (1.0 - h) * values[lo] + h * values[hi]
-    } else {
-        values[lo]
+    let thresholds = match trim.scope() {
+        TrimScope::PooledAll => {
+            let mut values: Vec<_> = rows
+                .iter()
+                .flat_map(|r| r.as_ref())
+                .map(|raw| raw.value)
+                .collect();
+            values.sort_unstable_by(f64::total_cmp);
+            let threshold = type7_quantile(&values, trim.value());
+            if threshold <= 0.0 {
+                return Err(DataError("degenerate zero cap"));
+            }
+            CapThresholds::Shared(Some(threshold))
+        }
+        TrimScope::PooledPositive => {
+            let mut values: Vec<_> = rows
+                .iter()
+                .flat_map(|r| r.as_ref())
+                .map(|raw| raw.value)
+                .filter(|&v| v > 0.0)
+                .collect();
+            if values.is_empty() {
+                CapThresholds::Shared(None)
+            } else {
+                values.sort_unstable_by(f64::total_cmp);
+                let threshold = type7_quantile(&values, trim.value());
+                if !threshold.is_finite() || threshold <= 0.0 {
+                    return Err(DataError("degenerate zero cap"));
+                }
+                CapThresholds::Shared(Some(threshold))
+            }
+        }
+        TrimScope::PerOccasionPositive => {
+            let mut buf = Vec::with_capacity(rows.len());
+            let mut per_wave = Vec::with_capacity(waves);
+            for t in 0..waves {
+                buf.clear();
+                for row in rows {
+                    let v = row.as_ref()[t].value;
+                    if v > 0.0 {
+                        buf.push(v);
+                    }
+                }
+                if buf.is_empty() {
+                    per_wave.push(None);
+                } else {
+                    buf.sort_unstable_by(f64::total_cmp);
+                    let threshold = type7_quantile(&buf, trim.value());
+                    if !threshold.is_finite() || threshold <= 0.0 {
+                        return Err(DataError("degenerate zero cap"));
+                    }
+                    per_wave.push(Some(threshold));
+                }
+            }
+            CapThresholds::PerOccasion(per_wave)
+        }
     };
-    if threshold <= 0.0 {
-        return Err(DataError("degenerate zero cap"));
-    }
     let mut counts = vec![FactorCounts::default(); waves];
     for row in rows {
-        for (raw, count) in row.as_ref().iter().zip(&mut counts) {
+        for (t, (raw, count)) in row.as_ref().iter().zip(&mut counts).enumerate() {
             match raw.observation {
                 ObservationState::Unreached => count.unreached += 1,
                 ObservationState::ReachedCensored => count.reached_censored += 1,
                 ObservationState::TransitionObserved if raw.value == 0.0 => count.policy_zero += 1,
                 ObservationState::TransitionObserved => {
                     count.positive += 1;
-                    count.above_cap += usize::from(raw.value > threshold);
+                    let cap = thresholds.at(t)?;
+                    count.above_cap += usize::from(cap.is_some_and(|c| raw.value > c));
                 }
             }
         }
     }
-    Ok((threshold, counts))
+    Ok((thresholds, counts))
 }
 impl<C> PooledCap<C> {
+    /// Legacy shared scalar threshold for pooled-all caps.
+    ///
+    /// # Panics
+    /// Panics if called on a per-occasion cap or an empty positive-only pool.
+    /// Prefer [`Self::shared_threshold`] or [`Self::threshold_at`].
     pub fn threshold(&self) -> f64 {
-        self.threshold
+        self.shared_threshold().expect("shared scalar threshold")
+    }
+    pub fn shared_threshold(&self) -> Option<f64> {
+        self.thresholds.shared()
+    }
+    pub fn threshold_at(&self, occasion: usize) -> Result<Option<f64>> {
+        self.thresholds.at(occasion)
+    }
+    pub fn thresholds_for_waves(&self, waves: usize) -> Vec<Option<f64>> {
+        self.thresholds.by_occasion(waves)
+    }
+    pub fn trim(&self) -> Trim {
+        self.trim
     }
     pub fn scope(&self) -> &CapScope {
         &self.scope
@@ -262,9 +393,32 @@ impl<C> PooledCap<C> {
         if raw.arm != self.arm || raw.cap_scope != &self.scope {
             return Err(DataError("factor arm or cap scope differs from fitted cap"));
         }
+        let threshold = match &self.thresholds {
+            CapThresholds::Shared(t) => *t,
+            CapThresholds::PerOccasion(_) => {
+                return Err(DataError("per-occasion cap requires occasion index"));
+            }
+        };
         Ok(RegularisedJointStepFactor {
             raw,
-            threshold: self.threshold,
+            threshold,
+            occasion: None,
+            trim: self.trim,
+        })
+    }
+    pub fn apply_at<'a>(
+        &self,
+        occasion: usize,
+        raw: RawJointStepFactor<'a>,
+    ) -> Result<RegularisedJointStepFactor<'a>> {
+        if raw.arm != self.arm || raw.cap_scope != &self.scope {
+            return Err(DataError("factor arm or cap scope differs from fitted cap"));
+        }
+        let threshold = self.thresholds.at(occasion)?;
+        Ok(RegularisedJointStepFactor {
+            raw,
+            threshold,
+            occasion: matches!(self.thresholds, CapThresholds::PerOccasion(_)).then_some(occasion),
             trim: self.trim,
         })
     }
@@ -316,8 +470,24 @@ pub fn occasion_support<
     skip: &[bool],
     cap: Option<f64>,
 ) -> Result<Vec<Support>> {
+    let caps = vec![cap; skip.len()];
+    occasion_support_with_caps(weights, steps, ratios, skip, &caps)
+}
+
+pub fn occasion_support_with_caps<
+    'a,
+    J: AsRef<[RawJointStepFactor<'a>]>,
+    R: AsRef<[Option<RawExposureRatio>]>,
+>(
+    weights: impl ExactSizeIterator<Item = f64>,
+    steps: &[J],
+    ratios: &[R],
+    skip: &[bool],
+    caps: &[Option<f64>],
+) -> Result<Vec<Support>> {
     let waves = skip.len();
     if weights.len() == 0
+        || caps.len() != waves
         || weights.len() != steps.len()
         || steps.len() != ratios.len()
         || steps.iter().any(|v| v.as_ref().len() != waves)
@@ -358,7 +528,7 @@ pub fn occasion_support<
                     }
                 }
             }
-            stats.positive_above_cap += usize::from(cap.is_some_and(|c| v > c));
+            stats.positive_above_cap += usize::from(caps[t].is_some_and(|c| v > c));
             extreme_joint[t] += usize::from(!(0.1..=10.0).contains(&v));
             // A zero step removes this row from the current and later cumulative ESS.
             if v == 0.0 {
@@ -370,6 +540,7 @@ pub fn occasion_support<
         }
     }
     for (t, stats) in support.iter_mut().enumerate() {
+        let cap = caps[t];
         stats.skipped_identity_exposure_law = skip[t];
         stats.exposure_ratio_outside_fraction =
             (stats.reached > 0).then(|| extreme_ratio[t] as f64 / stats.reached as f64);
@@ -431,6 +602,19 @@ pub fn compute_multi_wave_factors<'a>(
     scope: &'a CapScope,
     trim: f64,
 ) -> Result<MultiWaveArmFactors<'a>> {
+    let trim = Trim::try_from(trim).map_err(DataError)?;
+    compute_multi_wave_factors_with_trim(rows, laws, policies, skip, arm, scope, trim)
+}
+
+pub fn compute_multi_wave_factors_with_trim<'a>(
+    rows: &[crate::MultiWaveRow<'_>],
+    laws: &BTreeMap<String, Vec<Option<Law>>>,
+    policies: &[impl AsRef<TransitionKernel>],
+    skip: &[bool],
+    arm: &'a str,
+    scope: &'a CapScope,
+    trim: Trim,
+) -> Result<MultiWaveArmFactors<'a>> {
     multi_wave_factor_window(
         rows,
         laws,
@@ -438,7 +622,7 @@ pub fn compute_multi_wave_factors<'a>(
         skip,
         arm,
         scope,
-        FactorWindow::Whole { trim },
+        FactorWindow::WholeTrim(trim),
     )
 }
 
@@ -447,6 +631,7 @@ pub fn compute_multi_wave_factors<'a>(
 #[derive(Clone, Copy)]
 pub enum FactorWindow {
     Whole { trim: f64 },
+    WholeTrim(Trim),
     UncappedFrom(usize),
 }
 
@@ -460,8 +645,9 @@ pub fn multi_wave_factor_window<'a>(
     window: FactorWindow,
 ) -> Result<MultiWaveArmFactors<'a>> {
     let (start, trim) = match window {
-        FactorWindow::Whole { trim } => (0, trim),
-        FactorWindow::UncappedFrom(start) => (start, 1.0),
+        FactorWindow::Whole { trim } => (0, Trim::try_from(trim).map_err(DataError)?),
+        FactorWindow::WholeTrim(trim) => (0, trim),
+        FactorWindow::UncappedFrom(start) => (start, Trim::UNTRIMMED),
     };
     let waves = policies.len();
     if !(1..=crate::MAX_OCCASIONS).contains(&waves)
@@ -514,13 +700,16 @@ pub fn multi_wave_factor_window<'a>(
         steps.push(joint);
         ratios.push(exposure);
     }
-    let cap = MultiWaveCap::fit_multi_wave(arm, scope.clone(), &steps, trim)?;
-    let support = occasion_support(
+    let cap = MultiWaveCap::fit_multi_wave_with_trim(arm, scope.clone(), &steps, trim)?;
+    let caps = cap
+        .as_ref()
+        .map_or_else(|| vec![None; waves - start], |c| c.thresholds_for_waves(waves - start));
+    let support = occasion_support_with_caps(
         rows.iter().map(|r| r.weight),
         &steps,
         &ratios,
         &skip[start..],
-        cap.as_ref().map(PooledCap::threshold),
+        &caps,
     )?;
     let raw_exposure_ratios = ratios
         .into_iter()

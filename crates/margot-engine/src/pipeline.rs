@@ -10,7 +10,7 @@ use margot_core::{
     encoding::{ordered_digest, ordered_sequence},
     OutcomeKind, RegularisationStatus, SamplingUnit,
 };
-pub use margot_core::{InferenceRequest, Trim, WeightMechanism};
+pub use margot_core::{InferenceRequest, Trim, TrimScope, WeightMechanism};
 use margot_data::*;
 use margot_learners::{DesignMatrix, ResponseKind};
 pub use margot_sdr::RiskRatioEstimate;
@@ -40,6 +40,12 @@ pub(crate) const INFERENCE_CONVENTION: &str = "D = w*(phi-point)/mean(w). U sums
 pub(crate) const LEGACY_RECURSION: &str = concat!("Outer stage-one refits use the union of out-of-fold validation targets from {context}/inner/{f}. ",
             "Inner and penalty training sub-targets retain the nested approximation, with downstream predictions on the same training rows. Inner validation targets use held-out predictions and, under regularisation, a threshold fitted on the complementary training rows. ",
             "The final type-7 cap pools held-out joint factors after all fits are frozen.");
+pub(crate) const POSITIVE_POOLED_RECURSION: &str = concat!("Outer stage-one refits use the union of out-of-fold validation targets from {context}/inner/{f}. ",
+            "Inner and penalty training sub-targets retain the nested approximation, with downstream predictions on the same training rows. Inner validation targets use held-out predictions and, under regularisation, a positive-only threshold fitted on the complementary training rows. ",
+            "The final type-7 cap pools strictly positive held-out joint factors after all fits are frozen.");
+pub(crate) const PER_OCCASION_POSITIVE_RECURSION: &str = concat!("Outer stage-one refits use the union of out-of-fold validation targets from {context}/inner/{f}. ",
+            "Inner and penalty training sub-targets retain the nested approximation, with downstream predictions on the same training rows. Inner validation targets use held-out predictions and, under regularisation, per-occasion positive-only thresholds fitted on the complementary training rows. ",
+            "The final type-7 caps are fitted per occasion over strictly positive held-out joint factors after all fits are frozen.");
 
 const ARMS: [&str; 2] = ["natural", "shift"];
 
@@ -1337,7 +1343,7 @@ impl Runner<'_> {
             self.training_factors.push(TrainingFactors {
                 context: context.into(),
                 arm: arm_name,
-                threshold: cap.as_ref().map(PooledCap::threshold),
+                threshold: cap.as_ref().and_then(PooledCap::shared_threshold),
                 raw_digest: ordered_digest(&ordered_sequence(
                     training
                         .iter()
@@ -1370,7 +1376,7 @@ impl Runner<'_> {
                         .into());
                     }
                     let h = match &cap {
-                        Some(c) => c.apply(joint[1])?.value(),
+                        Some(c) => c.apply_at(1, joint[1])?.value(),
                         None => joint[1].value(),
                     };
                     let target = if h == 0.0 {
@@ -1558,15 +1564,16 @@ fn cap(
     scope: &CapScope,
     steps: &[[RawJointStepFactor; 2]],
 ) -> Result<Option<PooledCap>> {
-    Ok(PooledCap::fit(arm, scope.clone(), steps, trim.value())?)
+    Ok(PooledCap::fit_with_trim(arm, scope.clone(), steps, trim)?)
 }
 fn support(rows: &[BaselineRow<'_>], raw: &Factors<'_>, cap: Option<&PooledCap>) -> [Support; 2] {
-    occasion_support(
+    let caps = cap.map_or_else(|| vec![None; 2], |c| c.thresholds_for_waves(2));
+    occasion_support_with_caps(
         rows.iter().map(|r| r.weight),
         &raw.steps,
         &raw.ratios,
         &raw.skip_exposure,
-        cap.map(PooledCap::threshold),
+        &caps,
     )
     .expect("validated two-occasion factor rows")
     .try_into()
@@ -1582,7 +1589,7 @@ fn factor_report(
     let mut report = ArmFactors {
         raw_joint: BTreeMap::new(),
         raw_exposure_ratios: BTreeMap::new(),
-        threshold: cap.map(PooledCap::threshold),
+        threshold: cap.and_then(PooledCap::shared_threshold),
         shared_law_digest: digests.shared.clone(),
         exposure_digest: digests.exposure.clone(),
         observation_digest: digests.observation.clone(),
@@ -2201,8 +2208,8 @@ pub(crate) fn run_on_folds(
             let steps = raw[a].steps[i];
             let factors = if let Some(c) = &caps[a] {
                 [
-                    StepFactor::Capped(c.apply(steps[0])?),
-                    StepFactor::Capped(c.apply(steps[1])?),
+                    StepFactor::Capped(c.apply_at(0, steps[0])?),
+                    StepFactor::Capped(c.apply_at(1, steps[1])?),
                 ]
             } else {
                 steps.map(StepFactor::Uncapped)
@@ -2310,7 +2317,11 @@ pub(crate) fn run_on_folds(
         sampling_unit,
         independent_units: result.independent_units,
         inference_convention: INFERENCE_CONVENTION,
-        recursion: LEGACY_RECURSION,
+        recursion: match config.trim.scope() {
+            TrimScope::PooledAll => LEGACY_RECURSION,
+            TrimScope::PooledPositive => POSITIVE_POOLED_RECURSION,
+            TrimScope::PerOccasionPositive => PER_OCCASION_POSITIVE_RECURSION,
+        },
         fold_digest: folds.row_digest().into(),
         outer_membership: if detail.is_full() {
             folds.membership().map(|(id, f)| (id.into(), f)).collect()

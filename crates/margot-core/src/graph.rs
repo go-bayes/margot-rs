@@ -342,20 +342,38 @@ impl<'a> Builder<'a> {
             .collect();
         let (key, random) = match key_seed {
             Some((key, s)) => (key, Some(s)),
-            None => (
-                digest(&(
-                    kind,
-                    context,
-                    role,
-                    arm_semantics,
-                    &self.parts.sets[set].membership_digest,
-                    &self.parts.sets[set].metadata_digest,
-                    &dependency_keys,
-                    self.req.study.trim.value(),
-                    combination,
-                )),
-                None,
-            ),
+            None => {
+                let trim_scope = self.req.study.trim.scope();
+                let key = if matches!(kind, "training_cap" | "final_cap")
+                    && !trim_scope.is_pooled_all()
+                {
+                    digest(&(
+                        kind,
+                        context,
+                        role,
+                        arm_semantics,
+                        &self.parts.sets[set].membership_digest,
+                        &self.parts.sets[set].metadata_digest,
+                        &dependency_keys,
+                        self.req.study.trim.value(),
+                        trim_scope,
+                        combination,
+                    ))
+                } else {
+                    digest(&(
+                        kind,
+                        context,
+                        role,
+                        arm_semantics,
+                        &self.parts.sets[set].membership_digest,
+                        &self.parts.sets[set].metadata_digest,
+                        &dependency_keys,
+                        self.req.study.trim.value(),
+                        combination,
+                    ))
+                };
+                (key, None)
+            }
         };
         self.tasks.push(Task {
             id,

@@ -32,7 +32,8 @@ margotrs_lmtp_policy_mean(
   retain_input_json = FALSE,
   overwrite = FALSE,
   allow_in_repo = FALSE,
-  bin = NULL
+  bin = NULL,
+  trim_scope = "pooled_all"
 )
 }
 \arguments{
@@ -93,6 +94,12 @@ flags (default \code{TRUE}).}
 \item{overwrite, allow_in_repo}{Directory safety guards.}
 
 \item{bin}{Optional path to the \code{margot-rs} executable.}
+
+\item{trim_scope}{Quantile population for \code{trim}: \code{"pooled_all"} (default,
+all rows and occasions including structural zeros), \code{"pooled_positive"}
+(strictly positive step factors pooled across occasions), or
+\code{"per_occasion_positive"} (strictly positive step factors per occasion).
+Canonicalises to \code{"pooled_all"} when \code{trim = 1.0}.}
 }
 \value{
 A lean disk-backed \code{"margotrs_fit"} (\code{"margotrs_lmtp_policy_mean"})

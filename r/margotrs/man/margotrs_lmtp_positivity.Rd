@@ -25,7 +25,8 @@ margotrs_lmtp_positivity(
   retain_input_json = FALSE,
   overwrite = FALSE,
   allow_in_repo = FALSE,
-  bin = NULL
+  bin = NULL,
+  trim_scope = "pooled_all"
 )
 }
 \arguments{
@@ -72,6 +73,12 @@ timings omission.}
 \item{overwrite, allow_in_repo}{Standard directory safety guards.}
 
 \item{bin}{Optional path to the \code{margot-rs} executable.}
+
+\item{trim_scope}{Quantile population for \code{trim}: \code{"pooled_all"} (default,
+all rows and occasions including structural zeros), \code{"pooled_positive"}
+(strictly positive step factors pooled across occasions), or
+\code{"per_occasion_positive"} (strictly positive step factors per occasion).
+Ignored when \code{trim} is \code{NULL} or \code{1.0}.}
 }
 \value{
 An object of class \code{"margotrs_positivity"}.

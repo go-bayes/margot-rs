@@ -8,6 +8,20 @@ NULL
 
 .margotrs_or <- function(a, b) if (is.null(a)) b else a
 
+.margotrs_normalise_trim_scope <- function(trim, trim_scope = NULL) {
+  if (is.null(trim_scope) || (length(trim_scope) == 1L && is.na(trim_scope))) {
+    return("pooled_all")
+  }
+  if (!is.character(trim_scope) || length(trim_scope) != 1L || !is.null(dim(trim_scope))) {
+    stop("trim_scope must be one of 'pooled_all', 'pooled_positive', 'per_occasion_positive'", call. = FALSE)
+  }
+  scope <- match.arg(trim_scope, c("pooled_all", "pooled_positive", "per_occasion_positive"))
+  if (!is.null(trim) && is.numeric(trim) && length(trim) == 1L && is.finite(trim) && trim == 1) {
+    return("pooled_all")
+  }
+  scope
+}
+
 .margotrs_is_true_vec <- function(x) !is.na(x) & as.logical(x)
 
 .margotrs_flag <- function(value, name) {

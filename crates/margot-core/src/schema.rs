@@ -33,10 +33,43 @@ enum Profile {
     UncappedReference,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrimScope {
+    #[default]
+    PooledAll,
+    PooledPositive,
+    PerOccasionPositive,
+}
+
+impl TrimScope {
+    pub fn is_pooled_all(&self) -> bool {
+        *self == Self::PooledAll
+    }
+
+    pub fn is_positive_only(self) -> bool {
+        !self.is_pooled_all()
+    }
+
+    pub fn is_per_occasion(self) -> bool {
+        self == Self::PerOccasionPositive
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PooledAll => "pooled_all",
+            Self::PooledPositive => "pooled_positive",
+            Self::PerOccasionPositive => "per_occasion_positive",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(try_from = "TrimInput")]
 pub struct Trim {
     trim: f64,
+    #[serde(default, skip_serializing_if = "TrimScope::is_pooled_all")]
+    trim_scope: TrimScope,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +78,8 @@ struct TrimInput {
     trim: Option<f64>,
     #[serde(default, deserialize_with = "present")]
     profile: Option<Profile>,
+    #[serde(default)]
+    trim_scope: TrimScope,
 }
 
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -57,14 +92,20 @@ impl TryFrom<TrimInput> for Trim {
     type Error = &'static str;
 
     fn try_from(input: TrimInput) -> Result<Self, Self::Error> {
+        if matches!(input.profile, Some(Profile::PooledQuantile99))
+            && input.trim_scope.is_positive_only()
+        {
+            return Err("legacy pooled_quantile99 profile cannot be combined with a positive-only trim_scope");
+        }
         let legacy = input.profile.map(|profile| match profile {
             Profile::PooledQuantile99 => 0.99,
             Profile::UncappedReference => 1.0,
         });
-        match (input.trim, legacy) {
-            (Some(trim), Some(alias)) if trim != alias => Err("profile and trim disagree"),
-            (trim, alias) => Self::try_from(trim.or(alias).ok_or("expected trim or profile")?),
-        }
+        let value = match (input.trim, legacy) {
+            (Some(trim), Some(alias)) if trim != alias => return Err("profile and trim disagree"),
+            (trim, alias) => trim.or(alias).ok_or("expected trim or profile")?,
+        };
+        Self::with_scope(value, input.trim_scope)
     }
 }
 
@@ -72,19 +113,34 @@ impl TryFrom<f64> for Trim {
     type Error = &'static str;
 
     fn try_from(trim: f64) -> Result<Self, Self::Error> {
-        if trim > 0.0 && trim <= 1.0 {
-            Ok(Self { trim })
-        } else {
-            Err("trim must be a finite number in (0, 1]")
-        }
+        Self::with_scope(trim, TrimScope::PooledAll)
     }
 }
 
 impl Trim {
-    pub const UNTRIMMED: Self = Self { trim: 1.0 };
+    pub const UNTRIMMED: Self = Self {
+        trim: 1.0,
+        trim_scope: TrimScope::PooledAll,
+    };
+
+    pub fn with_scope(trim: f64, trim_scope: TrimScope) -> Result<Self, &'static str> {
+        if trim > 0.0 && trim <= 1.0 {
+            if trim == 1.0 {
+                Ok(Self::UNTRIMMED)
+            } else {
+                Ok(Self { trim, trim_scope })
+            }
+        } else {
+            Err("trim must be a finite number in (0, 1]")
+        }
+    }
 
     pub fn value(self) -> f64 {
         self.trim
+    }
+
+    pub fn scope(self) -> TrimScope {
+        self.trim_scope
     }
 
     pub fn is_trimmed(self) -> bool {
@@ -381,6 +437,8 @@ pub struct PlanReport {
     pub canonical_encoding: String,
     pub request_digest: Option<String>,
     pub trim: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trim_scope: Option<TrimScope>,
     pub regularisation_status: Option<RegularisationStatus>,
     pub regularisation_note: Option<&'static str>,
     pub canonical_request: serde_json::Value,

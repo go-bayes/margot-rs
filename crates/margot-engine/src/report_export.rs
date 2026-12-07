@@ -6,7 +6,7 @@ use crate::{
 };
 use margot_core::{
     resources::ResourcePlan, Axis, Diagnostic, InferenceStatus, OutcomeKind, OverallStatus,
-    RegularisationStatus, TaskCountLedger, Trim,
+    RegularisationStatus, TaskCountLedger, Trim, TrimScope,
 };
 use margot_sdr::EstimateDiagnostics;
 use serde::{Deserialize, Serialize};
@@ -58,6 +58,8 @@ struct PlanView {
     status: OverallStatus,
     request_digest: Option<String>,
     trim: Option<f64>,
+    #[serde(default)]
+    trim_scope: Option<TrimScope>,
     regularisation_status: Option<RegularisationStatus>,
     regularisation_note: Option<String>,
     #[serde(default)]
@@ -635,6 +637,9 @@ impl<T: Serialize> RunView<T> {
             "interval_status": interval_status,
             "timings": self.timings,
         });
+        if !trim.scope().is_pooled_all() {
+            summary["trim_scope"] = json!(trim.scope());
+        }
         if self.schema_version == 2 {
             summary["occasions"] = json!(waves);
             summary["nesting_mode"] = json!(self.nesting_mode);
@@ -817,6 +822,9 @@ impl<T: Serialize> SingleArmRunView<T> {
         if let Some(bound) = self.chain_bound {
             summary["chain_bound"] = json!(bound);
         }
+        if !trim.scope().is_pooled_all() {
+            summary["trim_scope"] = json!(trim.scope());
+        }
         Ok(summary)
     }
 }
@@ -842,6 +850,8 @@ struct BatchView<T> {
     failed_outcomes: BTreeMap<String, crate::BatchOutcomeFailure>,
     batch_timings: Option<BatchTimings>,
     trim: Option<f64>,
+    #[serde(default)]
+    trim_scope: Option<TrimScope>,
     regularisation_status: Option<RegularisationStatus>,
     regularisation_note: Option<String>,
 }
@@ -865,6 +875,7 @@ impl<T: Serialize> BatchView<T> {
             .ok_or_else(|| io::Error::other("batch has no outcomes"))?
             .1;
         let trim = self.trim.unwrap_or_else(|| first.config.trim.value());
+        let trim_scope = self.trim_scope.unwrap_or_else(|| first.config.trim.scope());
         let status = self
             .regularisation_status
             .unwrap_or_else(|| first.config.trim.status());
@@ -896,13 +907,17 @@ impl<T: Serialize> BatchView<T> {
                 )))
             }
         };
-        Ok(json!({
+        let mut summary = json!({
             "report_type": "batch", "status": batch_status, "schema_version": version, "waves": waves,
             "trim": trim, "regularisation_status": status, "regularisation_note": note,
             "shared_laws_digest": self.shared_laws_digest, "outcomes": outcomes,
             "failed_outcomes": self.failed_outcomes, "batch_timings": self.batch_timings,
             "exposure_law_digests": self.exposure_law_digests, "policy_kind": self.policy_kind,
-        }))
+        });
+        if !trim_scope.is_pooled_all() {
+            summary["trim_scope"] = json!(trim_scope);
+        }
+        Ok(summary)
     }
 }
 
@@ -927,6 +942,8 @@ struct SingleArmBatchView<T> {
     failed_outcomes: BTreeMap<String, crate::BatchOutcomeFailure>,
     batch_timings: Option<BatchTimings>,
     trim: Option<f64>,
+    #[serde(default)]
+    trim_scope: Option<TrimScope>,
     regularisation_status: Option<RegularisationStatus>,
     regularisation_note: Option<String>,
 }
@@ -948,6 +965,7 @@ impl<T: Serialize> SingleArmBatchView<T> {
             .ok_or_else(|| io::Error::other("batch has no outcomes"))?
             .1;
         let trim = self.trim.unwrap_or_else(|| first.config.trim.value());
+        let trim_scope = self.trim_scope.unwrap_or_else(|| first.config.trim.scope());
         let status = self
             .regularisation_status
             .unwrap_or_else(|| first.config.trim.status());
@@ -982,14 +1000,18 @@ impl<T: Serialize> SingleArmBatchView<T> {
                 )))
             }
         };
-        Ok(json!({
+        let mut summary = json!({
             "report_type": "batch", "estimation_mode": "single_arm", "status": batch_status,
             "schema_version": version, "waves": waves,
             "trim": trim, "regularisation_status": status, "regularisation_note": note,
             "shared_laws_digest": self.shared_laws_digest, "outcomes": outcomes,
             "failed_outcomes": self.failed_outcomes, "batch_timings": self.batch_timings,
             "exposure_law_digests": self.exposure_law_digests, "policy_kind": self.policy_kind,
-        }))
+        });
+        if !trim_scope.is_pooled_all() {
+            summary["trim_scope"] = json!(trim_scope);
+        }
+        Ok(summary)
     }
 }
 
@@ -1901,10 +1923,14 @@ impl PlanView {
         }
         let legacy = serde_json::from_value::<Trim>(self.canonical_request["study"].clone()).ok();
         let trim = self.trim.or_else(|| legacy.map(Trim::value));
+        let trim_scope = self
+            .trim_scope
+            .or_else(|| legacy.map(Trim::scope))
+            .filter(|s| !s.is_pooled_all());
         let status = self
             .regularisation_status
             .or_else(|| legacy.map(Trim::status));
-        Ok(json!({
+        let mut summary = json!({
             "report_type": "plan",
             "schema_version": version,
             "status": self.status,
@@ -1917,7 +1943,11 @@ impl PlanView {
             "task_counts": self.graph.map(|g| g.ledger),
             "memory_envelope": self.resources,
             "diagnostics": self.diagnostics,
-        }))
+        });
+        if let Some(scope) = trim_scope {
+            summary["trim_scope"] = json!(scope);
+        }
+        Ok(summary)
     }
 }
 
@@ -2917,11 +2947,33 @@ fn write_positivity_text(out: &mut impl Write, s: &Value) -> io::Result<()> {
             }
         }
         if let Some(basis) = policy["preview_cap"]["preview_basis"].as_str() {
+            let cap = &policy["preview_cap"];
+            let scope_tag = cap["trim_scope"]
+                .as_str()
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default();
+            let cap_text = if let Some(by_occ) = cap["thresholds_by_occasion"].as_array() {
+                let parts: Vec<String> = by_occ
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        if v.is_null() {
+                            format!("occ {}: empty", i + 1)
+                        } else {
+                            format!("occ {}: {}", i + 1, field(v))
+                        }
+                    })
+                    .collect();
+                parts.join(", ")
+            } else if cap["threshold"].is_null() {
+                "empty".to_owned()
+            } else {
+                field(&cap["threshold"])
+            };
             writeln!(
                 out,
-                "  Preview cap {} ({basis}), capped ESS {}",
-                field(&policy["preview_cap"]["threshold"]),
-                show(&policy["preview_cap"], "capped_ess")
+                "  Preview cap {cap_text}{scope_tag} ({basis}), capped ESS {}",
+                show(cap, "capped_ess")
             )?;
         }
     }
@@ -2942,6 +2994,20 @@ const POSITIVITY_POLICIES: &[&str] = &[
     "fraction_positive_above_cap",
     "retained_factor_mass_fraction",
     "capped_ess",
+];
+const POSITIVITY_POLICIES_SCOPED: &[&str] = &[
+    "policy_name",
+    "policy_kind",
+    "policy",
+    "blocking_reasons",
+    "preview_basis",
+    "trim",
+    "threshold",
+    "fraction_positive_above_cap",
+    "retained_factor_mass_fraction",
+    "capped_ess",
+    "trim_scope",
+    "thresholds_by_occasion",
 ];
 const POSITIVITY_SUPPORT: &[&str] = &[
     "diagnostic",
@@ -2987,6 +3053,51 @@ const POSITIVITY_SUPPORT: &[&str] = &[
     "retention_ess_ratio",
     "retention_cluster_ess_ratio",
 ];
+const POSITIVITY_SUPPORT_SCOPED: &[&str] = &[
+    "diagnostic",
+    "policy_name",
+    "occasion",
+    "reached",
+    "unreached",
+    "reached_weight_sum",
+    "exposure_law_digest",
+    "zero_observed_mass",
+    "missing_predictions",
+    "min_positive_observed_mass",
+    "observed_mass_quantiles",
+    "weighted_brier_score",
+    "weighted_log_loss",
+    "observed_next",
+    "censored_next",
+    "weighted_retention_rate",
+    "zero_q_on_observed",
+    "min_positive_q_on_observed",
+    "observed_q_quantiles",
+    "policy_zero_count",
+    "policy_zero_fraction",
+    "mechanical_branch_count",
+    "mechanical_branch_fraction",
+    "mechanical_constants",
+    "estimated_positive_count",
+    "estimated_zero_count",
+    "invalid_ratio_count",
+    "upper_tail_gt_10_fraction",
+    "lower_tail_lt_0_1_fraction",
+    "ratio_quantiles",
+    "weighted_mean_ratio",
+    "zero_fitted_destination_mass_count",
+    "weighted_unsupported_policy_mass",
+    "unseen_demanded_level_in_training_fold_count",
+    "exposure_ess",
+    "exposure_cluster_ess",
+    "exposure_ess_ratio",
+    "exposure_cluster_ess_ratio",
+    "retention_ess",
+    "retention_cluster_ess",
+    "retention_ess_ratio",
+    "retention_cluster_ess_ratio",
+    "cap_threshold",
+];
 const POSITIVITY_LEVELS: &[&str] = &[
     "diagnostic",
     "policy_name",
@@ -3010,51 +3121,74 @@ fn positivity_tables(s: &Value) -> io::Result<BTreeMap<&'static str, Vec<Value>>
     let mut policies = Vec::new();
     let mut support = Vec::new();
     let mut levels = Vec::new();
-    let mut add_wave = |diagnostic: &str, name: Option<&str>, wave: &Value, key: &str| {
-        let mut row = wave.as_object().cloned().ok_or_else(|| {
-            io::Error::other(format!("expected a JSON object for {diagnostic} occasion"))
-        })?;
-        row.insert("diagnostic".into(), json!(diagnostic));
-        row.insert("policy_name".into(), json!(name));
-        for (prefix, ess) in [
-            ("exposure", "exposure_only"),
-            ("retention", "pre_outcome_retention_adjusted"),
-        ] {
-            if !wave[ess].is_null() {
-                for metric in ["ess", "ess_ratio", "cluster_ess", "cluster_ess_ratio"] {
-                    row.insert(format!("{prefix}_{metric}"), wave[ess][metric].clone());
-                }
-            }
-        }
-        support.push(Value::Object(row));
-        for level in wave[key].as_array().into_iter().flatten() {
-            let mut row = level.as_object().cloned().ok_or_else(|| {
-                io::Error::other(format!(
-                    "expected a JSON object for {diagnostic} {key} entry"
-                ))
+    let mut add_wave =
+        |diagnostic: &str, name: Option<&str>, wave: &Value, key: &str, cap: Option<Value>| {
+            let mut row = wave.as_object().cloned().ok_or_else(|| {
+                io::Error::other(format!("expected a JSON object for {diagnostic} occasion"))
             })?;
             row.insert("diagnostic".into(), json!(diagnostic));
             row.insert("policy_name".into(), json!(name));
-            row.insert("occasion".into(), wave["occasion"].clone());
-            levels.push(Value::Object(row));
-        }
-        Ok::<_, io::Error>(())
-    };
+            if let Some(cap_val) = cap {
+                row.insert("cap_threshold".into(), cap_val);
+            }
+            for (prefix, ess) in [
+                ("exposure", "exposure_only"),
+                ("retention", "pre_outcome_retention_adjusted"),
+            ] {
+                if !wave[ess].is_null() {
+                    for metric in ["ess", "ess_ratio", "cluster_ess", "cluster_ess_ratio"] {
+                        row.insert(format!("{prefix}_{metric}"), wave[ess][metric].clone());
+                    }
+                }
+            }
+            support.push(Value::Object(row));
+            for level in wave[key].as_array().into_iter().flatten() {
+                let mut row = level.as_object().cloned().ok_or_else(|| {
+                    io::Error::other(format!(
+                        "expected a JSON object for {diagnostic} {key} entry"
+                    ))
+                })?;
+                row.insert("diagnostic".into(), json!(diagnostic));
+                row.insert("policy_name".into(), json!(name));
+                row.insert("occasion".into(), wave["occasion"].clone());
+                levels.push(Value::Object(row));
+            }
+            Ok::<_, io::Error>(())
+        };
     for wave in s["exposure_laws"].as_array().into_iter().flatten() {
-        add_wave("exposure_law", None, wave, "levels")?;
+        add_wave("exposure_law", None, wave, "levels", None)?;
     }
     for wave in s["observation_laws"].as_array().into_iter().flatten() {
-        add_wave("observation_law", None, wave, "levels")?;
+        add_wave("observation_law", None, wave, "levels", None)?;
     }
     for (name, policy) in s["policies"].as_object().into_iter().flatten() {
         let mut row = json!({"policy_name": name, "policy_kind": policy["policy_kind"],
             "policy": policy["policy"], "blocking_reasons": policy["blocking_reasons"]});
-        if let Some(cap) = policy["preview_cap"].as_object() {
+        let preview_cap = policy["preview_cap"].as_object();
+        if let Some(cap) = preview_cap {
             row.as_object_mut().expect("table row").extend(cap.clone());
         }
         policies.push(row);
-        for wave in policy["occasions"].as_array().into_iter().flatten() {
-            add_wave("policy", Some(name), wave, "prevalence")?;
+        let occasions = policy["occasions"].as_array();
+        let n_waves = occasions.map_or(0, Vec::len);
+        for (idx, wave) in occasions.into_iter().flatten().enumerate() {
+            let cap_val = preview_cap.and_then(|cap| {
+                if let Some(by_occ) = cap.get("thresholds_by_occasion").and_then(Value::as_array) {
+                    by_occ.get(idx).cloned()
+                } else {
+                    let preview_len = if cap.get("preview_basis").and_then(Value::as_str)
+                        == Some("pre_outcome_joint_through_q_T_minus_1")
+                    {
+                        n_waves.saturating_sub(1)
+                    } else {
+                        n_waves
+                    };
+                    (idx < preview_len)
+                        .then(|| cap.get("threshold").cloned())
+                        .flatten()
+                }
+            });
+            add_wave("policy", Some(name), wave, "prevalence", cap_val)?;
         }
     }
     Ok(BTreeMap::from([
@@ -3168,14 +3302,33 @@ fn export_into(dir: &Path, overwrite: bool, s: &Value) -> io::Result<Option<File
     let positivity = (s["report_type"] == "positivity")
         .then(|| positivity_tables(s))
         .transpose()?;
+    let has_scoped_preview = s["policies"].as_object().is_some_and(|map| {
+        map.values().any(|p| {
+            let cap = &p["preview_cap"];
+            cap.get("trim_scope").is_some_and(|v| !v.is_null())
+                || cap
+                    .get("thresholds_by_occasion")
+                    .is_some_and(|v| !v.is_null())
+        })
+    });
     let tables: &[(&str, &[&str])] = if positivity.is_some() {
-        &[
-            ("policies", POSITIVITY_POLICIES),
-            ("support", POSITIVITY_SUPPORT),
-            ("exposure_levels", POSITIVITY_LEVELS),
-            ("learning", LEARNING),
-            ("timings", TIMINGS),
-        ]
+        if has_scoped_preview {
+            &[
+                ("policies", POSITIVITY_POLICIES_SCOPED),
+                ("support", POSITIVITY_SUPPORT_SCOPED),
+                ("exposure_levels", POSITIVITY_LEVELS),
+                ("learning", LEARNING),
+                ("timings", TIMINGS),
+            ]
+        } else {
+            &[
+                ("policies", POSITIVITY_POLICIES),
+                ("support", POSITIVITY_SUPPORT),
+                ("exposure_levels", POSITIVITY_LEVELS),
+                ("learning", LEARNING),
+                ("timings", TIMINGS),
+            ]
+        }
     } else {
         &[
             ("estimates", ESTIMATES),

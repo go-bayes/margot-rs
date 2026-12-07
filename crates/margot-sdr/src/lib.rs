@@ -6,7 +6,7 @@
 //! functions and empirical cap thresholds fixed.
 
 pub use margot_core::{
-    InferenceRequest, OutcomeKind as OutcomeScale, SamplingUnit, Trim, WeightMechanism,
+    InferenceRequest, OutcomeKind as OutcomeScale, SamplingUnit, Trim, TrimScope, WeightMechanism,
 };
 use margot_data::{
     CapScope, DataError, ObservationState, RawJointStepFactor, RegularisedJointStepFactor,
@@ -22,6 +22,13 @@ pub enum StepFactor<'a> {
     Uncapped(RawJointStepFactor<'a>),
     Capped(RegularisedJointStepFactor<'a>),
 }
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ThresholdSlot {
+    Unseen,
+    Empty,
+    Numeric(f64),
+}
+
 impl StepFactor<'_> {
     fn raw_value(self) -> f64 {
         match self {
@@ -40,18 +47,45 @@ impl StepFactor<'_> {
     fn checked(
         self,
         arm: &str,
+        occasion: usize,
         trim: Trim,
         state: ObservationState,
-        cap: &mut Option<f64>,
+        slot: &mut ThresholdSlot,
     ) -> Result<f64> {
         let raw = match (trim.is_trimmed(), self) {
             (false, Self::Uncapped(raw)) => raw,
             (true, Self::Capped(f)) if f.trim() == trim => {
-                if cap.is_some_and(|c| c != f.threshold()) {
-                    return Err(DataError("multiple final thresholds for one arm"));
+                if trim.scope().is_per_occasion() && f.occasion() != Some(occasion) {
+                    return Err(DataError("step factor was capped for a different occasion"));
                 }
-                *cap = Some(f.threshold());
-                f.raw()
+                let raw = f.raw();
+                match f.threshold_opt() {
+                    Some(t) => {
+                        if !t.is_finite() || t <= 0.0 {
+                            return Err(DataError("invalid final threshold"));
+                        }
+                        match *slot {
+                            ThresholdSlot::Unseen => *slot = ThresholdSlot::Numeric(t),
+                            ThresholdSlot::Numeric(existing) if existing == t => {}
+                            _ => return Err(DataError("multiple final thresholds for one arm")),
+                        }
+                    }
+                    None => {
+                        if !trim.scope().is_positive_only() || raw.value() != 0.0 {
+                            return Err(DataError(
+                                "empty final threshold requires zero raw step factor under positive-only trim_scope",
+                            ));
+                        }
+                        match *slot {
+                            ThresholdSlot::Unseen => *slot = ThresholdSlot::Empty,
+                            ThresholdSlot::Empty => {}
+                            ThresholdSlot::Numeric(_) => {
+                                return Err(DataError("multiple final thresholds for one arm"));
+                            }
+                        }
+                    }
+                }
+                raw
             }
             _ => return Err(DataError("step factor does not match requested trim")),
         };
@@ -236,8 +270,8 @@ fn phi(
     } else {
         ReachedCensored
     };
-    let h1 = predictions.factors[0].checked(arm, trim, first, &mut scores.threshold)?;
-    let h2 = predictions.factors[1].checked(arm, trim, second, &mut scores.threshold)?;
+    let h1 = predictions.factors[0].checked(arm, 0, trim, first, scores.threshold_slot(0))?;
+    let h2 = predictions.factors[1].checked(arm, 1, trim, second, scores.threshold_slot(1))?;
     let next_shifted = [predictions.m2_shift, row.outcome];
     let natural = [predictions.m1_nat, predictions.m2_nat];
     scores.record(&predictions.factors, row.baseline_population_weight, |t| {
@@ -257,20 +291,46 @@ fn phi(
 
 struct ArmScores {
     augmented: Vec<f64>,
-    threshold: Option<f64>,
+    thresholds: Vec<ThresholdSlot>,
+    trim_scope: TrimScope,
     max_unweighted: Option<f64>,
     max_weighted: Option<f64>,
     correction_shift: Option<Vec<f64>>,
 }
 
 impl ArmScores {
-    fn new(n: usize, trim: Trim) -> Self {
+    fn new(n: usize, waves: usize, trim: Trim) -> Self {
+        let slots = if trim.scope().is_per_occasion() {
+            waves
+        } else {
+            1
+        };
         Self {
             augmented: Vec::with_capacity(n),
-            threshold: None,
+            thresholds: vec![ThresholdSlot::Unseen; slots],
+            trim_scope: trim.scope(),
             max_unweighted: Some(0.0),
             max_weighted: Some(0.0),
             correction_shift: trim.is_trimmed().then(|| Vec::with_capacity(n)),
+        }
+    }
+
+    fn threshold_slot(&mut self, occasion: usize) -> &mut ThresholdSlot {
+        if self.trim_scope.is_per_occasion() {
+            &mut self.thresholds[occasion]
+        } else {
+            &mut self.thresholds[0]
+        }
+    }
+
+    fn shared_threshold(&self) -> Option<f64> {
+        if self.trim_scope.is_per_occasion() {
+            None
+        } else {
+            match self.thresholds.first().copied() {
+                Some(ThresholdSlot::Numeric(t)) => Some(t),
+                _ => None,
+            }
         }
     }
 
@@ -658,8 +718,8 @@ pub fn estimate_paired_with_contributions<'a>(
         })
         .collect::<Result<_>>()?;
     let cohort = Baseline::new(ids, spec.sampling_unit)?;
-    let mut shifted_scores = ArmScores::new(rows.len(), spec.trim);
-    let mut natural_scores = ArmScores::new(rows.len(), spec.trim);
+    let mut shifted_scores = ArmScores::new(rows.len(), 2, spec.trim);
+    let mut natural_scores = ArmScores::new(rows.len(), 2, spec.trim);
 
     for row in rows {
         let shifted = phi(
@@ -798,6 +858,8 @@ fn finish_paired<'a>(
         .estimate
         .diagnostics
         .top_1pct_contrast_variance_share = top_1pct_variance_share(&contrast.centred_unit_totals);
+    let shifted_threshold = shifted_scores.shared_threshold();
+    let natural_threshold = natural_scores.shared_threshold();
     if let (Some(shifted), Some(natural)) = (
         shifted_scores.correction_shift,
         natural_scores.correction_shift,
@@ -814,8 +876,8 @@ fn finish_paired<'a>(
         independent_units,
         interval_unavailable_reasons: reasons,
         arm_covariance,
-        shifted_threshold: shifted_scores.threshold,
-        natural_threshold: natural_scores.threshold,
+        shifted_threshold,
+        natural_threshold,
     })
 }
 
@@ -842,7 +904,7 @@ fn finish_single_arm<'a>(
         estimate: policy.estimate,
         independent_units,
         interval_unavailable_reasons: reasons,
-        threshold: scores.threshold,
+        threshold: scores.shared_threshold(),
     })
 }
 
@@ -933,7 +995,7 @@ fn eval_multi_wave_arm(
         } else {
             ObservationState::ReachedCensored
         };
-        *h = p.factors[t].checked(arm, trim, state, &mut arm_scores.threshold)?;
+        *h = p.factors[t].checked(arm, t, trim, state, arm_scores.threshold_slot(t))?;
     }
     arm_scores.record(&p.factors, weight, |t| {
         let next = if t + 1 == waves {
@@ -1001,7 +1063,7 @@ pub fn evaluate_multi_wave_with_detail<'a>(
         return Err(DataError("invalid occasion count"));
     }
     let mut ids = Vec::with_capacity(rows.len());
-    let mut scores = std::array::from_fn(|_| ArmScores::new(rows.len(), spec.trim));
+    let mut scores = std::array::from_fn(|_| ArmScores::new(rows.len(), waves, spec.trim));
     let mut factors = vec![0.0; waves];
     for row in rows {
         validate_multi_wave_row(waves, &row.observed, row.outcome, outcome_scale)?;
@@ -1079,7 +1141,7 @@ pub fn evaluate_multi_wave_single_arm_with_detail<'a>(
         return Err(DataError("invalid occasion count"));
     }
     let mut ids = Vec::with_capacity(rows.len());
-    let mut scores = ArmScores::new(rows.len(), spec.trim);
+    let mut scores = ArmScores::new(rows.len(), waves, spec.trim);
     let mut factors = vec![0.0; waves];
     for row in rows {
         validate_multi_wave_row(waves, &row.observed, row.outcome, outcome_scale)?;

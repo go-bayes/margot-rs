@@ -274,3 +274,221 @@ fn retained_mass_uses_positive_observed_factors_and_handles_large_sums() {
     );
     assert!(MultiWaveCap::fit_multi_wave("arm", FINAL.clone(), &empty, 0.999).is_err());
 }
+
+#[test]
+fn exact_clipping_fixture_and_invariance_across_trim_scopes() {
+    use margot_core::{Trim, TrimScope};
+
+    let pos = |v: f64| RawJointStepFactor::from_observed_value("arm", &FINAL, v).unwrap();
+    let cens = || RawJointStepFactor::censored("arm", &FINAL);
+    let unr = || RawJointStepFactor::unreached("arm", &FINAL);
+    let pzero = || RawJointStepFactor::from_observed_value("arm", &FINAL, 0.0).unwrap();
+
+    // 1,500 baseline rows:
+    // Wave 1: 1,000 observed positive factors 1..=1000, 500 censored.
+    // Wave 2: 500 observed positive factors 2001..=2500, 500 censored, 500 unreached.
+    // Total steps = 3,000; exactly 1,500 positive and 1,500 zero.
+    let mut rows: Vec<Vec<RawJointStepFactor<'_>>> = Vec::with_capacity(1500);
+    for i in 0..500 {
+        rows.push(vec![pos((i + 1) as f64), pos((2001 + i) as f64)]);
+    }
+    for i in 500..1000 {
+        rows.push(vec![pos((i + 1) as f64), cens()]);
+    }
+    for _ in 1000..1500 {
+        rows.push(vec![cens(), unr()]);
+    }
+    let ratios = vec![vec![None, None]; rows.len()];
+    let weights = || std::iter::repeat_n(1.0, rows.len());
+
+    let fit_scope = |scope: TrimScope| {
+        let trim = Trim::with_scope(0.99, scope).unwrap();
+        let cap = MultiWaveCap::fit_multi_wave_with_trim("arm", FINAL.clone(), &rows, trim)
+            .unwrap()
+            .unwrap();
+        let caps = cap.thresholds_for_waves(2);
+        let sup =
+            occasion_support_with_caps(weights(), &rows, &ratios, &[false, false], &caps).unwrap();
+        (cap, sup)
+    };
+
+    // Pooled-all: 3,000 steps -> rank = 2999 * 0.99 = 2969.01 -> 30 strict exceedances on wave 2.
+    let (cap_all, sup_all) = fit_scope(TrimScope::PooledAll);
+    assert_eq!(cap_all.counts()[0].above_cap, 0);
+    assert_eq!(cap_all.counts()[1].above_cap, 30);
+    assert_eq!(sup_all[0].positive_above_cap, 0);
+    assert_eq!(sup_all[1].positive_above_cap, 30);
+    assert!((sup_all[1].fraction_positive_above_cap.unwrap() - 30.0 / 500.0).abs() < 1e-14);
+    assert!(cap_all.shared_threshold().is_some());
+
+    // Pooled-positive: 1,500 positive steps -> rank = 1499 * 0.99 = 1484.01 -> 15 strict exceedances on wave 2.
+    let (cap_pos, sup_pos) = fit_scope(TrimScope::PooledPositive);
+    assert_eq!(cap_pos.counts()[0].above_cap, 0);
+    assert_eq!(cap_pos.counts()[1].above_cap, 15);
+    assert_eq!(sup_pos[0].positive_above_cap, 0);
+    assert_eq!(sup_pos[1].positive_above_cap, 15);
+    assert!((sup_pos[1].fraction_positive_above_cap.unwrap() - 15.0 / 500.0).abs() < 1e-14);
+    assert!(cap_pos.shared_threshold().is_some());
+
+    // Per-occasion-positive: wave 1 has 1,000 positives (10 above cap = 1.0%); wave 2 has 500 positives (5 above cap = 1.0%).
+    let (cap_occ, sup_occ) = fit_scope(TrimScope::PerOccasionPositive);
+    assert_eq!(cap_occ.counts()[0].above_cap, 10);
+    assert_eq!(cap_occ.counts()[1].above_cap, 5);
+    assert_eq!(sup_occ[0].positive_above_cap, 10);
+    assert_eq!(sup_occ[1].positive_above_cap, 5);
+    assert!((sup_occ[0].fraction_positive_above_cap.unwrap() - 0.01).abs() < 1e-14);
+    assert!((sup_occ[1].fraction_positive_above_cap.unwrap() - 0.01).abs() < 1e-14);
+    assert_eq!(cap_occ.shared_threshold(), None);
+    assert!(cap_occ.apply(rows[0][0]).is_err());
+    let t0 = cap_occ.threshold_at(0).unwrap().unwrap();
+    let t1 = cap_occ.threshold_at(1).unwrap().unwrap();
+    assert!((t0 - 990.01).abs() < 1e-12);
+    assert!((t1 - 2495.01).abs() < 1e-12);
+    assert_eq!(sup_occ[0].cap_threshold, Some(t0));
+    assert_eq!(sup_occ[1].cap_threshold, Some(t1));
+    // Verify retained mass independently on wave 1.
+    let raw_sum_w1: f64 = (1..=1000).map(|v| v as f64).sum();
+    let cap_sum_w1: f64 = (1..=1000).map(|v| (v as f64).min(t0)).sum();
+    assert!(
+        (sup_occ[0].retained_factor_mass_fraction.unwrap() - cap_sum_w1 / raw_sum_w1).abs() < 1e-14
+    );
+
+    // Zero-invariance: adding zero-only rows preserves both positive-only thresholds bit-for-bit.
+    let mut with_zeros = rows.clone();
+    for _ in 0..500 {
+        with_zeros.push(vec![cens(), unr()]);
+        with_zeros.push(vec![pzero(), pzero()]);
+    }
+    let cap_pos_z = MultiWaveCap::fit_multi_wave_with_trim(
+        "arm",
+        FINAL.clone(),
+        &with_zeros,
+        Trim::with_scope(0.99, TrimScope::PooledPositive).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        cap_pos_z.shared_threshold().unwrap().to_bits(),
+        cap_pos.shared_threshold().unwrap().to_bits()
+    );
+    let cap_occ_z = MultiWaveCap::fit_multi_wave_with_trim(
+        "arm",
+        FINAL.clone(),
+        &with_zeros,
+        Trim::with_scope(0.99, TrimScope::PerOccasionPositive).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(cap_occ_z.thresholds_for_waves(2), cap_occ.thresholds_for_waves(2));
+
+    // Wave-invariance: scaling wave 2 positives leaves wave 1 per-occasion threshold unchanged.
+    let mut scaled_w2 = rows.clone();
+    for row in &mut scaled_w2[..500] {
+        row[1] = pos(row[1].value() * 10.0);
+    }
+    let cap_occ_w2 = MultiWaveCap::fit_multi_wave_with_trim(
+        "arm",
+        FINAL.clone(),
+        &scaled_w2,
+        Trim::with_scope(0.99, TrimScope::PerOccasionPositive).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        cap_occ_w2.threshold_at(0).unwrap().unwrap().to_bits(),
+        t0.to_bits()
+    );
+
+    // Small-n, ties, singleton, observed policy-zero wave, wholly empty positive pool, trim = 1.
+    let make_1w = |vals: &[f64]| vals.iter().map(|&v| vec![pos(v)]).collect::<Vec<_>>();
+    let r50 = make_1w(&(1..=50).map(|i| i as f64).collect::<Vec<_>>());
+    let c50 = MultiWaveCap::fit_multi_wave_with_trim(
+        "arm",
+        FINAL.clone(),
+        &r50,
+        Trim::with_scope(0.99, TrimScope::PerOccasionPositive).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!((c50.threshold_at(0).unwrap().unwrap() - 49.51).abs() < 1e-12);
+    assert_eq!(c50.counts()[0].above_cap, 1);
+
+    let r100 = make_1w(&(1..=100).map(|i| i as f64).collect::<Vec<_>>());
+    let c100 = MultiWaveCap::fit_multi_wave_with_trim(
+        "arm",
+        FINAL.clone(),
+        &r100,
+        Trim::with_scope(0.99, TrimScope::PerOccasionPositive).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!((c100.threshold_at(0).unwrap().unwrap() - 99.01).abs() < 1e-12);
+    assert_eq!(c100.counts()[0].above_cap, 1);
+
+    let mut tied_vals = vec![1.0; 48];
+    tied_vals.extend([2.0, 2.0]);
+    let rtied = make_1w(&tied_vals);
+    let ctied = MultiWaveCap::fit_multi_wave_with_trim(
+        "arm",
+        FINAL.clone(),
+        &rtied,
+        Trim::with_scope(0.99, TrimScope::PerOccasionPositive).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(ctied.threshold_at(0).unwrap(), Some(2.0));
+    assert_eq!(ctied.counts()[0].above_cap, 0);
+
+    let rsingle = make_1w(&[3.5]);
+    let csingle = MultiWaveCap::fit_multi_wave_with_trim(
+        "arm",
+        FINAL.clone(),
+        &rsingle,
+        Trim::with_scope(0.99, TrimScope::PerOccasionPositive).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(csingle.threshold_at(0).unwrap(), Some(3.5));
+
+    // Observed policy-zero wave 2: threshold_at(1) is None, wave 1 keeps its threshold.
+    let zero_w2 = vec![vec![pos(2.0), pzero()], vec![pos(4.0), pzero()]];
+    let czw2 = MultiWaveCap::fit_multi_wave_with_trim(
+        "arm",
+        FINAL.clone(),
+        &zero_w2,
+        Trim::with_scope(0.99, TrimScope::PerOccasionPositive).unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    assert!(czw2.threshold_at(0).unwrap().is_some());
+    assert_eq!(czw2.threshold_at(1).unwrap(), None);
+    // Applying empty occasion cap to a positive validation factor passes it through raw.
+    assert_eq!(czw2.apply_at(1, pos(9.0)).unwrap().value(), 9.0);
+
+    // Wholly empty positive pool: None threshold (no error) for positive-only scopes, error for pooled_all.
+    let all_zero = vec![vec![pzero(), pzero()], vec![cens(), unr()]];
+    for scope in [TrimScope::PooledPositive, TrimScope::PerOccasionPositive] {
+        let trim = Trim::with_scope(0.99, scope).unwrap();
+        let cap = MultiWaveCap::fit_multi_wave_with_trim("arm", FINAL.clone(), &all_zero, trim)
+            .unwrap()
+            .unwrap();
+        assert_eq!(cap.shared_threshold(), None);
+        assert_eq!(cap.threshold_at(0).unwrap(), None);
+        assert_eq!(cap.threshold_at(1).unwrap(), None);
+    }
+    assert!(MultiWaveCap::fit_multi_wave_with_trim(
+        "arm",
+        FINAL.clone(),
+        &all_zero,
+        Trim::with_scope(0.99, TrimScope::PooledAll).unwrap(),
+    )
+    .is_err());
+    assert!(MultiWaveCap::fit_multi_wave_with_trim(
+        "arm",
+        FINAL.clone(),
+        &all_zero,
+        Trim::with_scope(1.0, TrimScope::PerOccasionPositive).unwrap(),
+    )
+    .unwrap()
+    .is_none());
+}

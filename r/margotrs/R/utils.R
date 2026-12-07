@@ -19,8 +19,8 @@ NULL
 }
 
 .margotrs_nested_row_id <- function(person_vals, trial_vals) {
-  p_chr <- as.character(person_vals)
-  t_chr <- as.character(trial_vals)
+  p_chr <- .margotrs_format_ids(person_vals, "person")
+  t_chr <- .margotrs_format_ids(trial_vals, "trial")
   sprintf("%d:%s|%d:%s", nchar(p_chr, type = "bytes"), p_chr, nchar(t_chr, type = "bytes"), t_chr)
 }
 

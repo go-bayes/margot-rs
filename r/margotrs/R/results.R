@@ -742,7 +742,8 @@ margotrs_contrast.margotrs_fit <- function(
   allow_partial = FALSE,
   allow_degraded = FALSE,
   bin = NULL,
-  ...
+  ...,
+  cluster = NULL
 ) {
   scale <- match.arg(scale)
   .margotrs_flag(allow_partial, "allow_partial")
@@ -970,13 +971,13 @@ margotrs_contrast.margotrs_fit <- function(
       ref_lbl <- if (ref_is_natural_label) as.character(ref_obj$metadata$reference) else resolved_ref_pol
       row_i <- if (scale == "ratio") {
         tryCatch({
-          ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, allow_degraded = allow_degraded, bin = bin)
-          eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, allow_degraded = allow_degraded, bin = bin)
+          ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
+          eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
           .margotrs_contrast_row_from_eifs(ea, eb, scale = scale, conf_level = conf_level)
         }, margotrs_eif_unavailable = function(e) make_eif_unavail_row(p, y, ref_lbl, conditionMessage(e)))
       } else {
-        ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, allow_degraded = allow_degraded, bin = bin)
-        eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, allow_degraded = allow_degraded, bin = bin)
+        ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
+        eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
         .margotrs_contrast_row_from_eifs(ea, eb, scale = scale, conf_level = conf_level)
       }
       parts[[length(parts) + 1L]] <- row_i

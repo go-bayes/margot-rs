@@ -100,8 +100,8 @@ margotrs_lmtp_nested_spec <- function(
   if (anyNA(t_raw) || any(!nzchar(as.character(t_raw)))) {
     stop("trial column must not contain missing or empty values", call. = FALSE)
   }
-  p_chr <- as.character(p_raw)
-  t_chr <- as.character(t_raw)
+  p_chr <- .margotrs_format_ids(p_raw, person)
+  t_chr <- .margotrs_format_ids(t_raw, trial)
   n_persons <- length(unique(p_chr))
   if (n_persons < 2L) {
     stop("stacked nested trials require at least 2 distinct persons in '", person, "'", call. = FALSE)
@@ -131,7 +131,7 @@ margotrs_lmtp_nested_spec <- function(
   # Order unique trial origins canonically by their native type (never string-sorting numbers).
   if (is.numeric(t_raw) || is.integer(t_raw)) {
     uniq_vals <- sort(unique(t_raw))
-    uniq_trials <- as.character(uniq_vals)
+    uniq_trials <- .margotrs_format_ids(uniq_vals, trial)
   } else if (is.factor(t_raw)) {
     present <- unique(t_chr)
     uniq_trials <- levels(t_raw)[levels(t_raw) %in% present]
@@ -226,7 +226,15 @@ margotrs_lmtp_nested_spec <- function(
     while (w_col %in% names(work)) w_col <- paste0(w_col, "_")
     work[[w_col]] <- adj_w
     weight_col <- w_col
-    # Sample-estimated trial counts W_s enter the denominator; do not claim known_baseline_rule.
+    # Sample-estimated trial counts W_s enter the denominator; never permit known_baseline_rule.
+    if (identical(wm_out, "known_baseline_rule")) {
+      stop(
+        "weight_mechanism = 'known_baseline_rule' is invalid under trial_weighting = 'equal_per_trial' ",
+        "because sample-estimated trial totals enter the weight denominators; use 'estimated' (default) ",
+        "or supply fixed baseline weights with trial_weighting = 'supplied'",
+        call. = FALSE
+      )
+    }
     if (is.null(wm_out)) wm_out <- "estimated"
     wd_out <- unique(c(as.character(wd_out), trial_cov_cols))
   }

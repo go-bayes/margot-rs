@@ -235,6 +235,13 @@ test_spec_and_streaming <- function(root) {
                               exposures = "a1", exposure_domain = 0:1),
     "duplicate (person, trial)"
   )
+  expect_error(
+    margotrs_lmtp_nested_spec(df_off, person = "pid", trial = "tr_num",
+                              exposures = "a1", exposure_domain = 0:1,
+                              trial_weighting = "equal_per_trial",
+                              weight_mechanism = "known_baseline_rule"),
+    "invalid under trial_weighting"
+  )
 }
 
 test_external_dir_and_lock_recovery <- function(root) {
@@ -914,6 +921,13 @@ test_live_workflows <- function(root) {
   )
   con_nc <- margotrs_contrast(fit_nc, policy = "guarded", reference = "natural", scale = "difference", bin = bin)
   stopifnot(nrow(con_nc) == 1L, identical(con_nc$independent_units[[1L]], n_pers), is.finite(con_nc$std_error[[1L]]))
+  # Verify margotrs_contrast() forwards cluster mapping cleanly for legacy participant_d vs unit_d alignment
+  con_nc_cl <- margotrs_contrast(
+    fit_nc, policy = "guarded", reference = "natural", scale = "difference",
+    cluster = stats::setNames(spec_nc$cluster_ids, spec_nc$participant_ids),
+    bin = bin
+  )
+  stopifnot(abs(con_nc_cl$std_error[[1L]] - con_nc$std_error[[1L]]) < 1e-12)
 }
 
 run_all <- function() {

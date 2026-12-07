@@ -284,7 +284,8 @@
                                "untrimmed_correction_shift_se"), names(est)),
                    drop = FALSE]
     est_con <- est[est$estimand == "contrast",
-                   intersect(c("outcome", "top_1pct_contrast_variance_share"), names(est)),
+                   intersect(c("outcome", "top_1pct_contrast_variance_share",
+                               "max_unit_contrast_variance_share", "contrast_n_var"), names(est)),
                    drop = FALSE]
     if (nrow(est_arm)) {
       names(est_arm)[names(est_arm) == "estimand"] <- "arm"
@@ -466,6 +467,33 @@
     data.frame(policy_name = character(), policy_kind = character(), blocking_reasons = character(),
                stringsAsFactors = FALSE)
   }
+  if (nrow(pol_rows) && is.list(rep$policies) && length(rep$policies)) {
+    pnames <- as.character(pol_rows$policy_name)
+    get_pc <- function(nm, capped = FALSE) {
+      entry <- rep$policies[[nm]]
+      if (is.null(entry)) return(NULL)
+      if (capped) entry$preview_cap$capped_paired_contrast else entry$paired_contrast
+    }
+    extract_pc_num <- function(field, capped = FALSE) {
+      vapply(pnames, function(nm) {
+        pc <- get_pc(nm, capped)
+        if (is.null(pc) || is.null(pc[[field]])) NA_real_ else as.numeric(pc[[field]])
+      }, numeric(1L))
+    }
+    pol_rows$paired_contrast_basis <- vapply(pnames, function(nm) {
+      pc <- get_pc(nm, FALSE)
+      if (is.null(pc) || is.null(pc$basis)) NA_character_ else as.character(pc$basis)
+    }, character(1L))
+    pc_fields <- c("d2_sum", "sqrt_d2_sum", "top_1pct_d2_share", "max_unit_d2_share", "n_var")
+    for (fld in pc_fields) {
+      pol_rows[[paste0("paired_", fld)]] <- extract_pc_num(fld, FALSE)
+    }
+    if (any(vapply(pnames, function(nm) !is.null(get_pc(nm, TRUE)), logical(1L)))) {
+      for (fld in pc_fields) {
+        pol_rows[[paste0("capped_paired_", fld)]] <- extract_pc_num(fld, TRUE)
+      }
+    }
+  }
   summary_df <- data.frame(
     status = as.character(.margotrs_or(rep$status, "completed")),
     report_detail = as.character(.margotrs_or(rep$report_detail, "compact")),
@@ -557,8 +585,8 @@
     stop("learners must be a margotrs_lmtp_learners object", call. = FALSE)
   }
   if (!single_arm) {
-    if (isTRUE(spec$censoring_only) || spec$waves < 2L) {
-      stop("margotrs_lmtp_paired() requires at least T = 2 exposure occasions; use margotrs_lmtp_policy_mean() for T = 1 or censoring-only specs",
+    if (isTRUE(spec$censoring_only)) {
+      stop("margotrs_lmtp_paired() requires declared exposures; use margotrs_lmtp_policy_mean() for censoring-only specs",
            call. = FALSE)
     }
   }
@@ -652,9 +680,9 @@
       stop("empty exposure learner library is only permitted when every policy is an identity map", call. = FALSE)
     }
   }
-  s1_lib <- if (single_arm && spec$waves == 1L) list() else learners$stage_one
-  if (!single_arm && identical(s1_lib, list())) {
-    stop("stage_one learner library cannot be empty for paired estimation", call. = FALSE)
+  s1_lib <- if (spec$waves == 1L) list() else learners$stage_one
+  if (!single_arm && spec$waves >= 2L && identical(s1_lib, list())) {
+    stop("stage_one learner library cannot be empty for multi-wave (T >= 2) paired estimation", call. = FALSE)
   }
 
   # validate outcomes & preflight
@@ -888,10 +916,14 @@
 
 #' Run an outcome-free LMTP positivity audit
 #'
-#' Audits cross-fitted exposure (and, when `spec$censoring` is present and
-#' `T >= 2`, retention) support for one or more modified treatment policies
-#' without loading outcomes. Shares the same `spec` and `learners` objects as
-#' estimation so cached nuisance laws in `law_store_dir` carry over directly.
+#' Audits cross-fitted exposure and retention support for one or more modified
+#' treatment policies without loading outcomes. When `spec$censoring` is present
+#' (`T >= 2`), fits pre-terminal retention laws `q_1..q_{T-1}`. When an
+#' outcome-free terminal wave-retention mask `final_mask` (`R_{T+1}`) is also
+#' supplied (for any `T = 1..64`), fits the terminal retention law `q_T` as
+#' well, includes it in retention-adjusted ESS, preview caps, and paired
+#' contrast-weight leverage diagnostics, and warms `law_store_dir` for
+#' downstream estimation.
 #'
 #' @param spec A [margotrs_lmtp_spec()] object (must have exposures; not
 #'   censoring-only).
@@ -925,6 +957,11 @@
 #'   (strictly positive step factors pooled across occasions), or
 #'   `"per_occasion_positive"` (strictly positive step factors per occasion).
 #'   Ignored when `trim` is `NULL` or `1.0`.
+#' @param final_mask Optional outcome-free terminal wave-retention mask
+#'   (`R_{T+1}`): `NULL` (default), a single column name in `spec$data`, or a
+#'   logical / `0`/`1` vector of length `spec$n_participants` (monotone with
+#'   `spec$censoring`). Enables retention-adjusted positivity for `T = 1` and
+#'   full `q_1..q_T` retention adjustment for `T >= 2`.
 #' @return An object of class `"margotrs_positivity"`.
 #' @export
 margotrs_lmtp_positivity <- function(
@@ -949,7 +986,8 @@ margotrs_lmtp_positivity <- function(
   overwrite = FALSE,
   allow_in_repo = FALSE,
   bin = NULL,
-  trim_scope = "pooled_all"
+  trim_scope = "pooled_all",
+  final_mask = NULL
 ) {
   if (!inherits(spec, "margotrs_lmtp_spec")) stop("spec must be a margotrs_lmtp_spec object", call. = FALSE)
   if (!inherits(learners, "margotrs_lmtp_learners")) stop("learners must be a margotrs_lmtp_learners object", call. = FALSE)
@@ -1030,6 +1068,30 @@ margotrs_lmtp_positivity <- function(
     stop("positivity audit requires at least two distinct integer exposure levels", call. = FALSE)
   }
 
+  resolved_final_mask <- NULL
+  if (!is.null(final_mask)) {
+    if (is.character(final_mask) && length(final_mask) == 1L && is.null(dim(final_mask)) &&
+        !is.na(final_mask) && nzchar(final_mask)) {
+      if (!final_mask %in% names(spec$data)) {
+        stop("final_mask column not found in spec$data: ", final_mask, call. = FALSE)
+      }
+      if (final_mask %in% unique(c(spec$exposures, spec$censoring, spec$covariate_names))) {
+        stop("final_mask column cannot reuse an exposure, censoring, or covariate column: ",
+             final_mask, call. = FALSE)
+      }
+      resolved_final_mask <- .margotrs_check_mask_col(spec$data[[final_mask]], final_mask)
+    } else if ((is.logical(final_mask) || is.numeric(final_mask)) && is.null(dim(final_mask)) &&
+               length(final_mask) == spec$n_participants) {
+      resolved_final_mask <- .margotrs_check_mask_col(final_mask, "final_mask")
+    } else {
+      stop("final_mask must be NULL, a column name in spec$data, or a logical/0-1 vector of length spec$n_participants",
+           call. = FALSE)
+    }
+    if (any(resolved_final_mask & !spec$last_shared_mask)) {
+      stop("final_mask must be monotone with spec$censoring", call. = FALSE)
+    }
+  }
+
   bin_path <- .margotrs_locate_bin(bin = bin)
   ver_info <- .margotrs_query_version(bin_path)
   out_dir <- .margotrs_assert_external_dir(out_dir, allow_in_repo = allow_in_repo)
@@ -1076,11 +1138,19 @@ margotrs_lmtp_positivity <- function(
   if (!is.null(spec$censoring) && spec$waves >= 2L) {
     cfg$observation <- learners$observation
   }
+  if (!is.null(resolved_final_mask)) {
+    if (!is.null(learners$observation_final)) {
+      cfg$observation_final <- learners$observation_final
+    } else if (is.null(cfg$observation)) {
+      cfg$observation <- learners$observation
+    }
+  }
 
   run <- .margotrs_execute_staged(
     command = "positivity",
     write_input_fn = function(dest) {
-      .margotrs_stream_positivity_input(dest, spec, exposure_domain, compiled_policies, cfg)
+      .margotrs_stream_positivity_input(dest, spec, exposure_domain, compiled_policies, cfg,
+                                        final_mask = resolved_final_mask)
     },
     out_dir = out_dir,
     checkpoint_dir = checkpoint_dir,
@@ -1108,6 +1178,7 @@ margotrs_lmtp_positivity <- function(
     exposure_domain = as.integer(exposure_domain),
     trim = trim,
     trim_scope = trim_scope,
+    has_final_mask = !is.null(resolved_final_mask),
     seed = seed,
     report_detail = report_detail,
     record_timings = record_timings,
@@ -1128,7 +1199,7 @@ margotrs_lmtp_positivity <- function(
   res
 }
 
-#' Estimate paired two-arm LMTP effects (`T >= 2`)
+#' Estimate paired two-arm LMTP effects (`T = 1..64`)
 #'
 #' Fits one or more modified treatment policies paired against a reference
 #' policy (natural course by default) across one or more outcomes via the
@@ -1144,7 +1215,8 @@ margotrs_lmtp_positivity <- function(
 #' pre-terminal observation degradation aborts fatally with candidate
 #' diagnostics.
 #'
-#' @param spec A [margotrs_lmtp_spec()] object with `T >= 2` exposures.
+#' @param spec A [margotrs_lmtp_spec()] object with `T = 1..64` declared
+#'   exposures (not censoring-only).
 #' @param outcomes Character vector of unique outcome column names.
 #' @param outcome_kinds `"continuous"` or `"binary"` (scalar or named vector
 #'   covering `outcomes`).

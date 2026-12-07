@@ -309,6 +309,8 @@ const ESTIMATES: &[&str] = &[
     "untrimmed_correction_shift",
     "untrimmed_correction_shift_se",
     "interval_status",
+    "max_unit_contrast_variance_share",
+    "contrast_n_var",
 ];
 const SUPPORT: &[&str] = &[
     "arm",
@@ -600,7 +602,7 @@ impl<T: Serialize> RunView<T> {
             1 => 2,
             2 => self
                 .occasions
-                .filter(|t| (2..=margot_data::MAX_OCCASIONS).contains(t))
+                .filter(|t| (1..=margot_data::MAX_OCCASIONS).contains(t))
                 .ok_or_else(|| io::Error::other("invalid report occasion count"))?,
             _ => return Err(io::Error::other("unsupported run report version")),
         };
@@ -1090,6 +1092,8 @@ struct PositivityPolicyView {
     policy_kind: String,
     blocking_reasons: Vec<String>,
     occasions: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paired_contrast: Option<Value>,
     preview_cap: Option<Value>,
 }
 
@@ -2540,8 +2544,10 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
             if !row["top_1pct_contrast_variance_share"].is_null() {
                 writeln!(
                     out,
-                    "    Top 1% of units' contrast variance share {}",
-                    show(row, "top_1pct_contrast_variance_share")
+                    "    Top 1% of units' contrast variance share {}, max single-unit share {}, N_var {}",
+                    show(row, "top_1pct_contrast_variance_share"),
+                    show(row, "max_unit_contrast_variance_share"),
+                    show(row, "contrast_n_var")
                 )?;
             }
             if !row["untrimmed_correction_shift"].is_null() {
@@ -3008,6 +3014,17 @@ fn write_positivity_text(out: &mut impl Write, s: &Value) -> io::Result<()> {
                 )?;
             }
         }
+        if let Some(pc) = policy.get("paired_contrast").filter(|v| v.is_object()) {
+            writeln!(
+                out,
+                "  Paired contrast leverage ({})  sqrt(sum d^2) {}  top-1% share {}  max-unit share {}  N_var {}",
+                pc["basis"].as_str().unwrap_or("NA"),
+                show(pc, "sqrt_d2_sum"),
+                show(pc, "top_1pct_d2_share"),
+                show(pc, "max_unit_d2_share"),
+                show(pc, "n_var")
+            )?;
+        }
         if let Some(basis) = policy["preview_cap"]["preview_basis"].as_str() {
             let cap = &policy["preview_cap"];
             let scope_tag = cap["trim_scope"]
@@ -3037,6 +3054,17 @@ fn write_positivity_text(out: &mut impl Write, s: &Value) -> io::Result<()> {
                 "  Preview cap {cap_text}{scope_tag} ({basis}), capped ESS {}",
                 show(cap, "capped_ess")
             )?;
+            if let Some(cpc) = cap.get("capped_paired_contrast").filter(|v| v.is_object()) {
+                writeln!(
+                    out,
+                    "  Capped paired contrast leverage ({})  sqrt(sum d^2) {}  top-1% share {}  max-unit share {}  N_var {}",
+                    cpc["basis"].as_str().unwrap_or("NA"),
+                    show(cpc, "sqrt_d2_sum"),
+                    show(cpc, "top_1pct_d2_share"),
+                    show(cpc, "max_unit_d2_share"),
+                    show(cpc, "n_var")
+                )?;
+            }
         }
     }
     if let Some(recovered) = s["timings"]["recovered_shared_laws"].as_u64() {

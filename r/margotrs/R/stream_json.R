@@ -142,7 +142,8 @@
 }
 
 # stream shared cohort JSON object (used by both batch runs and positivity)
-.margotrs_stream_shared_cohort <- function(con, spec, exposure_domain, for_positivity = FALSE) {
+.margotrs_stream_shared_cohort <- function(con, spec, exposure_domain, for_positivity = FALSE,
+                                           final_mask = NULL) {
   n <- spec$n_participants
   waves <- spec$waves
   data <- spec$data
@@ -260,6 +261,10 @@
       .margotrs_stream_str_vec(con, spec$observation_reason[[i]])
     }
     .margotrs_write_raw(con, "]")
+  }
+  if (for_positivity && !is.null(final_mask)) {
+    .margotrs_write_raw(con, ',"final_mask":')
+    .margotrs_stream_bool_vec(con, final_mask)
   }
   .margotrs_write_raw(con, "}")
 }
@@ -390,7 +395,8 @@
 }
 
 # stream PositivityInput directly to disk
-.margotrs_stream_positivity_input <- function(dest_path, spec, exposure_domain, compiled_policies, config) {
+.margotrs_stream_positivity_input <- function(dest_path, spec, exposure_domain, compiled_policies, config,
+                                              final_mask = NULL) {
   con <- file(dest_path, open = "wb")
   on.exit(close(con), add = TRUE)
   .margotrs_write_raw(con, '{"schema_version":1,"policies":{')
@@ -406,7 +412,8 @@
     as.character(jsonlite::toJSON(config, auto_unbox = TRUE, digits = I(17L), na = "null", null = "null"))
   )
   .margotrs_write_raw(con, ',"cohort":')
-  .margotrs_stream_shared_cohort(con, spec, exposure_domain, for_positivity = TRUE)
+  .margotrs_stream_shared_cohort(con, spec, exposure_domain, for_positivity = TRUE,
+                                 final_mask = final_mask)
   .margotrs_write_raw(con, "}")
   invisible(dest_path)
 }

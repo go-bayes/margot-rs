@@ -1160,18 +1160,44 @@ fn top_one_percent_uses_paired_cluster_scores_and_rounds_up() {
             .unwrap(),
         200. / 232.,
     );
-    assert!(estimate_paired(SPEC, &rows[..2])
-        .unwrap()
+    // Four non-zero cluster totals (+10, -10, +4, -4):
+    // s2 = 2 * 10^2 + 2 * 4^2 = 232, max^2 = 100 -> max_unit = 100 / 232,
+    // s4 = 2 * 10^4 + 2 * 4^4 = 20512 -> n_var = 232^2 / 20512.
+    close(
+        fit.contrast
+            .diagnostics
+            .max_unit_contrast_variance_share
+            .unwrap(),
+        100. / 232.,
+    );
+    close(
+        fit.contrast.diagnostics.contrast_n_var.unwrap(),
+        (232.0 * 232.0) / 20512.0,
+    );
+    let two_units = estimate_paired(SPEC, &rows[..2]).unwrap();
+    assert!(two_units
         .contrast
         .diagnostics
         .top_1pct_contrast_variance_share
         .is_none());
+    assert!(two_units
+        .contrast
+        .diagnostics
+        .max_unit_contrast_variance_share
+        .is_none());
+    assert!(two_units.contrast.diagnostics.contrast_n_var.is_none());
     let constant = estimate_paired(SPEC, &make_rows(true)).unwrap();
     assert!(constant
         .contrast
         .diagnostics
         .top_1pct_contrast_variance_share
         .is_none());
+    assert!(constant
+        .contrast
+        .diagnostics
+        .max_unit_contrast_variance_share
+        .is_none());
+    assert!(constant.contrast.diagnostics.contrast_n_var.is_none());
 }
 
 #[test]
@@ -1432,7 +1458,10 @@ fn single_arm_matches_paired_arms_bit_for_bit_across_waves_and_trims() {
             expected.standard_error.map(f64::to_bits)
         );
         assert_eq!(
-            single.estimate.confidence_interval.map(|v| v.map(f64::to_bits)),
+            single
+                .estimate
+                .confidence_interval
+                .map(|v| v.map(f64::to_bits)),
             expected.confidence_interval.map(|v| v.map(f64::to_bits))
         );
         assert_eq!(single.estimate.unit_totals, expected.unit_totals);
@@ -1450,11 +1479,11 @@ fn single_arm_uncapped_sequential_robustness_oracle_all_four_cases() {
     let truth = 5.0;
     let cases = [
         // (h1_correct, h2_correct, m1_correct, m2_correct)
-        (true, true, true, true),     // both correct
-        (false, false, true, true),   // regressions only
-        (true, true, false, false),   // mechanisms only
-        (true, false, false, true),   // mixed: wave-1 mechanism + wave-2 regression
-        (false, true, true, false),   // mixed: wave-1 regression + wave-2 mechanism
+        (true, true, true, true),   // both correct
+        (false, false, true, true), // regressions only
+        (true, true, false, false), // mechanisms only
+        (true, false, false, true), // mixed: wave-1 mechanism + wave-2 regression
+        (false, true, true, false), // mixed: wave-1 regression + wave-2 mechanism
     ];
     for (h1_ok, h2_ok, m1_ok, m2_ok) in cases {
         let h1_val = if h1_ok { 4.0 } else { 1.3 }; // 1 / (0.5 * 0.5)
@@ -1466,7 +1495,11 @@ fn single_arm_uncapped_sequential_robustness_oracle_all_four_cases() {
         // 2 rows with A1=1, R2=0 (censored at wave 1)
         // 1 row with A1=1, R2=1, A2=0 (policy zero at wave 2)
         // 1 row with A1=1, R2=1, A2=1, R3=1, Y=5.0
-        let mk_row = |id: &'static str, obs: [bool; 3], f1: RawJointStepFactor<'static>, f2: RawJointStepFactor<'static>, y: Option<f64>| {
+        let mk_row = |id: &'static str,
+                      obs: [bool; 3],
+                      f1: RawJointStepFactor<'static>,
+                      f2: RawJointStepFactor<'static>,
+                      y: Option<f64>| {
             MultiWaveSingleArmParticipant {
                 id,
                 cluster: None,
@@ -1481,14 +1514,62 @@ fn single_arm_uncapped_sequential_robustness_oracle_all_four_cases() {
             }
         };
         let rows = vec![
-            mk_row("r0", [true, false, false], RawJointStepFactor::censored("policy", &FINAL), RawJointStepFactor::unreached("policy", &FINAL), None),
-            mk_row("r1", [true, false, false], RawJointStepFactor::censored("policy", &FINAL), RawJointStepFactor::unreached("policy", &FINAL), None),
-            mk_row("r2", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), Some(1.0)),
-            mk_row("r3", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), Some(2.0)),
-            mk_row("r4", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), Some(3.0)),
-            mk_row("r5", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), Some(4.0)),
-            mk_row("r6", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, h1_val).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(), Some(2.0)),
-            mk_row("r7", [true, true, true], RawJointStepFactor::from_observed_value("policy", &FINAL, h1_val).unwrap(), RawJointStepFactor::from_observed_value("policy", &FINAL, h2_val).unwrap(), Some(truth)),
+            mk_row(
+                "r0",
+                [true, false, false],
+                RawJointStepFactor::censored("policy", &FINAL),
+                RawJointStepFactor::unreached("policy", &FINAL),
+                None,
+            ),
+            mk_row(
+                "r1",
+                [true, false, false],
+                RawJointStepFactor::censored("policy", &FINAL),
+                RawJointStepFactor::unreached("policy", &FINAL),
+                None,
+            ),
+            mk_row(
+                "r2",
+                [true, true, true],
+                RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(),
+                RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(),
+                Some(1.0),
+            ),
+            mk_row(
+                "r3",
+                [true, true, true],
+                RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(),
+                RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(),
+                Some(2.0),
+            ),
+            mk_row(
+                "r4",
+                [true, true, true],
+                RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(),
+                RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(),
+                Some(3.0),
+            ),
+            mk_row(
+                "r5",
+                [true, true, true],
+                RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(),
+                RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(),
+                Some(4.0),
+            ),
+            mk_row(
+                "r6",
+                [true, true, true],
+                RawJointStepFactor::from_observed_value("policy", &FINAL, h1_val).unwrap(),
+                RawJointStepFactor::from_observed_value("policy", &FINAL, 0.0).unwrap(),
+                Some(2.0),
+            ),
+            mk_row(
+                "r7",
+                [true, true, true],
+                RawJointStepFactor::from_observed_value("policy", &FINAL, h1_val).unwrap(),
+                RawJointStepFactor::from_observed_value("policy", &FINAL, h2_val).unwrap(),
+                Some(truth),
+            ),
         ];
         let fit = evaluate_multi_wave_single_arm(
             SingleArmSpecification {

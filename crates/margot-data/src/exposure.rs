@@ -1,9 +1,10 @@
 //! Outcome-free columns and fold views for pre-outcome positivity audits.
-use crate::cohort::split;
+use crate::cohort::{check_transition, split, CanonicalColumn};
 use crate::multi_wave::{
     build_paired_ids, canonicalise_continuous_exposures, reserved_exposure_name, ExposurePrefix,
 };
 use crate::*;
+use margot_core::encoding::ordered_digest;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -75,6 +76,10 @@ pub struct ExposureCohortColumns {
     pub original_missingness: BTreeMap<String, Vec<Missingness>>,
     #[serde(default)]
     pub observation_reason: Vec<Vec<ObservationReason>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_mask: Option<Vec<bool>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_observation_reason: Option<Vec<ObservationReason>>,
 }
 
 impl ExposureCohortColumns {
@@ -105,6 +110,14 @@ impl ExposureCohortColumns {
             })
         {
             return Err(DataError("outcome, reserved exposure or observation name, or future covariate in exposure cohort"));
+        }
+        if self.final_mask.is_none()
+            && self
+                .final_observation_reason
+                .as_ref()
+                .is_some_and(|v| !v.is_empty())
+        {
+            return Err(DataError("final_observation_reason requires final_mask"));
         }
         match &self.observation_masks {
             ObservationMasks::Complete if self.observation_reason.is_empty() => Ok(()),
@@ -199,6 +212,43 @@ impl ExposureCohort {
             ),
             ObservationMasks::Explicit { .. } => (Vec::new(), Vec::new()),
         };
+        if let Some(final_mask) = &columns.final_mask {
+            let last_mask = match &columns.observation_masks {
+                ObservationMasks::Complete => &complete_masks[waves - 1],
+                ObservationMasks::Explicit { masks } => &masks[waves - 1],
+            };
+            if last_mask.len() != n {
+                return Err(DataError("incomplete columns or source missingness"));
+            }
+            if final_mask.len() != n {
+                return Err(DataError(
+                    "final_mask length differs from participant count",
+                ));
+            }
+            if columns
+                .final_observation_reason
+                .as_ref()
+                .is_none_or(Vec::is_empty)
+            {
+                columns.final_observation_reason =
+                    Some(default_observation_reason(last_mask, final_mask));
+            }
+            let reasons = columns
+                .final_observation_reason
+                .as_deref()
+                .expect("final observation reasons");
+            if reasons.len() != n {
+                return Err(DataError(
+                    "final_observation_reason length differs from participant count",
+                ));
+            }
+            for i in 0..n {
+                if final_mask[i] && !last_mask[i] {
+                    return Err(DataError("non-monotone observation"));
+                }
+                check_transition(last_mask[i], final_mask[i], reasons[i])?;
+            }
+        }
         let paired_ids = build_paired_ids(
             &columns.participant_id,
             columns.exposure_continuous.is_some(),
@@ -232,7 +282,7 @@ impl ExposureCohort {
             history_map: &c.history_map,
             weight_dependencies: &c.weight_dependencies,
             observation_masks,
-            terminal_mask: None,
+            terminal_mask: c.final_mask.as_deref(),
             original_missingness: &c.original_missingness,
             observation_reason,
         }
@@ -240,6 +290,20 @@ impl ExposureCohort {
 
     pub fn complete(&self) -> bool {
         matches!(self.columns.observation_masks, ObservationMasks::Complete)
+    }
+    pub fn has_final_mask(&self) -> bool {
+        self.columns.final_mask.is_some()
+    }
+    pub fn final_mask(&self) -> Option<&[bool]> {
+        self.columns.final_mask.as_deref()
+    }
+    pub fn final_observation_digest(&self) -> Option<String> {
+        let mask = self.columns.final_mask.as_deref()?;
+        let reason = self.columns.final_observation_reason.as_deref()?;
+        Some(ordered_digest(&(
+            CanonicalColumn(mask, &self.canonical_rows),
+            CanonicalColumn(reason, &self.canonical_rows),
+        )))
     }
     pub fn occasions(&self) -> usize {
         self.columns.waves()
@@ -288,7 +352,8 @@ impl<'a> Partition<'a, ExposureCohort> {
         let waves = self.cohort.occasions();
         match role {
             Role::Exposure(t) if t < waves => (),
-            Role::Observation(t) if t < waves - 1 => (),
+            Role::Observation(t) if t + 1 < waves => (),
+            Role::Observation(t) if t + 1 == waves && self.cohort.has_final_mask() => (),
             _ => return Err(DataError("task is outside the pre-outcome exposure cohort")),
         };
         self.cohort
@@ -307,12 +372,18 @@ impl<'a> Partition<'a, ExposureCohort> {
             return Err(DataError("empty training risk set"));
         }
         let c = self.cohort.prefix();
+        let waves = self.cohort.occasions();
         let response = predictors
             .rows
             .iter()
             .map(|&i| match role {
                 Role::Exposure(t) => f64::from(c.exposure[t][i].expect("reached exposure")),
-                Role::Observation(t) => f64::from(u8::from(c.observation_masks[t + 1][i])),
+                Role::Observation(t) if t + 1 < waves => {
+                    f64::from(u8::from(c.observation_masks[t + 1][i]))
+                }
+                Role::Observation(_) => {
+                    f64::from(u8::from(c.terminal_mask.expect("final_mask")[i]))
+                }
                 Role::Outcome(_) => unreachable!("pre-outcome task"),
             })
             .collect();

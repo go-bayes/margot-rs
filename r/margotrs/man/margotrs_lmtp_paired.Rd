@@ -2,7 +2,7 @@
 % Please edit documentation in R/workflows.R
 \name{margotrs_lmtp_paired}
 \alias{margotrs_lmtp_paired}
-\title{Estimate paired two-arm LMTP effects (\code{T >= 2})}
+\title{Estimate paired two-arm LMTP effects (\code{T = 1..64})}
 \usage{
 margotrs_lmtp_paired(
   spec,
@@ -38,7 +38,8 @@ margotrs_lmtp_paired(
 )
 }
 \arguments{
-\item{spec}{A \code{\link[=margotrs_lmtp_spec]{margotrs_lmtp_spec()}} object with \code{T >= 2} exposures.}
+\item{spec}{A \code{\link[=margotrs_lmtp_spec]{margotrs_lmtp_spec()}} object with \code{T = 1..64} declared
+exposures (not censoring-only).}
 
 \item{outcomes}{Character vector of unique outcome column names.}
 

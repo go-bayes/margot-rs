@@ -26,7 +26,8 @@ margotrs_lmtp_positivity(
   overwrite = FALSE,
   allow_in_repo = FALSE,
   bin = NULL,
-  trim_scope = "pooled_all"
+  trim_scope = "pooled_all",
+  final_mask = NULL
 )
 }
 \arguments{
@@ -79,13 +80,23 @@ all rows and occasions including structural zeros), \code{"pooled_positive"}
 (strictly positive step factors pooled across occasions), or
 \code{"per_occasion_positive"} (strictly positive step factors per occasion).
 Ignored when \code{trim} is \code{NULL} or \code{1.0}.}
+
+\item{final_mask}{Optional outcome-free terminal wave-retention mask
+(\verb{R_\{T+1\}}): \code{NULL} (default), a single column name in \code{spec$data}, or a
+logical / \code{0}/\code{1} vector of length \code{spec$n_participants} (monotone with
+\code{spec$censoring}). Enables retention-adjusted positivity for \code{T = 1} and
+full \verb{q_1..q_T} retention adjustment for \code{T >= 2}.}
 }
 \value{
 An object of class \code{"margotrs_positivity"}.
 }
 \description{
-Audits cross-fitted exposure (and, when \code{spec$censoring} is present and
-\code{T >= 2}, retention) support for one or more modified treatment policies
-without loading outcomes. Shares the same \code{spec} and \code{learners} objects as
-estimation so cached nuisance laws in \code{law_store_dir} carry over directly.
+Audits cross-fitted exposure and retention support for one or more modified
+treatment policies without loading outcomes. When \code{spec$censoring} is present
+(\code{T >= 2}), fits pre-terminal retention laws \verb{q_1..q_\{T-1\}}. When an
+outcome-free terminal wave-retention mask \code{final_mask} (\verb{R_\{T+1\}}) is also
+supplied (for any \code{T = 1..64}), fits the terminal retention law \verb{q_T} as
+well, includes it in retention-adjusted ESS, preview caps, and paired
+contrast-weight leverage diagnostics, and warms \code{law_store_dir} for
+downstream estimation.
 }

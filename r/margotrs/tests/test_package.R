@@ -928,6 +928,66 @@ test_live_workflows <- function(root) {
     bin = bin
   )
   stopifnot(abs(con_nc_cl$std_error[[1L]] - con_nc$std_error[[1L]]) < 1e-12)
+
+  # T = 1 positivity with outcome-free final_mask -> law_store reuse -> T = 1 paired vs single-arm parity
+  set.seed(101)
+  n_t1 <- 90L
+  df_t1 <- data.frame(
+    id = sprintf("t1_%03d", seq_len(n_t1)),
+    w = stats::rnorm(n_t1),
+    a1 = stats::rbinom(n_t1, 1L, 0.5),
+    stringsAsFactors = FALSE
+  )
+  df_t1$r2 <- stats::rbinom(n_t1, 1L, stats::plogis(1.2 + 0.3 * df_t1$w))
+  df_t1$y <- ifelse(df_t1$r2 == 1L, 0.4 + 0.5 * df_t1$a1 + 0.3 * df_t1$w + stats::rnorm(n_t1, 0, 0.25), NA_real_)
+  spec_t1 <- margotrs_lmtp_spec(
+    data = df_t1, id = "id", exposures = "a1", exposure_domain = 0:1,
+    baseline = "w"
+  )
+  t1_law_dir <- file.path(root, "t1_laws")
+  pos_t1 <- margotrs_lmtp_positivity(
+    spec = spec_t1,
+    policies = list(always_1 = margotrs_lmtp_policy_static(1L)),
+    learners = fast_lrn,
+    folds = 3L, inner_folds = 2L, trim = 0.99, trim_scope = "per_occasion_positive",
+    final_mask = "r2",
+    seed = 42L, threads = 1L,
+    out_dir = file.path(root, "t1_pos"), law_store_dir = t1_law_dir, bin = bin
+  )
+  stopifnot(
+    identical(pos_t1$diagnostics$baseline$censoring_mode, "terminal_only"),
+    length(pos_t1$diagnostics$observation_laws) == 1L,
+    identical(pos_t1$policies$paired_contrast_basis[[1L]], "joint_through_q_T"),
+    is.finite(pos_t1$policies$paired_sqrt_d2_sum[[1L]]),
+    is.finite(pos_t1$policies$paired_top_1pct_d2_share[[1L]]),
+    is.finite(pos_t1$policies$paired_max_unit_d2_share[[1L]]),
+    is.finite(pos_t1$policies$paired_n_var[[1L]]),
+    is.finite(pos_t1$policies$capped_paired_sqrt_d2_sum[[1L]])
+  )
+  fit_t1_paired <- margotrs_lmtp_paired(
+    spec = spec_t1, outcomes = "y", outcome_kinds = "continuous",
+    policies = list(always_1 = margotrs_lmtp_policy_static(1L)),
+    final_masks = "r2", learners = fast_lrn,
+    folds = 3L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "t1_paired"), law_store_dir = t1_law_dir,
+    report_detail = "eif", bin = bin
+  )
+  fit_t1_sa <- margotrs_lmtp_policy_mean(
+    spec = spec_t1, outcomes = "y", outcome_kinds = "continuous",
+    policies = list(natural = margotrs_lmtp_policy_natural(), always_1 = margotrs_lmtp_policy_static(1L)),
+    final_masks = "r2", learners = fast_lrn,
+    folds = 3L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "t1_sa"), law_store_dir = t1_law_dir,
+    report_detail = "eif", bin = bin
+  )
+  con_t1_sa <- margotrs_contrast(fit_t1_sa, policy = "always_1", reference = "natural", scale = "difference", bin = bin)
+  eff_t1_p <- margotrs_effects(fit_t1_paired, estimand = "difference")
+  stopifnot(
+    abs(eff_t1_p$estimate[[1L]] - con_t1_sa$estimate[[1L]]) < 1e-12,
+    abs(eff_t1_p$std_error[[1L]] - con_t1_sa$std_error[[1L]]) < 1e-12,
+    all(is.finite(fit_t1_paired$diagnostics$support$max_unit_contrast_variance_share)),
+    all(is.finite(fit_t1_paired$diagnostics$support$contrast_n_var))
+  )
 }
 
 run_all <- function() {

@@ -96,12 +96,12 @@ pub(crate) struct LawCohort {
     exposure: String,
     waves: usize,
     domain_width: usize,
+    terminal_observation: Option<String>,
     terminal: Option<TerminalBindings>,
 }
 
 #[derive(Clone)]
 struct TerminalBindings {
-    observation: String,
     response: String,
     outcome_kind: OutcomeKind,
 }
@@ -120,8 +120,8 @@ impl LawCohort {
             exposure,
             waves: cohort.occasions(),
             domain_width: cohort.exposure_domain().len(),
+            terminal_observation: Some(cohort.final_observation_digest()),
             terminal: Some(TerminalBindings {
-                observation: cohort.final_observation_digest(),
                 response: cohort.terminal_response_digest(),
                 outcome_kind,
             }),
@@ -137,6 +137,7 @@ impl LawCohort {
             exposure: cohort.content_digest(),
             waves: cohort.occasions(),
             domain_width: cohort.exposure_domain().len(),
+            terminal_observation: cohort.final_observation_digest(),
             terminal: None,
         }
     }
@@ -180,13 +181,13 @@ impl LawRequest<'_, '_> {
             Role::Exposure(t) if t < cohort.waves => (t, Binding::Exposure, cohort.domain_width),
             Role::Observation(t) if t < cohort.waves - 1 => (t, Binding::Observation, 1),
             Role::Observation(t) if t == cohort.waves - 1 => {
-                let terminal = cohort.terminal.as_ref().ok_or_else(|| {
+                let obs = cohort.terminal_observation.as_deref().ok_or_else(|| {
                     failure(
                         self.task,
-                        "terminal observation requires an outcome mask binding",
+                        "terminal observation requires a final mask binding",
                     )
                 })?;
-                (t, Binding::TerminalObservation(&terminal.observation), 1)
+                (t, Binding::TerminalObservation(obs), 1)
             }
             Role::Outcome(t) if t == cohort.waves - 1 && cohort.domain_width == 0 => {
                 let terminal = cohort.terminal.as_ref().ok_or_else(|| {
@@ -1272,6 +1273,7 @@ mod tests {
             exposure: "exp_digest".into(),
             waves: 2,
             domain_width: 2,
+            terminal_observation: None,
             terminal: None,
         };
         let library = vec![Candidate {

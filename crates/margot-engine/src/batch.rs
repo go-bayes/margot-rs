@@ -1606,8 +1606,6 @@ trait MultiWaveBatchDriver<const A: usize> {
     type Config: Clone + Send + Sync + serde::de::DeserializeOwned;
     type Report: Serialize + serde::de::DeserializeOwned + Send;
 
-    const SINGLE_ARM: bool;
-
     fn fitting(config: &Self::Config) -> &PipelineConfig;
     fn batch_checkpoint_config(config: &Self::Config) -> serde_json::Value;
     fn with_depth(base: &Self::Config, depth: usize) -> Self::Config;
@@ -1692,8 +1690,6 @@ impl MultiWaveBatchDriver<2> for PairedBatchDriver {
     type Config = MultiWaveRunConfig;
     type Report = MultiWaveRunReport;
 
-    const SINGLE_ARM: bool = false;
-
     fn fitting(config: &Self::Config) -> &PipelineConfig {
         &config.fitting
     }
@@ -1739,9 +1735,9 @@ impl MultiWaveBatchDriver<2> for PairedBatchDriver {
     fn validate_endpoint(
         config: &PipelineConfig,
         spec: &MultiWaveBatchOutcomeSpec,
-        _waves: usize,
+        waves: usize,
     ) -> Result<()> {
-        validate_outcome(config, spec.outcome.iter().flatten().copied())
+        validate_outcome_for_waves(config, waves >= 2, spec.outcome.iter().flatten().copied())
     }
     fn reorder_policies(&mut self, rows: &[usize]) -> Result<()> {
         self.natural.reorder(rows)?;
@@ -1853,8 +1849,6 @@ struct SingleArmBatchDriver {
 impl MultiWaveBatchDriver<1> for SingleArmBatchDriver {
     type Config = MultiWaveSingleArmRunConfig;
     type Report = MultiWaveSingleArmRunReport;
-
-    const SINGLE_ARM: bool = true;
 
     fn fitting(config: &Self::Config) -> &PipelineConfig {
         &config.base.fitting
@@ -2258,9 +2252,9 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
         ));
     }
     let waves = shared.waves();
-    if !D::SINGLE_ARM && !(2..=margot_data::MAX_OCCASIONS).contains(&waves) {
+    if !(1..=margot_data::MAX_OCCASIONS).contains(&waves) {
         return Err(EngineError::Invalid(
-            "expected 2 to 64 exposure occasions for paired estimation".into(),
+            "expected 1 to 64 exposure occasions".into(),
         ));
     }
     if shared.observation_masks.len() != waves

@@ -165,6 +165,10 @@ pub struct EstimateDiagnostics {
     pub max_cumulative_weight_unweighted: Option<f64>,
     pub max_cumulative_weight_weighted: Option<f64>,
     pub top_1pct_contrast_variance_share: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_unit_contrast_variance_share: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contrast_n_var: Option<f64>,
     pub untrimmed_correction_shift: Option<f64>,
     pub untrimmed_correction_shift_se: Option<f64>,
 }
@@ -454,17 +458,32 @@ fn covariance(a: &[f64], b: &[f64]) -> Result<f64> {
     })
 }
 
-fn top_1pct_variance_share(centred: &[f64]) -> Option<f64> {
+fn contrast_variance_leverage(centred: &[f64]) -> (Option<f64>, Option<f64>, Option<f64>) {
     let units = centred.len();
     let scale = max_abs(centred);
     if units < 2 || scale == 0.0 {
-        return None;
+        return (None, None, None);
     }
     let mut magnitudes: Vec<_> = centred.iter().map(|x| x.abs()).collect();
     magnitudes.sort_unstable_by(|a, b| b.total_cmp(a));
-    let mut squares = magnitudes.iter().map(|x| (x / scale).powi(2));
-    let top: f64 = squares.by_ref().take(units.div_ceil(100)).sum();
-    Some(top / (top + squares.sum::<f64>()))
+    let top_k = units.div_ceil(100);
+    let mut top = 0.0;
+    let mut rest = 0.0;
+    let mut fourth = 0.0;
+    for (idx, &m) in magnitudes.iter().enumerate() {
+        let q = (m / scale).powi(2);
+        if idx < top_k {
+            top += q;
+        } else {
+            rest += q;
+        }
+        fourth += q * q;
+    }
+    let total = top + rest;
+    let top_1pct = Some(top / total);
+    let max_unit = Some(1.0 / total);
+    let n_var = (fourth > 0.0).then_some((total * total) / fourth);
+    (top_1pct, max_unit, n_var)
 }
 
 impl<'a> Baseline<'a> {
@@ -854,10 +873,16 @@ fn finish_paired<'a>(
     ] {
         attach_arm_diagnostics(&cohort, estimate, scores, emit_shift_se);
     }
+    let (top_1pct, max_unit, n_var) = contrast_variance_leverage(&contrast.centred_unit_totals);
     contrast
         .estimate
         .diagnostics
-        .top_1pct_contrast_variance_share = top_1pct_variance_share(&contrast.centred_unit_totals);
+        .top_1pct_contrast_variance_share = top_1pct;
+    contrast
+        .estimate
+        .diagnostics
+        .max_unit_contrast_variance_share = max_unit;
+    contrast.estimate.diagnostics.contrast_n_var = n_var;
     let shifted_threshold = shifted_scores.shared_threshold();
     let natural_threshold = natural_scores.shared_threshold();
     if let (Some(shifted), Some(natural)) = (
@@ -953,10 +978,7 @@ fn validate_multi_wave_row(
     outcome: Option<f64>,
     outcome_scale: OutcomeScale,
 ) -> Result<()> {
-    if observed.len() != waves + 1
-        || !observed[0]
-        || observed.windows(2).any(|w| !w[0] && w[1])
-    {
+    if observed.len() != waves + 1 || !observed[0] || observed.windows(2).any(|w| !w[0] && w[1]) {
         return Err(DataError("invalid observation masks"));
     }
     if outcome.is_some() != observed[waves]
@@ -1059,7 +1081,7 @@ pub fn evaluate_multi_wave_with_detail<'a>(
         .shifted
         .factors
         .len();
-    if !(2..=margot_data::MAX_OCCASIONS).contains(&waves) {
+    if !(1..=margot_data::MAX_OCCASIONS).contains(&waves) {
         return Err(DataError("invalid occasion count"));
     }
     let mut ids = Vec::with_capacity(rows.len());

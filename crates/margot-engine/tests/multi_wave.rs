@@ -1348,3 +1348,103 @@ fn discrete_stage_one_shift_and_single_arm_law_store_recovery_and_invalidation()
     let _ = std::fs::remove_dir_all(&law_dir);
     let _ = std::fs::remove_dir_all(&sa_store_dir);
 }
+
+#[test]
+fn t1_paired_estimation_matches_single_arm_and_allows_empty_stage_one() {
+    let mut paired_in = input(1, false, 16);
+    // Vary outcome across clusters so cluster-level contrast totals have positive variance.
+    for (i, y) in paired_in.cohort.outcome.iter_mut().enumerate() {
+        if let Some(v) = y {
+            let cluster_idx = (i / 4) as f64;
+            let a1 = f64::from(paired_in.cohort.exposure[0][i].unwrap_or(0));
+            *v += 0.15 * cluster_idx * a1 + 0.05 * cluster_idx;
+        }
+    }
+    paired_in.config.fitting.stage_one.clear();
+    let cohort_sa = paired_in.cohort.clone();
+    let nat_sa = paired_in.natural.clone();
+    let shift_sa = paired_in.shift.clone();
+    let cfg_sa = paired_in.config.clone();
+    let paired = paired_in.run().unwrap();
+    assert_eq!(paired.occasions, 1);
+    assert!(paired.contrast.standard_error.is_some());
+    assert!(paired
+        .contrast
+        .diagnostics
+        .top_1pct_contrast_variance_share
+        .is_some());
+    assert!(paired
+        .contrast
+        .diagnostics
+        .max_unit_contrast_variance_share
+        .is_some());
+    assert!(paired.contrast.diagnostics.contrast_n_var.is_some());
+
+    let sa_nat = margot_engine::MultiWaveSingleArmRunInput {
+        schema_version: 2,
+        cohort: cohort_sa.clone(),
+        policy: nat_sa.clone(),
+        config: margot_engine::MultiWaveSingleArmRunConfig {
+            retain_stage_predictions: false,
+            base: cfg_sa.clone(),
+        },
+    }
+    .run()
+    .unwrap();
+    let sa_shift = margot_engine::MultiWaveSingleArmRunInput {
+        schema_version: 2,
+        cohort: cohort_sa.clone(),
+        policy: shift_sa.clone(),
+        config: margot_engine::MultiWaveSingleArmRunConfig {
+            retain_stage_predictions: false,
+            base: cfg_sa.clone(),
+        },
+    }
+    .run()
+    .unwrap();
+
+    assert!((paired.natural.point - sa_nat.policy.point).abs() < 1e-12);
+    assert!((paired.shift.point - sa_shift.policy.point).abs() < 1e-12);
+    assert!((paired.contrast.point - (sa_shift.policy.point - sa_nat.policy.point)).abs() < 1e-12);
+
+    // T = 1 paired batch run matches single-run paired report and exports cleanly.
+    let batch_req = json!({
+        "schema_version": 2,
+        "natural": nat_sa,
+        "shift": shift_sa,
+        "config": cfg_sa,
+        "shared": {
+            "participant_id": cohort_sa.participant_id,
+            "cluster_id": cohort_sa.cluster_id,
+            "baseline_population_weight": cohort_sa.baseline_population_weight,
+            "exposure_domain": cohort_sa.exposure_domain,
+            "exposure": cohort_sa.exposure,
+            "covariates": cohort_sa.covariates,
+            "history_map": cohort_sa.history_map,
+            "weight_dependencies": cohort_sa.weight_dependencies,
+            "observation_masks": [cohort_sa.observation_masks[0]]
+        },
+        "outcomes": [{
+            "name": "y1",
+            "outcome_kind": "continuous",
+            "final_mask": cohort_sa.observation_masks[1],
+            "outcome": cohort_sa.outcome,
+            "terminal": null,
+            "stage_one": null,
+            "observation_final": null
+        }]
+    });
+    let batch_in: margot_engine::MultiWaveBatchRunInput =
+        serde_json::from_value(batch_req).unwrap();
+    let batch = batch_in.run().unwrap();
+    let b_out = &batch.outcomes["y1"];
+    assert!((b_out.contrast.point - paired.contrast.point).abs() < 1e-12);
+    assert!(
+        (b_out.contrast.standard_error.unwrap() - paired.contrast.standard_error.unwrap()).abs()
+            < 1e-12
+    );
+    let summary =
+        margot_engine::report_export::summary(&serde_json::to_vec(&batch).unwrap()).unwrap();
+    let summary_json = serde_json::to_value(&summary).unwrap();
+    assert_eq!(summary_json["waves"], 1);
+}

@@ -337,7 +337,7 @@ fn binary_tables_copy_estimates_and_quote_multiline_failures() {
     let estimates = String::from_utf8(w.read("tables/estimates.csv")).unwrap();
     let header = estimates.lines().next().unwrap();
     assert!(header.starts_with("estimand,point,standard_error,ci_low,ci_high,scale,interval_available,unavailable_reasons,"));
-    assert!(header.ends_with("trim,regularisation_status,regularisation_note,max_cumulative_weight_unweighted,max_cumulative_weight_weighted,top_1pct_contrast_variance_share,untrimmed_correction_shift,untrimmed_correction_shift_se,interval_status"));
+    assert!(header.ends_with("trim,regularisation_status,regularisation_note,max_cumulative_weight_unweighted,max_cumulative_weight_weighted,top_1pct_contrast_variance_share,untrimmed_correction_shift,untrimmed_correction_shift_se,interval_status,max_unit_contrast_variance_share,contrast_n_var"));
     assert_eq!(estimates.lines().count(), 6);
     assert!(estimates.lines().any(|row| row.starts_with(&format!(
         "risk_ratio,{},,,,ratio,",
@@ -1368,7 +1368,10 @@ fn trim_scope_changes_reuse_shared_laws_and_match_cold_bytes() {
         assert_eq!(rec[2], untrimmed_counts[2]);
         input["config"]["record_timings"] = json!(false);
         let cold = w.run(&["run", "-"], &serde_json::to_vec(&input).unwrap(), 0);
-        assert_eq!(checkpoint_run(&w, "run", "scope-store", &input), cold.stdout);
+        assert_eq!(
+            checkpoint_run(&w, "run", "scope-store", &input),
+            cold.stdout
+        );
     }
 }
 

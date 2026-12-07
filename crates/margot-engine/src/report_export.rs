@@ -132,6 +132,10 @@ struct RunView<T> {
     trim_binding_warning: bool,
     #[serde(default)]
     interval_status: Option<String>,
+    #[serde(default)]
+    sampling_unit: Option<margot_core::SamplingUnit>,
+    #[serde(default)]
+    independent_units: Option<usize>,
     timings: Option<T>,
     // Cross-mode presence sentinels (must be absent on paired reports).
     #[serde(default, deserialize_with = "present")]
@@ -196,6 +200,10 @@ struct SingleArmRunView<T> {
     trim_binding_warning: bool,
     #[serde(default)]
     interval_status: Option<String>,
+    #[serde(default)]
+    sampling_unit: Option<margot_core::SamplingUnit>,
+    #[serde(default)]
+    independent_units: Option<usize>,
     timings: Option<T>,
     // Cross-mode presence sentinels (must be absent on single-arm reports).
     #[serde(default, deserialize_with = "present")]
@@ -645,6 +653,15 @@ impl<T: Serialize> RunView<T> {
             "interval_status": interval_status,
             "timings": self.timings,
         });
+        if let Some(unit) = self.sampling_unit {
+            summary["sampling_unit"] = json!(unit);
+        }
+        if let Some(units) = self.independent_units {
+            summary["independent_units"] = json!(units);
+        }
+        if let Some(first) = self.natural_factors.support.first() {
+            summary["n_participants"] = json!(first.reached);
+        }
         if !trim.scope().is_pooled_all() {
             summary["trim_scope"] = json!(trim.scope());
         }
@@ -832,6 +849,15 @@ impl<T: Serialize> SingleArmRunView<T> {
             "nesting_mode": self.nesting_mode,
             "effective_nesting_depth": depth,
         });
+        if let Some(unit) = self.sampling_unit {
+            summary["sampling_unit"] = json!(unit);
+        }
+        if let Some(units) = self.independent_units {
+            summary["independent_units"] = json!(units);
+        }
+        if let Some(first) = self.policy_factors.support.first() {
+            summary["n_participants"] = json!(first.reached);
+        }
         if let Some(req) = self.requested_nesting_depth {
             summary["requested_nesting_depth"] = json!(req);
         }

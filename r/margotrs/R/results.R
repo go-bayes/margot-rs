@@ -140,9 +140,9 @@ margotrs_read <- function(path, bin = NULL) {
     package_version = .margotrs_pkg_version(),
     estimation_mode = if (single_arm) "single_arm" else "paired",
     waves = as.integer(.margotrs_or(summary_rep$waves, .margotrs_or(first_o$occasions, 2L))),
-    n_participants = NA_integer_,
-    independent_units = NA_integer_,
-    sampling_unit = NA_character_,
+    n_participants = as.integer(.margotrs_or(first_o$n_participants, NA_integer_)),
+    independent_units = as.integer(.margotrs_or(first_o$independent_units, NA_integer_)),
+    sampling_unit = as.character(.margotrs_or(first_o$sampling_unit, NA_character_)),
     outcomes = names(outcomes_map),
     outcome_kinds = NULL,
     policies = p_label,
@@ -548,6 +548,20 @@ print.margotrs_eif <- function(x, ...) {
   sqrt(stats::var(unit_eif) / n_units)
 }
 
+.margotrs_align_unit_eif <- function(e) {
+  if (identical(e$sampling_unit, "cluster") && !identical(e$representation, "unit_d") &&
+      length(unique(e$id)) < length(e$id)) {
+    n <- length(e$eif)
+    sums <- tapply(e$eif, e$id, sum)
+    n_units <- length(sums)
+    e$eif <- as.numeric(sums) * (n_units / n)
+    e$id <- names(sums)
+    e$weights <- rep(1.0, n_units)
+    e$representation <- "unit_d"
+  }
+  e
+}
+
 .margotrs_contrast_row_from_eifs <- function(a, b, scale, conf_level) {
   scope_a <- .margotrs_normalise_trim_scope(a$trim, a$trim_scope)
   scope_b <- .margotrs_normalise_trim_scope(b$trim, b$trim_scope)
@@ -555,6 +569,10 @@ print.margotrs_eif <- function(x, ...) {
       !identical(a$sampling_unit, b$sampling_unit) || !identical(a$trim, b$trim) ||
       !identical(scope_a, scope_b)) {
     stop("cannot contrast fits from different cohorts, folds, sampling units, or trim settings", call. = FALSE)
+  }
+  if (!identical(a$representation, b$representation)) {
+    a <- .margotrs_align_unit_eif(a)
+    b <- .margotrs_align_unit_eif(b)
   }
   if (!identical(a$id, b$id)) {
     stop("independent unit IDs do not match between policy and reference fits", call. = FALSE)

@@ -323,6 +323,12 @@ margotrs_lmtp_spec <- function(
       n_participants = as.integer(n),
       independent_units = as.integer(independent_units),
       sampling_unit = sampling_unit,
+      cluster_sizes = if (!is.null(cluster_ids)) {
+        cs <- as.integer(table(cluster_ids))
+        c(min = min(cs), median = stats::median(cs), max = max(cs))
+      } else {
+        NULL
+      },
       participant_ids = participant_ids,
       cluster_ids = cluster_ids,
       last_shared_mask = last_shared_mask
@@ -344,7 +350,16 @@ print.margotrs_lmtp_spec <- function(x, ...) {
   }
   cat("margotrs LMTP spec (", mode_label, ")\n", sep = "")
   cat("  participants: ", x$n_participants, "  independent units: ", x$independent_units,
-      " (", x$sampling_unit, ")\n", sep = "")
+      " (", x$sampling_unit, ")",
+      if (!is.null(x$cluster_sizes)) {
+        paste0("  rows/cluster: ", x$cluster_sizes[["min"]], "/",
+               format(x$cluster_sizes[["median"]]), "/", x$cluster_sizes[["max"]])
+      } else "",
+      "\n", sep = "")
+  if (!is.null(x$nested)) {
+    cat("  nested trial: ", x$nested$trial, " (", x$nested$n_trials, " origins; weighting = ",
+        x$nested$trial_weighting, ")\n", sep = "")
+  }
   if (!isTRUE(x$censoring_only)) {
     if (identical(et, "continuous")) {
       cat("  exposures:    ", paste(x$exposures, collapse = ", "), "  (continuous)\n", sep = "")

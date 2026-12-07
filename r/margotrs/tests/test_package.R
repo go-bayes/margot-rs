@@ -777,6 +777,101 @@ test_live_workflows <- function(root) {
     identical(nat_disc$kind, "deterministic_map"),
     identical(as.integer(nat_disc$images), as.integer(spec$exposure_domain))
   )
+
+  # 15. Stage 3 stacked / nested target-trial clustered SDR (unequal clusters, discrete + continuous, standalone read)
+  set.seed(303)
+  n_pers <- 60L
+  rows_n <- list()
+  for (p in seq_len(n_pers)) {
+    m_c <- if (p %% 5L == 0L) 1L else if (p %% 2L == 0L) 2L else 3L
+    u_p <- stats::rnorm(1L, 0, 0.5)
+    for (s in seq_len(m_c)) {
+      w_val <- stats::rbinom(1L, 1L, stats::plogis(u_p))
+      a1_val <- stats::rbinom(1L, 1L, stats::plogis(0.3 * w_val + 0.3 * u_p))
+      a1_c_val <- pmin(pmax(0.15 + 0.65 * stats::runif(1L) + 0.1 * w_val, 0), 1)
+      r2_val <- as.integer(stats::runif(1L) < 0.88)
+      l2_val <- if (r2_val == 1L) stats::rbinom(1L, 1L, 0.3 + 0.3 * a1_val) else NA_real_
+      a2_val <- if (r2_val == 1L) stats::rbinom(1L, 1L, stats::plogis(0.2 * l2_val + 0.3 * u_p)) else NA_integer_
+      a2_c_val <- if (r2_val == 1L) pmin(pmax(0.15 + 0.65 * stats::runif(1L) + 0.1 * l2_val, 0), 1) else NA_real_
+      r3_val <- if (r2_val == 1L) as.integer(stats::runif(1L) < 0.90) else 0L
+      y_val <- if (r3_val == 1L) 1.0 + 0.5 * u_p + 0.5 * s + 0.6 * (a1_val + a2_val) + stats::rnorm(1L, 0, 0.2) else NA_real_
+      rows_n[[length(rows_n) + 1L]] <- data.frame(
+        person_id = sprintf("pers_%03d", p),
+        trial_start = as.integer(s),
+        w = w_val, a1 = a1_val, a2 = a2_val, a1_c = a1_c_val, a2_c = a2_c_val,
+        r2 = r2_val, l2 = l2_val, r3 = r3_val, y = y_val,
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+  df_n <- do.call(rbind, rows_n)
+  spec_n <- margotrs_lmtp_nested_spec(
+    data = df_n, person = "person_id", trial = "trial_start",
+    exposures = c("a1", "a2"), exposure_domain = 0:1,
+    baseline = "w", time_varying = list("l2"), censoring = "r2",
+    trial_weighting = "equal_per_trial"
+  )
+  stopifnot(
+    identical(spec_n$sampling_unit, "cluster"),
+    identical(spec_n$independent_units, n_pers),
+    "trial_start" %in% spec_n$baseline,
+    "trial_start" %in% spec_n$weight_dependencies,
+    identical(unname(spec_n$cluster_sizes[["min"]]), 1L),
+    identical(unname(spec_n$cluster_sizes[["max"]]), 3L)
+  )
+  # Check equal_per_trial sums match equal trial mixture shares (1/3 each)
+  tw_sums <- tapply(spec_n$data[[spec_n$weight]], df_n$trial_start, sum)
+  stopifnot(max(abs(as.numeric(tw_sums) / sum(tw_sums) - 1 / 3)) < 1e-12)
+
+  spec_n_pers <- margotrs_lmtp_nested_spec(
+    data = df_n, person = "person_id", trial = "trial_start",
+    exposures = c("a1", "a2"), exposure_domain = 0:1,
+    baseline = "w", time_varying = list("l2"), censoring = "r2",
+    trial_weighting = "equal_per_person"
+  )
+  pw_sums <- tapply(spec_n_pers$data[[spec_n_pers$weight]], df_n$person_id, sum)
+  stopifnot(max(abs(as.numeric(pw_sums) - mean(pw_sums))) < 1e-12)
+
+  fit_n_dir <- file.path(root, "nested_paired")
+  fit_n <- margotrs_lmtp_paired(
+    spec = spec_n, outcomes = "y", outcome_kinds = "continuous",
+    policies = list(always_1 = margotrs_lmtp_policy_static(1L)),
+    final_masks = "r3", learners = fast_lrn,
+    folds = 3L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = fit_n_dir, report_detail = "eif", bin = bin
+  )
+  eff_n <- margotrs_effects(fit_n)
+  stopifnot(all(eff_n$independent_units == n_pers), all(is.finite(eff_n$std_error)))
+  # Verify standalone report.json read (without manifest.json) preserves cluster metadata
+  standalone_dir <- file.path(root, "nested_standalone")
+  dir.create(standalone_dir)
+  file.copy(file.path(fit_n_dir, "always_1", "report.json"), file.path(standalone_dir, "report.json"))
+  read_sa <- margotrs_read(standalone_dir, bin = bin)
+  stopifnot(
+    identical(read_sa$metadata$sampling_unit, "cluster"),
+    identical(read_sa$metadata$independent_units, n_pers),
+    identical(read_sa$metadata$n_participants, nrow(df_n))
+  )
+
+  # Nested continuous exposure shift + single-arm contrast with unequal clusters
+  spec_nc <- margotrs_lmtp_nested_spec(
+    data = df_n, person = "person_id", trial = "trial_start",
+    exposures = c("a1_c", "a2_c"), baseline = "w",
+    time_varying = list("l2"), censoring = "r2",
+    trial_weighting = "equal_per_trial", exposure_type = "continuous"
+  )
+  fit_nc <- margotrs_lmtp_policy_mean(
+    spec = spec_nc, outcomes = "y", outcome_kinds = "continuous",
+    policies = list(
+      natural = margotrs_lmtp_policy_natural(),
+      guarded = margotrs_lmtp_policy_shift_continuous(delta = 0.15, min = 0, max = 1, boundary = "keep")
+    ),
+    final_masks = "r3", learners = lrn_c,
+    folds = 3L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "nested_cont_sa"), report_detail = "eif", bin = bin
+  )
+  con_nc <- margotrs_contrast(fit_nc, policy = "guarded", reference = "natural", scale = "difference", bin = bin)
+  stopifnot(nrow(con_nc) == 1L, identical(con_nc$independent_units[[1L]], n_pers), is.finite(con_nc$std_error[[1L]]))
 }
 
 run_all <- function() {

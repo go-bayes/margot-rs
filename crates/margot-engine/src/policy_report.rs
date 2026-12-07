@@ -1,8 +1,8 @@
 //! Tagged policy decoding and aggregate exposure-policy support for estimation.
 use crate::Result;
 use margot_data::{
-    ContinuousPolicy, DataError, Law, MultiWaveRow, PolicyInput, PolicyRatioState, ResolvedPolicy,
-    TransitionKernel,
+    ContinuousPolicy, DataError, Law, MultiWaveRow, PolicyInput, PolicyRatioState,
+    RawExposureRatio, ResolvedPolicy, TransitionKernel,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -111,11 +111,7 @@ pub(crate) fn run_policy_summaries_for_arms<
                 let width = kernel.domain().len();
                 let mut totals = vec![(0.0, 0.0, 0, 0.0, 0); width];
                 let mut weight_sum = 0.0;
-                let mut zeros = 0;
-                let mut mechanical = 0;
-                let mut estimated = 0;
-                let mut upper = 0;
-                let mut lower = 0;
+                let mut tally = RatioTally::default();
                 let mut counts = vec![0; width];
                 let mut held_out = BTreeMap::<_, Vec<_>>::new();
                 let reached = || {
@@ -144,20 +140,9 @@ pub(crate) fn run_policy_summaries_for_arms<
                                 paths.remove(id);
                             }
                         }
-                        match ratio.state() {
-                            PolicyRatioState::PolicyZero => zeros += 1,
-                            PolicyRatioState::Identity | PolicyRatioState::Mechanical => {
-                                mechanical += 1
-                            }
-                            PolicyRatioState::Positive => {
-                                estimated += 1;
-                                upper += usize::from(ratio.value() > 10.0);
-                                lower += usize::from(ratio.value() < 0.1);
-                            }
-                            _ => (),
-                        }
+                        tally.record_diagnostic(ratio);
                     } else if kernel.is_identity() {
-                        mechanical += 1;
+                        tally.mechanical += 1;
                     }
                     for (d, total) in totals.iter_mut().enumerate() {
                         total.1 += weight * kernel.probability(observed, d);
@@ -210,11 +195,11 @@ pub(crate) fn run_policy_summaries_for_arms<
                 occasions.push(RunPolicyOccasion {
                     occasion: t + 1,
                     prevalence,
-                    policy_zero_count: zeros,
-                    mechanical_branch_count: mechanical,
-                    estimated_positive_count: estimated,
-                    upper_tail_gt_10_fraction: fraction(upper, estimated),
-                    lower_tail_lt_0_1_fraction: fraction(lower, estimated),
+                    policy_zero_count: tally.zeros,
+                    mechanical_branch_count: tally.mechanical,
+                    estimated_positive_count: tally.estimated,
+                    upper_tail_gt_10_fraction: fraction(tally.upper, tally.estimated),
+                    lower_tail_lt_0_1_fraction: fraction(tally.lower, tally.estimated),
                     changed_fraction: None,
                     singular_shift_fraction: None,
                 });
@@ -230,6 +215,42 @@ pub(crate) fn run_policy_summaries_for_arms<
         .collect()
 }
 
+#[derive(Default)]
+struct RatioTally {
+    zeros: usize,
+    mechanical: usize,
+    estimated: usize,
+    upper: usize,
+    lower: usize,
+}
+
+impl RatioTally {
+    fn record_diagnostic(&mut self, ratio: RawExposureRatio) {
+        match ratio.state() {
+            PolicyRatioState::PolicyZero => self.zeros += 1,
+            PolicyRatioState::Identity | PolicyRatioState::Mechanical => self.mechanical += 1,
+            PolicyRatioState::Positive => {
+                self.estimated += 1;
+                self.upper += usize::from(ratio.value() > 10.0);
+                self.lower += usize::from(ratio.value() < 0.1);
+            }
+            _ => {}
+        }
+    }
+
+    fn record(&mut self, ratio: RawExposureRatio, error_msg: &'static str) -> Result<()> {
+        match ratio.state() {
+            PolicyRatioState::ZeroDenominator | PolicyRatioState::NonFinite => {
+                Err(DataError(error_msg).into())
+            }
+            _ => {
+                self.record_diagnostic(ratio);
+                Ok(())
+            }
+        }
+    }
+}
+
 pub(crate) fn continuous_run_policy_summaries_for_arms<'a, const A: usize>(
     arms: [&str; A],
     policies: [&ContinuousPolicy; A],
@@ -241,11 +262,7 @@ pub(crate) fn continuous_run_policy_summaries_for_arms<'a, const A: usize>(
         .map(|(arm, policy)| {
             let mut occasions = Vec::with_capacity(policy.waves().len());
             for (t, wave) in policy.waves().iter().enumerate() {
-                let mut zeros = 0usize;
-                let mut mechanical = 0usize;
-                let mut estimated = 0usize;
-                let mut upper = 0usize;
-                let mut lower = 0usize;
+                let mut tally = RatioTally::default();
                 for row in rows {
                     if !row.observed[t] {
                         continue;
@@ -259,31 +276,17 @@ pub(crate) fn continuous_run_policy_summaries_for_arms<'a, const A: usize>(
                             .ok_or(DataError("missing continuous density-ratio probability"))?;
                         wave.ratio(row.row_index, p)?
                     };
-                    match ratio.state() {
-                        PolicyRatioState::PolicyZero => zeros += 1,
-                        PolicyRatioState::Identity | PolicyRatioState::Mechanical => {
-                            mechanical += 1
-                        }
-                        PolicyRatioState::Positive => {
-                            estimated += 1;
-                            upper += usize::from(ratio.value() > 10.0);
-                            lower += usize::from(ratio.value() < 0.1);
-                        }
-                        PolicyRatioState::EstimatedZero => {}
-                        PolicyRatioState::ZeroDenominator | PolicyRatioState::NonFinite => {
-                            return Err(DataError("invalid continuous exposure ratio").into())
-                        }
-                    }
+                    tally.record(ratio, "invalid continuous exposure ratio")?;
                 }
                 let audit = wave.audit();
                 occasions.push(RunPolicyOccasion {
                     occasion: t + 1,
                     prevalence: Vec::new(),
-                    policy_zero_count: zeros,
-                    mechanical_branch_count: mechanical,
-                    estimated_positive_count: estimated,
-                    upper_tail_gt_10_fraction: fraction(upper, estimated),
-                    lower_tail_lt_0_1_fraction: fraction(lower, estimated),
+                    policy_zero_count: tally.zeros,
+                    mechanical_branch_count: tally.mechanical,
+                    estimated_positive_count: tally.estimated,
+                    upper_tail_gt_10_fraction: fraction(tally.upper, tally.estimated),
+                    lower_tail_lt_0_1_fraction: fraction(tally.lower, tally.estimated),
                     changed_fraction: Some(audit.changed_fraction),
                     singular_shift_fraction: Some(audit.singular_shift_fraction),
                 });

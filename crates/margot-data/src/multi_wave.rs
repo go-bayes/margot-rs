@@ -741,6 +741,11 @@ impl<'a> Partition<'a, MultiWaveCohort> {
         role: MultiWaveRole,
         targets: Option<&BTreeMap<String, f64>>,
     ) -> Result<TrainingView<'a, usize>> {
+        if matches!(role, Role::Exposure(_)) && self.cohort.is_continuous() {
+            return Err(DataError(
+                "continuous exposure cohorts require paired density-ratio views",
+            ));
+        }
         let predictors = self.view(side, role, true)?;
         if side == Side::Training && predictors.is_empty() {
             return Err(DataError("empty training risk set"));

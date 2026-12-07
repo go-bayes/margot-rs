@@ -605,6 +605,10 @@ pub struct PredictionView<'a> {
     pub(crate) mode: ViewMode<'a>,
 }
 impl<'a> PredictionView<'a> {
+    pub fn row_indices(&self) -> &[usize] {
+        &self.rows
+    }
+
     pub fn is_paired(&self) -> bool {
         matches!(self.mode, ViewMode::Paired { .. })
     }

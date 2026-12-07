@@ -761,6 +761,15 @@ test_live_workflows <- function(root) {
     bin = bin, trim_scope = "per_occasion_positive"
   )
   stopifnot(all(is.finite(margotrs_effects(fit_c_occ)$estimate)))
+
+  # policy_fn must reject cross-row aggregation (sample mean leakage), and natural policy works on discrete specs
+  pol_leak <- margotrs_lmtp_policy_fn(function(d, trt) d[[trt]] + mean(d[[trt]]))
+  expect_error(
+    margotrs:::.margotrs_compile_continuous_policy(pol_leak, spec_c),
+    "strictly row-local"
+  )
+  nat_disc <- margotrs:::.margotrs_compile_policy(margotrs_lmtp_policy_natural(), spec)
+  stopifnot(identical(nat_disc$kind, "natural"))
 }
 
 run_all <- function() {

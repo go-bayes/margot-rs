@@ -194,7 +194,7 @@ impl PooledCap {
         if !trim.is_trimmed() {
             return Ok(None);
         }
-        let (thresholds, counts) = fit_cap_thresholds(arm, &scope, rows, 2, trim)?;
+        let (thresholds, counts) = fit_cap_thresholds(arm, &scope, rows, 2, trim, false)?;
         Ok(Some(Self {
             arm: arm.into(),
             scope,
@@ -230,7 +230,32 @@ impl MultiWaveCap {
         if !(1..=crate::MAX_OCCASIONS).contains(&waves) {
             return Err(DataError("invalid cap pool width"));
         }
-        let (thresholds, counts) = fit_cap_thresholds(arm, &scope, rows, waves, trim)?;
+        let (thresholds, counts) = fit_cap_thresholds(arm, &scope, rows, waves, trim, false)?;
+        Ok(Some(Self {
+            arm: arm.into(),
+            scope,
+            thresholds,
+            trim,
+            counts,
+        }))
+    }
+
+    fn fit_multi_wave_window(
+        arm: &str,
+        scope: CapScope,
+        rows: &[Vec<RawJointStepFactor>],
+        trim: Trim,
+        allow_initial_unreached: bool,
+    ) -> Result<Option<Self>> {
+        if !trim.is_trimmed() {
+            return Ok(None);
+        }
+        let waves = rows.first().map_or(0, Vec::len);
+        if !(1..=crate::MAX_OCCASIONS).contains(&waves) {
+            return Err(DataError("invalid cap pool width"));
+        }
+        let (thresholds, counts) =
+            fit_cap_thresholds(arm, &scope, rows, waves, trim, allow_initial_unreached)?;
         Ok(Some(Self {
             arm: arm.into(),
             scope,
@@ -259,6 +284,7 @@ fn fit_cap_thresholds<'a, R: AsRef<[RawJointStepFactor<'a>]>>(
     rows: &[R],
     waves: usize,
     trim: Trim,
+    allow_initial_unreached: bool,
 ) -> Result<(CapThresholds, Vec<FactorCounts>)> {
     if arm.is_empty() || rows.is_empty() {
         return Err(DataError("empty cap identity or pool"));
@@ -271,7 +297,10 @@ fn fit_cap_thresholds<'a, R: AsRef<[RawJointStepFactor<'a>]>>(
         if steps.len() != waves || steps.iter().any(|s| s.arm != arm || s.cap_scope != scope) {
             return Err(DataError("factor arm or cap scope differs from pool"));
         }
-        let mut reached = true;
+        let mut reached = !allow_initial_unreached
+            || steps
+                .first()
+                .is_some_and(|s| s.observation != ObservationState::Unreached);
         for step in steps {
             if reached == (step.observation == ObservationState::Unreached) {
                 return Err(DataError(
@@ -497,6 +526,21 @@ pub fn occasion_support_with_caps<
     skip: &[bool],
     caps: &[Option<f64>],
 ) -> Result<Vec<Support>> {
+    occasion_support_inner(weights, steps, ratios, skip, caps, false)
+}
+
+fn occasion_support_inner<
+    'a,
+    J: AsRef<[RawJointStepFactor<'a>]>,
+    R: AsRef<[Option<RawExposureRatio>]>,
+>(
+    weights: impl ExactSizeIterator<Item = f64>,
+    steps: &[J],
+    ratios: &[R],
+    skip: &[bool],
+    caps: &[Option<f64>],
+    split_estimated_zero: bool,
+) -> Result<Vec<Support>> {
     let waves = skip.len();
     if weights.len() == 0
         || caps.len() != waves
@@ -533,7 +577,10 @@ pub fn occasion_support_with_caps<
                 ObservationState::TransitionObserved => {
                     stats.observed += 1;
                     if v == 0.0 {
-                        if ratio[t].is_some_and(|r| r.state() == PolicyRatioState::EstimatedZero) {
+                        if split_estimated_zero
+                            && ratio[t]
+                                .is_some_and(|r| r.state() == PolicyRatioState::EstimatedZero)
+                        {
                             stats.estimated_zero_on_observed += 1;
                         } else {
                             stats.policy_zero_on_observed += 1;
@@ -643,29 +690,33 @@ pub fn compute_multi_wave_factors_with_trim<'a>(
 }
 
 /// A pooled cap and its cumulative support always use all occasions. An
-/// uncapped target suffix needs only the steps from its first regression.
+/// uncapped or per-occasion target suffix needs only the steps from its first regression.
 #[derive(Clone, Copy)]
 pub enum FactorWindow {
     Whole { trim: f64 },
     WholeTrim(Trim),
+    TrimFrom { start: usize, trim: Trim },
     UncappedFrom(usize),
 }
 
-pub fn multi_wave_factor_window<'a>(
+#[allow(clippy::too_many_arguments)]
+fn build_multi_wave_factors<'a>(
     rows: &[crate::MultiWaveRow<'_>],
     laws: &BTreeMap<String, Vec<Option<Law>>>,
-    policies: &[impl AsRef<TransitionKernel>],
+    waves: usize,
     skip: &[bool],
     arm: &'a str,
     scope: &'a CapScope,
     window: FactorWindow,
+    is_continuous: bool,
+    mut ratio_at: impl FnMut(&crate::MultiWaveRow<'_>, usize, &Law) -> Result<RawExposureRatio>,
 ) -> Result<MultiWaveArmFactors<'a>> {
     let (start, trim) = match window {
         FactorWindow::Whole { trim } => (0, Trim::try_from(trim).map_err(DataError)?),
         FactorWindow::WholeTrim(trim) => (0, trim),
+        FactorWindow::TrimFrom { start, trim } => (start, trim),
         FactorWindow::UncappedFrom(start) => (start, Trim::UNTRIMMED),
     };
-    let waves = policies.len();
     if !(1..=crate::MAX_OCCASIONS).contains(&waves)
         || start >= waves
         || skip.len() != waves
@@ -677,22 +728,30 @@ pub fn multi_wave_factor_window<'a>(
     if rows.iter().map(|row| row.id).collect::<BTreeSet<_>>().len() != rows.len() {
         return Err(DataError("duplicate factor participant ID"));
     }
+    let span = waves - start;
     let mut steps = Vec::with_capacity(rows.len());
     let mut ratios = Vec::with_capacity(rows.len());
+    let mut ratio_w_sum = vec![0.0_f64; span];
+    let mut reached_w_sum = vec![0.0_f64; span];
     for row in rows {
         let law = laws
             .get(row.id)
             .ok_or(DataError("missing participant law"))?;
+        let exp_len = if is_continuous {
+            row.exposure_continuous.len()
+        } else {
+            row.exposure.len()
+        };
         if row.observed.len() != waves + 1
-            || row.exposure.len() != waves
+            || exp_len != waves
             || law.len() != waves
             || !row.observed[0]
             || row.observed.windows(2).any(|w| !w[0] && w[1])
         {
             return Err(DataError("invalid factor row dimensions or masks"));
         }
-        let mut joint = Vec::with_capacity(waves - start);
-        let mut exposure = Vec::with_capacity(waves - start);
+        let mut joint = Vec::with_capacity(span);
+        let mut exposure = Vec::with_capacity(span);
         for t in start..waves {
             if !row.observed[t] {
                 exposure.push(None);
@@ -700,12 +759,12 @@ pub fn multi_wave_factor_window<'a>(
                 continue;
             }
             let law = law[t].as_ref().ok_or(DataError("missing reached law"))?;
-            let observed = row.exposure[t].ok_or(DataError("missing reached exposure"))?;
-            let ratio = if skip[t] {
-                policies[t].as_ref().identity_ratio(observed)?
-            } else {
-                policies[t].as_ref().ratio(observed, &law.g)?
-            };
+            let ratio = ratio_at(row, t, law)?;
+            if is_continuous {
+                let idx = t - start;
+                reached_w_sum[idx] += row.weight;
+                ratio_w_sum[idx] += row.weight * ratio.value();
+            }
             exposure.push(Some(ratio));
             joint.push(if row.observed[t + 1] {
                 RawJointStepFactor::observed(arm, scope, ratio, law.q)?
@@ -716,17 +775,28 @@ pub fn multi_wave_factor_window<'a>(
         steps.push(joint);
         ratios.push(exposure);
     }
-    let cap = MultiWaveCap::fit_multi_wave_with_trim(arm, scope.clone(), &steps, trim)?;
+    let cap = MultiWaveCap::fit_multi_wave_window(arm, scope.clone(), &steps, trim, start > 0)?;
     let caps = cap
         .as_ref()
-        .map_or_else(|| vec![None; waves - start], |c| c.thresholds_for_waves(waves - start));
-    let support = occasion_support_with_caps(
+        .map_or_else(|| vec![None; span], |c| c.thresholds_for_waves(span));
+    let mut support = occasion_support_inner(
         rows.iter().map(|r| r.weight),
         &steps,
         &ratios,
         &skip[start..],
         &caps,
+        is_continuous,
     )?;
+    if is_continuous {
+        for (idx, stats) in support.iter_mut().enumerate() {
+            if reached_w_sum[idx] > 0.0 {
+                let mean = ratio_w_sum[idx] / reached_w_sum[idx];
+                if mean.is_finite() {
+                    stats.weighted_mean_exposure_ratio = Some(mean);
+                }
+            }
+        }
+    }
     let raw_exposure_ratios = ratios
         .into_iter()
         .map(|row| {
@@ -743,6 +813,35 @@ pub fn multi_wave_factor_window<'a>(
     })
 }
 
+pub fn multi_wave_factor_window<'a>(
+    rows: &[crate::MultiWaveRow<'_>],
+    laws: &BTreeMap<String, Vec<Option<Law>>>,
+    policies: &[impl AsRef<TransitionKernel>],
+    skip: &[bool],
+    arm: &'a str,
+    scope: &'a CapScope,
+    window: FactorWindow,
+) -> Result<MultiWaveArmFactors<'a>> {
+    build_multi_wave_factors(
+        rows,
+        laws,
+        policies.len(),
+        skip,
+        arm,
+        scope,
+        window,
+        false,
+        |row, t, law| {
+            let observed = row.exposure[t].ok_or(DataError("missing reached exposure"))?;
+            if skip[t] {
+                policies[t].as_ref().identity_ratio(observed)
+            } else {
+                policies[t].as_ref().ratio(observed, &law.g)
+            }
+        },
+    )
+}
+
 pub fn multi_wave_arm_factor_window<'a>(
     rows: &[crate::MultiWaveRow<'_>],
     laws: &BTreeMap<String, Vec<Option<Law>>>,
@@ -756,105 +855,26 @@ pub fn multi_wave_arm_factor_window<'a>(
         ArmPolicy::Discrete(kernels) => {
             multi_wave_factor_window(rows, laws, kernels, skip, arm, scope, window)
         }
-        ArmPolicy::Continuous(cont) => {
-            let (start, trim) = match window {
-                FactorWindow::Whole { trim } => (0, Trim::try_from(trim).map_err(DataError)?),
-                FactorWindow::WholeTrim(trim) => (0, trim),
-                FactorWindow::UncappedFrom(start) => (start, Trim::UNTRIMMED),
-            };
-            let waves = cont.waves().len();
-            if !(1..=crate::MAX_OCCASIONS).contains(&waves)
-                || start >= waves
-                || skip.len() != waves
-                || rows.is_empty()
-                || rows.len() != laws.len()
-            {
-                return Err(DataError("factor dimensions differ from the cohort"));
-            }
-            if rows.iter().map(|row| row.id).collect::<BTreeSet<_>>().len() != rows.len() {
-                return Err(DataError("duplicate factor participant ID"));
-            }
-            let mut steps = Vec::with_capacity(rows.len());
-            let mut ratios = Vec::with_capacity(rows.len());
-            let mut ratio_w_sum = vec![0.0_f64; waves - start];
-            let mut reached_w_sum = vec![0.0_f64; waves - start];
-            for row in rows {
-                let law = laws
-                    .get(row.id)
-                    .ok_or(DataError("missing participant law"))?;
-                if row.observed.len() != waves + 1
-                    || row.exposure_continuous.len() != waves
-                    || law.len() != waves
-                    || !row.observed[0]
-                    || row.observed.windows(2).any(|w| !w[0] && w[1])
-                {
-                    return Err(DataError("invalid factor row dimensions or masks"));
+        ArmPolicy::Continuous(cont) => build_multi_wave_factors(
+            rows,
+            laws,
+            cont.waves().len(),
+            skip,
+            arm,
+            scope,
+            window,
+            true,
+            |row, t, law| {
+                let wave = &cont.waves()[t];
+                if skip[t] || wave.is_identity() {
+                    Ok(wave.identity_ratio())
+                } else {
+                    let p = law
+                        .p_shift
+                        .ok_or(DataError("missing continuous density-ratio probability"))?;
+                    wave.ratio(row.row_index, p)
                 }
-                let mut joint = Vec::with_capacity(waves - start);
-                let mut exposure = Vec::with_capacity(waves - start);
-                for t in start..waves {
-                    if !row.observed[t] {
-                        exposure.push(None);
-                        joint.push(RawJointStepFactor::unreached(arm, scope));
-                        continue;
-                    }
-                    let law = law[t].as_ref().ok_or(DataError("missing reached law"))?;
-                    let wave = &cont.waves()[t];
-                    let ratio = if skip[t] || wave.is_identity() {
-                        wave.identity_ratio()
-                    } else {
-                        let p = law
-                            .p_shift
-                            .ok_or(DataError("missing continuous density-ratio probability"))?;
-                        wave.ratio(row.row_index, p)?
-                    };
-                    let idx = t - start;
-                    reached_w_sum[idx] += row.weight;
-                    ratio_w_sum[idx] += row.weight * ratio.value();
-                    exposure.push(Some(ratio));
-                    joint.push(if row.observed[t + 1] {
-                        RawJointStepFactor::observed(arm, scope, ratio, law.q)?
-                    } else {
-                        RawJointStepFactor::censored(arm, scope)
-                    });
-                }
-                steps.push(joint);
-                ratios.push(exposure);
-            }
-            let cap = MultiWaveCap::fit_multi_wave_with_trim(arm, scope.clone(), &steps, trim)?;
-            let caps = cap.as_ref().map_or_else(
-                || vec![None; waves - start],
-                |c| c.thresholds_for_waves(waves - start),
-            );
-            let mut support = occasion_support_with_caps(
-                rows.iter().map(|r| r.weight),
-                &steps,
-                &ratios,
-                &skip[start..],
-                &caps,
-            )?;
-            for (idx, stats) in support.iter_mut().enumerate() {
-                if reached_w_sum[idx] > 0.0 {
-                    let mean = ratio_w_sum[idx] / reached_w_sum[idx];
-                    if mean.is_finite() {
-                        stats.weighted_mean_exposure_ratio = Some(mean);
-                    }
-                }
-            }
-            let raw_exposure_ratios = ratios
-                .into_iter()
-                .map(|row| {
-                    row.into_iter()
-                        .map(|r| r.map(RawExposureRatio::value))
-                        .collect()
-                })
-                .collect();
-            Ok(MultiWaveArmFactors {
-                steps,
-                raw_exposure_ratios,
-                support,
-                cap,
-            })
-        }
+            },
+        ),
     }
 }

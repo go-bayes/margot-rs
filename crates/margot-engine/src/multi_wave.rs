@@ -1971,12 +1971,13 @@ impl<const A: usize> Runner<'_, A> {
         let scope = CapScope::Training(path.into());
         let mut steps: StepRows<A> = empty_step_rows();
         for (a, &arm) in self.arms.iter().enumerate() {
-            let pooled = self.config.trim.is_trimmed();
             let window = |trim: Trim| {
-                if pooled {
-                    FactorWindow::WholeTrim(trim)
-                } else {
+                if !self.config.trim.is_trimmed() {
                     FactorWindow::UncappedFrom(start)
+                } else if self.config.trim.scope().is_per_occasion() {
+                    FactorWindow::TrimFrom { start, trim }
+                } else {
+                    FactorWindow::WholeTrim(trim)
                 }
             };
             let train = multi_wave_arm_factor_window(
@@ -2446,7 +2447,11 @@ impl<const A: usize> Runner<'_, A> {
                 "{path}: empty terminal training risk set"
             )));
         }
-        let law_start = if !config.trim.is_trimmed() { start } else { 0 };
+        let law_start = if !config.trim.is_trimmed() || config.trim.scope().is_per_occasion() {
+            start
+        } else {
+            0
+        };
         let need_steps = train_predictions || !outer;
         let mut laws = self.laws(part, path, need_steps, law_start)?;
         let steps = if need_steps {
@@ -2966,6 +2971,17 @@ impl<'a> MultiWavePlan<'a, 1> {
 impl<const A: usize> MultiWavePlan<'_, A> {
     pub(crate) fn depth(&self) -> usize {
         self.depth
+    }
+
+    pub(crate) fn continuous_policy_reports(&self) -> Option<[ContinuousPolicyReport; A]> {
+        self.is_continuous.then(|| {
+            std::array::from_fn(|a| {
+                self.policies[a]
+                    .as_continuous()
+                    .expect("continuous arm policy")
+                    .to_report()
+            })
+        })
     }
 
     pub(crate) fn check_budget(&self, config: &PipelineConfig) -> Result<()> {

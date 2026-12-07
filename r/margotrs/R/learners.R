@@ -213,6 +213,7 @@ margotrs_lmtp_learners <- function(
   density_ratio_preset = c("density_ratio_nonlinear", "density_ratio_linear"),
   density_ratio = NULL
 ) {
+  dr_preset_explicit <- !missing(density_ratio_preset)
   preset <- match.arg(preset)
   exposure_preset <- match.arg(exposure_preset)
   observation_preset <- match.arg(observation_preset)
@@ -273,7 +274,7 @@ margotrs_lmtp_learners <- function(
   if (length(learner_args)) {
     active_allowed <- unique(c(
       if (is.null(exposure)) .margotrs_allowed_learner_args(exposure_preset),
-      if (is.null(density_ratio)) .margotrs_allowed_learner_args(density_ratio_preset),
+      if (is.null(density_ratio) && dr_preset_explicit) .margotrs_allowed_learner_args(density_ratio_preset),
       if (is.null(observation)) .margotrs_allowed_learner_args(observation_preset),
       if (is.null(continuous_outcome) || is.null(binary_outcome) || is.null(stage_one)) {
         .margotrs_allowed_learner_args(preset)

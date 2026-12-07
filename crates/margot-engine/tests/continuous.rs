@@ -815,3 +815,152 @@ fn continuous_positivity_reports_singular_shift_blocking_reason() {
         .blocking_reasons
         .contains(&"singular_shift_mass"));
 }
+
+#[test]
+fn continuous_review_regressions_api_guards_permutation_and_structural_zero_digest() {
+    use margot_data::{ContinuousPolicy, ExposureCohort, ExposureCohortColumns, ObservationMasks, Role};
+
+    // 1. Small-sample unoccupied clamp (4 of 20 equally weighted rows -> 1.0) is flagged as singular,
+    //    and reversing input row order leaves singular_shift_fraction bit-for-bit identical.
+    let n = 20usize;
+    let ids: Vec<String> = (0..n).map(|i| format!("p{i:03}")).collect();
+    let obs: Vec<Option<f64>> = (0..n).map(|i| Some(0.02 + 0.045 * i as f64)).collect();
+    let shifted: Vec<Option<f64>> = obs
+        .iter()
+        .map(|v| v.map(|x| if x >= 0.72 { 1.0 } else { x }))
+        .collect();
+    let weights: Vec<f64> = vec![1.0; n];
+    let make_cohort = |rev: bool| {
+        let mut p_ids = ids.clone();
+        let mut p_obs = obs.clone();
+        let mut p_w = weights.clone();
+        let mut p_sh = shifted.clone();
+        if rev {
+            p_ids.reverse();
+            p_obs.reverse();
+            p_w.reverse();
+            p_sh.reverse();
+        }
+        let cols = ExposureCohortColumns {
+            participant_id: p_ids,
+            cluster_id: None,
+            baseline_population_weight: p_w,
+            exposure: Vec::new(),
+            exposure_continuous: Some(vec![p_obs]),
+            exposure_domain: Vec::new(),
+            covariates: BTreeMap::new(),
+            history_map: vec![Vec::new()],
+            weight_dependencies: Vec::new(),
+            observation_masks: ObservationMasks::Complete,
+            observation_reason: Vec::new(),
+            original_missingness: BTreeMap::new(),
+        };
+        let cohort = ExposureCohort::new(cols).unwrap();
+        let pol = cohort
+            .resolve_continuous_policy(&PolicyInput::ShiftedExposure {
+                values: vec![Some(p_sh)],
+                structural_zero: None,
+                allow_singular_shift: false,
+                label: None,
+            })
+            .unwrap();
+        (cohort, pol)
+    };
+    let (cohort_fwd, pol_fwd) = make_cohort(false);
+    let (_cohort_rev, pol_rev) = make_cohort(true);
+    assert!(pol_fwd.has_singular_shift());
+    assert_eq!(
+        pol_fwd.waves()[0].audit().singular_shift_fraction.to_bits(),
+        pol_rev.waves()[0].audit().singular_shift_fraction.to_bits()
+    );
+
+    // 1b. Boundary-weight permutation invariance (5 shifted w=1, 1 unchanged w=90, 50 unchanged w=0.1).
+    let n_b = 56usize;
+    let ids_b: Vec<String> = (0..n_b).map(|i| format!("b{i:03}")).collect();
+    let obs_b: Vec<Option<f64>> = (0..n_b).map(|i| Some(0.01 * (i as f64 + 1.0))).collect();
+    let sh_b: Vec<Option<f64>> = obs_b
+        .iter()
+        .enumerate()
+        .map(|(i, v)| v.map(|x| if i < 5 { 1.0 } else { x }))
+        .collect();
+    let w_b: Vec<f64> = (0..n_b)
+        .map(|i| if i < 5 { 1.0 } else if i == 5 { 90.0 } else { 0.1 })
+        .collect();
+    let resolve_b = |rev: bool| {
+        let mut p_ids = ids_b.clone();
+        let mut p_obs = obs_b.clone();
+        let mut p_w = w_b.clone();
+        let mut p_sh = sh_b.clone();
+        if rev {
+            p_ids.reverse();
+            p_obs.reverse();
+            p_w.reverse();
+            p_sh.reverse();
+        }
+        let cohort = ExposureCohort::new(ExposureCohortColumns {
+            participant_id: p_ids,
+            cluster_id: None,
+            baseline_population_weight: p_w,
+            exposure: Vec::new(),
+            exposure_continuous: Some(vec![p_obs]),
+            exposure_domain: Vec::new(),
+            covariates: BTreeMap::new(),
+            history_map: vec![Vec::new()],
+            weight_dependencies: Vec::new(),
+            observation_masks: ObservationMasks::Complete,
+            observation_reason: Vec::new(),
+            original_missingness: BTreeMap::new(),
+        })
+        .unwrap();
+        cohort
+            .resolve_continuous_policy(&PolicyInput::ShiftedExposure {
+                values: vec![Some(p_sh)],
+                structural_zero: None,
+                allow_singular_shift: false,
+                label: None,
+            })
+            .unwrap()
+    };
+    let pb_fwd = resolve_b(false);
+    let pb_rev = resolve_b(true);
+    assert_eq!(
+        pb_fwd.waves()[0].audit().singular_shift_fraction.to_bits(),
+        pb_rev.waves()[0].audit().singular_shift_fraction.to_bits()
+    );
+    assert_eq!(pb_fwd.has_singular_shift(), pb_rev.has_singular_shift());
+
+    // 2. Ordinary discrete Role::Exposure training returns DataError instead of panicking.
+    let folds = cohort_fwd.assign_folds(2, 42).unwrap();
+    let part = folds.partition(0).unwrap();
+    let err = part
+        .training(Role::Exposure(0))
+        .err()
+        .expect("continuous Role::Exposure must return DataError");
+    assert!(err.to_string().contains("paired density-ratio views"));
+
+    // 3. Two policies differing only in structural_zero mask share wave_digests but differ in structural_zero_digests.
+    let sz_a: Vec<bool> = (0..n).map(|i| i < 3).collect();
+    let sz_b: Vec<bool> = (0..n).map(|i| i < 5).collect();
+    let pa: ContinuousPolicy = cohort_fwd
+        .resolve_continuous_policy(&PolicyInput::ShiftedExposure {
+            values: vec![Some(shifted.clone())],
+            structural_zero: Some(vec![Some(sz_a)]),
+            allow_singular_shift: true,
+            label: None,
+        })
+        .unwrap();
+    let pb: ContinuousPolicy = cohort_fwd
+        .resolve_continuous_policy(&PolicyInput::ShiftedExposure {
+            values: vec![Some(shifted)],
+            structural_zero: Some(vec![Some(sz_b)]),
+            allow_singular_shift: true,
+            label: None,
+        })
+        .unwrap();
+    assert_eq!(pa.waves()[0].digest(), pb.waves()[0].digest());
+    assert_ne!(
+        pa.waves()[0].structural_zero_digest(),
+        pb.waves()[0].structural_zero_digest()
+    );
+    assert_ne!(pa.to_report(), pb.to_report());
+}

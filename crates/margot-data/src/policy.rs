@@ -73,6 +73,8 @@ pub enum ContinuousPolicyReport {
         changed_counts: Vec<usize>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         structural_zero_counts: Vec<usize>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        structural_zero_digests: Vec<Option<String>>,
     },
 }
 
@@ -669,6 +671,7 @@ fn audit_continuous_wave(
     shifted: Option<&[Option<f64>]>,
     reached: &[bool],
     weights: &[f64],
+    canonical_rows: &[usize],
 ) -> SingularShiftAudit {
     let mut reached_count = 0usize;
     let mut changed_count = 0usize;
@@ -677,8 +680,8 @@ fn audit_continuous_wave(
     let mut obs_bits = Vec::new();
     let mut shift_bits = Vec::new();
     let mut shift_deltas = Vec::new();
-    for (i, &is_reached) in reached.iter().enumerate() {
-        if !is_reached {
+    for &i in canonical_rows {
+        if !reached[i] {
             continue;
         }
         let a = canonical_f64(observed[i].expect("reached continuous exposure"));
@@ -701,19 +704,23 @@ fn audit_continuous_wave(
     let singular_shift_fraction = if changed_count == 0 || total_w == 0.0 {
         0.0
     } else {
+        let obs_any: BTreeSet<u64> = obs_bits.iter().copied().collect();
+        let shift_dups = collect_atoms(shift_bits.clone(), 2);
         let atom_min = reached_count.div_ceil(1000).max(5);
         let obs_atoms = collect_atoms(obs_bits, atom_min);
         let shift_atoms = collect_atoms(shift_bits, atom_min);
         let mut singular_w = 0.0;
         if let Some(shifted) = shifted {
-            for (i, &is_reached) in reached.iter().enumerate() {
-                if !is_reached {
+            for &i in canonical_rows {
+                if !reached[i] {
                     continue;
                 }
                 let a = canonical_f64(observed[i].expect("reached continuous exposure"));
                 let d = canonical_f64(shifted[i].expect("reached shifted exposure"));
                 let db = d.to_bits();
-                if db != a.to_bits() && shift_atoms.contains(&db) && !obs_atoms.contains(&db) {
+                let new_large_atom = shift_atoms.contains(&db) && !obs_atoms.contains(&db);
+                let new_unoccupied_pileup = shift_dups.contains(&db) && !obs_any.contains(&db);
+                if db != a.to_bits() && (new_large_atom || new_unoccupied_pileup) {
                     singular_w += weights[i];
                 }
             }
@@ -736,6 +743,7 @@ pub struct ShiftedWave {
     values: Option<Vec<Option<f64>>>,
     structural_zero: Option<Vec<bool>>,
     digest: Option<String>,
+    structural_zero_digest: Option<String>,
     audit: SingularShiftAudit,
 }
 
@@ -762,6 +770,10 @@ impl ShiftedWave {
 
     pub fn digest(&self) -> Option<&str> {
         self.digest.as_deref()
+    }
+
+    pub fn structural_zero_digest(&self) -> Option<&str> {
+        self.structural_zero_digest.as_deref()
     }
 
     pub fn audit(&self) -> &SingularShiftAudit {
@@ -864,7 +876,14 @@ impl ContinuousPolicy {
                         values: None,
                         structural_zero: None,
                         digest: None,
-                        audit: audit_continuous_wave(&observed[t], None, &masks[t], weights),
+                        structural_zero_digest: None,
+                        audit: audit_continuous_wave(
+                            &observed[t],
+                            None,
+                            &masks[t],
+                            weights,
+                            canonical_rows,
+                        ),
                     })
                     .collect();
                 Ok(Self {
@@ -900,7 +919,12 @@ impl ContinuousPolicy {
                     match &values[t] {
                         None => {
                             if let Some(sz) = sz_wave {
-                                if sz.len() != n || sz.iter().any(|&v| v) {
+                                if sz.len() != n {
+                                    return Err(DataError(
+                                        "structural_zero wave length differs from participant count",
+                                    ));
+                                }
+                                if sz.iter().any(|&v| v) {
                                     return Err(DataError(
                                         "identity wave cannot specify structural_zero rows",
                                     ));
@@ -910,11 +934,13 @@ impl ContinuousPolicy {
                                 values: None,
                                 structural_zero: None,
                                 digest: None,
+                                structural_zero_digest: None,
                                 audit: audit_continuous_wave(
                                     &observed[t],
                                     None,
                                     &masks[t],
                                     weights,
+                                    canonical_rows,
                                 ),
                             });
                         }
@@ -975,12 +1001,14 @@ impl ContinuousPolicy {
                                 Some(&canon),
                                 &masks[t],
                                 weights,
+                                canonical_rows,
                             );
                             if !any_change && !any_sz {
                                 resolved.push(ShiftedWave {
                                     values: None,
                                     structural_zero: None,
                                     digest: None,
+                                    structural_zero_digest: None,
                                     audit,
                                 });
                             } else {
@@ -989,10 +1017,19 @@ impl ContinuousPolicy {
                                     t,
                                     CanonicalColumn(&canon, canonical_rows),
                                 ));
+                                let sz_vec = any_sz.then(|| clean_sz.unwrap());
+                                let structural_zero_digest = sz_vec.as_ref().map(|mask| {
+                                    ordered_digest(&(
+                                        "continuous_structural_zero_v1",
+                                        t,
+                                        CanonicalColumn(mask, canonical_rows),
+                                    ))
+                                });
                                 resolved.push(ShiftedWave {
                                     values: Some(canon),
-                                    structural_zero: any_sz.then(|| clean_sz.unwrap()),
+                                    structural_zero: sz_vec,
                                     digest: Some(digest),
+                                    structural_zero_digest,
                                     audit,
                                 });
                             }
@@ -1066,6 +1103,18 @@ impl ContinuousPolicy {
                     .collect(),
                 structural_zero_counts: if sz_counts.iter().any(|&c| c > 0) {
                     sz_counts
+                } else {
+                    Vec::new()
+                },
+                structural_zero_digests: if self
+                    .waves
+                    .iter()
+                    .any(|w| w.structural_zero_digest.is_some())
+                {
+                    self.waves
+                        .iter()
+                        .map(|w| w.structural_zero_digest.clone())
+                        .collect()
                 } else {
                     Vec::new()
                 },

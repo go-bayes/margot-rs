@@ -1605,9 +1605,6 @@ impl MultiWaveBatchSharedCohort {
 trait MultiWaveBatchDriver<const A: usize> {
     type Config: Clone + Send + Sync + serde::de::DeserializeOwned;
     type Report: Serialize + serde::de::DeserializeOwned + Send;
-    type Policies<'a>: Serialize
-    where
-        Self: 'a;
 
     const SINGLE_ARM: bool;
 
@@ -1631,7 +1628,7 @@ trait MultiWaveBatchDriver<const A: usize> {
     ) -> Result<()>;
 
     fn reorder_policies(&mut self, rows: &[usize]) -> Result<()>;
-    fn checkpoint_policies(&self) -> Self::Policies<'_>;
+    fn checkpoint_policies(&self, plan: &MultiWavePlan<'_, A>) -> serde_json::Value;
     fn make_plan<'a>(
         &'a self,
         cohort: &MultiWaveCohort,
@@ -1694,7 +1691,6 @@ struct PairedBatchDriver {
 impl MultiWaveBatchDriver<2> for PairedBatchDriver {
     type Config = MultiWaveRunConfig;
     type Report = MultiWaveRunReport;
-    type Policies<'a> = [&'a MultiWavePolicyImages; 2];
 
     const SINGLE_ARM: bool = false;
 
@@ -1751,8 +1747,13 @@ impl MultiWaveBatchDriver<2> for PairedBatchDriver {
         self.natural.reorder(rows)?;
         self.shift.reorder(rows)
     }
-    fn checkpoint_policies(&self) -> Self::Policies<'_> {
-        [&self.natural, &self.shift]
+    fn checkpoint_policies(&self, plan: &MultiWavePlan<'_, 2>) -> serde_json::Value {
+        if let Some(reports) = plan.continuous_policy_reports() {
+            serde_json::to_value(reports).expect("serialize continuous policy reports")
+        } else {
+            serde_json::to_value([&self.natural, &self.shift])
+                .expect("serialize discrete policy inputs")
+        }
     }
     fn make_plan<'a>(
         &'a self,
@@ -1852,7 +1853,6 @@ struct SingleArmBatchDriver {
 impl MultiWaveBatchDriver<1> for SingleArmBatchDriver {
     type Config = MultiWaveSingleArmRunConfig;
     type Report = MultiWaveSingleArmRunReport;
-    type Policies<'a> = (&'static str, &'a MultiWavePolicyImages);
 
     const SINGLE_ARM: bool = true;
 
@@ -1929,8 +1929,14 @@ impl MultiWaveBatchDriver<1> for SingleArmBatchDriver {
     fn reorder_policies(&mut self, rows: &[usize]) -> Result<()> {
         self.policy.reorder(rows)
     }
-    fn checkpoint_policies(&self) -> Self::Policies<'_> {
-        ("single_arm", &self.policy)
+    fn checkpoint_policies(&self, plan: &MultiWavePlan<'_, 1>) -> serde_json::Value {
+        if let Some([report]) = plan.continuous_policy_reports() {
+            serde_json::to_value(("single_arm", report))
+                .expect("serialize continuous policy report")
+        } else {
+            serde_json::to_value(("single_arm", &self.policy))
+                .expect("serialize discrete policy input")
+        }
     }
     fn make_plan<'a>(
         &'a self,
@@ -2385,6 +2391,18 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
             reorder_column(&mut spec.outcome_original_missingness, &rows)?;
         }
     }
+    // Canonicalise signed zeros in continuous exposures so -0.0 and 0.0 share one manifest binding.
+    if let Some(cont) = shared.exposure_continuous.as_mut() {
+        for wave in cont {
+            for val in wave {
+                if let Some(v) = val.as_mut() {
+                    if *v == 0.0 {
+                        *v = 0.0;
+                    }
+                }
+            }
+        }
+    }
     // Input columns are already in canonical order for the outcome bindings.
     let checkpoint = options
         .checkpoint_dir
@@ -2439,7 +2457,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
                 dir,
                 2,
                 digest,
-                driver.checkpoint_policies(),
+                driver.checkpoint_policies(&plan),
                 folds.row_digest(),
                 D::batch_checkpoint_config(&resolved_base),
                 runnable_outcomes

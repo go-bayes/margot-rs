@@ -423,6 +423,142 @@ struct FoldFit {
     recovered_shared_laws: usize,
 }
 
+enum PositivityTaskStatus {
+    Skipped,
+    Failed(LearningRecord),
+    Fitted {
+        record: LearningRecord,
+        recovered: bool,
+    },
+}
+
+enum PositivityViews<'b> {
+    Ordinary,
+    ContinuousShift(usize, &'b [Option<f64>]),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fit_positivity_task(
+    part: &ExposurePartition<'_>,
+    config: &PositivityConfig,
+    role: MultiWaveRole,
+    task: &str,
+    kind: &ResponseKind,
+    library: &[Candidate],
+    width: usize,
+    partition_digest: &str,
+    context_digest: Option<&str>,
+    threads: usize,
+    store: Option<(&LawStore, &LawCohort)>,
+    allow_all_failed: bool,
+    views_mode: PositivityViews<'_>,
+    on_predictions: impl FnOnce(&PredictionView<'_>, &[f64]),
+) -> Result<PositivityTaskStatus> {
+    // Preserve the fold split when a risk set has no available training response.
+    if part.predict_on(Side::Training, role)?.is_empty() {
+        return Ok(PositivityTaskStatus::Skipped);
+    }
+    let inner = part.nested_folds(config.inner_folds, config.root_seed, task)?;
+    let mut empty = false;
+    for f in 0..config.inner_folds {
+        empty |= inner
+            .partition(f)?
+            .predict_on(Side::Training, role)?
+            .is_empty();
+    }
+    if empty {
+        return Ok(PositivityTaskStatus::Skipped);
+    }
+    let spec = EnsembleSpec {
+        kind,
+        library,
+        combiner: config.combiner,
+        all_zero_policy: config.all_zero_policy,
+        inner_folds: config.inner_folds,
+        root_seed: config.root_seed,
+    };
+    let request = LawRequest {
+        role,
+        task,
+        spec,
+        partition_digest,
+        context_digest,
+        views: [
+            store
+                .is_some()
+                .then(|| part.predict_on(Side::Training, role))
+                .transpose()?,
+            Some(part.predict_on(Side::Validation, role)?),
+        ],
+    };
+    let fit = || {
+        let (model, record) = fit_with(
+            part,
+            spec,
+            task,
+            task,
+            FitOptions {
+                detail: config.report_detail,
+                threads,
+                budget: None,
+                cancel: None,
+            },
+            &mut |p, _, score| match views_mode {
+                PositivityViews::Ordinary => Ok(Views {
+                    train: p.training(role)?,
+                    score: score.then(|| p.score_rows(role)).transpose()?,
+                }),
+                PositivityViews::ContinuousShift(t, shifted) => Ok(Views {
+                    train: p.paired_exposure_training(t, shifted)?,
+                    score: score
+                        .then(|| p.paired_exposure_scoring(t, shifted))
+                        .transpose()?,
+                }),
+            },
+        )?;
+        if model.prediction_width() != width {
+            return Err(
+                DataError("positivity prediction width differs from the law role").into(),
+            );
+        }
+        request.predict(record, |view| predict(&model, view, None))
+    };
+    let result = if let Some((store, cohort)) = store {
+        store.get_or_fit(cohort, &request, config.report_detail, true, None, fit)
+    } else {
+        fit().map(|fit| (fit, false))
+    };
+    match result {
+        Err(EngineError::AllCandidatesFailed { task, candidates }) if allow_all_failed => {
+            Ok(PositivityTaskStatus::Failed(LearningRecord {
+                task,
+                skipped_identity_exposure_law: None,
+                response_kind: kind.clone(),
+                library: library.to_vec(),
+                combiner: config.combiner,
+                inner_membership: if config.report_detail.is_full() {
+                    inner.membership().map(|(id, f)| (id.into(), f)).collect()
+                } else {
+                    crate::ensemble::CompactFoldMap::new()
+                },
+                candidates,
+                combination: EnsembleCombination::AllCandidatesFailed,
+                all_zero_fallback_reason: None,
+                validation_metric: "weighted_brier_score",
+            }))
+        }
+        Ok((fit, recovered)) => {
+            let view = request.views[1].as_ref().expect("validation view");
+            on_predictions(view, &fit.predictions[1].values);
+            Ok(PositivityTaskStatus::Fitted {
+                record: (*fit.record).clone(),
+                recovered,
+            })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 fn fit_fold(
     part: &ExposurePartition<'_>,
     config: &PositivityConfig,
@@ -455,111 +591,39 @@ fn fit_fold(
         for (role, code, kind, library) in tasks.into_iter().flatten() {
             let task = indexed_task(waves, &path, code, t);
             let width = if code == "g" { domain.len() } else { 1 };
-            // Preserve the fold split when a risk set has no available training response.
-            if part.predict_on(Side::Training, role)?.is_empty() {
-                continue;
-            }
-            let inner = part.nested_folds(config.inner_folds, config.root_seed, &task)?;
-            let mut empty = false;
-            for f in 0..config.inner_folds {
-                empty |= inner
-                    .partition(f)?
-                    .predict_on(Side::Training, role)?
-                    .is_empty();
-            }
-            if empty {
-                continue;
-            }
-            let spec = EnsembleSpec {
+            match fit_positivity_task(
+                part,
+                config,
+                role,
+                &task,
                 kind,
                 library,
-                combiner: config.combiner,
-                all_zero_policy: config.all_zero_policy,
-                inner_folds: config.inner_folds,
-                root_seed: config.root_seed,
-            };
-            let request = LawRequest {
-                role,
-                task: &task,
-                spec,
-                partition_digest: &partition_digest,
-                context_digest: None,
-                views: [
-                    store
-                        .is_some()
-                        .then(|| part.predict_on(Side::Training, role))
-                        .transpose()?,
-                    Some(part.predict_on(Side::Validation, role)?),
-                ],
-            };
-            let fit = || {
-                let (model, record) = fit_with(
-                    part,
-                    spec,
-                    &task,
-                    &task,
-                    FitOptions {
-                        detail: config.report_detail,
-                        threads,
-                        budget: None,
-                        cancel: None,
-                    },
-                    &mut |p, _, score| {
-                        Ok(Views {
-                            train: p.training(role)?,
-                            score: score.then(|| p.score_rows(role)).transpose()?,
-                        })
-                    },
-                )?;
-                if model.prediction_width() != width {
-                    return Err(
-                        DataError("positivity prediction width differs from the law role").into(),
-                    );
-                }
-                request.predict(record, |view| predict(&model, view, None))
-            };
-            let result = if let Some((store, cohort)) = store {
-                store.get_or_fit(cohort, &request, config.report_detail, true, None, fit)
-            } else {
-                fit().map(|fit| (fit, false))
-            };
-            let (fit, recovered) = match result {
-                Err(EngineError::AllCandidatesFailed { task, candidates }) if code == "g" => {
-                    learning.push(LearningRecord {
-                        task,
-                        skipped_identity_exposure_law: None,
-                        response_kind: kind.clone(),
-                        library: library.clone(),
-                        combiner: config.combiner,
-                        inner_membership: if config.report_detail.is_full() {
-                            inner.membership().map(|(id, f)| (id.into(), f)).collect()
+                width,
+                &partition_digest,
+                None,
+                threads,
+                store,
+                code == "g",
+                PositivityViews::Ordinary,
+                |view, values| {
+                    for (id, prediction) in view.row_ids().zip(values.chunks_exact(width)) {
+                        let entry = laws.get_mut(id).expect("held-out participant");
+                        let law = entry[t].get_or_insert_with(AuditLaw::default);
+                        if code == "g" {
+                            law.g = Some(prediction.to_vec());
                         } else {
-                            crate::ensemble::CompactFoldMap::new()
-                        },
-                        candidates,
-                        combination: EnsembleCombination::AllCandidatesFailed,
-                        all_zero_fallback_reason: None,
-                        validation_metric: "weighted_brier_score",
-                    });
-                    continue;
-                }
-                result => result?,
-            };
-            recovered_shared_laws += usize::from(recovered);
-            let view = request.views[1].as_ref().expect("validation view");
-            for (id, prediction) in view
-                .row_ids()
-                .zip(fit.predictions[1].values.chunks_exact(width))
-            {
-                let entry = laws.get_mut(id).expect("held-out participant");
-                let law = entry[t].get_or_insert_with(AuditLaw::default);
-                if code == "g" {
-                    law.g = Some(prediction.to_vec());
-                } else {
-                    law.q = Some(prediction[0]);
+                            law.q = Some(prediction[0]);
+                        }
+                    }
+                },
+            )? {
+                PositivityTaskStatus::Skipped => continue,
+                PositivityTaskStatus::Failed(record) => learning.push(record),
+                PositivityTaskStatus::Fitted { record, recovered } => {
+                    recovered_shared_laws += usize::from(recovered);
+                    learning.push(record);
                 }
             }
-            learning.push((*fit.record).clone());
         }
     }
     Ok(FoldFit {
@@ -1199,11 +1263,12 @@ fn score_policy(
     }
 }
 
-type ContinuousShiftLaws = BTreeMap<(usize, String), BTreeMap<String, f64>>;
+type FoldShiftProbs = BTreeMap<(usize, String), Vec<(usize, f64)>>;
+type ContinuousShiftLaws = BTreeMap<(usize, String), Vec<Option<f64>>>;
 
 struct ContinuousFoldFit {
     q_laws: AuditLaws,
-    shift_probs: ContinuousShiftLaws,
+    shift_probs: FoldShiftProbs,
     failed_shifts: BTreeSet<(usize, String)>,
     learning: Vec<LearningRecord>,
     recovered_shared_laws: usize,
@@ -1223,7 +1288,7 @@ fn fit_fold_continuous(
         .row_ids(Side::Validation)
         .map(|id| (id.into(), vec![None; waves]))
         .collect();
-    let mut shift_probs: ContinuousShiftLaws = BTreeMap::new();
+    let mut shift_probs: FoldShiftProbs = BTreeMap::new();
     let mut failed_shifts: BTreeSet<(usize, String)> = BTreeSet::new();
     let mut learning = Vec::new();
     let mut recovered_shared_laws = 0;
@@ -1236,81 +1301,31 @@ fn fit_fold_continuous(
         for t in 0..waves - 1 {
             let role = Role::Observation(t);
             let task = indexed_task(waves, &path, "q", t);
-            if part.predict_on(Side::Training, role)?.is_empty() {
-                continue;
-            }
-            let inner = part.nested_folds(config.inner_folds, config.root_seed, &task)?;
-            let mut empty = false;
-            for f in 0..config.inner_folds {
-                empty |= inner
-                    .partition(f)?
-                    .predict_on(Side::Training, role)?
-                    .is_empty();
-            }
-            if empty {
-                continue;
-            }
-            let spec = EnsembleSpec {
-                kind: &ResponseKind::Binary,
-                library: obs_lib,
-                combiner: config.combiner,
-                all_zero_policy: config.all_zero_policy,
-                inner_folds: config.inner_folds,
-                root_seed: config.root_seed,
-            };
-            let request = LawRequest {
+            if let PositivityTaskStatus::Fitted { record, recovered } = fit_positivity_task(
+                part,
+                config,
                 role,
-                task: &task,
-                spec,
-                partition_digest: &partition_digest,
-                context_digest: None,
-                views: [
-                    store
-                        .is_some()
-                        .then(|| part.predict_on(Side::Training, role))
-                        .transpose()?,
-                    Some(part.predict_on(Side::Validation, role)?),
-                ],
-            };
-            let fit = || {
-                let (model, record) = fit_with(
-                    part,
-                    spec,
-                    &task,
-                    &task,
-                    FitOptions {
-                        detail: config.report_detail,
-                        threads,
-                        budget: None,
-                        cancel: None,
-                    },
-                    &mut |p, _, score| {
-                        Ok(Views {
-                            train: p.training(role)?,
-                            score: score.then(|| p.score_rows(role)).transpose()?,
-                        })
-                    },
-                )?;
-                if model.prediction_width() != 1 {
-                    return Err(
-                        DataError("positivity prediction width differs from the law role").into(),
-                    );
-                }
-                request.predict(record, |view| predict(&model, view, None))
-            };
-            let (fit, recovered) = if let Some((store, cohort)) = store {
-                store.get_or_fit(cohort, &request, config.report_detail, true, None, fit)?
-            } else {
-                (fit()?, false)
-            };
-            recovered_shared_laws += usize::from(recovered);
-            let view = request.views[1].as_ref().expect("validation view");
-            for (id, &prob) in view.row_ids().zip(&fit.predictions[1].values) {
-                let entry = q_laws.get_mut(id).expect("held-out participant");
-                let law = entry[t].get_or_insert_with(AuditLaw::default);
-                law.q = Some(prob);
+                &task,
+                &ResponseKind::Binary,
+                obs_lib,
+                1,
+                &partition_digest,
+                None,
+                threads,
+                store,
+                false,
+                PositivityViews::Ordinary,
+                |view, values| {
+                    for (id, &prob) in view.row_ids().zip(values) {
+                        let entry = q_laws.get_mut(id).expect("held-out participant");
+                        let law = entry[t].get_or_insert_with(AuditLaw::default);
+                        law.q = Some(prob);
+                    }
+                },
+            )? {
+                recovered_shared_laws += usize::from(recovered);
+                learning.push(record);
             }
-            learning.push((*fit.record).clone());
         }
     }
 
@@ -1319,105 +1334,39 @@ fn fit_fold_continuous(
         let shifted = wave.values().expect("non-identity continuous wave");
         let role = Role::Exposure(t);
         let task = indexed_task(waves, &path, "g", t);
-        if part.predict_on(Side::Training, role)?.is_empty() {
-            continue;
-        }
-        let inner = part.nested_folds(config.inner_folds, config.root_seed, &task)?;
-        let mut empty = false;
-        for f in 0..config.inner_folds {
-            empty |= inner
-                .partition(f)?
-                .predict_on(Side::Training, role)?
-                .is_empty();
-        }
-        if empty {
-            continue;
-        }
-        let spec = EnsembleSpec {
-            kind: &ResponseKind::Binary,
-            library: &config.exposure,
-            combiner: config.combiner,
-            all_zero_policy: config.all_zero_policy,
-            inner_folds: config.inner_folds,
-            root_seed: config.root_seed,
-        };
-        let request = LawRequest {
+        match fit_positivity_task(
+            part,
+            config,
             role,
-            task: &task,
-            spec,
-            partition_digest: &partition_digest,
-            context_digest: Some(wave_digest.as_str()),
-            views: [
-                store
-                    .is_some()
-                    .then(|| part.predict_on(Side::Training, role))
-                    .transpose()?,
-                Some(part.predict_on(Side::Validation, role)?),
-            ],
-        };
-        let fit = || {
-            let (model, record) = fit_with(
-                part,
-                spec,
-                &task,
-                &task,
-                FitOptions {
-                    detail: config.report_detail,
-                    threads,
-                    budget: None,
-                    cancel: None,
-                },
-                &mut |p, _, score| {
-                    Ok(Views {
-                        train: p.paired_exposure_training(t, shifted)?,
-                        score: score
-                            .then(|| p.paired_exposure_scoring(t, shifted))
-                            .transpose()?,
-                    })
-                },
-            )?;
-            if model.prediction_width() != 1 {
-                return Err(
-                    DataError("positivity prediction width differs from the law role").into(),
-                );
-            }
-            request.predict(record, |view| predict(&model, view, None))
-        };
-        let result = if let Some((store, cohort)) = store {
-            store.get_or_fit(cohort, &request, config.report_detail, true, None, fit)
-        } else {
-            fit().map(|fit| (fit, false))
-        };
-        let (fit, recovered) = match result {
-            Err(EngineError::AllCandidatesFailed { task, candidates }) => {
+            &task,
+            &ResponseKind::Binary,
+            &config.exposure,
+            1,
+            &partition_digest,
+            Some(wave_digest.as_str()),
+            threads,
+            store,
+            true,
+            PositivityViews::ContinuousShift(t, shifted),
+            |view, values| {
+                let entries = shift_probs.entry((t, wave_digest.clone())).or_default();
+                let indices = view.row_indices();
+                entries.reserve(indices.len());
+                for (&row_idx, &prob) in indices.iter().zip(values) {
+                    entries.push((row_idx, prob));
+                }
+            },
+        )? {
+            PositivityTaskStatus::Skipped => continue,
+            PositivityTaskStatus::Failed(record) => {
                 failed_shifts.insert((t, wave_digest.clone()));
-                learning.push(LearningRecord {
-                    task,
-                    skipped_identity_exposure_law: None,
-                    response_kind: ResponseKind::Binary,
-                    library: config.exposure.clone(),
-                    combiner: config.combiner,
-                    inner_membership: if config.report_detail.is_full() {
-                        inner.membership().map(|(id, f)| (id.into(), f)).collect()
-                    } else {
-                        crate::ensemble::CompactFoldMap::new()
-                    },
-                    candidates,
-                    combination: EnsembleCombination::AllCandidatesFailed,
-                    all_zero_fallback_reason: None,
-                    validation_metric: "weighted_brier_score",
-                });
-                continue;
+                learning.push(record);
             }
-            result => result?,
-        };
-        recovered_shared_laws += usize::from(recovered);
-        let view = request.views[1].as_ref().expect("validation view");
-        let map = shift_probs.entry((t, wave_digest.clone())).or_default();
-        for (id, &prob) in view.row_ids().zip(&fit.predictions[1].values) {
-            map.insert(id.to_owned(), prob);
+            PositivityTaskStatus::Fitted { record, recovered } => {
+                recovered_shared_laws += usize::from(recovered);
+                learning.push(record);
+            }
         }
-        learning.push((*fit.record).clone());
     }
 
     Ok(ContinuousFoldFit {
@@ -1504,7 +1453,7 @@ fn score_continuous_policy(
                         value: Some(1.0),
                     });
                 }
-            } else if let Some(&p) = prob_map.and_then(|m| m.get(row.id)) {
+            } else if let Some(p) = prob_map.and_then(|v| v[row.row_index]) {
                 probs.push(p);
                 let diagnostic = wave.diagnostic_ratio(row.row_index, p);
                 let state = diagnostic.state();
@@ -1791,7 +1740,12 @@ impl PositivityInput {
                     recovered_shared_laws += fit.recovered_shared_laws;
                     q_laws.append(&mut fit.q_laws);
                     for (key, vals) in fit.shift_probs {
-                        shift_probs.entry(key).or_default().extend(vals);
+                        let buf = shift_probs
+                            .entry(key)
+                            .or_insert_with(|| vec![None; rows.len()]);
+                        for (row_idx, prob) in vals {
+                            buf[row_idx] = Some(prob);
+                        }
                     }
                     failed_shifts.extend(fit.failed_shifts);
                     learning.append(&mut fit.learning);

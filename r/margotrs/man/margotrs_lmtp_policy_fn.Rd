@@ -27,7 +27,9 @@ A \code{"margotrs_lmtp_policy"} object.
 \description{
 Wraps a deterministic row-local function \code{fn(data, trt)} for continuous
 exposures. At each active occasion \code{t}, \code{fn} receives a data frame restricted
-strictly to the reached rows, declared pre-exposure history columns \code{H_t},
-and the current exposure column \code{trt}, structurally enforcing temporal
-ordering.
+to the reached rows, declared pre-exposure history columns \code{H_t},
+and the current exposure column \code{trt}, and compilation checks row-local
+invariance on a small prefix slice to reject cross-row aggregations.
+User closures should not capture full-sample or future data from their
+enclosing environment.
 }

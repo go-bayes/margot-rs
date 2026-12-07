@@ -296,6 +296,11 @@ impl<'a> Partition<'a, ExposureCohort> {
     }
 
     fn labels(&self, side: Side, role: MultiWaveRole) -> Result<TrainingView<'a, usize>> {
+        if matches!(role, Role::Exposure(_)) && self.cohort.is_continuous() {
+            return Err(DataError(
+                "continuous exposure cohorts require paired density-ratio views",
+            ));
+        }
         let predictors = self.predict_on(side, role)?;
         if side == Side::Training && predictors.is_empty() {
             return Err(DataError("empty training risk set"));

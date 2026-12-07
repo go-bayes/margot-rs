@@ -550,7 +550,7 @@ impl<T: Serialize> RunView<T> {
             ("shift", &self.shift_factors),
         ] {
             for (i, s) in factors.support.iter().enumerate() {
-                support.push(json!({
+                let mut row = json!({
                     "arm": arm,
                     "occasion": i + 1,
                     "reached": s.reached,
@@ -570,7 +570,15 @@ impl<T: Serialize> RunView<T> {
                         (!trim.is_trimmed() && s.positive > 0).then_some(1.0)
                     ),
                     "skipped_identity_exposure_law": s.skipped_identity_exposure_law,
-                }));
+                });
+                if s.estimated_zero_on_observed > 0 || s.weighted_mean_exposure_ratio.is_some() {
+                    let obj = row.as_object_mut().expect("support row object");
+                    obj.insert("estimated_zero".into(), json!(s.estimated_zero_on_observed));
+                    if let Some(mean) = s.weighted_mean_exposure_ratio {
+                        obj.insert("weighted_mean_exposure_ratio".into(), json!(mean));
+                    }
+                }
+                support.push(row);
             }
         }
         let ratio_absence = self.risk_ratio.is_none().then_some(
@@ -748,7 +756,7 @@ impl<T: Serialize> SingleArmRunView<T> {
         let estimates = vec![row];
         let mut support = Vec::with_capacity(waves);
         for (i, s) in self.policy_factors.support.iter().enumerate() {
-            support.push(json!({
+            let mut row = json!({
                 "arm": "policy",
                 "occasion": i + 1,
                 "reached": s.reached,
@@ -768,7 +776,15 @@ impl<T: Serialize> SingleArmRunView<T> {
                     (!trim.is_trimmed() && s.positive > 0).then_some(1.0)
                 ),
                 "skipped_identity_exposure_law": s.skipped_identity_exposure_law,
-            }));
+            });
+            if s.estimated_zero_on_observed > 0 || s.weighted_mean_exposure_ratio.is_some() {
+                let obj = row.as_object_mut().expect("support row object");
+                obj.insert("estimated_zero".into(), json!(s.estimated_zero_on_observed));
+                if let Some(mean) = s.weighted_mean_exposure_ratio {
+                    obj.insert("weighted_mean_exposure_ratio".into(), json!(mean));
+                }
+            }
+            support.push(row);
         }
         let mut learning = shared_learning_rows.to_vec();
         learning.extend(learning_rows(

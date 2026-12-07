@@ -290,9 +290,11 @@ margotrs_lmtp_policy_threshold <- function(
 #'
 #' Wraps a deterministic row-local function `fn(data, trt)` for continuous
 #' exposures. At each active occasion `t`, `fn` receives a data frame restricted
-#' strictly to the reached rows, declared pre-exposure history columns `H_t`,
-#' and the current exposure column `trt`, structurally enforcing temporal
-#' ordering.
+#' to the reached rows, declared pre-exposure history columns `H_t`, and the
+#' current exposure column `trt`, and compilation checks row-local invariance on
+#' a small prefix slice to reject cross-row aggregations (such as sample means).
+#' User closures should not capture full-sample or future data from their
+#' enclosing environment.
 #'
 #' @param fn Function with signature `function(data, trt)` returning a finite
 #'   numeric vector of length `nrow(data)`.
@@ -464,7 +466,10 @@ print.margotrs_lmtp_policy <- function(x, ...) {
       delta = if (length(policy$delta) == 1L) policy$delta[[1L]] else I(policy$delta)
     ))
   }
-  if (policy$kind %in% c("natural", "shift_continuous", "threshold", "policy_fn")) {
+  if (identical(policy$kind, "natural")) {
+    return(.margotrs_policy_natural_wire(domain))
+  }
+  if (policy$kind %in% c("shift_continuous", "threshold", "policy_fn")) {
     stop("continuous policy '", policy$kind, "' cannot be used with a discrete exposure spec", call. = FALSE)
   }
   stop("unknown policy kind: ", policy$kind, call. = FALSE)
@@ -536,6 +541,18 @@ print.margotrs_lmtp_policy <- function(x, ...) {
         stop("policy_fn must return a finite numeric vector of length sum(reached) at occasion ", t, call. = FALSE)
       }
       sh_r <- as.numeric(unname(sh_r))
+      if (nrow(sub_df) >= 4L) {
+        probe <- policy$fn(sub_df[seq_len(2L), , drop = FALSE], trt_col)
+        if (!is.numeric(probe) || length(probe) != 2L || any(!is.finite(probe)) ||
+            any(abs(as.numeric(probe) - sh_r[seq_len(2L)]) > 1e-12)) {
+          stop(
+            "policy_fn must be strictly row-local (evaluation on a 2-row subset differed from the full reached frame at occasion ",
+            t,
+            "); do not compute sample-wide statistics across rows",
+            call. = FALSE
+          )
+        }
+      }
     }
     if (any(!is.finite(sh_r))) {
       stop("continuous policy produced non-finite values at occasion ", t, call. = FALSE)

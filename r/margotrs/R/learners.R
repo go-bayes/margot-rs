@@ -42,7 +42,7 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
                              glm_penalty = NULL, glm_standardize = TRUE,
                              hal_max_degree = 2L, hal_max_knots_1d = 16L,
                              hal_max_knots_2d = 5L, hal_screen_features = 12L,
-                             hal_max_2d_basis = 384L, hal_n_lambda = 20L,
+                             hal_max_2d_basis = 384L, hal_n_lambda = 16L,
                              hal_penalty = 1e-4) {
   # reject ambiguous or abbreviated selectors in a saved analysis specification
   if (missing(preset)) preset <- preset[[1L]]
@@ -190,7 +190,7 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
       min_support = 0.01,
       l2_stabilizer = 1e-6,
       n_lambda = as.integer(hal_n_lambda),
-      lambda_min_ratio = 1e-3
+      lambda_min_ratio = 5e-3
     )
     candidates[[length(candidates) + 1L]] <- list(
       algorithm = list(hal = hal),

@@ -53,7 +53,7 @@ test_presets_and_learners <- function(root) {
     hist_gbm = '{"algorithm":{"hist_gbm":{"n_rounds":80,"learning_rate":0.05,"max_depth":4,"max_bins":64,"l2_leaf":0.01,"min_child_weight":0.001,"min_split_gain":0}}}',
     xbart_continuous = '{"algorithm":{"xbart":{"n_trees":25,"burn_in":6,"n_sweeps":12,"max_depth":5,"max_bins":64,"min_node_size":5,"prior_alpha":0.95,"prior_beta":1.25,"leaf_prior_scale":0.5}}}',
     xbart_binary = '{"algorithm":{"xbart":{"n_trees":25,"burn_in":6,"n_sweeps":12,"max_depth":5,"max_bins":64,"min_node_size":5,"prior_alpha":0.95,"prior_beta":1.25,"leaf_prior_scale":2}}}',
-    hal = '{"algorithm":{"hal":{"max_degree":2,"max_knots_1d":16,"max_knots_2d":5,"screen_features":12,"max_2d_basis":384,"min_support":0.01,"l2_stabilizer":1e-06,"n_lambda":20,"lambda_min_ratio":0.001}},"controls":{"penalty":0.0001,"tolerance":1e-05,"max_iterations":400,"standardize":false}}'
+    hal = '{"algorithm":{"hal":{"max_degree":2,"max_knots_1d":16,"max_knots_2d":5,"screen_features":12,"max_2d_basis":384,"min_support":0.01,"l2_stabilizer":1e-06,"n_lambda":16,"lambda_min_ratio":0.005}},"controls":{"penalty":0.0001,"tolerance":1e-05,"max_iterations":400,"standardize":false}}'
   )
   check_wire <- function(lib, families) {
     margotrs:::.margotrs_write_json(lib, path)

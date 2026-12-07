@@ -41,8 +41,8 @@ impl Default for HalConfig {
             max_2d_basis: 384,
             min_support: 0.01,
             l2_stabilizer: 1e-6,
-            n_lambda: 20,
-            lambda_min_ratio: 1e-3,
+            n_lambda: 16,
+            lambda_min_ratio: 5e-3,
         }
     }
 }
@@ -820,6 +820,15 @@ impl HalBasis {
                 return Err(Failure::WorkspaceExceeded);
             }
             let mut cands: Vec<Cand2D> = Vec::new();
+            let uniform_w = {
+                let first = pos_rows.first().map(|&i| w.values[i]).unwrap_or(0.0);
+                pos_rows
+                    .iter()
+                    .all(|&i| (w.values[i] - first).abs() <= 1e-15 * first)
+                    .then_some(first)
+            };
+            let min_sup_w = cfg.min_support * w_total;
+            let max_sup_w = (1.0 - cfg.min_support) * w_total;
 
             for ii in 0..coarse.len() {
                 r.active()?;
@@ -829,26 +838,48 @@ impl HalBasis {
                         let bits_a = &cols[ia].bits;
                         for &ib in cols_b {
                             let bits_b = &cols[ib].bits;
-                            let mut w_sum = 0.0;
-                            let mut wr_sum = 0.0;
-                            let mut nnz = 0usize;
-                            for wi in 0..words {
-                                let mut m = bits_a[wi] & bits_b[wi];
-                                let base = wi << 6;
-                                while m != 0 {
-                                    let tz = m.trailing_zeros() as usize;
-                                    let row = base + tz;
-                                    w_sum += w.values[row];
-                                    wr_sum += wr_init[row];
-                                    nnz += 1;
-                                    m &= m - 1;
+                            let (w_sum, wr_sum, nnz) = if let Some(uw) = uniform_w {
+                                // Fast popcnt support check before scanning wr_init.
+                                let mut cnt = 0usize;
+                                for wi in 0..words {
+                                    cnt += (bits_a[wi] & bits_b[wi]).count_ones() as usize;
                                 }
-                            }
-                            if w_sum < cfg.min_support * w_total
-                                || w_sum > (1.0 - cfg.min_support) * w_total
-                            {
-                                continue;
-                            }
+                                let ws = cnt as f64 * uw;
+                                if ws < min_sup_w || ws > max_sup_w {
+                                    continue;
+                                }
+                                let mut wrs = 0.0;
+                                for wi in 0..words {
+                                    let mut m = bits_a[wi] & bits_b[wi];
+                                    let base = wi << 6;
+                                    while m != 0 {
+                                        let tz = m.trailing_zeros() as usize;
+                                        wrs += wr_init[base + tz];
+                                        m &= m - 1;
+                                    }
+                                }
+                                (ws, wrs, cnt)
+                            } else {
+                                let mut ws = 0.0;
+                                let mut wrs = 0.0;
+                                let mut cnt = 0usize;
+                                for wi in 0..words {
+                                    let mut m = bits_a[wi] & bits_b[wi];
+                                    let base = wi << 6;
+                                    while m != 0 {
+                                        let tz = m.trailing_zeros() as usize;
+                                        let row = base + tz;
+                                        ws += w.values[row];
+                                        wrs += wr_init[row];
+                                        cnt += 1;
+                                        m &= m - 1;
+                                    }
+                                }
+                                if ws < min_sup_w || ws > max_sup_w {
+                                    continue;
+                                }
+                                (ws, wrs, cnt)
+                            };
                             let denom = (w_sum * (w_total - w_sum).max(0.0)).sqrt();
                             let score = if denom > 0.0 {
                                 (wr_sum.abs() / denom).max(0.0)
@@ -1215,8 +1246,35 @@ fn solve_gaussian_path(
         let snap_residual = residual.clone();
         let snap_wr = wr.clone();
 
-        for (k, &bk) in beta.iter().enumerate() {
-            if !gram_cache.in_set[k] && (bk != 0.0 || basis.cols[k].dot_slice(&wr).abs() > lambda) {
+        // Gradually activate top-K violating inactive columns so ActiveGram stays compact.
+        const MAX_ACTIVATE_PER_ITER: usize = 64;
+        {
+            let mut initial_viol: Vec<(f64, usize)> = Vec::new();
+            for (k, &bk) in beta.iter().enumerate() {
+                if !gram_cache.in_set[k] {
+                    if bk != 0.0 {
+                        gram_cache.activate(
+                            r,
+                            k,
+                            basis,
+                            &wr_orig,
+                            &w.values,
+                            uniform_w,
+                            &mut live_bytes,
+                        )?;
+                    } else {
+                        let v = basis.cols[k].dot_slice(&wr).abs() - lambda;
+                        if v > 0.0 {
+                            initial_viol.push((v, k));
+                        }
+                    }
+                }
+            }
+            if initial_viol.len() > MAX_ACTIVATE_PER_ITER {
+                initial_viol.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                initial_viol.truncate(MAX_ACTIVATE_PER_ITER);
+            }
+            for (_, k) in initial_viol {
                 gram_cache.activate(
                     r,
                     k,
@@ -1229,12 +1287,14 @@ fn solve_gaussian_path(
             }
         }
 
+        let mut nz_pos: Vec<usize> = Vec::new();
         let mut step_result: Result<(usize, f64, f64, f64), Failure> = Err(Failure::DidNotConverge);
         for iter in 1..=max_iter {
             r.active()?;
             let active_n = gram_cache.cols.len();
             if active_n > 0 {
-                // Compute exact starting gradient on the active set once before inner sweeps.
+                // Store g_act[a] = y_dot[a] - sum_b G[a][b] * beta[kb] (intercept factored out)
+                // so every coordinate update is a pure contiguous SIMD-friendly AXPY over g_row.
                 intercept_delta = (wr_orig_sum
                     - gram_cache
                         .cols
@@ -1246,7 +1306,7 @@ fn solve_gaussian_path(
                 g_act.resize(active_n, 0.0);
                 for (a, ga) in g_act.iter_mut().enumerate().take(active_n) {
                     let g_row = &gram_cache.gram[a];
-                    let mut fit_dot = gram_cache.w_sum[a] * intercept_delta;
+                    let mut fit_dot = 0.0;
                     for (b, &kb) in gram_cache.cols.iter().enumerate() {
                         let bb = beta[kb];
                         if bb != 0.0 {
@@ -1256,18 +1316,25 @@ fn solve_gaussian_path(
                     *ga = gram_cache.y_dot[a] - fit_dot;
                 }
 
-                let inner_limit = (max_iter.saturating_mul(8)).clamp(500, 4000);
-                for sweep in 0..inner_limit {
+                let inner_limit = (max_iter.saturating_mul(6)).clamp(300, 2400);
+                let mut sweep = 0usize;
+                while sweep < inner_limit {
                     if sweep & 63 == 63 {
                         r.active()?;
                     }
+                    // Full sweep over active_n to identify the current nonzero working subset.
                     let mut max_step = 0.0_f64;
                     let mut max_abs_beta = intercept_delta.abs();
+                    nz_pos.clear();
                     for a in 0..active_n {
                         let ka = gram_cache.cols[a];
                         let old_b = beta[ka];
                         let wa = gram_cache.w_sum[a];
-                        let z = g_act[a] + wa * old_b;
+                        let grad_a = g_act[a] - wa * intercept_delta;
+                        if old_b == 0.0 && grad_a.abs() <= lambda {
+                            continue;
+                        }
+                        let z = grad_a + wa * old_b;
                         let next_b = {
                             let s = soft_threshold(z, lambda);
                             if s == 0.0 {
@@ -1282,16 +1349,62 @@ fn solve_gaussian_path(
                             let d_int = -(wa * delta) / w_total;
                             intercept_delta += d_int;
                             max_step = max_step.max(delta.abs()).max(d_int.abs());
-                            // Maintain exact active gradient incrementally only on moving coords.
                             let g_row = &gram_cache.gram[a];
-                            for (b, ga) in g_act.iter_mut().enumerate() {
-                                *ga -= g_row[b] * delta + gram_cache.w_sum[b] * d_int;
+                            for (ga, &gab) in g_act.iter_mut().zip(g_row) {
+                                *ga -= gab * delta;
                             }
                         }
-                        max_abs_beta = max_abs_beta.max(next_b.abs());
+                        if next_b != 0.0 {
+                            nz_pos.push(a);
+                            max_abs_beta = max_abs_beta.max(next_b.abs());
+                        }
                     }
-                    if max_step <= tol * 0.01 * (1.0 + max_abs_beta) {
+                    sweep += 1;
+                    if max_step <= tol * 0.02 * (1.0 + max_abs_beta) {
                         break;
+                    }
+                    // Tight sub-sweeps over the nonzero subset only (Friedman-Hastie-Tibshirani).
+                    if !nz_pos.is_empty() && nz_pos.len() * 4 < active_n * 3 {
+                        for _ in 0..12 {
+                            if sweep >= inner_limit {
+                                break;
+                            }
+                            if sweep & 63 == 63 {
+                                r.active()?;
+                            }
+                            let mut sub_step = 0.0_f64;
+                            let mut sub_max_b = intercept_delta.abs();
+                            for &a in &nz_pos {
+                                let ka = gram_cache.cols[a];
+                                let old_b = beta[ka];
+                                let wa = gram_cache.w_sum[a];
+                                let z = (g_act[a] - wa * intercept_delta) + wa * old_b;
+                                let next_b = {
+                                    let s = soft_threshold(z, lambda);
+                                    if s == 0.0 {
+                                        0.0
+                                    } else {
+                                        s / (wa + l2)
+                                    }
+                                };
+                                let delta = next_b - old_b;
+                                if delta != 0.0 {
+                                    beta[ka] = next_b;
+                                    let d_int = -(wa * delta) / w_total;
+                                    intercept_delta += d_int;
+                                    sub_step = sub_step.max(delta.abs()).max(d_int.abs());
+                                    let g_row = &gram_cache.gram[a];
+                                    for (ga, &gab) in g_act.iter_mut().zip(g_row) {
+                                        *ga -= gab * delta;
+                                    }
+                                }
+                                sub_max_b = sub_max_b.max(next_b.abs());
+                            }
+                            sweep += 1;
+                            if sub_step <= tol * 0.02 * (1.0 + sub_max_b) {
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1330,7 +1443,7 @@ fn solve_gaussian_path(
             let mut absolute = g0;
             let mut relative = g0 / (1.0 + wr_abs_sum);
 
-            let mut to_activate = Vec::new();
+            let mut to_activate: Vec<(f64, usize)> = Vec::new();
             let mut numeric_err = None;
             'kkt: for included in [true, false] {
                 if !included && relative > tol {
@@ -1346,7 +1459,7 @@ fn solve_gaussian_path(
                             absolute = absolute.max(violation);
                             relative = relative.max(violation / scale);
                             if !included && violation > tol * scale {
-                                to_activate.push(k);
+                                to_activate.push((violation / scale, k));
                             }
                         }
                         Err(e) => {
@@ -1360,7 +1473,11 @@ fn solve_gaussian_path(
                 step_result = Err(err);
                 break;
             }
-            for k in to_activate {
+            if to_activate.len() > MAX_ACTIVATE_PER_ITER {
+                to_activate.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                to_activate.truncate(MAX_ACTIVATE_PER_ITER);
+            }
+            for (_, k) in to_activate {
                 gram_cache.activate(
                     r,
                     k,

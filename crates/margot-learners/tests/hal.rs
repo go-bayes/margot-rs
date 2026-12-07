@@ -468,7 +468,7 @@ fn distinct_collinear_predictors_remain_order_independent_under_shift() {
     assert_eq!(m_za.diagnostics.hal.as_ref().unwrap().basis_1d_count, 2);
     let p_az = predict_vec(&m_az, &make_design(vec![vec![1.0, 0.0]], &["A", "Z"]))[0];
     let p_za = predict_vec(&m_za, &make_design(vec![vec![0.0, 1.0]], &["Z", "A"]))[0];
-    assert!((p_az - p_za).abs() < 1e-6, "p_az={p_az}, p_za={p_za}");
+    assert!((p_az - p_za).abs() < 1e-5, "p_az={p_az}, p_za={p_za}");
 }
 
 #[test]

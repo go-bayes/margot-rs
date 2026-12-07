@@ -23,7 +23,7 @@ margotrs_library(
   hal_max_knots_2d = 5L,
   hal_screen_features = 12L,
   hal_max_2d_basis = 384L,
-  hal_n_lambda = 20L,
+  hal_n_lambda = 16L,
   hal_penalty = 1e-4
 )
 }

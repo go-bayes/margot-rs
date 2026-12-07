@@ -477,19 +477,20 @@ fn fit_positivity_task(
         inner_folds: config.inner_folds,
         root_seed: config.root_seed,
     };
+    let train_view = store
+        .is_some()
+        .then(|| part.predict_on(Side::Training, role))
+        .transpose()?;
+    let valid_view = part.predict_on(Side::Validation, role)?;
     let request = LawRequest {
         role,
         task,
         spec,
         partition_digest,
         context_digest,
-        views: [
-            store
-                .is_some()
-                .then(|| part.predict_on(Side::Training, role))
-                .transpose()?,
-            Some(part.predict_on(Side::Validation, role)?),
-        ],
+        shift_digest: None,
+        row_digests: [None, None],
+        views: [train_view.as_ref(), Some(&valid_view)],
     };
     let fit = || {
         let (model, record) = fit_with(
@@ -517,9 +518,7 @@ fn fit_positivity_task(
             },
         )?;
         if model.prediction_width() != width {
-            return Err(
-                DataError("positivity prediction width differs from the law role").into(),
-            );
+            return Err(DataError("positivity prediction width differs from the law role").into());
         }
         request.predict(record, |view| predict(&model, view, None))
     };

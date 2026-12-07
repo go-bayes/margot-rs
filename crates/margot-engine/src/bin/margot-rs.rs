@@ -194,7 +194,10 @@ fn reader(path: &str) -> io::Result<Box<dyn Read>> {
     if path == "-" {
         Ok(Box::new(io::stdin().lock()))
     } else {
-        Ok(Box::new(BufReader::new(File::open(path)?)))
+        Ok(Box::new(BufReader::with_capacity(
+            512 * 1024,
+            File::open(path)?,
+        )))
     }
 }
 
@@ -237,7 +240,7 @@ fn open_run_input(path: &str) -> io::Result<(Option<StdinSpool>, BufReader<File>
     };
     io::copy(&mut io::stdin().lock(), &mut file)?;
     file.rewind()?;
-    Ok((spool, BufReader::new(file)))
+    Ok((spool, BufReader::with_capacity(512 * 1024, file)))
 }
 
 fn execute() -> Result<ExitCode, EngineError> {

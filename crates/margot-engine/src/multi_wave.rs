@@ -104,20 +104,16 @@ impl MultiWavePolicyImages {
     fn resolve_arm(&self, cohort: &MultiWaveCohort) -> Result<ArmPolicy> {
         if cohort.is_continuous() {
             match self {
-                Self::CompactContinuous(ContinuousPolicyReport::Natural) => {
-                    Ok(ArmPolicy::Continuous(
-                        cohort.resolve_continuous_policy(&PolicyInput::Natural)?,
-                    ))
-                }
-                Self::Tagged(policy) => {
-                    Ok(ArmPolicy::Continuous(cohort.resolve_continuous_policy(policy)?))
-                }
-                Self::CompactContinuous(ContinuousPolicyReport::ShiftedExposure { .. }) => {
-                    Err(DataError(
-                        "continuous shifted_exposure input requires evaluated shift values",
-                    )
-                    .into())
-                }
+                Self::CompactContinuous(ContinuousPolicyReport::Natural) => Ok(
+                    ArmPolicy::Continuous(cohort.resolve_continuous_policy(&PolicyInput::Natural)?),
+                ),
+                Self::Tagged(policy) => Ok(ArmPolicy::Continuous(
+                    cohort.resolve_continuous_policy(policy)?,
+                )),
+                Self::CompactContinuous(ContinuousPolicyReport::ShiftedExposure { .. }) => Err(
+                    DataError("continuous shifted_exposure input requires evaluated shift values")
+                        .into(),
+                ),
                 Self::Shared(_) | Self::ByOccasion(_) => Err(DataError(
                     "continuous exposure cohort requires a natural or shifted_exposure policy",
                 )
@@ -1602,6 +1598,93 @@ impl<'a, const A: usize> Runner<'a, A> {
         (!wave.is_identity()).then_some(wave)
     }
 
+    fn partition_digest(&self, path: &str, part: &MultiWavePartition<'_>) -> String {
+        self.shared_cache.partition_digest(
+            path,
+            self.config.root_seed,
+            self.config.inner_folds,
+            part.row_ids(Side::Training).len(),
+            part.row_ids(Side::Validation).len(),
+            || ordered_digest(&SIDES.map(|s| ordered_sequence(part.row_ids(s)))),
+        )
+    }
+
+    fn risk_row_digest(
+        &self,
+        path: &str,
+        side: usize,
+        occasion: usize,
+        view: &PredictionView<'_>,
+    ) -> String {
+        self.shared_cache.risk_row_digest(
+            path,
+            self.config.root_seed,
+            self.config.inner_folds,
+            side,
+            occasion,
+            view.len(),
+            || ordered_digest(&ordered_sequence(view.row_ids())),
+        )
+    }
+
+    fn arm_wave_is_identity(&self, a: usize, t: usize) -> bool {
+        match &self.policies[a] {
+            ArmPolicy::Discrete(kernels) => kernels[t].is_identity(),
+            ArmPolicy::Continuous(cont) => cont.waves()[t].is_identity(),
+        }
+    }
+
+    fn arm_stage_one_shift_digest(&self, a: usize, t: usize) -> Option<String> {
+        match &self.policies[a] {
+            ArmPolicy::Discrete(kernels) => {
+                let kernel = &kernels[t];
+                (!kernel.is_identity()).then(|| kernel.content_digest())
+            }
+            ArmPolicy::Continuous(cont) => cont.waves()[t].digest().map(str::to_owned),
+        }
+    }
+
+    fn predict_earlier_arm(
+        &self,
+        a: usize,
+        t: usize,
+        model: &Ensemble,
+        view: &PredictionView<'_>,
+    ) -> Result<Vec<f64>> {
+        let obs = predict(model, view, None)?;
+        if obs.len() != view.len() {
+            return Err(DataError("stage-one prediction count differs from the risk set").into());
+        }
+        let assigned = match &self.policies[a] {
+            ArmPolicy::Discrete(kernels) => {
+                let kernel = &kernels[t];
+                (!kernel.is_identity())
+                    .then(|| predict(model, view, Some(kernel)))
+                    .transpose()?
+            }
+            ArmPolicy::Continuous(cont) => cont.waves()[t]
+                .values()
+                .map(|shifted| predict_continuous_shift(model, view, shifted))
+                .transpose()?,
+        };
+        if let Some(sh) = assigned {
+            if sh.len() != view.len() {
+                return Err(DataError(
+                    "stage-one shifted prediction count differs from the risk set",
+                )
+                .into());
+            }
+            let mut interleaved = Vec::with_capacity(view.len() * 2);
+            for (o, s) in obs.into_iter().zip(sh) {
+                interleaved.push(o);
+                interleaved.push(s);
+            }
+            Ok(interleaved)
+        } else {
+            Ok(obs)
+        }
+    }
+
     fn laws(
         &mut self,
         part: &MultiWavePartition<'_>,
@@ -1622,7 +1705,7 @@ impl<'a, const A: usize> Runner<'a, A> {
                 .map(|id| (id.into(), vec![None; waves]))
                 .collect();
         }
-        let partition_digest = ordered_digest(&SIDES.map(|s| ordered_sequence(part.row_ids(s))));
+        let partition_digest = self.partition_digest(path, part);
         for t in start..waves {
             let g_task = self.task(path, "g", t);
             let q_task = self.task(path, "q", t);
@@ -1665,18 +1748,23 @@ impl<'a, const A: usize> Runner<'a, A> {
                 // Persist both sides of shared laws so the same fit serves outer
                 // positivity, depth-zero estimation and nested training targets.
                 let predict_training = include_training || (self.law_store.is_some() && shared);
+                let train_view = predict_training
+                    .then(|| part.predict_on(Side::Training, role))
+                    .transpose()?;
+                let valid_view = part.predict_on(Side::Validation, role)?;
+                let train_row_digest = train_view
+                    .as_ref()
+                    .map(|v| self.risk_row_digest(path, 0, t, v));
+                let valid_row_digest = self.risk_row_digest(path, 1, t, &valid_view);
                 let request = LawRequest {
                     role,
                     task,
                     spec,
                     partition_digest: &partition_digest,
                     context_digest,
-                    views: [
-                        predict_training
-                            .then(|| part.predict_on(Side::Training, role))
-                            .transpose()?,
-                        Some(part.predict_on(Side::Validation, role)?),
-                    ],
+                    shift_digest: None,
+                    row_digests: [train_row_digest.as_deref(), Some(valid_row_digest.as_str())],
+                    views: [train_view.as_ref(), Some(&valid_view)],
                 };
                 let fit = || {
                     let (model, record) = if role == Role::Exposure(t) && self.is_continuous {
@@ -1809,7 +1897,7 @@ impl<'a, const A: usize> Runner<'a, A> {
                     record.skipped_identity_exposure_law = self.skip[t].then(|| g_task.clone());
                     for (s, side) in sides.clone() {
                         let view = part.predict_on(side, role)?;
-                        let ids = ordered_digest(&ordered_sequence(view.row_ids()));
+                        let ids = self.risk_row_digest(path, s, t, &view);
                         let q = &fit.predictions[s];
                         let g = masses.as_ref().map(|p| &p[s]);
                         let exp_width = if self.is_continuous { 1 } else { domain.len() };
@@ -2118,7 +2206,7 @@ impl<const A: usize> Runner<'_, A> {
         include_training: bool,
         train: &ArmTargets<A>,
         children: &mut BTreeMap<String, SplitTargets<A>>,
-    ) -> Result<(Option<Arc<[LawPredictions; 2]>>, Vec<Ensemble>)> {
+    ) -> Result<([Option<Arc<[LawPredictions; 2]>>; A], Vec<Ensemble>)> {
         let config = self.config;
         let waves = self.skip.len();
         let role = Role::Outcome(t);
@@ -2135,11 +2223,23 @@ impl<const A: usize> Runner<'_, A> {
             || plan.depth == 0
             || config.stage_one.iter().all(|c| c.penalty_grid.is_none());
 
-        if A == 2 {
-            if let Some((store, cohort)) = self.law_store.filter(|_| untuned) {
-                let partition_digest =
-                    ordered_digest(&SIDES.map(|s| ordered_sequence(part.row_ids(s))));
-                let child_natural: Vec<_> = if plan.depth > 0 {
+        if let Some((store, cohort)) = self.law_store.filter(|_| untuned) {
+            let partition_digest = self.partition_digest(path, part);
+            let train_view = include_training
+                .then(|| part.predict_on(Side::Training, role))
+                .transpose()?;
+            let valid_view = part.predict_on(Side::Validation, role)?;
+            let train_row_digest = train_view
+                .as_ref()
+                .map(|v| self.risk_row_digest(path, 0, t, v));
+            let valid_row_digest = self.risk_row_digest(path, 1, t, &valid_view);
+            let row_digests = [train_row_digest.as_deref(), Some(valid_row_digest.as_str())];
+            let views = [train_view.as_ref(), Some(&valid_view)];
+
+            let mut context_digests = Vec::with_capacity(A);
+            let mut shift_digests = Vec::with_capacity(A);
+            for a in 0..A {
+                let child_arm: Vec<_> = if plan.depth > 0 {
                     (0..config.inner_folds)
                         .map(|f| {
                             let key = format!("{path}/inner/{f}");
@@ -2147,10 +2247,10 @@ impl<const A: usize> Runner<'_, A> {
                             (
                                 f,
                                 ordered_sequence(
-                                    pair[0][0].iter().map(|(id, v)| (id.as_str(), v.to_bits())),
+                                    pair[0][a].iter().map(|(id, v)| (id.as_str(), v.to_bits())),
                                 ),
                                 ordered_sequence(
-                                    pair[1][0].iter().map(|(id, v)| (id.as_str(), v.to_bits())),
+                                    pair[1][a].iter().map(|(id, v)| (id.as_str(), v.to_bits())),
                                 ),
                             )
                         })
@@ -2158,41 +2258,63 @@ impl<const A: usize> Runner<'_, A> {
                 } else {
                     Vec::new()
                 };
-                let context_digest = ordered_digest(&(
+                context_digests.push(ordered_digest(&(
                     plan.depth,
                     plan.fixed_tail(config),
-                    ordered_sequence(train[0].iter().map(|(id, v)| (id.as_str(), v.to_bits()))),
-                    child_natural,
-                ));
-                let nat_request = LawRequest {
+                    ordered_sequence(train[a].iter().map(|(id, v)| (id.as_str(), v.to_bits()))),
+                    child_arm,
+                )));
+                shift_digests.push(self.arm_stage_one_shift_digest(a, t));
+            }
+
+            let mut requests = Vec::with_capacity(A);
+            for a in 0..A {
+                requests.push(LawRequest {
                     role,
-                    task: &names[0],
+                    task: &names[a],
                     spec,
                     partition_digest: &partition_digest,
-                    context_digest: Some(&context_digest),
-                    views: [
-                        include_training
-                            .then(|| part.predict_on(Side::Training, role))
-                            .transpose()?,
-                        Some(part.predict_on(Side::Validation, role)?),
-                    ],
-                };
-                let shift_name = names.get(1).expect("paired shift arm");
-                if let Some(saved) = store.try_load(cohort, &nat_request, options.detail)? {
-                    self.law_recovery.record(role, waves);
-                    self.learning.push((*saved.record).clone());
-                    let (shift_model, shift_rec) = self.fit_earlier_arm(
-                        part, path, plan, t, 1, shift_name, train, children, options,
-                    )?;
-                    self.learning.push(shift_rec);
-                    return Ok((Some(saved.predictions), vec![shift_model]));
+                    context_digest: Some(&context_digests[a]),
+                    shift_digest: shift_digests[a].as_deref(),
+                    row_digests,
+                    views,
+                });
+            }
+
+            let mut saved_arms: [Option<Arc<[LawPredictions; 2]>>; A] =
+                std::array::from_fn(|_| None);
+            let mut arm_records: Vec<Option<LearningRecord>> = vec![None; A];
+            let mut missed = Vec::new();
+            for a in 0..A {
+                if let Some(saved) = store.try_load(cohort, &requests[a], options.detail)? {
+                    self.law_recovery
+                        .record_stage_one(role, waves, shift_digests[a].is_some());
+                    arm_records[a] = Some((*saved.record).clone());
+                    saved_arms[a] = Some(saved.predictions);
+                } else {
+                    missed.push(a);
                 }
-                let fits = map_ordered_budgeted(
-                    vec![0usize, 1usize],
-                    options.threads.min(2),
-                    options.budget.as_deref(),
-                    |a| {
-                        let arm_threads = thread_budget(options.threads, options.threads.min(2), a);
+            }
+
+            if !missed.is_empty() {
+                let fits = if missed.len() == 1 {
+                    let a = missed[0];
+                    vec![self.fit_earlier_arm(
+                        part,
+                        path,
+                        plan,
+                        t,
+                        a,
+                        &names[a],
+                        train,
+                        children,
+                        options.clone(),
+                    )?]
+                } else {
+                    let slots = options.threads.min(missed.len());
+                    let jobs: Vec<(usize, usize)> = missed.iter().copied().enumerate().collect();
+                    map_ordered_budgeted(jobs, slots, options.budget.as_deref(), |(idx, a)| {
+                        let arm_threads = thread_budget(options.threads, slots, idx);
                         self.fit_earlier_arm(
                             part,
                             path,
@@ -2207,20 +2329,22 @@ impl<const A: usize> Runner<'_, A> {
                                 ..options.clone()
                             },
                         )
-                    },
-                )?
-                .into_iter()
-                .collect::<Result<Vec<_>>>()?;
-                let mut iter = fits.into_iter();
-                let (nat_model, nat_rec) = iter.next().expect("natural arm");
-                let (shift_model, shift_rec) = iter.next().expect("shift arm");
-                let nat_fit =
-                    nat_request.predict(nat_rec, |view| predict(&nat_model, view, None))?;
-                store.save_fitted(cohort, &nat_request, options.detail, &nat_fit)?;
-                self.learning.push((*nat_fit.record).clone());
-                self.learning.push(shift_rec);
-                return Ok((Some(nat_fit.predictions), vec![shift_model]));
+                    })?
+                    .into_iter()
+                    .collect::<Result<Vec<_>>>()?
+                };
+                for (a, (model, record)) in missed.into_iter().zip(fits) {
+                    let fit = requests[a]
+                        .predict(record, |view| self.predict_earlier_arm(a, t, &model, view))?;
+                    store.save_fitted(cohort, &requests[a], options.detail, &fit)?;
+                    arm_records[a] = Some((*fit.record).clone());
+                    saved_arms[a] = Some(fit.predictions);
+                }
             }
+            for rec in arm_records {
+                self.learning.push(rec.expect("stage-one arm record"));
+            }
+            return Ok((saved_arms, Vec::new()));
         }
 
         let fits = if untuned && A == 1 {
@@ -2293,7 +2417,7 @@ impl<const A: usize> Runner<'_, A> {
             models.push(model);
             self.learning.push(record);
         }
-        Ok((None, models))
+        Ok((std::array::from_fn(|_| None), models))
     }
 
     /// Fit the suffix on one training partition. All scoring responses, including
@@ -2301,6 +2425,7 @@ impl<const A: usize> Runner<'_, A> {
     fn terminal_predictions(
         &mut self,
         part: &MultiWavePartition<'_>,
+        path: &str,
         task: &str,
         spec: EnsembleSpec<'_>,
         include_training: bool,
@@ -2308,22 +2433,30 @@ impl<const A: usize> Runner<'_, A> {
         let (store, cohort) = self.law_store.expect("terminal prediction store");
         let waves = self.skip.len();
         let role = Role::Outcome(waves - 1);
-        let partition_digest = ordered_digest(&SIDES.map(|s| ordered_sequence(part.row_ids(s))));
+        let partition_digest = self.partition_digest(path, part);
+        let train_view = include_training
+            .then(|| part.predict_on(Side::Training, role))
+            .transpose()?;
+        let valid_view = part.predict_on(Side::Validation, role)?;
+        let train_row_digest = train_view
+            .as_ref()
+            .map(|v| self.risk_row_digest(path, 0, waves - 1, v));
+        let valid_row_digest = self.risk_row_digest(path, 1, waves - 1, &valid_view);
+        let row_digests = [train_row_digest.as_deref(), Some(valid_row_digest.as_str())];
         if self.is_continuous {
             let active_wave = self.active_continuous_wave(waves - 1);
-            let ctx = active_wave.and_then(ShiftedWave::digest).unwrap_or("natural");
+            let ctx = active_wave
+                .and_then(ShiftedWave::digest)
+                .unwrap_or("natural");
             let request = LawRequest {
                 role,
                 task,
                 spec,
                 partition_digest: &partition_digest,
                 context_digest: Some(ctx),
-                views: [
-                    include_training
-                        .then(|| part.predict_on(Side::Training, role))
-                        .transpose()?,
-                    Some(part.predict_on(Side::Validation, role)?),
-                ],
+                shift_digest: None,
+                row_digests,
+                views: [train_view.as_ref(), Some(&valid_view)],
             };
             let (fit, recovered) = store.get_or_fit(
                 cohort,
@@ -2373,12 +2506,9 @@ impl<const A: usize> Runner<'_, A> {
             spec,
             partition_digest: &partition_digest,
             context_digest: None,
-            views: [
-                include_training
-                    .then(|| part.predict_on(Side::Training, role))
-                    .transpose()?,
-                Some(part.predict_on(Side::Validation, role)?),
-            ],
+            shift_digest: None,
+            row_digests,
+            views: [train_view.as_ref(), Some(&valid_view)],
         };
         let domain = self.domain;
         if self.policies.iter().any(|arm| {
@@ -2504,7 +2634,8 @@ impl<const A: usize> Runner<'_, A> {
                 .transpose()?;
             let mut models = Vec::new();
             let mut saved_terminal = None;
-            let mut saved_natural = None;
+            let mut saved_earlier: [Option<Arc<[LawPredictions; 2]>>; A] =
+                std::array::from_fn(|_| None);
             let include_training = train_predictions && (!outer || t != start);
             if terminal {
                 let kind = match config.outcome_kind {
@@ -2514,7 +2645,8 @@ impl<const A: usize> Runner<'_, A> {
                 let spec = ensemble_spec(config, &kind, &config.terminal);
                 let task = self.task(path, "m", t);
                 if self.law_store.is_some() {
-                    let fit = self.terminal_predictions(part, &task, spec, include_training)?;
+                    let fit =
+                        self.terminal_predictions(part, path, &task, spec, include_training)?;
                     self.learning.push((*fit.record).clone());
                     saved_terminal = Some(fit.predictions);
                 } else {
@@ -2525,7 +2657,7 @@ impl<const A: usize> Runner<'_, A> {
                 }
             } else {
                 let train = joined.as_ref().unwrap_or(&targets[t + 1][0]);
-                let (nat_preds, fitted_models) = self.fit_earlier_with_cache(
+                let (arm_preds, fitted_models) = self.fit_earlier_with_cache(
                     part,
                     path,
                     plan,
@@ -2534,7 +2666,7 @@ impl<const A: usize> Runner<'_, A> {
                     train,
                     &mut children,
                 )?;
-                saved_natural = nat_preds;
+                saved_earlier = arm_preds;
                 models = fitted_models;
             }
             for (s, side) in SIDES
@@ -2608,22 +2740,30 @@ impl<const A: usize> Runner<'_, A> {
                                 }
                             }
                         }
-                    } else if let Some(saved_nat) = saved_natural.as_ref().filter(|_| a == 0) {
-                        let saved = &saved_nat[s];
-                        if saved.values.len() != view.len() {
-                            return Err(DataError(
-                                "natural stage-one predictions differ from the risk set",
-                            )
-                            .into());
-                        }
-                        observed = saved.values.clone();
-                        None
-                    } else {
-                        let model = if terminal || (a == 1 && saved_natural.is_some()) {
-                            &models[0]
+                    } else if let Some(saved_arm) = &saved_earlier[a] {
+                        let saved = &saved_arm[s];
+                        if self.arm_wave_is_identity(a, t) {
+                            if saved.values.len() != view.len() {
+                                return Err(DataError(
+                                    "stage-one predictions differ from the risk set",
+                                )
+                                .into());
+                            }
+                            observed = saved.values.clone();
+                            None
                         } else {
-                            &models[a]
-                        };
+                            let pairs = saved.values.chunks_exact(2);
+                            if pairs.len() != view.len() || !pairs.remainder().is_empty() {
+                                return Err(DataError(
+                                    "stage-one shifted predictions differ from the risk set",
+                                )
+                                .into());
+                            }
+                            observed = pairs.clone().map(|pair| pair[0]).collect();
+                            Some(pairs.map(|pair| pair[1]).collect())
+                        }
+                    } else {
+                        let model = if terminal { &models[0] } else { &models[a] };
                         if !terminal || a == 0 {
                             observed = predict(model, &view, None)?;
                         }
@@ -2846,7 +2986,9 @@ impl<'a> MultiWavePlan<'a, 2> {
         ];
         if is_continuous {
             if !policies[0].is_all_identity() {
-                return Err(DataError("paired estimation requires an identity natural policy").into());
+                return Err(
+                    DataError("paired estimation requires an identity natural policy").into(),
+                );
             }
             policies[1]
                 .as_continuous()

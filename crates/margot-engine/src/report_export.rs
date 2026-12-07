@@ -2409,6 +2409,20 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
                     writeln!(out, "{label}: {recovered}.")?;
                 }
             }
+            for (field, label) in [
+                (
+                    "recovered_natural_stage_one_laws",
+                    "Recovered natural stage-one laws",
+                ),
+                (
+                    "recovered_shift_stage_one_laws",
+                    "Recovered shift stage-one laws",
+                ),
+            ] {
+                if let Some(recovered) = timings[field].as_u64().filter(|&n| n > 0) {
+                    writeln!(out, "{label}: {recovered}.")?;
+                }
+            }
             if let Some(skipped) = timings["skipped_oversized_saves"]
                 .as_u64()
                 .filter(|&n| n > 0)

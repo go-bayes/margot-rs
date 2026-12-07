@@ -401,6 +401,24 @@ impl TransitionKernel {
         self.identity
     }
 
+    pub fn content_digest(&self) -> String {
+        match &self.rows {
+            KernelRows::OneHot(images) => ordered_digest(&("one_hot", &self.domain, images)),
+            KernelRows::Probabilities(matrix) => ordered_digest(&(
+                "probabilities",
+                &self.domain,
+                matrix
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .map(|v| canonical_f64(*v).to_bits())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+        }
+    }
+
     pub fn index(&self, level: i32) -> Result<usize> {
         self.domain
             .iter()
@@ -685,7 +703,9 @@ fn audit_continuous_wave(
             continue;
         }
         let a = canonical_f64(observed[i].expect("reached continuous exposure"));
-        let d = shifted.map_or(a, |v| canonical_f64(v[i].expect("reached shifted exposure")));
+        let d = shifted.map_or(a, |v| {
+            canonical_f64(v[i].expect("reached shifted exposure"))
+        });
         reached_count += 1;
         total_w += weights[i];
         obs_bits.push(a.to_bits());
@@ -913,9 +933,7 @@ impl ContinuousPolicy {
                 }
                 let mut resolved = Vec::with_capacity(waves);
                 for t in 0..waves {
-                    let sz_wave = structural_zero
-                        .as_ref()
-                        .and_then(|s| s[t].as_ref());
+                    let sz_wave = structural_zero.as_ref().and_then(|s| s[t].as_ref());
                     match &values[t] {
                         None => {
                             if let Some(sz) = sz_wave {
@@ -1090,17 +1108,9 @@ impl ContinuousPolicy {
             ContinuousPolicyReport::ShiftedExposure {
                 label: self.label.clone(),
                 allow_singular_shift: self.allow_singular_shift,
-                wave_digests: self
-                    .waves
-                    .iter()
-                    .map(|w| w.digest.clone())
-                    .collect(),
+                wave_digests: self.waves.iter().map(|w| w.digest.clone()).collect(),
                 identity_waves: self.waves.iter().map(ShiftedWave::is_identity).collect(),
-                changed_counts: self
-                    .waves
-                    .iter()
-                    .map(|w| w.audit.changed_count)
-                    .collect(),
+                changed_counts: self.waves.iter().map(|w| w.audit.changed_count).collect(),
                 structural_zero_counts: if sz_counts.iter().any(|&c| c > 0) {
                     sz_counts
                 } else {

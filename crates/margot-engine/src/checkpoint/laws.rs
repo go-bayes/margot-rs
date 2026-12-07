@@ -45,13 +45,17 @@ struct LawRecoveryCounters {
     terminal_observation: AtomicUsize,
     terminal_outcome: AtomicUsize,
     natural_stage_one: AtomicUsize,
+    shift_stage_one: AtomicUsize,
 }
 
 impl LawRecoveryCounters {
-    fn record(&self, role: MultiWaveRole, waves: usize) {
+    fn record(&self, role: MultiWaveRole, waves: usize, shift_stage_one: bool) {
         match role {
             Role::Outcome(t) if t + 1 == waves => {
                 self.terminal_outcome.fetch_add(1, Ordering::Relaxed);
+            }
+            Role::Outcome(_) if shift_stage_one => {
+                self.shift_stage_one.fetch_add(1, Ordering::Relaxed);
             }
             Role::Outcome(_) => {
                 self.natural_stage_one.fetch_add(1, Ordering::Relaxed);
@@ -71,6 +75,7 @@ impl LawRecoveryCounters {
             recovered_terminal_observation_laws: self.terminal_observation.load(Ordering::Relaxed),
             recovered_terminal_outcome_laws: self.terminal_outcome.load(Ordering::Relaxed),
             recovered_natural_stage_one_laws: self.natural_stage_one.load(Ordering::Relaxed),
+            recovered_shift_stage_one_laws: self.shift_stage_one.load(Ordering::Relaxed),
             skipped_oversized_saves,
         }
     }
@@ -143,7 +148,9 @@ pub(crate) struct LawRequest<'a, 'data> {
     pub(crate) spec: EnsembleSpec<'a>,
     pub(crate) partition_digest: &'a str,
     pub(crate) context_digest: Option<&'a str>,
-    pub(crate) views: [Option<PredictionView<'data>>; 2],
+    pub(crate) shift_digest: Option<&'a str>,
+    pub(crate) row_digests: [Option<&'a str>; 2],
+    pub(crate) views: [Option<&'a PredictionView<'data>>; 2],
 }
 
 #[derive(Serialize)]
@@ -155,6 +162,7 @@ enum Binding<'a> {
     TerminalOutcome(&'a str, OutcomeKind),
     ContinuousTerminalOutcome(&'a str, OutcomeKind, &'a str),
     NaturalStageOne(&'a str, OutcomeKind, &'a str),
+    StageOneShift(&'a str, OutcomeKind, &'a str, &'a str),
 }
 
 impl LawRequest<'_, '_> {
@@ -225,16 +233,26 @@ impl LawRequest<'_, '_> {
                     )
                 })?;
                 let ctx = self.context_digest.ok_or_else(|| {
-                    failure(
-                        self.task,
-                        "natural stage-one law requires a target context digest",
-                    )
+                    failure(self.task, "stage-one law requires a target context digest")
                 })?;
-                (
-                    t,
-                    Binding::NaturalStageOne(&terminal.response, terminal.outcome_kind, ctx),
-                    1,
-                )
+                if let Some(shift) = self.shift_digest {
+                    (
+                        t,
+                        Binding::StageOneShift(
+                            &terminal.response,
+                            terminal.outcome_kind,
+                            ctx,
+                            shift,
+                        ),
+                        2,
+                    )
+                } else {
+                    (
+                        t,
+                        Binding::NaturalStageOne(&terminal.response, terminal.outcome_kind, ctx),
+                        1,
+                    )
+                }
             }
             _ => {
                 return Err(failure(
@@ -262,16 +280,19 @@ impl LawRequest<'_, '_> {
         if fit.record.task != self.task || fit.record.skipped_identity_exposure_law.is_some() {
             return Err(failure(name, "learning record differs from the law task"));
         }
-        for (view, predictions) in self.views.iter().zip(fit.predictions.iter()) {
+        for (idx, (view, predictions)) in self.views.iter().zip(fit.predictions.iter()).enumerate()
+        {
             let Some(view) = view else {
                 if !predictions.values.is_empty() || !predictions.row_digest.is_empty() {
                     return Err(failure(name, "unexpected prediction side"));
                 }
                 continue;
             };
-            if predictions.row_digest != ordered_digest(&ordered_sequence(view.row_ids()))
-                || view.len().checked_mul(width) != Some(predictions.values.len())
-            {
+            let matches_rows = match self.row_digests[idx] {
+                Some(expected) => predictions.row_digest == expected,
+                None => predictions.row_digest == ordered_digest(&ordered_sequence(view.row_ids())),
+            };
+            if !matches_rows || view.len().checked_mul(width) != Some(predictions.values.len()) {
                 return Err(failure(name, "prediction count or row coverage mismatch"));
             }
             let values = &predictions.values;
@@ -299,9 +320,12 @@ impl LawRequest<'_, '_> {
         mut predict: impl FnMut(&PredictionView<'_>) -> Result<Vec<f64>>,
     ) -> Result<LawFit> {
         let mut predictions: [LawPredictions; 2] = Default::default();
-        for (view, predictions) in self.views.iter().zip(&mut predictions) {
+        for (idx, (view, predictions)) in self.views.iter().zip(&mut predictions).enumerate() {
             if let Some(view) = view {
-                predictions.row_digest = ordered_digest(&ordered_sequence(view.row_ids()));
+                predictions.row_digest = match self.row_digests[idx] {
+                    Some(digest) => digest.to_owned(),
+                    None => ordered_digest(&ordered_sequence(view.row_ids())),
+                };
                 predictions.values = predict(view)?;
             }
         }
@@ -761,12 +785,8 @@ impl LawStore {
 
     fn expected_side_counts(request: &LawRequest<'_, '_>, width: usize) -> [usize; 2] {
         [
-            request.views[0]
-                .as_ref()
-                .map_or(0, |v| v.len().saturating_mul(width)),
-            request.views[1]
-                .as_ref()
-                .map_or(0, |v| v.len().saturating_mul(width)),
+            request.views[0].map_or(0, |v| v.len().saturating_mul(width)),
+            request.views[1].map_or(0, |v| v.len().saturating_mul(width)),
         ]
     }
 
@@ -793,7 +813,11 @@ impl LawStore {
                 if stored_detail.keeps_audit() && !target_detail.keeps_audit() {
                     saved.project_compact();
                 }
-                self.disk_recoveries.record(request.role, cohort.waves);
+                self.disk_recoveries.record(
+                    request.role,
+                    cohort.waves,
+                    request.shift_digest.is_some(),
+                );
                 return Ok(Some(saved));
             }
         }
@@ -863,7 +887,11 @@ impl LawStore {
                 if stored_detail.keeps_audit() && !target_detail.keeps_audit() {
                     saved.project_compact();
                 }
-                self.disk_recoveries.record(request.role, cohort.waves);
+                self.disk_recoveries.record(
+                    request.role,
+                    cohort.waves,
+                    request.shift_digest.is_some(),
+                );
                 return Ok((saved, true));
             }
         }
@@ -1181,13 +1209,25 @@ pub struct LawRecovery {
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub recovered_natural_stage_one_laws: usize,
     #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub recovered_shift_stage_one_laws: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub skipped_oversized_saves: usize,
 }
 
 impl LawRecovery {
     pub(crate) fn record(&mut self, role: MultiWaveRole, waves: usize) {
+        self.record_stage_one(role, waves, false);
+    }
+
+    pub(crate) fn record_stage_one(
+        &mut self,
+        role: MultiWaveRole,
+        waves: usize,
+        shift_stage_one: bool,
+    ) {
         match role {
             Role::Outcome(t) if t + 1 == waves => self.recovered_terminal_outcome_laws += 1,
+            Role::Outcome(_) if shift_stage_one => self.recovered_shift_stage_one_laws += 1,
             Role::Outcome(_) => self.recovered_natural_stage_one_laws += 1,
             Role::Observation(t) if t + 1 == waves => self.recovered_terminal_observation_laws += 1,
             _ => self.recovered_shared_laws += 1,
@@ -1199,6 +1239,7 @@ impl LawRecovery {
         self.recovered_terminal_observation_laws += other.recovered_terminal_observation_laws;
         self.recovered_terminal_outcome_laws += other.recovered_terminal_outcome_laws;
         self.recovered_natural_stage_one_laws += other.recovered_natural_stage_one_laws;
+        self.recovered_shift_stage_one_laws += other.recovered_shift_stage_one_laws;
         self.skipped_oversized_saves += other.skipped_oversized_saves;
     }
 }
@@ -1254,6 +1295,8 @@ mod tests {
             spec,
             views: [None, None],
             context_digest: None,
+            shift_digest: None,
+            row_digests: [None, None],
         };
         let (key, _) = req.identity(&cohort).unwrap();
         let err = store
@@ -1299,6 +1342,8 @@ mod tests {
                     spec,
                     views: [None, None],
                     context_digest: None,
+                    shift_digest: None,
+                    row_digests: [None, None],
                 };
                 b.wait();
                 let _ = s.get_or_fit(&c, &req, ReportDetail::Eif, true, None, || {

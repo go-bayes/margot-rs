@@ -438,13 +438,12 @@ pub(crate) fn predict_continuous_shift(
     let mut values = Vec::with_capacity(view.len());
     for start in (0..view.len()).step_by(1024) {
         let end = (start + 1024).min(view.len());
-        let mut ids = Vec::with_capacity(end - start);
-        let mut data = Vec::with_capacity((end - start) * view.names().len());
+        let rows = end - start;
+        let mut data = Vec::with_capacity(rows * view.names().len());
         for i in start..end {
-            ids.push(view.row_id(i).expect("prediction row").to_owned());
-            data.extend(view.shifted_continuous_features(i, shifted)?);
+            view.push_shifted_continuous_into(i, shifted, &mut data)?;
         }
-        let batch = DesignMatrix::new(ids, view.names().to_vec(), data)?;
+        let batch = DesignMatrix::new_scoring(view.names().to_vec(), rows, data)?;
         values.extend(model.predict_dense(&batch)?);
     }
     Ok(values)
@@ -458,32 +457,45 @@ fn predict_kernel(
     if model.prediction_width() != 1 {
         return Err(DataError("policy pushforward requires scalar outcome predictions").into());
     }
+    let p = view.names().len();
     let mut result = vec![0.0; view.len()];
+    if view.is_empty() {
+        return Ok(result);
+    }
+    // Validate outcome/domain contract once before streaming rows without per-row Vecs.
+    let _ = view.kernel_features(0, kernel)?;
+    let mut chunk_data = Vec::new();
+    let mut sources = Vec::new();
     for start in (0..view.len()).step_by(1024) {
         let end = (start + 1024).min(view.len());
-        let rows = (start..end)
-            .map(|i| view.kernel_features(i, kernel))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let sources = rows
-            .iter()
-            .map(|row| kernel.index(*row.last().expect("current exposure") as i32))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let count = end - start;
+        chunk_data.clear();
+        chunk_data.reserve(count * p);
+        sources.clear();
+        sources.reserve(count);
+        for i in start..end {
+            view.push_features_into(i, &mut chunk_data)
+                .ok_or(DataError("unknown prediction row"))?;
+            let current = *chunk_data
+                .last()
+                .expect("outcome history includes current exposure");
+            sources.push(kernel.index(current as i32)?);
+        }
         for (d, &level) in kernel.domain().iter().enumerate() {
             let mut rows_and_weights = Vec::new();
-            let mut ids = Vec::new();
             let mut data = Vec::new();
-            for (j, (&source, row)) in sources.iter().zip(&rows).enumerate() {
+            for (j, &source) in sources.iter().enumerate() {
                 let weight = kernel.probability(source, d);
                 if weight > 0.0 {
-                    let i = start + j;
-                    rows_and_weights.push((i, weight));
-                    ids.push(view.row_id(i).expect("prediction row").to_owned());
-                    data.extend_from_slice(&row[..row.len() - 1]);
+                    rows_and_weights.push((start + j, weight));
+                    let row = &chunk_data[j * p..(j + 1) * p];
+                    data.extend_from_slice(&row[..p - 1]);
                     data.push(f64::from(level));
                 }
             }
-            if !ids.is_empty() {
-                let batch = DesignMatrix::new(ids, view.names().to_vec(), data)?;
+            if !rows_and_weights.is_empty() {
+                let batch =
+                    DesignMatrix::new_scoring(view.names().to_vec(), rows_and_weights.len(), data)?;
                 for ((i, weight), value) in rows_and_weights
                     .into_iter()
                     .zip(model.predict_dense(&batch)?)
@@ -570,6 +582,8 @@ struct SharedLawKey {
 #[derive(Default)]
 pub(crate) struct SharedLawCache {
     fits: BTreeMap<SharedLawKey, CachedLawFit>,
+    partition_digests: HashMap<(String, u64, u16, usize, usize), String>,
+    risk_row_digests: HashMap<(String, u64, u16, usize, usize, usize), String>,
     pub(crate) fit_attempts: usize,
     pub(crate) fit_seconds: f64,
 }
@@ -583,6 +597,77 @@ pub(crate) struct FoldSharedCache {
 }
 
 impl FoldSharedCache {
+    pub(crate) fn partition_digest(
+        &self,
+        path: &str,
+        root_seed: u64,
+        inner_folds: u16,
+        n_train: usize,
+        n_valid: usize,
+        compute: impl FnOnce() -> String,
+    ) -> String {
+        if path.contains("/penalty/") {
+            return compute();
+        }
+        let key = (path.to_owned(), root_seed, inner_folds, n_train, n_valid);
+        if let Some(hit) = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .partition_digests
+            .get(&key)
+            .cloned()
+        {
+            return hit;
+        }
+        let digest = compute();
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.partition_digests.entry(key).or_insert(digest).clone()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn risk_row_digest(
+        &self,
+        path: &str,
+        root_seed: u64,
+        inner_folds: u16,
+        side: usize,
+        occasion: usize,
+        view_len: usize,
+        compute: impl FnOnce() -> String,
+    ) -> String {
+        if path.contains("/penalty/") {
+            return compute();
+        }
+        let key = (
+            path.to_owned(),
+            root_seed,
+            inner_folds,
+            side,
+            occasion,
+            view_len,
+        );
+        if let Some(hit) = self
+            .cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .risk_row_digests
+            .get(&key)
+            .cloned()
+        {
+            return hit;
+        }
+        let digest = compute();
+        let mut guard = self
+            .cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.risk_row_digests.entry(key).or_insert(digest).clone()
+    }
+
     pub(crate) fn lookup(
         &self,
         task: &str,

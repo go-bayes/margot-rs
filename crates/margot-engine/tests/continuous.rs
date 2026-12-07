@@ -29,7 +29,10 @@ fn temp_dir(tag: &str) -> PathBuf {
 struct Lcg(u64);
 impl Lcg {
     fn next_u64(&mut self) -> u64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         self.0
     }
     fn uniform(&mut self) -> f64 {
@@ -37,7 +40,11 @@ impl Lcg {
     }
 }
 
-fn synthetic_continuous_cohort(n: usize, seed: u64, clustered: bool) -> (MultiWaveCohortColumns, Vec<Option<f64>>, Vec<Option<f64>>) {
+fn synthetic_continuous_cohort(
+    n: usize,
+    seed: u64,
+    clustered: bool,
+) -> (MultiWaveCohortColumns, Vec<Option<f64>>, Vec<Option<f64>>) {
     let mut rng = Lcg(seed);
     let mut ids = Vec::with_capacity(n);
     let mut clusters = Vec::with_capacity(n);
@@ -64,7 +71,11 @@ fn synthetic_continuous_cohort(n: usize, seed: u64, clustered: bool) -> (MultiWa
         let a1_val = (0.1 + 0.8 * u1 + 0.05 * wi).clamp(0.0, 1.0);
         a1.push(Some(a1_val));
         // Guarded shift +0.15 if <= 1.0 else keep
-        let s1_val = if a1_val + 0.15 <= 1.0 { a1_val + 0.15 } else { a1_val };
+        let s1_val = if a1_val + 0.15 <= 1.0 {
+            a1_val + 0.15
+        } else {
+            a1_val
+        };
         s1.push(Some(s1_val));
 
         let obs2 = rng.uniform() < (0.9 - 0.1 * wi - 0.05 * a1_val);
@@ -90,7 +101,9 @@ fn synthetic_continuous_cohort(n: usize, seed: u64, clustered: bool) -> (MultiWa
             r3.push(obs3);
             if obs3 {
                 let noise = (rng.uniform() - 0.5) * 0.4;
-                y.push(Some(0.3 * wi + 0.4 * l2_val + a1_val * a1_val + 0.5 * a2_val + noise));
+                y.push(Some(
+                    0.3 * wi + 0.4 * l2_val + a1_val * a1_val + 0.5 * a2_val + noise,
+                ));
             } else {
                 y.push(None);
             }
@@ -254,7 +267,10 @@ fn continuous_paired_single_arm_parity_and_compact_reports() {
     assert!(!paired_json.contains("\"values\""));
     let roundtrip: margot_engine::multi_wave::MultiWaveRunReport =
         serde_json::from_str(&paired_json).unwrap();
-    assert_eq!(roundtrip.contrast.point.to_bits(), paired.contrast.point.to_bits());
+    assert_eq!(
+        roundtrip.contrast.point.to_bits(),
+        paired.contrast.point.to_bits()
+    );
 
     // Single-arm shift and natural must match paired arms bit-for-bit.
     let single_shift = MultiWaveSingleArmRunInput {
@@ -268,7 +284,10 @@ fn continuous_paired_single_arm_parity_and_compact_reports() {
     }
     .run()
     .unwrap();
-    assert_eq!(single_shift.policy.point.to_bits(), paired.shift.point.to_bits());
+    assert_eq!(
+        single_shift.policy.point.to_bits(),
+        paired.shift.point.to_bits()
+    );
     assert_eq!(
         single_shift.policy.standard_error.map(f64::to_bits),
         paired.shift.standard_error.map(f64::to_bits)
@@ -285,7 +304,10 @@ fn continuous_paired_single_arm_parity_and_compact_reports() {
     }
     .run()
     .unwrap();
-    assert_eq!(single_nat.policy.point.to_bits(), paired.natural.point.to_bits());
+    assert_eq!(
+        single_nat.policy.point.to_bits(),
+        paired.natural.point.to_bits()
+    );
     assert!(single_nat
         .policy_factors
         .support
@@ -389,7 +411,10 @@ fn singular_clamp_refused_by_default_while_occupied_atom_passes() {
         .iter()
         .map(|a| a.map(|v| (v + 0.2).min(1.0)))
         .collect();
-    let y_occ: Vec<_> = a_occupied.iter().map(|a| a.map(|v| 1.0 + 2.0 * v)).collect();
+    let y_occ: Vec<_> = a_occupied
+        .iter()
+        .map(|a| a.map(|v| 1.0 + 2.0 * v))
+        .collect();
     let occupied_cohort = MultiWaveCohortColumns {
         participant_id: ids,
         cluster_id: None,
@@ -595,7 +620,10 @@ fn continuous_positivity_warms_law_store_and_batch_reorders_rows() {
         original_missingness: BTreeMap::new(),
     };
     let mut shared_rev = shared_canon.clone();
-    shared_rev.participant_id = rev.iter().map(|&i| cols.participant_id[i].clone()).collect();
+    shared_rev.participant_id = rev
+        .iter()
+        .map(|&i| cols.participant_id[i].clone())
+        .collect();
     shared_rev.baseline_population_weight = rev
         .iter()
         .map(|&i| cols.baseline_population_weight[i])
@@ -743,7 +771,8 @@ fn continuous_positivity_warms_law_store_and_batch_reorders_rows() {
 
     // Categorical exposure learner must be rejected on continuous cohort.
     let mut bad_cfg = binary_config(1.0);
-    bad_cfg.exposure = vec![serde_json::from_value(json!({"algorithm": "proportional_odds"})).unwrap()];
+    bad_cfg.exposure =
+        vec![serde_json::from_value(json!({"algorithm": "proportional_odds"})).unwrap()];
     let bad = MultiWaveRunInput {
         schema_version: 2,
         cohort: cols,
@@ -818,7 +847,9 @@ fn continuous_positivity_reports_singular_shift_blocking_reason() {
 
 #[test]
 fn continuous_review_regressions_api_guards_permutation_and_structural_zero_digest() {
-    use margot_data::{ContinuousPolicy, ExposureCohort, ExposureCohortColumns, ObservationMasks, Role};
+    use margot_data::{
+        ContinuousPolicy, ExposureCohort, ExposureCohortColumns, ObservationMasks, Role,
+    };
 
     // 1. Small-sample unoccupied clamp (4 of 20 equally weighted rows -> 1.0) is flagged as singular,
     //    and reversing input row order leaves singular_shift_fraction bit-for-bit identical.
@@ -884,7 +915,15 @@ fn continuous_review_regressions_api_guards_permutation_and_structural_zero_dige
         .map(|(i, v)| v.map(|x| if i < 5 { 1.0 } else { x }))
         .collect();
     let w_b: Vec<f64> = (0..n_b)
-        .map(|i| if i < 5 { 1.0 } else if i == 5 { 90.0 } else { 0.1 })
+        .map(|i| {
+            if i < 5 {
+                1.0
+            } else if i == 5 {
+                90.0
+            } else {
+                0.1
+            }
+        })
         .collect();
     let resolve_b = |rev: bool| {
         let mut p_ids = ids_b.clone();
@@ -974,10 +1013,22 @@ fn continuous_estimation_rejects_empty_cumulative_positive_policy_support() {
     // First half has structural zero at wave 1; second half has structural zero at wave 2.
     // Every wave has 60 supported rows, but ZERO rows have positive cumulative policy support.
     let a1: Vec<Option<f64>> = (0..n)
-        .map(|i| Some(if i < n / 2 { 0.1 + 0.2 * rng.uniform() } else { 0.5 }))
+        .map(|i| {
+            Some(if i < n / 2 {
+                0.1 + 0.2 * rng.uniform()
+            } else {
+                0.5
+            })
+        })
         .collect();
     let a2: Vec<Option<f64>> = (0..n)
-        .map(|i| Some(if i >= n / 2 { 0.1 + 0.2 * rng.uniform() } else { 0.5 }))
+        .map(|i| {
+            Some(if i >= n / 2 {
+                0.1 + 0.2 * rng.uniform()
+            } else {
+                0.5
+            })
+        })
         .collect();
     let sh1: Vec<Option<f64>> = a1.iter().map(|v| v.map(|x| x.max(0.5))).collect();
     let sh2: Vec<Option<f64>> = a2.iter().map(|v| v.map(|x| x.max(0.5))).collect();
@@ -1031,7 +1082,235 @@ fn continuous_estimation_rejects_empty_cumulative_positive_policy_support() {
     .run()
     .unwrap_err();
     assert!(
-        err.to_string().contains("empty cumulative positive policy support"),
+        err.to_string()
+            .contains("empty cumulative positive policy support"),
         "unexpected error: {err}"
     );
+}
+
+#[test]
+fn stage_one_shift_and_single_arm_law_store_recovery_and_invalidation() {
+    let (cols, s1, s2) = synthetic_continuous_cohort(120, 9101, false);
+    let law_dir = temp_dir("stage1-shift-cache");
+    let opts = PipelineOptions {
+        law_store_dir: Some(law_dir.clone()),
+        ..Default::default()
+    };
+    let mut cfg = binary_config(1.0);
+    cfg.record_timings = true;
+    let shift_a = MultiWavePolicyImages::Tagged(PolicyInput::ShiftedExposure {
+        values: vec![Some(s1.clone()), Some(s2.clone())],
+        structural_zero: None,
+        allow_singular_shift: false,
+        label: Some("shift_a".into()),
+    });
+
+    // 1. Cold paired run populates natural and shifted stage-one laws.
+    let cold_paired = MultiWaveRunInput {
+        schema_version: 2,
+        cohort: cols.clone(),
+        natural: MultiWavePolicyImages::Tagged(PolicyInput::Natural),
+        shift: shift_a.clone(),
+        config: MultiWaveRunConfig {
+            nesting_depth_limit: Some(0),
+            fitting: cfg.clone(),
+        },
+    }
+    .run_with_options(&opts)
+    .unwrap();
+    let rec_cold = cold_paired
+        .timings
+        .as_ref()
+        .and_then(|t| t.law_recovery.as_ref())
+        .unwrap();
+    assert_eq!(rec_cold.recovered_natural_stage_one_laws, 0);
+    assert_eq!(rec_cold.recovered_shift_stage_one_laws, 0);
+
+    // 2. Warm paired repeat recovers both natural and shifted stage-one laws bit-identically.
+    let warm_paired = MultiWaveRunInput {
+        schema_version: 2,
+        cohort: cols.clone(),
+        natural: MultiWavePolicyImages::Tagged(PolicyInput::Natural),
+        shift: shift_a.clone(),
+        config: MultiWaveRunConfig {
+            nesting_depth_limit: Some(0),
+            fitting: cfg.clone(),
+        },
+    }
+    .run_with_options(&opts)
+    .unwrap();
+    let rec_warm = warm_paired
+        .timings
+        .as_ref()
+        .and_then(|t| t.law_recovery.as_ref())
+        .unwrap();
+    assert_eq!(rec_warm.recovered_natural_stage_one_laws, 2);
+    assert_eq!(rec_warm.recovered_shift_stage_one_laws, 2);
+    assert_eq!(
+        warm_paired.natural.point.to_bits(),
+        cold_paired.natural.point.to_bits()
+    );
+    assert_eq!(
+        warm_paired.shift.point.to_bits(),
+        cold_paired.shift.point.to_bits()
+    );
+    assert_eq!(
+        warm_paired.contrast.point.to_bits(),
+        cold_paired.contrast.point.to_bits()
+    );
+
+    // 3. Changing wave-1 shift (same wave-2 shift) must miss m1/shift and match cold bit-for-bit.
+    let s1_alt: Vec<Option<f64>> = s1
+        .iter()
+        .map(|v| v.map(|x| if x + 0.05 <= 0.90 { x + 0.05 } else { x }))
+        .collect();
+    let shift_b = MultiWavePolicyImages::Tagged(PolicyInput::ShiftedExposure {
+        values: vec![Some(s1_alt), Some(s2.clone())],
+        structural_zero: None,
+        allow_singular_shift: false,
+        label: Some("shift_b".into()),
+    });
+    let warm_alt = MultiWaveRunInput {
+        schema_version: 2,
+        cohort: cols.clone(),
+        natural: MultiWavePolicyImages::Tagged(PolicyInput::Natural),
+        shift: shift_b.clone(),
+        config: MultiWaveRunConfig {
+            nesting_depth_limit: Some(0),
+            fitting: cfg.clone(),
+        },
+    }
+    .run_with_options(&opts)
+    .unwrap();
+    let rec_alt = warm_alt
+        .timings
+        .as_ref()
+        .and_then(|t| t.law_recovery.as_ref())
+        .unwrap();
+    assert_eq!(rec_alt.recovered_natural_stage_one_laws, 2);
+    assert_eq!(rec_alt.recovered_shift_stage_one_laws, 0);
+    let cold_alt = MultiWaveRunInput {
+        schema_version: 2,
+        cohort: cols.clone(),
+        natural: MultiWavePolicyImages::Tagged(PolicyInput::Natural),
+        shift: shift_b,
+        config: MultiWaveRunConfig {
+            nesting_depth_limit: Some(0),
+            fitting: cfg.clone(),
+        },
+    }
+    .run()
+    .unwrap();
+    assert_eq!(
+        warm_alt.shift.point.to_bits(),
+        cold_alt.shift.point.to_bits()
+    );
+
+    // 4. Changing trim alters stage-one targets, so m1/shift must miss and match cold bit-for-bit.
+    let mut cfg_trim = binary_config(0.80);
+    cfg_trim.record_timings = true;
+    let warm_trim = MultiWaveRunInput {
+        schema_version: 2,
+        cohort: cols.clone(),
+        natural: MultiWavePolicyImages::Tagged(PolicyInput::Natural),
+        shift: shift_a.clone(),
+        config: MultiWaveRunConfig {
+            nesting_depth_limit: Some(0),
+            fitting: cfg_trim.clone(),
+        },
+    }
+    .run_with_options(&opts)
+    .unwrap();
+    let rec_trim = warm_trim
+        .timings
+        .as_ref()
+        .and_then(|t| t.law_recovery.as_ref())
+        .unwrap();
+    assert_eq!(rec_trim.recovered_shift_stage_one_laws, 0);
+    let cold_trim = MultiWaveRunInput {
+        schema_version: 2,
+        cohort: cols.clone(),
+        natural: MultiWavePolicyImages::Tagged(PolicyInput::Natural),
+        shift: shift_a.clone(),
+        config: MultiWaveRunConfig {
+            nesting_depth_limit: Some(0),
+            fitting: cfg_trim,
+        },
+    }
+    .run()
+    .unwrap();
+    assert_eq!(
+        warm_trim.shift.point.to_bits(),
+        cold_trim.shift.point.to_bits()
+    );
+
+    // 5. Single-arm continuous warm repeat recovers shifted stage-one laws and matches truly cold run.
+    let sa_dir = temp_dir("stage1-single-arm");
+    let sa_opts = PipelineOptions {
+        law_store_dir: Some(sa_dir.clone()),
+        ..Default::default()
+    };
+    let single_cold_nostore = MultiWaveSingleArmRunInput {
+        schema_version: 2,
+        cohort: cols.clone(),
+        policy: shift_a.clone(),
+        config: MultiWaveSingleArmRunConfig {
+            base: MultiWaveRunConfig {
+                nesting_depth_limit: Some(0),
+                fitting: cfg.clone(),
+            },
+            retain_stage_predictions: false,
+        },
+    }
+    .run()
+    .unwrap();
+    let single_populate = MultiWaveSingleArmRunInput {
+        schema_version: 2,
+        cohort: cols.clone(),
+        policy: shift_a.clone(),
+        config: MultiWaveSingleArmRunConfig {
+            base: MultiWaveRunConfig {
+                nesting_depth_limit: Some(0),
+                fitting: cfg.clone(),
+            },
+            retain_stage_predictions: false,
+        },
+    }
+    .run_with_options(&sa_opts)
+    .unwrap();
+    assert_eq!(
+        single_populate
+            .timings
+            .as_ref()
+            .and_then(|t| t.law_recovery.as_ref())
+            .unwrap()
+            .recovered_shift_stage_one_laws,
+        0
+    );
+    let single_warm = MultiWaveSingleArmRunInput {
+        schema_version: 2,
+        cohort: cols,
+        policy: shift_a,
+        config: MultiWaveSingleArmRunConfig {
+            base: MultiWaveRunConfig {
+                nesting_depth_limit: Some(0),
+                fitting: cfg,
+            },
+            retain_stage_predictions: false,
+        },
+    }
+    .run_with_options(&sa_opts)
+    .unwrap();
+    let rec_single = single_warm
+        .timings
+        .as_ref()
+        .and_then(|t| t.law_recovery.as_ref())
+        .unwrap();
+    assert_eq!(rec_single.recovered_shift_stage_one_laws, 2);
+    assert_eq!(
+        single_warm.policy.point.to_bits(),
+        single_cold_nostore.policy.point.to_bits()
+    );
+    let _ = std::fs::remove_dir_all(&law_dir);
+    let _ = std::fs::remove_dir_all(&sa_dir);
 }

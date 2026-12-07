@@ -1199,3 +1199,152 @@ fn positive_trim_scopes_preserve_fold_isolation_and_single_arm_parity() {
         sa_pos.policy_factors.threshold
     );
 }
+
+#[test]
+fn discrete_stage_one_shift_and_single_arm_law_store_recovery_and_invalidation() {
+    let base = input(2, false, 16);
+    let mut base_cfg = base.config;
+    base_cfg.fitting.record_timings = true;
+    base_cfg.nesting_depth_limit = Some(0);
+    let law_dir = std::env::temp_dir().join(format!(
+        "margot_discrete_stage1_shift_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let opts = margot_engine::PipelineOptions {
+        law_store_dir: Some(law_dir.clone()),
+        ..Default::default()
+    };
+    let make_paired =
+        |shift: margot_engine::MultiWavePolicyImages| margot_engine::MultiWaveRunInput {
+            schema_version: 2,
+            cohort: base.cohort.clone(),
+            natural: base.natural.clone(),
+            shift,
+            config: base_cfg.clone(),
+        };
+
+    // 1. Cold stochastic kernel paired run populates natural and shifted stage-one laws.
+    let shift_a = margot_engine::MultiWavePolicyImages::Tagged(margot_data::PolicyInput::Kernel {
+        matrix: None,
+        by_occasion: Some(vec![
+            vec![vec![0.25, 0.75], vec![0.1, 0.9]],
+            vec![vec![0.2, 0.8], vec![0.05, 0.95]],
+        ]),
+    });
+    let cold = make_paired(shift_a.clone())
+        .run_with_options(&opts)
+        .unwrap();
+    let rec_cold = cold
+        .timings
+        .as_ref()
+        .and_then(|t| t.law_recovery.as_ref())
+        .unwrap();
+    assert_eq!(rec_cold.recovered_natural_stage_one_laws, 0);
+    assert_eq!(rec_cold.recovered_shift_stage_one_laws, 0);
+
+    // 2. Warm repeat recovers both natural and shifted stage-one laws bit-for-bit.
+    let warm = make_paired(shift_a.clone())
+        .run_with_options(&opts)
+        .unwrap();
+    let rec_warm = warm
+        .timings
+        .as_ref()
+        .and_then(|t| t.law_recovery.as_ref())
+        .unwrap();
+    assert_eq!(rec_warm.recovered_natural_stage_one_laws, 2);
+    assert_eq!(rec_warm.recovered_shift_stage_one_laws, 2);
+    assert_eq!(warm.natural.point.to_bits(), cold.natural.point.to_bits());
+    assert_eq!(warm.shift.point.to_bits(), cold.shift.point.to_bits());
+    assert_eq!(warm.contrast.point.to_bits(), cold.contrast.point.to_bits());
+
+    // 3. Changing wave-1 stochastic kernel (same wave-2 kernel) must miss m1/shift and match cold.
+    let shift_b = margot_engine::MultiWavePolicyImages::Tagged(margot_data::PolicyInput::Kernel {
+        matrix: None,
+        by_occasion: Some(vec![
+            vec![vec![0.45, 0.55], vec![0.15, 0.85]],
+            vec![vec![0.2, 0.8], vec![0.05, 0.95]],
+        ]),
+    });
+    let warm_b = make_paired(shift_b.clone())
+        .run_with_options(&opts)
+        .unwrap();
+    let rec_b = warm_b
+        .timings
+        .as_ref()
+        .and_then(|t| t.law_recovery.as_ref())
+        .unwrap();
+    assert_eq!(rec_b.recovered_natural_stage_one_laws, 2);
+    assert_eq!(rec_b.recovered_shift_stage_one_laws, 0);
+    let cold_b = make_paired(shift_b.clone()).run().unwrap();
+    assert_eq!(warm_b.shift.point.to_bits(), cold_b.shift.point.to_bits());
+
+    // 4. Single-arm stochastic kernel recovers shifted stage-one laws and invalidates on kernel change.
+    let make_single =
+        |policy: margot_engine::MultiWavePolicyImages| margot_engine::MultiWaveSingleArmRunInput {
+            schema_version: 2,
+            cohort: base.cohort.clone(),
+            policy,
+            config: margot_engine::MultiWaveSingleArmRunConfig {
+                retain_stage_predictions: false,
+                base: base_cfg.clone(),
+            },
+        };
+    let sa_store_dir = std::env::temp_dir().join(format!(
+        "margot_discrete_single_arm_stage1_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let sa_opts = margot_engine::PipelineOptions {
+        law_store_dir: Some(sa_store_dir.clone()),
+        ..Default::default()
+    };
+    let sa_cold_nostore = make_single(shift_a.clone()).run().unwrap();
+    let sa_populate = make_single(shift_a.clone())
+        .run_with_options(&sa_opts)
+        .unwrap();
+    assert_eq!(
+        sa_populate
+            .timings
+            .as_ref()
+            .and_then(|t| t.law_recovery.as_ref())
+            .unwrap()
+            .recovered_shift_stage_one_laws,
+        0
+    );
+    let sa_warm = make_single(shift_a).run_with_options(&sa_opts).unwrap();
+    let rec_sa = sa_warm
+        .timings
+        .as_ref()
+        .and_then(|t| t.law_recovery.as_ref())
+        .unwrap();
+    assert_eq!(rec_sa.recovered_shift_stage_one_laws, 2);
+    assert_eq!(
+        sa_warm.policy.point.to_bits(),
+        sa_cold_nostore.policy.point.to_bits()
+    );
+    let sa_alt_warm = make_single(shift_b.clone())
+        .run_with_options(&sa_opts)
+        .unwrap();
+    assert_eq!(
+        sa_alt_warm
+            .timings
+            .as_ref()
+            .and_then(|t| t.law_recovery.as_ref())
+            .unwrap()
+            .recovered_shift_stage_one_laws,
+        0
+    );
+    let sa_alt_cold = make_single(shift_b).run().unwrap();
+    assert_eq!(
+        sa_alt_warm.policy.point.to_bits(),
+        sa_alt_cold.policy.point.to_bits()
+    );
+
+    let _ = std::fs::remove_dir_all(&law_dir);
+    let _ = std::fs::remove_dir_all(&sa_store_dir);
+}

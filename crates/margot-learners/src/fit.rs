@@ -513,13 +513,6 @@ fn mean(r: &FitRequest<'_>, w: &Weights, c: &Classes) -> Result<Solution, Failur
         relative_gradient: 0.0,
     })
 }
-fn predictor(x: &[f64], j: usize) -> f64 {
-    if j == 0 {
-        1.0
-    } else {
-        x[j - 1]
-    }
-}
 #[derive(Clone, Debug, Serialize)]
 pub(super) struct FeatureStandardizer {
     anchors: Vec<f64>,
@@ -691,9 +684,10 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
     let stdz = FeatureStandardizer::from_request(r, w)?;
     let (y_anchor, y_delta_mean) = anchored_response_moments(r.response, w)?;
     let p = r.features.names.len() + 1;
+    let q = p - 1;
     let mut gram = vec![0.0; p * p];
     let mut rhs = vec![0.0; p];
-    let mut scaled = vec![0.0; if stdz.is_some() { p - 1 } else { 0 }];
+    let mut scaled = vec![0.0; if stdz.is_some() { q } else { 0 }];
     for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
         if i.is_multiple_of(256) {
             r.active()?;
@@ -706,11 +700,15 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
             raw
         };
         let dy = (r.response[i] - y_anchor) - y_delta_mean;
-        for j in 0..p {
-            let wx = weight * predictor(x, j);
+        rhs[0] += weight * dy;
+        gram[0] += weight;
+        for j in 1..p {
+            let wx = weight * x[j - 1];
             rhs[j] += wx * dy;
-            for l in 0..=j {
-                gram[j * p + l] += wx * predictor(x, l);
+            let g_row = &mut gram[j * p..j * p + j + 1];
+            g_row[0] += wx;
+            for (cell, &xl) in g_row[1..].iter_mut().zip(&x[..j]) {
+                *cell += wx * xl;
             }
         }
     }
@@ -724,7 +722,7 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
         gradient[0] = 0.0;
         let mut scales: Vec<_> = gradient.iter().map(|g| g.abs()).collect();
         let mut loss = 0.5 * r.controls.penalty * inner(&beta[1..], &beta[1..]);
-        let mut scaled_eval = vec![0.0; if stdz.is_some() { p - 1 } else { 0 }];
+        let mut scaled_eval = vec![0.0; if stdz.is_some() { q } else { 0 }];
         for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
             if i.is_multiple_of(256) {
                 r.active()?;
@@ -739,10 +737,13 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
             let dy = (r.response[i] - y_anchor) - y_delta_mean;
             let residual = dot(beta, x) - dy;
             loss += 0.5 * weight * residual * residual;
-            for j in 0..p {
-                let term = weight * residual * predictor(x, j);
-                gradient[j] += term;
-                scales[j] += term.abs();
+            let wr = weight * residual;
+            gradient[0] += wr;
+            scales[0] += wr.abs();
+            for ((g, s), &xj) in gradient[1..].iter_mut().zip(&mut scales[1..]).zip(x) {
+                let term = wr * xj;
+                *g += term;
+                *s += term.abs();
             }
         }
         let relative = relative_norm(&gradient, &scales)?;
@@ -829,6 +830,7 @@ impl<'a> Classification<'a> {
         let w = self.w;
         let classes = self.classes;
         let p = self.p;
+        let q = p - 1;
         let k = self.k;
         let d = self.d;
         let mut loss = 0.0;
@@ -837,7 +839,7 @@ impl<'a> Classification<'a> {
         let mut scales = vec![0.0; d];
         let mut hessian = vec![0.0; if with_hessian { d * d } else { 0 }];
         let mut logits = vec![0.0; k];
-        let mut scaled = vec![0.0; if self.stdz.is_some() { p - 1 } else { 0 }];
+        let mut scaled = vec![0.0; if self.stdz.is_some() { q } else { 0 }];
         for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
             if i.is_multiple_of(256) {
                 r.active()?;
@@ -887,18 +889,42 @@ impl<'a> Classification<'a> {
                 if !with_hessian {
                     continue;
                 }
-                for j in 0..p {
-                    let row = offset + j;
-                    let wx = weight * predictor(x, j);
+                // j = 0 (intercept row)
+                let row0 = offset * d;
+                for b in 0..=a {
+                    let covariance = if a == b {
+                        prob[a] * other_mass
+                    } else {
+                        -prob[a] * prob[b]
+                    };
+                    let wxc = weight * covariance;
+                    let b_off = row0 + b * p;
+                    hessian[b_off] += wxc;
+                    if b < a {
+                        for (cell, &xl) in hessian[b_off + 1..b_off + p].iter_mut().zip(x) {
+                            *cell += wxc * xl;
+                        }
+                    }
+                }
+                // j = 1..p (feature rows)
+                for j in 1..p {
+                    let row_off = (offset + j) * d;
+                    let wx = weight * x[j - 1];
                     for b in 0..=a {
                         let covariance = if a == b {
                             prob[a] * other_mass
                         } else {
                             -prob[a] * prob[b]
                         };
+                        let wxc = wx * covariance;
+                        let b_off = row_off + b * p;
                         let end = if b == a { j + 1 } else { p };
-                        for l in 0..end {
-                            hessian[row * d + b * p + l] += wx * covariance * predictor(x, l);
+                        hessian[b_off] += wxc;
+                        for (cell, &xl) in hessian[b_off + 1..b_off + end]
+                            .iter_mut()
+                            .zip(&x[..end - 1])
+                        {
+                            *cell += wxc * xl;
                         }
                     }
                 }
@@ -1017,11 +1043,19 @@ fn minimise(
         if descent <= 0.0 || !descent.is_finite() {
             return Err(Failure::NumericalFailure);
         }
-        let (trial, value) = line_search(&evaluate, &beta, &step, state.loss, descent)?;
+        let (trial, value) = line_search(
+            &evaluate,
+            &beta,
+            &step,
+            state.loss,
+            descent,
+            !limited_memory,
+        )?;
         if let Some(memory) = &mut lbfgs {
             memory.update(&beta, &trial, &state.gradient, &value.gradient);
             state = value;
-        } else if value.relative_gradient <= request.controls.tolerance {
+        } else if value.relative_gradient <= request.controls.tolerance || !value.hessian.is_empty()
+        {
             state = value;
         } else {
             state = evaluate(&trial, true)?;
@@ -1036,12 +1070,13 @@ fn line_search(
     step: &[f64],
     loss: f64,
     descent: f64,
+    hessian_on_unit_step: bool,
 ) -> Result<(Vec<f64>, Evaluation), Failure> {
     let mut scale = 1.0;
     let slack = 8.0 * f64::EPSILON * loss.abs().max(1.0);
-    for _ in 0..50 {
+    for attempt in 0..50 {
         let trial: Vec<_> = beta.iter().zip(step).map(|(b, s)| b - scale * s).collect();
-        match evaluate(&trial, false) {
+        match evaluate(&trial, hessian_on_unit_step && attempt == 0) {
             Ok(value) if value.loss <= loss - 1e-4 * scale * descent + slack => {
                 return Ok((trial, value))
             }
@@ -1304,15 +1339,7 @@ mod tests {
         assert_eq!(model.diagnostics.algorithm, "multinomial_ridge_lbfgs_v1");
         let w = Weights::new(&w, n).unwrap();
         let classes = Classes::new(&r, &w).unwrap();
-        let problem = Classification {
-            r: &r,
-            w: &w,
-            classes: &classes,
-            p,
-            k,
-            d,
-            stdz: None,
-        };
+        let problem = Classification::new(&r, &w, &classes, p, k, d).unwrap();
         let reference = problem.solve(false).unwrap();
         let at_fit = problem.evaluate(model.coefficients(), false).unwrap();
         assert!(at_fit.hessian.is_empty());

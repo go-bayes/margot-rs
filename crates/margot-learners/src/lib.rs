@@ -34,11 +34,12 @@ pub struct DesignMatrix {
     ids: Vec<String>,
     names: Vec<String>,
     data: Vec<f64>,
+    rows: usize,
 }
 impl DesignMatrix {
     pub fn new(ids: Vec<String>, names: Vec<String>, data: Vec<f64>) -> Result<Self, Failure> {
-        if ids.len().checked_mul(names.len()) != Some(data.len())
-            || data.iter().any(|v| !v.is_finite())
+        let rows = ids.len();
+        if rows.checked_mul(names.len()) != Some(data.len()) || data.iter().any(|v| !v.is_finite())
         {
             return Err(Failure::InvalidDesign);
         }
@@ -49,16 +50,58 @@ impl DesignMatrix {
                 return Err(Failure::InvalidDesign);
             }
         }
-        Ok(Self { ids, names, data })
+        Ok(Self {
+            ids,
+            names,
+            data,
+            rows,
+        })
+    }
+    /// Construct a scoring-only design matrix without cloning row IDs or building an ID set.
+    pub fn new_scoring(names: Vec<String>, rows: usize, data: Vec<f64>) -> Result<Self, Failure> {
+        if rows.checked_mul(names.len()) != Some(data.len())
+            || data.iter().any(|v| !v.is_finite())
+            || names.iter().any(String::is_empty)
+            || names.iter().collect::<BTreeSet<_>>().len() != names.len()
+        {
+            return Err(Failure::InvalidDesign);
+        }
+        Ok(Self {
+            ids: Vec::new(),
+            names,
+            data,
+            rows,
+        })
     }
     pub fn from_view(view: &PredictionView<'_>) -> Result<Self, Failure> {
-        let mut ids = Vec::with_capacity(view.len());
-        let mut values = Vec::with_capacity(view.len() * view.names().len());
-        for i in 0..view.len() {
+        let rows = view.len();
+        let names = view.names().to_vec();
+        let mut ids = Vec::with_capacity(rows);
+        let mut values = Vec::with_capacity(rows * names.len());
+        for i in 0..rows {
             ids.push(view.row_id(i).ok_or(Failure::InvalidDesign)?.to_owned());
-            values.extend(view.features(i).ok_or(Failure::InvalidDesign)?);
+            view.push_features_into(i, &mut values)
+                .ok_or(Failure::InvalidDesign)?;
         }
-        Self::new(ids, view.names().to_vec(), values)
+        if rows.checked_mul(names.len()) != Some(values.len())
+            || values.iter().any(|v| !v.is_finite())
+        {
+            return Err(Failure::InvalidDesign);
+        }
+        debug_assert!(
+            names.iter().all(|s| !s.is_empty())
+                && names.iter().collect::<BTreeSet<_>>().len() == names.len()
+        );
+        debug_assert!(
+            ids.iter().all(|s| !s.is_empty())
+                && ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
+        );
+        Ok(Self {
+            ids,
+            names,
+            data: values,
+            rows,
+        })
     }
     pub fn row_ids(&self) -> &[String] {
         &self.ids
@@ -71,7 +114,7 @@ impl DesignMatrix {
         &self.data[i * p..(i + 1) * p]
     }
     pub fn rows(&self) -> usize {
-        self.ids.len()
+        self.rows
     }
 }
 
@@ -162,9 +205,10 @@ impl<'a> FitRequest<'a> {
         let predictors = view.predictors();
         if features.names() != predictors.names()
             || features.rows() != predictors.len()
+            || features.row_ids().len() != predictors.len()
             || (0..features.rows()).any(|i| {
                 predictors.row_id(i) != Some(features.row_ids()[i].as_str())
-                    || predictors.features(i).as_deref() != Some(features.row(i))
+                    || !predictors.row_matches(i, features.row(i))
             })
         {
             return Err(Failure::InvalidDesign);
@@ -366,6 +410,9 @@ impl FittedModel {
         &self.names
     }
     pub fn predict(&self, req: PredictRequest<'_>) -> Result<Prediction, Failure> {
+        if req.features.ids.len() != req.features.rows() {
+            return Err(Failure::InvalidDesign);
+        }
         let mut values = Vec::with_capacity(req.features.rows());
         let row_ids = req.features.ids.clone();
         self.predict_rows(req, |_, prediction| {
@@ -388,10 +435,26 @@ impl FittedModel {
         self.predict_slices(req, |id, row| emit(id, row.to_vec()))
     }
     /// Emit one validated row slice at a time without per-row heap allocations.
+    /// Rejects ID-free scoring matrices created with [`DesignMatrix::new_scoring`].
     pub fn predict_slices(
         &self,
         req: PredictRequest<'_>,
         mut emit: impl FnMut(&str, &[f64]) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        let features = req.features;
+        if features.ids.len() != features.rows() {
+            return Err(Failure::InvalidDesign);
+        }
+        self.predict_positional_slices(PredictRequest { features }, |i, slice| {
+            emit(&features.ids[i], slice)
+        })
+    }
+    /// Emit one validated row slice at a time by row index, accepting both ID-bearing
+    /// and ID-free [`DesignMatrix::new_scoring`] matrices.
+    pub fn predict_positional_slices(
+        &self,
+        req: PredictRequest<'_>,
+        mut emit: impl FnMut(usize, &[f64]) -> Result<(), Failure>,
     ) -> Result<(), Failure> {
         if req.features.names() != self.names {
             return Err(Failure::FeatureSchemaMismatch);
@@ -421,12 +484,19 @@ impl FittedModel {
         if let ModelForm::Trees(trees) = &self.form {
             return trees.predict_batch_slices(req.features, |i, slice| {
                 validate(slice)?;
-                emit(&req.features.ids[i], slice)
+                emit(i, slice)
             });
         }
         let mut buf = Vec::with_capacity(width.max(2));
         let mut scratch = Vec::with_capacity(width.max(2));
-        let mut expanded = vec![0.0; if self.active_classes.is_some() { width } else { 0 }];
+        let mut expanded = vec![
+            0.0;
+            if self.active_classes.is_some() {
+                width
+            } else {
+                0
+            }
+        ];
         let mut scaled_x = vec![
             0.0;
             if self.standardized.is_some() {
@@ -488,7 +558,7 @@ impl FittedModel {
                 raw_slice
             };
             validate(slice)?;
-            emit(&req.features.ids[i], slice)?;
+            emit(i, slice)?;
         }
         Ok(())
     }

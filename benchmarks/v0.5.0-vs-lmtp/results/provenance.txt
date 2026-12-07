@@ -1,0 +1,10 @@
+date: 2026-12-07 00:04:10 NZDT
+R: R version 4.6.2 (2026-10-29)
+lmtp: 1.5.4 (CRAN)
+ife: 0.2.5 (CRAN)
+SuperLearner: 2.0.42
+glmnet: 5.2
+ranger: 0.18.0
+xgboost: 3.2.1.1
+margotrs: 0.5.0
+margot-rs: 0.5.0 (schema 1)

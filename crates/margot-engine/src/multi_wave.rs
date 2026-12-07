@@ -2752,15 +2752,15 @@ impl<const A: usize> Runner<'_, A> {
                             observed = saved.values.clone();
                             None
                         } else {
-                            let pairs = saved.values.chunks_exact(2);
-                            if pairs.len() != view.len() || !pairs.remainder().is_empty() {
+                            let (pairs, remainder) = saved.values.as_chunks::<2>();
+                            if pairs.len() != view.len() || !remainder.is_empty() {
                                 return Err(DataError(
                                     "stage-one shifted predictions differ from the risk set",
                                 )
                                 .into());
                             }
-                            observed = pairs.clone().map(|pair| pair[0]).collect();
-                            Some(pairs.map(|pair| pair[1]).collect())
+                            observed = pairs.iter().map(|pair| pair[0]).collect();
+                            Some(pairs.iter().map(|pair| pair[1]).collect())
                         }
                     } else {
                         let model = if terminal { &models[0] } else { &models[a] };

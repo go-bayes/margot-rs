@@ -21,6 +21,8 @@ fn complete(waves: usize) -> ExposureCohortColumns {
             .map(|t| (format!("A{t}"), vec![Missingness::Recorded; n]))
             .collect(),
         observation_reason: Vec::new(),
+        final_mask: None,
+        final_observation_reason: None,
     }
 }
 

@@ -11,8 +11,8 @@ use crate::ensemble::{
     FitRecord, LearningRecord, PenaltySelection, ThreadBudget, Views,
 };
 use crate::pipeline::{
-    ensemble_spec, predict, predict_continuous_shift, thread_budget, validate_outcome,
-    validate_outcome_for_waves, FoldSharedCache, LawFit, LawPredictions, TerminalObsCache,
+    ensemble_spec, predict, predict_continuous_shift, thread_budget, validate_outcome_for_waves,
+    FoldSharedCache, LawFit, LawPredictions, TerminalObsCache,
 };
 use crate::{EngineError, Estimate, PipelineConfig, PipelineOptions, ReportDetail, Result};
 use margot_core::{
@@ -1745,9 +1745,9 @@ impl<'a, const A: usize> Runner<'a, A> {
                 };
                 let spec = ensemble_spec(self.config, &kind, library);
                 let shared = role != Role::Observation(waves - 1);
-                // Persist both sides of shared laws so the same fit serves outer
-                // positivity, depth-zero estimation and nested training targets.
-                let predict_training = include_training || (self.law_store.is_some() && shared);
+                // Persist both sides of cached exposure and observation laws so the same fit
+                // serves positivity (including final_mask), T=1, depth-zero and nested estimation.
+                let predict_training = include_training || self.law_store.is_some();
                 let train_view = predict_training
                     .then(|| part.predict_on(Side::Training, role))
                     .transpose()?;
@@ -2752,15 +2752,15 @@ impl<const A: usize> Runner<'_, A> {
                             observed = saved.values.clone();
                             None
                         } else {
-                            let pairs = saved.values.chunks_exact(2);
-                            if pairs.len() != view.len() || !pairs.remainder().is_empty() {
+                            let (pairs, remainder) = saved.values.as_chunks::<2>();
+                            if pairs.len() != view.len() || !remainder.is_empty() {
                                 return Err(DataError(
                                     "stage-one shifted predictions differ from the risk set",
                                 )
                                 .into());
                             }
-                            observed = pairs.clone().map(|pair| pair[0]).collect();
-                            Some(pairs.map(|pair| pair[1]).collect())
+                            observed = pairs.iter().map(|pair| pair[0]).collect();
+                            Some(pairs.iter().map(|pair| pair[1]).collect())
                         }
                     } else {
                         let model = if terminal { &models[0] } else { &models[a] };
@@ -2862,7 +2862,7 @@ impl MultiWaveRunInput {
         let config = &self.config.fitting;
         let plan = MultiWavePlan::new(&cohort, [&self.natural, &self.shift], &self.config)?;
         plan.check_budget(config)?;
-        validate_outcome(config, cohort.observed_outcomes())?;
+        validate_outcome_for_waves(config, cohort.occasions() >= 2, cohort.observed_outcomes())?;
         let folds = cohort.assign_folds(config.outer_folds, config.root_seed)?;
         let caches: Vec<_> = (0..config.outer_folds).map(|_| None).collect();
         let store = resolve_single_law_store_dir(
@@ -2969,9 +2969,9 @@ impl<'a> MultiWavePlan<'a, 2> {
         settings: &MultiWaveRunConfig,
     ) -> Result<Self> {
         let waves = cohort.occasions();
-        if !(2..=MAX_OCCASIONS).contains(&waves) {
+        if !(1..=MAX_OCCASIONS).contains(&waves) {
             return Err(
-                DataError("expected 2 to 64 exposure occasions for paired estimation").into(),
+                DataError("expected 1 to 64 exposure occasions for paired estimation").into(),
             );
         }
         let config = &settings.fitting;

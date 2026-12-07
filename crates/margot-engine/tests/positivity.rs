@@ -391,7 +391,6 @@ fn masks_and_outcome_fields_are_rejected() {
         ("cohort", "R3", json!([])),
         ("config", "terminal", json!([])),
         ("config", "stage_one", json!([])),
-        ("config", "observation_final", json!([])),
         ("policies", "legacy", json!([0, 1])),
     ] {
         let mut bad = valid.clone();
@@ -401,6 +400,19 @@ fn masks_and_outcome_fields_are_rejected() {
             "{section}/{name}"
         );
     }
+    // observation_final requires final_mask and a nonempty learner library
+    let mut bad_obs_final = valid.clone();
+    bad_obs_final["config"]["observation_final"] = json!([]);
+    assert!(serde_json::from_value::<PositivityInput>(bad_obs_final)
+        .unwrap()
+        .run()
+        .is_err());
+    let mut bad_obs_no_mask = valid.clone();
+    bad_obs_no_mask["config"]["observation_final"] = json!([{"algorithm": "mean"}]);
+    assert!(serde_json::from_value::<PositivityInput>(bad_obs_no_mask)
+        .unwrap()
+        .run()
+        .is_err());
     for (section, path, value) in [
         ("observation_masks", "kind", json!("complete")),
         ("original_missingness", "Y", json!([])),
@@ -925,15 +937,26 @@ fn positivity_preview_cap_supports_positive_and_per_occasion_trim_scopes() {
         .copied()
         .collect();
     let pos_vals: Vec<f64> = all_vals.iter().copied().filter(|&v| v > 0.0).collect();
-    let pos_occ0: Vec<f64> = step_by_occ[0].iter().copied().filter(|&v| v > 0.0).collect();
-    let pos_occ1: Vec<f64> = step_by_occ[1].iter().copied().filter(|&v| v > 0.0).collect();
+    let pos_occ0: Vec<f64> = step_by_occ[0]
+        .iter()
+        .copied()
+        .filter(|&v| v > 0.0)
+        .collect();
+    let pos_occ1: Vec<f64> = step_by_occ[1]
+        .iter()
+        .copied()
+        .filter(|&v| v > 0.0)
+        .collect();
 
     let exp_all = type7(all_vals, trim_p);
     let exp_pos = type7(pos_vals, trim_p);
     let exp_occ0 = type7(pos_occ0, trim_p);
     let exp_occ1 = type7(pos_occ1, trim_p);
     // Ensure zeros actually shift the quantile and the two occasions have distinct distributions.
-    assert!(exp_all < exp_pos, "expected zeros to lower pooled_all ({exp_all}) below pooled_positive ({exp_pos})");
+    assert!(
+        exp_all < exp_pos,
+        "expected zeros to lower pooled_all ({exp_all}) below pooled_positive ({exp_pos})"
+    );
     assert!(
         (exp_occ0 - exp_occ1).abs() > 1e-6,
         "expected distinct occasion thresholds ({exp_occ0} vs {exp_occ1})"
@@ -976,11 +999,12 @@ fn positivity_preview_cap_supports_positive_and_per_occasion_trim_scopes() {
     let mut text_out = Vec::new();
     margot_engine::report_export::write_text(&mut text_out, &summary).unwrap();
     let text = String::from_utf8(text_out).unwrap();
-    assert!(text.contains("occ 1:") && text.contains("occ 2:") && text.contains("[per_occasion_positive]"));
-    let dir = std::env::temp_dir().join(format!(
-        "margot-pos-trim-scope-{}",
-        std::process::id()
-    ));
+    assert!(
+        text.contains("occ 1:")
+            && text.contains("occ 2:")
+            && text.contains("[per_occasion_positive]")
+    );
+    let dir = std::env::temp_dir().join(format!("margot-pos-trim-scope-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     margot_engine::report_export::export(&dir, true, &summary).unwrap();
     let policies_csv = std::fs::read_to_string(dir.join("policies.csv")).unwrap();
@@ -990,7 +1014,11 @@ fn positivity_preview_cap_supports_positive_and_per_occasion_trim_scopes() {
         .unwrap()
         .ends_with(",capped_ess,trim_scope,thresholds_by_occasion"));
     let support_csv = std::fs::read_to_string(dir.join("support.csv")).unwrap();
-    assert!(support_csv.lines().next().unwrap().ends_with(",cap_threshold"));
+    assert!(support_csv
+        .lines()
+        .next()
+        .unwrap()
+        .ends_with(",cap_threshold"));
     let _ = std::fs::remove_dir_all(&dir);
 
     // Default pooled_all export preserves exact v0.5.0 headers without appending scoped columns.
@@ -998,7 +1026,11 @@ fn positivity_preview_cap_supports_positive_and_per_occasion_trim_scopes() {
         margot_engine::report_export::summary(&serde_json::to_vec(&rep_all).unwrap()).unwrap();
     margot_engine::report_export::export(&dir, true, &summary_all).unwrap();
     let policies_all = std::fs::read_to_string(dir.join("policies.csv")).unwrap();
-    assert!(policies_all.lines().next().unwrap().ends_with(",capped_ess"));
+    assert!(policies_all
+        .lines()
+        .next()
+        .unwrap()
+        .ends_with(",capped_ess"));
     let support_all = std::fs::read_to_string(dir.join("support.csv")).unwrap();
     assert!(support_all
         .lines()
@@ -1009,15 +1041,520 @@ fn positivity_preview_cap_supports_positive_and_per_occasion_trim_scopes() {
 
     // Direct Rust PositivityInput honours embedded TrimScope on PositivityConfig::trim.
     let mut rust_req: margot_engine::PositivityInput = serde_json::from_value(req_all).unwrap();
-    rust_req.config.trim =
-        Some(margot_core::Trim::with_scope(trim_p, margot_core::TrimScope::PerOccasionPositive).unwrap());
+    rust_req.config.trim = Some(
+        margot_core::Trim::with_scope(trim_p, margot_core::TrimScope::PerOccasionPositive).unwrap(),
+    );
     let rust_rep = rust_req.run().unwrap();
     let rust_cap = rust_rep.policies["static"].preview_cap.as_ref().unwrap();
-    assert_eq!(rust_cap.trim_scope, margot_core::TrimScope::PerOccasionPositive);
+    assert_eq!(
+        rust_cap.trim_scope,
+        margot_core::TrimScope::PerOccasionPositive
+    );
     assert_eq!(rust_cap.threshold, None);
     let rust_by_occ = rust_cap.thresholds_by_occasion.as_ref().unwrap();
     assert_eq!(rust_by_occ.len(), 2);
     assert!((rust_by_occ[0].unwrap() - exp_occ0).abs() < 1e-12);
     assert!((rust_by_occ[1].unwrap() - exp_occ1).abs() < 1e-12);
     assert!((rust_cap.capped_ess.unwrap() - exp_ess_occ).abs() < 1e-12);
+}
+
+#[test]
+fn t1_positivity_with_final_mask_fits_terminal_q_warms_law_store_and_reports_paired_leverage() {
+    let n = 48usize;
+    let ids: Vec<String> = (0..n).map(|i| format!("p{i:03}")).collect();
+    let x: Vec<Option<f64>> = (0..n)
+        .map(|i| Some(((i % 12) as f64 - 5.5) / 3.0))
+        .collect();
+    let a1: Vec<Option<i32>> = (0..n)
+        .map(|i| Some(if (i % 5 == 0) || (i % 3 == 0) { 1 } else { 0 }))
+        .collect();
+    let r2: Vec<bool> = (0..n).map(|i| i % 6 != 5).collect();
+    let weights: Vec<f64> = (0..n).map(|i| 1.0 + 0.25 * (i % 4) as f64).collect();
+    let y: Vec<Option<f64>> = (0..n)
+        .map(|i| {
+            r2[i].then(|| {
+                0.5 + 0.6 * f64::from(a1[i].unwrap())
+                    + 0.3 * x[i].unwrap()
+                    + 0.05 * ((i % 7) as f64)
+            })
+        })
+        .collect();
+
+    let law_dir = std::env::temp_dir().join(format!(
+        "margot_t1_pos_final_mask_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&law_dir);
+    let opts = margot_engine::PipelineOptions {
+        law_store_dir: Some(law_dir.clone()),
+        ..Default::default()
+    };
+
+    let req = json!({
+        "schema_version": 1,
+        "policies": {
+            "static_1": { "kind": "deterministic_map", "images": [1, 1] },
+            "natural": { "kind": "deterministic_map", "images": [0, 1] }
+        },
+        "config": {
+            "outer_folds": 2,
+            "inner_folds": 2,
+            "root_seed": 42,
+            "combiner": "simplex",
+            "trim": 0.95,
+            "trim_scope": "per_occasion_positive",
+            "report_detail": "full",
+            "exposure": [{ "algorithm": "multinomial" }],
+            "observation": [{ "algorithm": "logistic" }]
+        },
+        "cohort": {
+            "participant_id": ids,
+            "cluster_id": null,
+            "baseline_population_weight": weights,
+            "exposure_domain": [0, 1],
+            "exposure": [a1],
+            "covariates": {
+                "L1": { "available_occasion": 1, "values": x }
+            },
+            "history_map": [["L1"]],
+            "weight_dependencies": ["L1"],
+            "observation_masks": { "kind": "complete" },
+            "final_mask": r2
+        }
+    });
+    let pos_in: margot_engine::PositivityInput = serde_json::from_value(req).unwrap();
+    let pos = pos_in.run_with_options(&opts).unwrap();
+    let pos_val = serde_json::to_value(&pos).unwrap();
+
+    assert_eq!(pos.baseline.censoring_mode, "terminal_only");
+    let obs_laws = pos
+        .observation_laws
+        .as_ref()
+        .expect("T=1 terminal q fitted");
+    assert_eq!(obs_laws.len(), 1);
+    assert_eq!(obs_laws[0].occasion, 1);
+    assert_eq!(obs_laws[0].observed_next, r2.iter().filter(|&&b| b).count());
+
+    let pol = &pos.policies["static_1"];
+    let ret = pol.occasions[0]
+        .pre_outcome_retention_adjusted
+        .as_ref()
+        .expect("retention-adjusted ESS present at T=1");
+    assert!(ret.ess.unwrap() > 0.0);
+    assert_ne!(
+        ret.ess.unwrap().to_bits(),
+        pol.occasions[0].exposure_only.ess.unwrap().to_bits()
+    );
+    let cap = pol.preview_cap.as_ref().unwrap();
+    assert_eq!(cap.preview_basis, "joint_through_q_T");
+
+    // Verify paired_contrast leverage numerically against raw cross-fitted laws.
+    let pc = pol
+        .paired_contrast
+        .as_ref()
+        .expect("paired_contrast present");
+    assert_eq!(pc.basis, "joint_through_q_T");
+    let laws_map = pos_val["cross_fitted_laws"].as_object().unwrap();
+    let raw_ratios = pos_val["policies"]["static_1"]["raw_exposure_ratios"]
+        .as_object()
+        .unwrap();
+    let mut w_pol = vec![0.0; n];
+    let mut w_nc = vec![0.0; n];
+    for i in 0..n {
+        if !r2[i] {
+            continue;
+        }
+        let id = &ids[i];
+        let q = laws_map[id][0]["q"].as_f64().unwrap();
+        let r = raw_ratios[id][0]["value"].as_f64().unwrap();
+        w_pol[i] = weights[i] * r / q;
+        w_nc[i] = weights[i] / q;
+    }
+    let s_pol: f64 = w_pol.iter().sum();
+    let s_nc: f64 = w_nc.iter().sum();
+    let d: Vec<f64> = (0..n).map(|i| w_pol[i] / s_pol - w_nc[i] / s_nc).collect();
+    let d2: Vec<f64> = d.iter().map(|v| v * v).collect();
+    let exp_d2_sum: f64 = d2.iter().sum();
+    let exp_max = d2.iter().copied().fold(0.0_f64, f64::max) / exp_d2_sum;
+    let exp_n_var = (exp_d2_sum * exp_d2_sum) / d2.iter().map(|v| v * v).sum::<f64>();
+    assert!((pc.d2_sum - exp_d2_sum).abs() < 1e-12);
+    assert!((pc.sqrt_d2_sum - exp_d2_sum.sqrt()).abs() < 1e-12);
+    assert!((pc.max_unit_d2_share.unwrap() - exp_max).abs() < 1e-12);
+    assert!((pc.n_var.unwrap() - exp_n_var).abs() < 1e-10);
+    assert!(cap.capped_paired_contrast.is_some());
+
+    // Natural policy must yield zero paired contrast distance.
+    let nat_pc = pos.policies["natural"].paired_contrast.as_ref().unwrap();
+    assert_eq!(nat_pc.d2_sum, 0.0);
+    assert!(nat_pc.n_var.is_none());
+
+    // subsequent T=1 paired estimation with the same final_mask recovers g1 and terminal q1
+    let est_req = json!({
+        "schema_version": 2,
+        "natural": [[0, 1]],
+        "shift": [[1, 1]],
+        "config": {
+            "outer_folds": 2,
+            "inner_folds": 2,
+            "root_seed": 42,
+            "combiner": "simplex",
+            "trim": 1.0,
+            "inference": "interval_required",
+            "weight_mechanism": "known_baseline_rule",
+            "outcome_kind": "continuous",
+            "report_detail": "compact",
+            "record_timings": true,
+            "exposure": [{ "algorithm": "multinomial" }],
+            "observation": [{ "algorithm": "logistic" }],
+            "terminal": [{ "algorithm": "ridge" }],
+            "stage_one": []
+        },
+        "cohort": {
+            "participant_id": ids,
+            "cluster_id": null,
+            "baseline_population_weight": weights,
+            "exposure_domain": [0, 1],
+            "exposure": [a1],
+            "covariates": {
+                "L1": { "available_occasion": 1, "values": x }
+            },
+            "history_map": [["L1"]],
+            "weight_dependencies": ["L1"],
+            "observation_masks": [vec![true; n], r2],
+            "outcome": y
+        }
+    });
+    let est_in: margot_engine::MultiWaveRunInput = serde_json::from_value(est_req).unwrap();
+    let est = est_in.run_with_options(&opts).unwrap();
+    let rec = est
+        .timings
+        .as_ref()
+        .and_then(|t| t.law_recovery.as_ref())
+        .unwrap();
+    assert_eq!(rec.recovered_shared_laws, 2);
+    assert_eq!(rec.recovered_terminal_observation_laws, 2);
+
+    let _ = std::fs::remove_dir_all(&law_dir);
+}
+
+#[test]
+fn positivity_final_mask_edge_cases_clusters_continuous_and_override_cache() {
+    let n = 96usize;
+    let ids: Vec<String> = (0..n).map(|i| format!("p{i:03}")).collect();
+    let clusters: Vec<String> = (0..n).map(|i| format!("c{:02}", i / 4)).collect();
+    let x: Vec<Option<f64>> = (0..n)
+        .map(|i| Some(((i % 12) as f64 - 5.5) / 3.0))
+        .collect();
+    let a1: Vec<Option<i32>> = (0..n)
+        .map(|i| Some(if (i % 5 == 0) || (i % 3 == 0) { 1 } else { 0 }))
+        .collect();
+    let a2: Vec<Option<i32>> = (0..n)
+        .map(|i| Some(if (i % 4 == 0) || (i % 7 == 0) { 1 } else { 0 }))
+        .collect();
+    let r1 = vec![true; n];
+    let r2: Vec<bool> = (0..n).map(|i| i % 3 != 2).collect();
+    let r3: Vec<bool> = (0..n).map(|i| r2[i] && (i % 5 != 4)).collect();
+    let a2_exp: Vec<Option<i32>> = (0..n).map(|i| r2[i].then(|| a2[i].unwrap())).collect();
+    let weights: Vec<f64> = (0..n).map(|i| 1.0 + 0.25 * (i % 4) as f64).collect();
+
+    // 1. T = 2 complete + final_mask (terminal_only) fits q2 only and keeps all two waves in preview_cap.
+    let req_t2_term = json!({
+        "schema_version": 1,
+        "policies": { "shift_w2": { "kind": "deterministic_map", "by_occasion": [[0, 1], [1, 1]] } },
+        "config": {
+            "outer_folds": 2,
+            "inner_folds": 2,
+            "root_seed": 42,
+            "combiner": "simplex",
+            "trim": 0.95,
+            "trim_scope": "per_occasion_positive",
+            "exposure": [{ "algorithm": "multinomial" }],
+            "observation_final": [{ "algorithm": "logistic" }]
+        },
+        "cohort": {
+            "participant_id": ids,
+            "cluster_id": clusters,
+            "baseline_population_weight": weights,
+            "exposure_domain": [0, 1],
+            "exposure": [a1, a2],
+            "covariates": { "L1": { "available_occasion": 1, "values": x } },
+            "history_map": [["L1"], ["L1", "A1"]],
+            "weight_dependencies": ["L1"],
+            "observation_masks": { "kind": "complete" },
+            "final_mask": r3
+        }
+    });
+    let pos_t2_term = serde_json::from_value::<margot_engine::PositivityInput>(req_t2_term)
+        .unwrap()
+        .run()
+        .unwrap();
+    assert_eq!(pos_t2_term.baseline.censoring_mode, "terminal_only");
+    let obs_term = pos_t2_term.observation_laws.as_ref().unwrap();
+    assert_eq!(obs_term.len(), 1);
+    assert_eq!(obs_term[0].occasion, 2);
+    let pc_term = pos_t2_term.policies["shift_w2"]
+        .paired_contrast
+        .as_ref()
+        .unwrap();
+    assert_eq!(pc_term.basis, "joint_through_q_T");
+    assert!(pc_term.d2_sum > 0.0);
+    assert!(pc_term.n_var.unwrap() > 1.0 && pc_term.n_var.unwrap() <= 24.0);
+    let cap_term = pos_t2_term.policies["shift_w2"]
+        .preview_cap
+        .as_ref()
+        .unwrap();
+    assert_eq!(cap_term.preview_basis, "joint_through_q_T");
+    assert!(cap_term.capped_paired_contrast.as_ref().unwrap().d2_sum > 0.0);
+
+    // 2. T = 2 explicit masks WITHOUT final_mask on a wave-2-only shift carries r2 into capped_paired_contrast.
+    let req_t2_no_fm = json!({
+        "schema_version": 1,
+        "policies": { "shift_w2": { "kind": "deterministic_map", "by_occasion": [[0, 1], [1, 1]] } },
+        "config": {
+            "outer_folds": 2,
+            "inner_folds": 2,
+            "root_seed": 42,
+            "combiner": "simplex",
+            "trim": 0.95,
+            "trim_scope": "per_occasion_positive",
+            "exposure": [{ "algorithm": "multinomial" }],
+            "observation": [{ "algorithm": "logistic" }]
+        },
+        "cohort": {
+            "participant_id": ids,
+            "cluster_id": null,
+            "baseline_population_weight": weights,
+            "exposure_domain": [0, 1],
+            "exposure": [a1, a2_exp],
+            "covariates": { "L1": { "available_occasion": 1, "values": x } },
+            "history_map": [["L1"], ["L1", "A1"]],
+            "weight_dependencies": ["L1"],
+            "observation_masks": { "kind": "explicit", "masks": [r1, r2] }
+        }
+    });
+    let pos_t2_no_fm = serde_json::from_value::<margot_engine::PositivityInput>(req_t2_no_fm)
+        .unwrap()
+        .run()
+        .unwrap();
+    let cap_no_fm = pos_t2_no_fm.policies["shift_w2"]
+        .preview_cap
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        cap_no_fm.preview_basis,
+        "pre_outcome_joint_through_q_T_minus_1"
+    );
+    let cpc_no_fm = cap_no_fm.capped_paired_contrast.as_ref().unwrap();
+    assert_eq!(
+        cpc_no_fm.basis,
+        "pre_outcome_exposure_through_T_q_through_T_minus_1"
+    );
+    assert!(cpc_no_fm.d2_sum > 0.0);
+
+    // 3. T = 1 continuous exposure + final_mask fits terminal q1 cleanly.
+    let a1_cont: Vec<Option<f64>> = (0..n).map(|i| Some(0.1 + 0.015 * (i as f64))).collect();
+    let a1_shift: Vec<Option<f64>> = a1_cont
+        .iter()
+        .map(|v| v.map(|z| if z <= 0.75 { z + 0.08 } else { z }))
+        .collect();
+    let req_cont = json!({
+        "schema_version": 1,
+        "policies": {
+            "shift": { "kind": "shifted_exposure", "values": [a1_shift] }
+        },
+        "config": {
+            "outer_folds": 2,
+            "inner_folds": 2,
+            "root_seed": 42,
+            "combiner": "simplex",
+            "trim": 0.95,
+            "trim_scope": "per_occasion_positive",
+            "exposure": [{ "algorithm": "logistic" }],
+            "observation": [{ "algorithm": "logistic" }]
+        },
+        "cohort": {
+            "participant_id": ids,
+            "cluster_id": null,
+            "baseline_population_weight": weights,
+            "exposure_continuous": [a1_cont],
+            "covariates": { "L1": { "available_occasion": 1, "values": x } },
+            "history_map": [["L1"]],
+            "weight_dependencies": ["L1"],
+            "observation_masks": { "kind": "complete" },
+            "final_mask": r2
+        }
+    });
+    let pos_cont = serde_json::from_value::<margot_engine::PositivityInput>(req_cont)
+        .unwrap()
+        .run()
+        .unwrap();
+    assert_eq!(pos_cont.observation_laws.as_ref().unwrap().len(), 1);
+    assert_eq!(
+        pos_cont.policies["shift"]
+            .paired_contrast
+            .as_ref()
+            .unwrap()
+            .basis,
+        "joint_through_q_T"
+    );
+
+    // 4. Reject final_mask without observation library and reject short explicit mask without panicking.
+    let req_no_obs = json!({
+        "schema_version": 1,
+        "policies": {},
+        "config": {
+            "outer_folds": 2,
+            "inner_folds": 2,
+            "root_seed": 42,
+            "combiner": "simplex",
+            "exposure": [{ "algorithm": "multinomial" }]
+        },
+        "cohort": {
+            "participant_id": ids,
+            "cluster_id": null,
+            "baseline_population_weight": weights,
+            "exposure_domain": [0, 1],
+            "exposure": [a1],
+            "covariates": { "L1": { "available_occasion": 1, "values": x } },
+            "history_map": [["L1"]],
+            "weight_dependencies": ["L1"],
+            "observation_masks": { "kind": "complete" },
+            "final_mask": r2
+        }
+    });
+    assert!(
+        serde_json::from_value::<margot_engine::PositivityInput>(req_no_obs)
+            .unwrap()
+            .run()
+            .is_err()
+    );
+
+    let short_mask = margot_data::ExposureCohort::new(margot_data::ExposureCohortColumns {
+        participant_id: vec!["a".into(), "b".into()],
+        cluster_id: None,
+        baseline_population_weight: vec![1.0, 1.0],
+        exposure_domain: vec![0, 1],
+        exposure: vec![vec![Some(0), Some(1)], vec![Some(0), Some(1)]],
+        exposure_continuous: None,
+        covariates: std::collections::BTreeMap::new(),
+        history_map: vec![vec![], vec!["A1".into()]],
+        weight_dependencies: vec![],
+        observation_masks: margot_data::ObservationMasks::Explicit {
+            masks: vec![vec![true, true], vec![true]],
+        },
+        original_missingness: std::collections::BTreeMap::new(),
+        observation_reason: vec![],
+        final_mask: Some(vec![true, true]),
+        final_observation_reason: Some(vec![
+            margot_data::ObservationReason::Observed,
+            margot_data::ObservationReason::Observed,
+        ]),
+    });
+    assert!(short_mask.is_err());
+
+    // 5. T = 2 explicit masks + final_mask + observation_final warms law_store_dir for both q1 and q2.
+    let y_t2: Vec<Option<f64>> = (0..n)
+        .map(|i| {
+            r3[i].then(|| {
+                0.3 + 0.5 * f64::from(a1[i].unwrap())
+                    + 0.4 * f64::from(a2_exp[i].unwrap())
+                    + 0.2 * x[i].unwrap()
+            })
+        })
+        .collect();
+    let t2_law_dir = std::env::temp_dir().join(format!(
+        "margot_t2_explicit_final_mask_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _ = std::fs::remove_dir_all(&t2_law_dir);
+    let t2_opts = margot_engine::PipelineOptions {
+        law_store_dir: Some(t2_law_dir.clone()),
+        ..Default::default()
+    };
+    let obs_final_lib = json!([
+        { "algorithm": "mean" },
+        { "algorithm": "logistic" }
+    ]);
+    let req_t2_exp_fm = json!({
+        "schema_version": 1,
+        "policies": { "static_1": { "kind": "deterministic_map", "images": [1, 1] } },
+        "config": {
+            "outer_folds": 2,
+            "inner_folds": 2,
+            "root_seed": 42,
+            "combiner": "simplex",
+            "exposure": [{ "algorithm": "multinomial" }],
+            "observation": [{ "algorithm": "logistic" }],
+            "observation_final": obs_final_lib
+        },
+        "cohort": {
+            "participant_id": ids,
+            "cluster_id": null,
+            "baseline_population_weight": weights,
+            "exposure_domain": [0, 1],
+            "exposure": [a1, a2_exp],
+            "covariates": { "L1": { "available_occasion": 1, "values": x } },
+            "history_map": [["L1"], ["L1", "A1"]],
+            "weight_dependencies": ["L1"],
+            "observation_masks": { "kind": "explicit", "masks": [r1, r2] },
+            "final_mask": r3
+        }
+    });
+    let pos_t2_exp = serde_json::from_value::<margot_engine::PositivityInput>(req_t2_exp_fm)
+        .unwrap()
+        .run_with_options(&t2_opts)
+        .unwrap();
+    assert_eq!(pos_t2_exp.observation_laws.as_ref().unwrap().len(), 2);
+    let est_t2_req = json!({
+        "schema_version": 2,
+        "natural": [[0, 1], [0, 1]],
+        "shift": [[1, 1], [1, 1]],
+        "config": {
+            "outer_folds": 2,
+            "inner_folds": 2,
+            "root_seed": 42,
+            "combiner": "simplex",
+            "trim": 1.0,
+            "inference": "interval_required",
+            "weight_mechanism": "known_baseline_rule",
+            "outcome_kind": "continuous",
+            "report_detail": "compact",
+            "record_timings": true,
+            "exposure": [{ "algorithm": "multinomial" }],
+            "observation": [{ "algorithm": "logistic" }],
+            "observation_r3": obs_final_lib,
+            "terminal": [{ "algorithm": "ridge" }],
+            "stage_one": [{ "algorithm": "ridge" }]
+        },
+        "cohort": {
+            "participant_id": ids,
+            "cluster_id": null,
+            "baseline_population_weight": weights,
+            "exposure_domain": [0, 1],
+            "exposure": [a1, a2_exp],
+            "covariates": { "L1": { "available_occasion": 1, "values": x } },
+            "history_map": [["L1"], ["L1", "A1"]],
+            "weight_dependencies": ["L1"],
+            "observation_masks": [r1, r2, r3],
+            "outcome": y_t2
+        }
+    });
+    let est_t2 = serde_json::from_value::<margot_engine::MultiWaveRunInput>(est_t2_req)
+        .unwrap()
+        .run_with_options(&t2_opts)
+        .unwrap();
+    let rec_t2 = est_t2
+        .timings
+        .as_ref()
+        .and_then(|t| t.law_recovery.as_ref())
+        .unwrap();
+    assert_eq!(rec_t2.recovered_shared_laws, 6);
+    assert_eq!(rec_t2.recovered_terminal_observation_laws, 2);
+    let _ = std::fs::remove_dir_all(&t2_law_dir);
 }

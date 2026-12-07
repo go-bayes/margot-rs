@@ -885,6 +885,8 @@ fn continuous_review_regressions_api_guards_permutation_and_structural_zero_dige
             observation_masks: ObservationMasks::Complete,
             observation_reason: Vec::new(),
             original_missingness: BTreeMap::new(),
+            final_mask: None,
+            final_observation_reason: None,
         };
         let cohort = ExposureCohort::new(cols).unwrap();
         let pol = cohort
@@ -949,6 +951,8 @@ fn continuous_review_regressions_api_guards_permutation_and_structural_zero_dige
             observation_masks: ObservationMasks::Complete,
             observation_reason: Vec::new(),
             original_missingness: BTreeMap::new(),
+            final_mask: None,
+            final_observation_reason: None,
         })
         .unwrap();
         cohort

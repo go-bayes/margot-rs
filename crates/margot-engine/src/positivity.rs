@@ -27,12 +27,29 @@ pub struct PositivityConfig {
     pub all_zero_policy: AllZeroPolicy,
     pub exposure: Vec<Candidate>,
     pub observation: Option<Vec<Candidate>>,
+    pub observation_final: Option<Vec<Candidate>>,
     pub trim: Option<Trim>,
     pub max_threads: usize,
     pub record_timings: bool,
     pub report_detail: ReportDetail,
     pub fail_on_degraded_exposure_law: bool,
     pub fail_on_degraded_nuisance_law: bool,
+}
+
+impl PositivityConfig {
+    fn has_observation(&self) -> bool {
+        self.observation.is_some() || self.observation_final.is_some()
+    }
+
+    fn observation_library_for(&self, t: usize, waves: usize) -> Option<&[Candidate]> {
+        if t + 1 == waves {
+            self.observation_final
+                .as_deref()
+                .or(self.observation.as_deref())
+        } else {
+            self.observation.as_deref()
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for PositivityConfig {
@@ -48,6 +65,8 @@ impl<'de> Deserialize<'de> for PositivityConfig {
             all_zero_policy: AllZeroPolicy,
             exposure: Vec<Candidate>,
             observation: Option<Vec<Candidate>>,
+            #[serde(default)]
+            observation_final: Option<Vec<Candidate>>,
             #[serde(default)]
             trim: Option<f64>,
             #[serde(default)]
@@ -77,6 +96,7 @@ impl<'de> Deserialize<'de> for PositivityConfig {
             all_zero_policy: wire.all_zero_policy,
             exposure: wire.exposure,
             observation: wire.observation,
+            observation_final: wire.observation_final,
             trim,
             max_threads: wire.max_threads,
             record_timings: wire.record_timings,
@@ -262,9 +282,21 @@ pub struct PositivityPolicyReport {
     pub blocking_reasons: Vec<&'static str>,
     pub occasions: Vec<PolicyOccasion>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub paired_contrast: Option<PairedContrastLeverage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_cap: Option<PreviewCap>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub raw_exposure_ratios: BTreeMap<String, Vec<Option<RatioDiagnostic>>>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PairedContrastLeverage {
+    pub basis: &'static str,
+    pub d2_sum: f64,
+    pub sqrt_d2_sum: f64,
+    pub top_1pct_d2_share: Option<f64>,
+    pub max_unit_d2_share: Option<f64>,
+    pub n_var: Option<f64>,
 }
 
 #[derive(Serialize)]
@@ -337,6 +369,8 @@ pub struct PreviewCap {
     pub fraction_positive_above_cap: Option<f64>,
     pub retained_factor_mass_fraction: Option<f64>,
     pub capped_ess: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capped_paired_contrast: Option<PairedContrastLeverage>,
 }
 
 pub type Quantiles = BTreeMap<&'static str, Option<f64>>;
@@ -377,6 +411,202 @@ fn ess(values: impl Iterator<Item = f64> + Clone) -> Option<f64> {
         (sum + scaled, squares + scaled * scaled)
     });
     divide(sum * sum, squares)
+}
+
+fn fits_observation_at(t: usize, waves: usize, complete: bool, has_final_mask: bool) -> bool {
+    (t + 1 < waves && !complete) || (t + 1 == waves && has_final_mask)
+}
+
+fn preview_basis_label(fit_q: bool, has_final_mask: bool) -> &'static str {
+    if fit_q && has_final_mask {
+        "joint_through_q_T"
+    } else if fit_q {
+        "pre_outcome_joint_through_q_T_minus_1"
+    } else {
+        "exposure_only"
+    }
+}
+
+fn paired_contrast_basis_label(fit_q: bool, has_final_mask: bool) -> &'static str {
+    if fit_q && has_final_mask {
+        "joint_through_q_T"
+    } else if fit_q {
+        "pre_outcome_exposure_through_T_q_through_T_minus_1"
+    } else {
+        "exposure_only"
+    }
+}
+
+fn paired_contrast_leverage(
+    rows: &[ExposureRow<'_>],
+    pol_logs: &[f64],
+    nc_logs: &[f64],
+    basis: &'static str,
+) -> Option<PairedContrastLeverage> {
+    if pol_logs.iter().any(|l| l.is_nan() || *l == f64::INFINITY)
+        || nc_logs.iter().any(|l| l.is_nan() || *l == f64::INFINITY)
+    {
+        return None;
+    }
+    let pol_max = pol_logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let nc_max = nc_logs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if !pol_max.is_finite() || !nc_max.is_finite() {
+        return None;
+    }
+    let mut max_arm_mass = 0.0_f64;
+    let diffs: Vec<f64> = if rows.first().is_some_and(|r| r.cluster.is_some()) {
+        // Sum unnormalised scaled weights per cluster before normalising so identical
+        // cluster totals across arms cancel exactly regardless of cluster size.
+        let mut totals = BTreeMap::<&str, (f64, f64)>::new();
+        for (i, row) in rows.iter().enumerate() {
+            let entry = totals
+                .entry(row.cluster.expect("clustered cohort"))
+                .or_default();
+            entry.0 += (pol_logs[i] - pol_max).exp();
+            entry.1 += (nc_logs[i] - nc_max).exp();
+        }
+        let pol_sum: f64 = totals.values().map(|&(p, _)| p).sum();
+        let nc_sum: f64 = totals.values().map(|&(_, n)| n).sum();
+        if !pol_sum.is_finite() || !nc_sum.is_finite() || pol_sum <= 0.0 || nc_sum <= 0.0 {
+            return None;
+        }
+        totals
+            .into_values()
+            .map(|(p_raw, n_raw)| {
+                let p = p_raw / pol_sum;
+                let n = n_raw / nc_sum;
+                max_arm_mass = max_arm_mass.max(p).max(n);
+                p - n
+            })
+            .collect()
+    } else {
+        let pol_sum: f64 = pol_logs.iter().map(|&l| (l - pol_max).exp()).sum();
+        let nc_sum: f64 = nc_logs.iter().map(|&l| (l - nc_max).exp()).sum();
+        if !pol_sum.is_finite() || !nc_sum.is_finite() || pol_sum <= 0.0 || nc_sum <= 0.0 {
+            return None;
+        }
+        (0..rows.len())
+            .map(|i| {
+                let p = (pol_logs[i] - pol_max).exp() / pol_sum;
+                let n = (nc_logs[i] - nc_max).exp() / nc_sum;
+                max_arm_mass = max_arm_mass.max(p).max(n);
+                p - n
+            })
+            .collect()
+    };
+    let units = diffs.len();
+    let scale = diffs.iter().map(|x| x.abs()).fold(0.0_f64, f64::max);
+    if scale <= 64.0 * f64::EPSILON * max_arm_mass {
+        return Some(PairedContrastLeverage {
+            basis,
+            d2_sum: 0.0,
+            sqrt_d2_sum: 0.0,
+            top_1pct_d2_share: None,
+            max_unit_d2_share: None,
+            n_var: None,
+        });
+    }
+    let mut mags: Vec<f64> = diffs.iter().map(|x| (x / scale).abs()).collect();
+    mags.sort_unstable_by(|a, b| b.total_cmp(a));
+    let top_k = units.div_ceil(100);
+    let mut top = 0.0;
+    let mut s2 = 0.0;
+    let mut s4 = 0.0;
+    for (idx, &m) in mags.iter().enumerate() {
+        let q = m * m;
+        if idx < top_k {
+            top += q;
+        }
+        s2 += q;
+        s4 += q * q;
+    }
+    let d2_sum = s2 * scale * scale;
+    let sqrt_d2_sum = s2.sqrt() * scale;
+    let top_1pct_d2_share = (units >= 2).then_some(top / s2);
+    let max_unit_d2_share = (units >= 2).then_some(1.0 / s2);
+    let n_var = (units >= 2 && s4 > 0.0).then_some((s2 * s2) / s4);
+    Some(PairedContrastLeverage {
+        basis,
+        d2_sum,
+        sqrt_d2_sum,
+        top_1pct_d2_share,
+        max_unit_d2_share,
+        n_var,
+    })
+}
+
+struct ResolvedCaps {
+    threshold: Option<f64>,
+    thresholds_by_occasion: Option<Vec<Option<f64>>>,
+    per_wave: Vec<Option<f64>>,
+}
+
+fn resolve_cap_thresholds(rows_len: usize, steps: &[Vec<f64>], trim: Trim) -> ResolvedCaps {
+    match trim.scope() {
+        TrimScope::PooledAll => {
+            let mut values: Vec<_> = steps.iter().flatten().copied().collect();
+            values.sort_unstable_by(f64::total_cmp);
+            let t = quantile(&values, trim.value())
+                .filter(|v| v.is_finite())
+                .or_else(|| values.is_empty().then_some(0.0));
+            ResolvedCaps {
+                threshold: t,
+                thresholds_by_occasion: None,
+                per_wave: vec![t; steps.len()],
+            }
+        }
+        TrimScope::PooledPositive => {
+            let mut values: Vec<_> = steps
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|&v| v > 0.0)
+                .collect();
+            values.sort_unstable_by(f64::total_cmp);
+            let t = quantile(&values, trim.value()).filter(|v| v.is_finite());
+            ResolvedCaps {
+                threshold: t,
+                thresholds_by_occasion: None,
+                per_wave: vec![t; steps.len()],
+            }
+        }
+        TrimScope::PerOccasionPositive => {
+            let mut buf = Vec::with_capacity(rows_len);
+            let mut per_wave = Vec::with_capacity(steps.len());
+            for wave in steps {
+                buf.clear();
+                buf.extend(wave.iter().copied().filter(|&v| v > 0.0));
+                buf.sort_unstable_by(f64::total_cmp);
+                per_wave.push(quantile(&buf, trim.value()).filter(|v| v.is_finite()));
+            }
+            ResolvedCaps {
+                threshold: None,
+                thresholds_by_occasion: Some(per_wave.clone()),
+                per_wave,
+            }
+        }
+    }
+}
+
+fn apply_per_wave_caps(
+    rows: &[ExposureRow<'_>],
+    steps: &[Vec<f64>],
+    per_wave: &[Option<f64>],
+) -> Vec<f64> {
+    rows.iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.weight.ln()
+                + steps
+                    .iter()
+                    .zip(per_wave)
+                    .map(|(v, &cap)| match cap {
+                        Some(c) => v[i].min(c).ln(),
+                        None => v[i].ln(),
+                    })
+                    .sum::<f64>()
+        })
+        .collect()
 }
 
 fn concentration(
@@ -558,10 +788,13 @@ fn fit_positivity_task(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fit_fold(
     part: &ExposurePartition<'_>,
     config: &PositivityConfig,
     waves: usize,
+    complete: bool,
+    has_final_mask: bool,
     domain: &[i32],
     fold: u16,
     threads: usize,
@@ -580,11 +813,15 @@ fn fit_fold(
     let exposure_kind = ResponseKind::Categorical(domain.to_vec());
     for t in 0..waves {
         let tasks = [
-            Some((Role::Exposure(t), "g", &exposure_kind, &config.exposure)),
-            config
-                .observation
-                .as_ref()
-                .filter(|_| t + 1 < waves)
+            Some((
+                Role::Exposure(t),
+                "g",
+                &exposure_kind,
+                config.exposure.as_slice(),
+            )),
+            fits_observation_at(t, waves, complete, has_final_mask)
+                .then(|| config.observation_library_for(t, waves))
+                .flatten()
                 .map(|library| (Role::Observation(t), "q", &ResponseKind::Binary, library)),
         ];
         for (role, code, kind, library) in tasks.into_iter().flatten() {
@@ -856,12 +1093,21 @@ struct PolicyScore<'a> {
     data: &'a OccasionData<'a>,
     baseline: &'a BaselineSummary,
     fit_q: bool,
+    complete: bool,
+    has_final_mask: bool,
     full: bool,
+    any_invalid_ratio: bool,
     blocking: BTreeSet<&'static str>,
     exposure_logs: Vec<f64>,
+    nc_exposure_logs: Vec<f64>,
     joint_logs: Vec<f64>,
+    nc_joint_logs: Vec<f64>,
+    last_adjusted: Vec<f64>,
+    last_nc_adjusted: Vec<f64>,
+    last_ratio_logs: Vec<f64>,
     ratios: BTreeMap<String, Vec<Option<RatioDiagnostic>>>,
     preview_steps: Option<Vec<Vec<f64>>>,
+    nc_preview_steps: Option<Vec<Vec<f64>>>,
 }
 
 impl PolicyScore<'_> {
@@ -870,14 +1116,24 @@ impl PolicyScore<'_> {
             occasion: t + 1,
             ..PolicyOccasion::default()
         };
+        let waves = self.data.training_counts.len();
         let mut levels = vec![(0.0, 0.0, 0, 0.0, 0); self.data.domain.len()];
         let mut estimated = Vec::new();
         let mut weight_sum = 0.0;
         let mut weighted_ratio = 0.0;
-        let transition = self.fit_q && t + 1 < self.data.training_counts.len();
+        let fit_q_t =
+            self.fit_q && fits_observation_at(t, waves, self.complete, self.has_final_mask);
+        let transition = self.fit_q && (t + 1 < waves || self.has_final_mask);
         let mut adjusted = vec![f64::NEG_INFINITY; self.data.rows.len()];
+        let mut nc_adjusted = vec![f64::NEG_INFINITY; self.data.rows.len()];
+        let mut ratio_logs = vec![f64::NEG_INFINITY; self.data.rows.len()];
         let mut step = self
             .preview_steps
+            .as_ref()
+            .filter(|_| transition || !self.fit_q)
+            .map(|_| vec![0.0; self.data.rows.len()]);
+        let mut nc_step = self
+            .nc_preview_steps
             .as_ref()
             .filter(|_| transition || !self.fit_q)
             .map(|_| vec![0.0; self.data.rows.len()]);
@@ -885,7 +1141,9 @@ impl PolicyScore<'_> {
         for (i, row) in self.data.rows.iter().enumerate() {
             let Some(level) = row.exposure[t] else {
                 self.exposure_logs[i] = f64::NEG_INFINITY;
+                self.nc_exposure_logs[i] = f64::NEG_INFINITY;
                 self.joint_logs[i] = f64::NEG_INFINITY;
+                self.nc_joint_logs[i] = f64::NEG_INFINITY;
                 continue;
             };
             let observed = self.data.index(level);
@@ -896,7 +1154,19 @@ impl PolicyScore<'_> {
                 totals.1 += row.weight * kernel.probability(observed, d);
             }
             let mut ratio = 0.0;
-            if let Some(g) = self.data.g(row.id, t) {
+            if kernel.is_identity() {
+                ratio = 1.0;
+                report.mechanical_branch_count += 1;
+                if !report.mechanical_constants.contains(&1.0) {
+                    report.mechanical_constants.push(1.0);
+                }
+                if self.full {
+                    self.ratios.get_mut(row.id).expect("audit row")[t] = Some(RatioDiagnostic {
+                        state: AuditRatioState::Evaluated(PolicyRatioState::Identity),
+                        value: Some(1.0),
+                    });
+                }
+            } else if let Some(g) = self.data.g(row.id, t) {
                 let diagnostic = kernel.diagnostic_ratio(observed, g);
                 let state = diagnostic.state();
                 ratio = diagnostic.value();
@@ -969,21 +1239,26 @@ impl PolicyScore<'_> {
                 }
             }
             weighted_ratio += row.weight * ratio;
-            self.exposure_logs[i] += ratio.ln();
-            adjusted[i] = self.joint_logs[i] + ratio.ln();
-            if transition {
+            ratio_logs[i] = ratio.ln();
+            self.exposure_logs[i] += ratio_logs[i];
+            adjusted[i] = self.joint_logs[i] + ratio_logs[i];
+            nc_adjusted[i] = self.nc_joint_logs[i];
+            if fit_q_t {
                 if row.observed[t + 1] {
                     let q = self.data.q(row.id, t);
                     if let Some(q) = q.filter(|q| *q > 0.0) {
                         let joint = ratio / q;
-                        if joint.is_finite() {
-                            self.joint_logs[i] = adjusted[i] - q.ln();
-                            if let Some(step) = &mut step {
-                                step[i] = joint;
-                            }
-                        } else {
+                        let nc_joint = 1.0 / q;
+                        if !joint.is_finite() {
                             self.blocking.insert("non_finite_ratio");
-                            self.joint_logs[i] = f64::NEG_INFINITY;
+                        }
+                        self.joint_logs[i] = adjusted[i] - q.ln();
+                        if let Some(step) = &mut step {
+                            step[i] = joint;
+                        }
+                        self.nc_joint_logs[i] = nc_adjusted[i] - q.ln();
+                        if let Some(nc_step) = &mut nc_step {
+                            nc_step[i] = nc_joint;
                         }
                     } else {
                         self.blocking.insert(if q.is_some() {
@@ -992,13 +1267,27 @@ impl PolicyScore<'_> {
                             "empty_positive_support"
                         });
                         self.joint_logs[i] = f64::NEG_INFINITY;
+                        self.nc_joint_logs[i] = f64::NEG_INFINITY;
                     }
                 } else {
                     self.joint_logs[i] = f64::NEG_INFINITY;
+                    self.nc_joint_logs[i] = f64::NEG_INFINITY;
+                }
+            } else if transition {
+                self.joint_logs[i] = adjusted[i];
+                self.nc_joint_logs[i] = nc_adjusted[i];
+                if let Some(step) = &mut step {
+                    step[i] = ratio;
+                }
+                if let Some(nc_step) = &mut nc_step {
+                    nc_step[i] = 1.0;
                 }
             } else if !self.fit_q {
                 if let Some(step) = &mut step {
                     step[i] = ratio;
+                }
+                if let Some(nc_step) = &mut nc_step {
+                    nc_step[i] = 1.0;
                 }
             }
         }
@@ -1007,6 +1296,12 @@ impl PolicyScore<'_> {
                 .as_mut()
                 .expect("requested preview")
                 .push(step);
+        }
+        if let Some(nc_step) = nc_step {
+            self.nc_preview_steps
+                .as_mut()
+                .expect("requested preview")
+                .push(nc_step);
         }
         report.policy_zero_fraction = fraction(report.policy_zero_count, report.reached);
         report.mechanical_branch_fraction =
@@ -1053,12 +1348,17 @@ impl PolicyScore<'_> {
         report.exposure_only =
             concentration(self.data.rows, &self.exposure_logs, Some(self.baseline));
         if self.fit_q {
-            report.pre_outcome_retention_adjusted = Some(concentration(
-                self.data.rows,
-                &adjusted,
-                Some(self.baseline),
-            ));
+            let ret_logs = if t + 1 == waves && self.has_final_mask {
+                &self.joint_logs
+            } else {
+                &adjusted
+            };
+            report.pre_outcome_retention_adjusted =
+                Some(concentration(self.data.rows, ret_logs, Some(self.baseline)));
         }
+        self.last_adjusted = adjusted;
+        self.last_nc_adjusted = nc_adjusted;
+        self.last_ratio_logs = ratio_logs;
         if report.zero_fitted_destination_mass_count > 0 {
             self.blocking.insert("zero_fitted_destination_mass");
         }
@@ -1074,34 +1374,72 @@ impl PolicyScore<'_> {
         {
             self.blocking.insert("empty_positive_support");
         }
+        if report.invalid_ratio_count > 0 {
+            self.any_invalid_ratio = true;
+        }
         report
     }
 
     fn preview_cap(&mut self, trim: Trim) -> PreviewCap {
         let steps = self.preview_steps.as_ref().expect("requested preview");
+        let nc_steps = self.nc_preview_steps.as_ref().expect("requested preview");
+        let final_exposure_logs =
+            (self.fit_q && !self.has_final_mask).then_some(self.last_ratio_logs.as_slice());
         compute_preview_cap(
             self.data.rows,
             self.baseline,
             self.fit_q,
+            self.has_final_mask,
+            !self.any_invalid_ratio,
             steps,
+            nc_steps,
+            final_exposure_logs,
             trim,
             &mut self.blocking,
         )
     }
+
+    fn paired_contrast(&self) -> Option<PairedContrastLeverage> {
+        if self.any_invalid_ratio {
+            return None;
+        }
+        let basis = paired_contrast_basis_label(self.fit_q, self.has_final_mask);
+        let (pol_logs, nc_logs) = if self.fit_q && self.has_final_mask {
+            (&self.joint_logs, &self.nc_joint_logs)
+        } else if self.fit_q {
+            (&self.last_adjusted, &self.last_nc_adjusted)
+        } else {
+            (&self.exposure_logs, &self.nc_exposure_logs)
+        };
+        paired_contrast_leverage(self.data.rows, pol_logs, nc_logs, basis)
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compute_preview_cap(
     rows: &[ExposureRow<'_>],
     baseline: &BaselineSummary,
     fit_q: bool,
+    has_final_mask: bool,
+    valid_ratios: bool,
     steps: &[Vec<f64>],
+    nc_steps: &[Vec<f64>],
+    final_exposure_logs: Option<&[f64]>,
     trim: Trim,
     blocking: &mut BTreeSet<&'static str>,
 ) -> PreviewCap {
-    let preview_basis = if fit_q {
-        "pre_outcome_joint_through_q_T_minus_1"
-    } else {
-        "exposure_only"
+    let preview_basis = preview_basis_label(fit_q, has_final_mask);
+    let contrast_basis = paired_contrast_basis_label(fit_q, has_final_mask);
+    let nc_caps = resolve_cap_thresholds(rows.len(), nc_steps, trim);
+    let nc_capped_logs = apply_per_wave_caps(rows, nc_steps, &nc_caps.per_wave);
+    // When fit_q && !has_final_mask, preview_steps covers 0..T-1 so capped_ess matches v0.5.0;
+    // append the uncapped final-occasion exposure log-ratio to capped_paired_contrast so wave-T
+    // shifts are never dropped from paired leverage.
+    let with_final_exposure = |pol_logs: &[f64]| -> Vec<f64> {
+        match final_exposure_logs {
+            Some(extra) => pol_logs.iter().zip(extra).map(|(&l, &e)| l + e).collect(),
+            None => pol_logs.to_vec(),
+        }
     };
     if trim.scope().is_pooled_all() {
         // Preserve the exact v0.5.0 sorted summation order for default pooled_all previews.
@@ -1123,48 +1461,32 @@ fn compute_preview_cap(
                 row.weight.ln() + steps.iter().map(|v| v[i].min(threshold).ln()).sum::<f64>()
             })
             .collect::<Vec<_>>();
+        let pol_contrast_logs = with_final_exposure(&logs);
+        let capped_paired_contrast = valid_ratios
+            .then(|| {
+                paired_contrast_leverage(rows, &pol_contrast_logs, &nc_capped_logs, contrast_basis)
+            })
+            .flatten();
         return PreviewCap {
             preview_basis,
             trim: trim.value(),
             trim_scope: TrimScope::PooledAll,
-            threshold: Some(threshold),
+            threshold: threshold.is_finite().then_some(threshold),
             thresholds_by_occasion: None,
             fraction_positive_above_cap: fraction(above, positive),
             retained_factor_mass_fraction: divide(retained_mass, total_mass),
             capped_ess: concentration(rows, &logs, Some(baseline)).ess,
+            capped_paired_contrast,
         };
     }
-    let (threshold, thresholds_by_occasion, per_wave) = match trim.scope() {
-        TrimScope::PooledAll => unreachable!("handled above"),
-        TrimScope::PooledPositive => {
-            let mut values: Vec<_> = steps
-                .iter()
-                .flatten()
-                .copied()
-                .filter(|&v| v > 0.0)
-                .collect();
-            values.sort_unstable_by(f64::total_cmp);
-            let t = quantile(&values, trim.value());
-            if t.is_none() {
-                blocking.insert("empty_positive_support");
-            }
-            (t, None, vec![t; steps.len()])
-        }
-        TrimScope::PerOccasionPositive => {
-            let mut buf = Vec::with_capacity(rows.len());
-            let mut per_wave = Vec::with_capacity(steps.len());
-            for wave in steps {
-                buf.clear();
-                buf.extend(wave.iter().copied().filter(|&v| v > 0.0));
-                buf.sort_unstable_by(f64::total_cmp);
-                per_wave.push(quantile(&buf, trim.value()));
-            }
-            if per_wave.iter().all(Option::is_none) {
-                blocking.insert("empty_positive_support");
-            }
-            (None, Some(per_wave.clone()), per_wave)
-        }
-    };
+    let ResolvedCaps {
+        threshold,
+        thresholds_by_occasion,
+        per_wave,
+    } = resolve_cap_thresholds(rows.len(), steps, trim);
+    if per_wave.iter().all(Option::is_none) {
+        blocking.insert("empty_positive_support");
+    }
     let mut positive = 0usize;
     let mut above = 0usize;
     let max = steps.iter().flatten().copied().fold(0.0_f64, f64::max);
@@ -1187,21 +1509,13 @@ fn compute_preview_cap(
             }
         }
     }
-    let logs = rows
-        .iter()
-        .enumerate()
-        .map(|(i, row)| {
-            row.weight.ln()
-                + steps
-                    .iter()
-                    .zip(&per_wave)
-                    .map(|(v, &cap)| match cap {
-                        Some(c) => v[i].min(c).ln(),
-                        None => v[i].ln(),
-                    })
-                    .sum::<f64>()
+    let logs = apply_per_wave_caps(rows, steps, &per_wave);
+    let pol_contrast_logs = with_final_exposure(&logs);
+    let capped_paired_contrast = valid_ratios
+        .then(|| {
+            paired_contrast_leverage(rows, &pol_contrast_logs, &nc_capped_logs, contrast_basis)
         })
-        .collect::<Vec<_>>();
+        .flatten();
     PreviewCap {
         preview_basis,
         trim: trim.value(),
@@ -1211,6 +1525,7 @@ fn compute_preview_cap(
         fraction_positive_above_cap: fraction(above, positive),
         retained_factor_mass_fraction: divide(retained_mass, total_mass),
         capped_ess: concentration(rows, &logs, Some(baseline)).ess,
+        capped_paired_contrast,
     }
 }
 
@@ -1219,6 +1534,8 @@ fn score_policy(
     baseline: &BaselineSummary,
     kernels: &[TransitionKernel],
     config: &PositivityConfig,
+    complete: bool,
+    has_final_mask: bool,
 ) -> PositivityPolicyReport {
     let full = config.report_detail.is_full();
     let trim = config.trim.filter(|trim| trim.is_trimmed());
@@ -1227,14 +1544,22 @@ fn score_policy(
         data,
         baseline,
         full,
-        fit_q: config.observation.is_some(),
+        any_invalid_ratio: false,
+        fit_q: config.has_observation(),
+        complete,
+        has_final_mask,
         blocking: data
             .exposure_fit_failed
             .then_some("exposure_law_fit_failed")
             .into_iter()
             .collect(),
         exposure_logs: logs.clone(),
-        joint_logs: logs,
+        nc_exposure_logs: logs.clone(),
+        joint_logs: logs.clone(),
+        nc_joint_logs: logs,
+        last_adjusted: vec![f64::NEG_INFINITY; data.rows.len()],
+        last_nc_adjusted: vec![f64::NEG_INFINITY; data.rows.len()],
+        last_ratio_logs: vec![f64::NEG_INFINITY; data.rows.len()],
         ratios: if full {
             data.rows
                 .iter()
@@ -1244,18 +1569,21 @@ fn score_policy(
             BTreeMap::new()
         },
         preview_steps: trim.map(|_| Vec::new()),
+        nc_preview_steps: trim.map(|_| Vec::new()),
     };
     let occasions = kernels
         .iter()
         .enumerate()
         .map(|(t, k)| score.occasion(k, t))
         .collect();
+    let paired_contrast = score.paired_contrast();
     let preview_cap = trim.map(|trim| score.preview_cap(trim));
     let policy = PolicyInput::resolved(kernels);
     PositivityPolicyReport {
         policy_kind: policy.kind(),
         policy: policy.into(),
         occasions,
+        paired_contrast,
         preview_cap,
         blocking_reasons: score.blocking.into_iter().collect(),
         raw_exposure_ratios: score.ratios,
@@ -1278,6 +1606,8 @@ fn fit_fold_continuous(
     part: &ExposurePartition<'_>,
     config: &PositivityConfig,
     waves: usize,
+    complete: bool,
+    has_final_mask: bool,
     unique_shifts: &BTreeMap<(usize, String), &ShiftedWave>,
     fold: u16,
     threads: usize,
@@ -1296,35 +1626,36 @@ fn fit_fold_continuous(
     );
     let path = outer_path(waves, fold);
 
-    if let Some(obs_lib) = config.observation.as_ref() {
-        for t in 0..waves - 1 {
-            let role = Role::Observation(t);
-            let task = indexed_task(waves, &path, "q", t);
-            if let PositivityTaskStatus::Fitted { record, recovered } = fit_positivity_task(
-                part,
-                config,
-                role,
-                &task,
-                &ResponseKind::Binary,
-                obs_lib,
-                1,
-                &partition_digest,
-                None,
-                threads,
-                store,
-                false,
-                PositivityViews::Ordinary,
-                |view, values| {
-                    for (id, &prob) in view.row_ids().zip(values) {
-                        let entry = q_laws.get_mut(id).expect("held-out participant");
-                        let law = entry[t].get_or_insert_with(AuditLaw::default);
-                        law.q = Some(prob);
-                    }
-                },
-            )? {
-                recovered_shared_laws += usize::from(recovered);
-                learning.push(record);
-            }
+    for t in (0..waves).filter(|&t| fits_observation_at(t, waves, complete, has_final_mask)) {
+        let Some(obs_lib) = config.observation_library_for(t, waves) else {
+            continue;
+        };
+        let role = Role::Observation(t);
+        let task = indexed_task(waves, &path, "q", t);
+        if let PositivityTaskStatus::Fitted { record, recovered } = fit_positivity_task(
+            part,
+            config,
+            role,
+            &task,
+            &ResponseKind::Binary,
+            obs_lib,
+            1,
+            &partition_digest,
+            None,
+            threads,
+            store,
+            false,
+            PositivityViews::Ordinary,
+            |view, values| {
+                for (id, &prob) in view.row_ids().zip(values) {
+                    let entry = q_laws.get_mut(id).expect("held-out participant");
+                    let law = entry[t].get_or_insert_with(AuditLaw::default);
+                    law.q = Some(prob);
+                }
+            },
+        )? {
+            recovered_shared_laws += usize::from(recovered);
+            learning.push(record);
         }
     }
 
@@ -1377,6 +1708,7 @@ fn fit_fold_continuous(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_continuous_policy(
     rows: &[ExposureRow<'_>],
     q_laws: &AuditLaws,
@@ -1385,14 +1717,22 @@ fn score_continuous_policy(
     baseline: &BaselineSummary,
     policy: &ContinuousPolicy,
     config: &PositivityConfig,
+    complete: bool,
+    has_final_mask: bool,
 ) -> PositivityPolicyReport {
     let full = config.report_detail.is_full();
-    let fit_q = config.observation.is_some();
+    let fit_q = config.has_observation();
     let trim = config.trim.filter(|trim| trim.is_trimmed());
     let waves = policy.waves().len();
     let mut exposure_logs: Vec<f64> = rows.iter().map(|r| r.weight.ln()).collect();
+    let mut nc_exposure_logs = exposure_logs.clone();
     let mut joint_logs = exposure_logs.clone();
+    let mut nc_joint_logs = exposure_logs.clone();
+    let mut last_adjusted = vec![f64::NEG_INFINITY; rows.len()];
+    let mut last_nc_adjusted = vec![f64::NEG_INFINITY; rows.len()];
+    let mut last_ratio_logs = vec![f64::NEG_INFINITY; rows.len()];
     let mut blocking = BTreeSet::<&'static str>::new();
+    let mut any_invalid_ratio = false;
     let mut ratios: BTreeMap<String, Vec<Option<RatioDiagnostic>>> = if full {
         rows.iter()
             .map(|r| (r.id.into(), (0..waves).map(|_| None).collect()))
@@ -1401,6 +1741,7 @@ fn score_continuous_policy(
         BTreeMap::new()
     };
     let mut preview_steps: Option<Vec<Vec<f64>>> = trim.map(|_| Vec::new());
+    let mut nc_preview_steps: Option<Vec<Vec<f64>>> = trim.map(|_| Vec::new());
     let mut occasions = Vec::with_capacity(waves);
 
     for (t, wave) in policy.waves().iter().enumerate() {
@@ -1425,8 +1766,15 @@ fn score_continuous_policy(
         let mut weight_sum = 0.0;
         let mut weighted_ratio = 0.0;
         let mut adjusted = vec![f64::NEG_INFINITY; rows.len()];
-        let transition = fit_q && t + 1 < waves;
+        let mut nc_adjusted = vec![f64::NEG_INFINITY; rows.len()];
+        let mut ratio_logs = vec![f64::NEG_INFINITY; rows.len()];
+        let fit_q_t = fit_q && fits_observation_at(t, waves, complete, has_final_mask);
+        let transition = fit_q && (t + 1 < waves || has_final_mask);
         let mut step = preview_steps
+            .is_some()
+            .then(|| vec![0.0; rows.len()])
+            .filter(|_| !fit_q || transition);
+        let mut nc_step = nc_preview_steps
             .is_some()
             .then(|| vec![0.0; rows.len()])
             .filter(|_| !fit_q || transition);
@@ -1434,7 +1782,9 @@ fn score_continuous_policy(
         for (i, row) in rows.iter().enumerate() {
             if !row.observed[t] {
                 exposure_logs[i] = f64::NEG_INFINITY;
+                nc_exposure_logs[i] = f64::NEG_INFINITY;
                 joint_logs[i] = f64::NEG_INFINITY;
+                nc_joint_logs[i] = f64::NEG_INFINITY;
                 continue;
             }
             report.reached += 1;
@@ -1505,21 +1855,26 @@ fn score_continuous_policy(
                 }
             }
             weighted_ratio += row.weight * ratio;
-            exposure_logs[i] += ratio.ln();
-            adjusted[i] = joint_logs[i] + ratio.ln();
-            if transition {
+            ratio_logs[i] = ratio.ln();
+            exposure_logs[i] += ratio_logs[i];
+            adjusted[i] = joint_logs[i] + ratio_logs[i];
+            nc_adjusted[i] = nc_joint_logs[i];
+            if fit_q_t {
                 if row.observed[t + 1] {
                     let q = q_laws[row.id][t].as_ref().and_then(|l| l.q);
                     if let Some(q) = q.filter(|q| *q > 0.0) {
                         let joint = ratio / q;
-                        if joint.is_finite() {
-                            joint_logs[i] = adjusted[i] - q.ln();
-                            if let Some(step) = &mut step {
-                                step[i] = joint;
-                            }
-                        } else {
+                        let nc_joint = 1.0 / q;
+                        if !joint.is_finite() {
                             blocking.insert("non_finite_ratio");
-                            joint_logs[i] = f64::NEG_INFINITY;
+                        }
+                        joint_logs[i] = adjusted[i] - q.ln();
+                        if let Some(step) = &mut step {
+                            step[i] = joint;
+                        }
+                        nc_joint_logs[i] = nc_adjusted[i] - q.ln();
+                        if let Some(nc_step) = &mut nc_step {
+                            nc_step[i] = nc_joint;
                         }
                     } else {
                         blocking.insert(if q.is_some() {
@@ -1528,13 +1883,27 @@ fn score_continuous_policy(
                             "empty_positive_support"
                         });
                         joint_logs[i] = f64::NEG_INFINITY;
+                        nc_joint_logs[i] = f64::NEG_INFINITY;
                     }
                 } else {
                     joint_logs[i] = f64::NEG_INFINITY;
+                    nc_joint_logs[i] = f64::NEG_INFINITY;
+                }
+            } else if transition {
+                joint_logs[i] = adjusted[i];
+                nc_joint_logs[i] = nc_adjusted[i];
+                if let Some(step) = &mut step {
+                    step[i] = ratio;
+                }
+                if let Some(nc_step) = &mut nc_step {
+                    nc_step[i] = 1.0;
                 }
             } else if !fit_q {
                 if let Some(step) = &mut step {
                     step[i] = ratio;
+                }
+                if let Some(nc_step) = &mut nc_step {
+                    nc_step[i] = 1.0;
                 }
             }
         }
@@ -1543,6 +1912,12 @@ fn score_continuous_policy(
                 .as_mut()
                 .expect("requested preview")
                 .push(step);
+        }
+        if let Some(nc_step) = nc_step {
+            nc_preview_steps
+                .as_mut()
+                .expect("requested preview")
+                .push(nc_step);
         }
         report.policy_zero_fraction = fraction(report.policy_zero_count, report.reached);
         report.mechanical_branch_fraction =
@@ -1572,9 +1947,17 @@ fn score_continuous_policy(
             .flatten();
         report.exposure_only = concentration(rows, &exposure_logs, Some(baseline));
         if fit_q {
+            let ret_logs = if t + 1 == waves && has_final_mask {
+                &joint_logs
+            } else {
+                &adjusted
+            };
             report.pre_outcome_retention_adjusted =
-                Some(concentration(rows, &adjusted, Some(baseline)));
+                Some(concentration(rows, ret_logs, Some(baseline)));
         }
+        last_adjusted = adjusted;
+        last_nc_adjusted = nc_adjusted;
+        last_ratio_logs = ratio_logs;
         if !probs.is_empty() {
             report.classifier_prob_quantiles = Some(quantiles(
                 probs,
@@ -1611,12 +1994,39 @@ fn score_continuous_policy(
         {
             blocking.insert("empty_positive_support");
         }
+        if report.invalid_ratio_count > 0 {
+            any_invalid_ratio = true;
+        }
         occasions.push(report);
     }
 
+    let pc_basis = paired_contrast_basis_label(fit_q, has_final_mask);
+    let (pc_pol, pc_nc) = if fit_q && has_final_mask {
+        (&joint_logs, &nc_joint_logs)
+    } else if fit_q {
+        (&last_adjusted, &last_nc_adjusted)
+    } else {
+        (&exposure_logs, &nc_exposure_logs)
+    };
+    let paired_contrast = (!any_invalid_ratio)
+        .then(|| paired_contrast_leverage(rows, pc_pol, pc_nc, pc_basis))
+        .flatten();
     let preview_cap = trim.map(|trim| {
         let steps = preview_steps.as_ref().expect("requested preview");
-        compute_preview_cap(rows, baseline, fit_q, steps, trim, &mut blocking)
+        let nc_steps = nc_preview_steps.as_ref().expect("requested preview");
+        let final_exposure_logs = (fit_q && !has_final_mask).then_some(last_ratio_logs.as_slice());
+        compute_preview_cap(
+            rows,
+            baseline,
+            fit_q,
+            has_final_mask,
+            !any_invalid_ratio,
+            steps,
+            nc_steps,
+            final_exposure_logs,
+            trim,
+            &mut blocking,
+        )
     });
 
     let report_policy = policy.to_report();
@@ -1624,6 +2034,7 @@ fn score_continuous_policy(
         policy_kind: report_policy.kind(),
         policy: ResolvedPolicy::Continuous(report_policy),
         occasions,
+        paired_contrast,
         preview_cap,
         blocking_reasons: blocking.into_iter().collect(),
         raw_exposure_ratios: ratios,
@@ -1645,14 +2056,32 @@ impl PositivityInput {
             || c.inner_folds < 2
             || c.max_threads == 0
             || c.observation.as_ref().is_some_and(Vec::is_empty)
+            || c.observation_final.as_ref().is_some_and(Vec::is_empty)
         {
             return Err(DataError("expected at least two folds, a positive thread budget and nonempty learner libraries").into());
         }
         let cohort = ExposureCohort::new(self.cohort)?;
         let waves = cohort.occasions();
-        if c.observation.is_some() && (cohort.complete() || waves < 2) {
+        let complete = cohort.complete();
+        let has_final_mask = cohort.has_final_mask();
+        if c.observation_final.is_some() && !has_final_mask {
+            return Err(DataError("observation_final requires final_mask").into());
+        }
+        if has_final_mask && c.observation_library_for(waves - 1, waves).is_none() {
             return Err(DataError(
-                "observation fitting requires explicit masks and at least two exposure occasions",
+                "final_mask requires an observation or observation_final learner library",
+            )
+            .into());
+        }
+        if !complete && waves >= 2 && has_final_mask && c.observation.is_none() {
+            return Err(DataError(
+                "explicit observation masks require an observation learner library",
+            )
+            .into());
+        }
+        if c.observation.is_some() && !((!complete && waves >= 2) || has_final_mask) {
+            return Err(DataError(
+                "observation fitting requires explicit masks with at least two exposure occasions or a final_mask",
             )
             .into());
         }
@@ -1729,6 +2158,8 @@ impl PositivityInput {
                         &folds.partition(f)?,
                         &c,
                         waves,
+                        complete,
+                        has_final_mask,
                         &unique_shifts,
                         f,
                         thread_budget(c.max_threads, group.len(), usize::from(f) % workers),
@@ -1793,10 +2224,12 @@ impl PositivityInput {
                     .ess
                     .expect("positive baseline weights"),
                 baseline_cluster_ess: baseline_concentration.cluster_ess,
-                censoring_mode: if cohort.complete() {
-                    "complete"
-                } else {
+                censoring_mode: if !complete {
                     "explicit"
+                } else if has_final_mask {
+                    "terminal_only"
+                } else {
+                    "complete"
                 },
             };
             let obs_data = OccasionData {
@@ -1807,8 +2240,9 @@ impl PositivityInput {
                 membership: &membership,
                 training_counts: Vec::new(),
             };
-            let observation_laws = c.observation.as_ref().map(|_| {
-                (0..waves - 1)
+            let observation_laws = c.has_observation().then(|| {
+                (0..waves)
+                    .filter(|&t| fits_observation_at(t, waves, complete, has_final_mask))
                     .map(|t| observation_summary(&obs_data, t))
                     .collect()
             });
@@ -1825,6 +2259,8 @@ impl PositivityInput {
                             &baseline,
                             policy,
                             &c,
+                            complete,
+                            has_final_mask,
                         ),
                     )
                 })
@@ -1898,6 +2334,8 @@ impl PositivityInput {
                     &folds.partition(f)?,
                     &c,
                     waves,
+                    complete,
+                    has_final_mask,
                     domain,
                     f,
                     thread_budget(c.max_threads, group.len(), usize::from(f) % workers),
@@ -1963,10 +2401,12 @@ impl PositivityInput {
                 .ess
                 .expect("positive baseline weights"),
             baseline_cluster_ess: baseline_concentration.cluster_ess,
-            censoring_mode: if cohort.complete() {
-                "complete"
-            } else {
+            censoring_mode: if !complete {
                 "explicit"
+            } else if has_final_mask {
+                "terminal_only"
+            } else {
+                "complete"
             },
         };
         let digests = exposure_law_digests(&laws, waves, |law| law.as_ref()?.g.as_deref());
@@ -1975,14 +2415,20 @@ impl PositivityInput {
             .enumerate()
             .map(|(t, digest)| exposure_summary(&data, t, digest))
             .collect();
-        let observation_laws = c.observation.as_ref().map(|_| {
-            (0..waves - 1)
+        let observation_laws = c.has_observation().then(|| {
+            (0..waves)
+                .filter(|&t| fits_observation_at(t, waves, complete, has_final_mask))
                 .map(|t| observation_summary(&data, t))
                 .collect()
         });
         let policies = policies
             .into_iter()
-            .map(|(name, kernels)| (name, score_policy(&data, &baseline, &kernels, &c)))
+            .map(|(name, kernels)| {
+                (
+                    name,
+                    score_policy(&data, &baseline, &kernels, &c, complete, has_final_mask),
+                )
+            })
             .collect();
         let full = c.report_detail.is_full();
         Ok(PositivityReport {
@@ -2015,5 +2461,215 @@ impl PositivityInput {
                 cross_fitted_laws: if full { laws } else { BTreeMap::new() },
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_row<'a>(
+        id: &'a str,
+        cluster: Option<&'a str>,
+        exposure: Vec<Option<i32>>,
+        observed: Vec<bool>,
+    ) -> ExposureRow<'a> {
+        ExposureRow {
+            id,
+            cluster,
+            row_index: 0,
+            weight: 1.0,
+            exposure,
+            exposure_continuous: vec![],
+            observed,
+        }
+    }
+
+    fn test_config(observation: Option<Vec<Candidate>>, trim: f64) -> PositivityConfig {
+        PositivityConfig {
+            outer_folds: 2,
+            inner_folds: 2,
+            root_seed: 1,
+            combiner: Combiner::Simplex,
+            all_zero_policy: AllZeroPolicy::default(),
+            exposure: vec![],
+            observation,
+            observation_final: None,
+            trim: Some(Trim::with_scope(trim, TrimScope::PooledAll).unwrap()),
+            max_threads: 1,
+            record_timings: false,
+            report_detail: ReportDetail::Compact,
+            fail_on_degraded_exposure_law: false,
+            fail_on_degraded_nuisance_law: false,
+        }
+    }
+
+    #[test]
+    fn clustered_zero_contrast_with_unequal_cluster_sizes_is_exact_zero() {
+        let clusters = [
+            "c1", "c1", "c2", "c2", "c3", "c3", "c4", "c4", "c4", "c4", "c4", "c4",
+        ];
+        let rows: Vec<_> = clusters
+            .iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let id = Box::leak(format!("id{i}").into_boxed_str());
+                test_row(id, Some(c), vec![Some(0)], vec![true])
+            })
+            .collect();
+        // Equal log weights across arms (plus a constant offset on one arm).
+        let pol_logs = vec![0.3_f64; rows.len()];
+        let nc_logs = vec![0.0_f64; rows.len()];
+        let lev = paired_contrast_leverage(&rows, &pol_logs, &nc_logs, "exposure_only")
+            .expect("zero contrast should return a defined zero leverage summary");
+        assert_eq!(lev.d2_sum, 0.0);
+        assert_eq!(lev.sqrt_d2_sum, 0.0);
+        assert_eq!(lev.top_1pct_d2_share, None);
+        assert_eq!(lev.max_unit_d2_share, None);
+        assert_eq!(lev.n_var, None);
+    }
+
+    #[test]
+    fn identity_policy_with_missing_g_has_zero_contrast_and_non_identity_suppresses_contrast() {
+        let ids = ["r0", "r1", "r2", "r3"];
+        let rows: Vec<_> = ids
+            .iter()
+            .map(|&id| test_row(id, None, vec![Some(0)], vec![true]))
+            .collect();
+        let mut laws: AuditLaws = BTreeMap::new();
+        // First two rows have fitted g, last two rows have missing g (failed fold).
+        for &id in &ids[..2] {
+            laws.insert(
+                id.to_owned(),
+                vec![Some(AuditLaw {
+                    g: Some(vec![0.5, 0.5]),
+                    q: None,
+                })],
+            );
+        }
+        for &id in &ids[2..] {
+            laws.insert(id.to_owned(), vec![None]);
+        }
+        let membership: BTreeMap<String, u16> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id.to_owned(), (i / 2) as u16))
+            .collect();
+        let domain = &[0_i32, 1_i32];
+        let data = OccasionData {
+            rows: &rows,
+            laws: &laws,
+            exposure_fit_failed: true,
+            domain,
+            membership: &membership,
+            training_counts: vec![vec![vec![1, 1], vec![1, 1]]],
+        };
+        let baseline = BaselineSummary {
+            n_participants: 4,
+            independent_units: 4,
+            sampling_unit: SamplingUnit::Participant,
+            baseline_weight_sum: 4.0,
+            baseline_ess: 4.0,
+            baseline_cluster_ess: None,
+            censoring_mode: "complete",
+        };
+        let cfg = test_config(None, 0.95);
+        let identity = vec![TransitionKernel::deterministic(domain, vec![0, 1]).unwrap()];
+        let id_rep = score_policy(&data, &baseline, &identity, &cfg, true, false);
+        assert_eq!(id_rep.occasions[0].invalid_ratio_count, 0);
+        let id_pc = id_rep
+            .paired_contrast
+            .expect("identity policy contrast is exact even if g failed");
+        assert_eq!(id_pc.d2_sum, 0.0);
+        assert_eq!(id_pc.max_unit_d2_share, None);
+
+        let shift_up = vec![TransitionKernel::deterministic(domain, vec![1, 1]).unwrap()];
+        let up_rep = score_policy(&data, &baseline, &shift_up, &cfg, true, false);
+        assert_eq!(up_rep.occasions[0].invalid_ratio_count, 2);
+        assert!(up_rep.paired_contrast.is_none());
+        assert!(up_rep
+            .preview_cap
+            .as_ref()
+            .unwrap()
+            .capped_paired_contrast
+            .is_none());
+    }
+
+    #[test]
+    fn subnormal_observation_probability_preserves_dominant_natural_course_unit() {
+        let ids: Vec<&'static str> = (0..10)
+            .map(|i| Box::leak(format!("u{i}").into_boxed_str()) as &'static str)
+            .collect();
+        // Unit 0 has exposure 0 (static all-1 gives ratio 0 on unit 0, positive on units 1..9)
+        // and subnormal retention probability q = 1e-310 where 1.0 / q overflows f64.
+        let rows: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| {
+                let a = if i == 0 { 0 } else { 1 };
+                test_row(id, None, vec![Some(a)], vec![true, true])
+            })
+            .collect();
+        let mut laws: AuditLaws = BTreeMap::new();
+        for (i, &id) in ids.iter().enumerate() {
+            let q = if i == 0 { 1e-310 } else { 0.8 };
+            laws.insert(
+                id.to_owned(),
+                vec![Some(AuditLaw {
+                    g: Some(vec![0.5, 0.5]),
+                    q: Some(q),
+                })],
+            );
+        }
+        let membership: BTreeMap<String, u16> = ids
+            .iter()
+            .enumerate()
+            .map(|(i, &id)| (id.to_owned(), (i % 2) as u16))
+            .collect();
+        let domain = &[0_i32, 1_i32];
+        let data = OccasionData {
+            rows: &rows,
+            laws: &laws,
+            exposure_fit_failed: false,
+            domain,
+            membership: &membership,
+            training_counts: vec![vec![vec![1, 4], vec![1, 4]]],
+        };
+        let baseline = BaselineSummary {
+            n_participants: 10,
+            independent_units: 10,
+            sampling_unit: SamplingUnit::Participant,
+            baseline_weight_sum: 10.0,
+            baseline_ess: 10.0,
+            baseline_cluster_ess: None,
+            censoring_mode: "terminal_only",
+        };
+        let cfg = test_config(Some(vec![]), 0.8);
+        let static_one = vec![TransitionKernel::deterministic(domain, vec![1, 1]).unwrap()];
+        let rep = score_policy(&data, &baseline, &static_one, &cfg, true, true);
+        let pc = rep
+            .paired_contrast
+            .expect("log-space natural-course weight stays finite for q = 1e-310");
+        // Unit 0 carries ~100% of NC arm (d_0 = -1) while units 1..9 each carry +1/9:
+        // d2_sum = 1 + 9*(1/9)^2 = 10/9, max_unit_d2_share = 1 / (10/9) = 0.9.
+        assert!(
+            (pc.d2_sum - 10.0 / 9.0).abs() < 1e-12,
+            "d2_sum={}",
+            pc.d2_sum
+        );
+        assert!(
+            (pc.max_unit_d2_share.unwrap() - 0.9).abs() < 1e-12,
+            "max_unit_d2_share={:?}",
+            pc.max_unit_d2_share
+        );
+        // With trim = 0.8 (below the single +inf outlier), capped preview clips +inf cleanly to 1.25.
+        let capped = rep
+            .preview_cap
+            .as_ref()
+            .unwrap()
+            .capped_paired_contrast
+            .as_ref()
+            .expect("finite cap clips overflowing 1/q cleanly");
+        assert!(capped.d2_sum.is_finite() && capped.d2_sum > 0.0);
     }
 }

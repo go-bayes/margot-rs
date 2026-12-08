@@ -241,7 +241,7 @@ NULL
 }
 
 .margotrs_pkg_version <- function() {
-  tryCatch(as.character(utils::packageVersion("margotrs")), error = function(e) "0.5.0")
+  tryCatch(as.character(utils::packageVersion("margotrs")), error = function(e) "0.6.0")
 }
 
 # deterministic compact scalar digest for fit identity without embedding EIFs

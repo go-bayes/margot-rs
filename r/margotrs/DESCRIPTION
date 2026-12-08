@@ -1,6 +1,6 @@
 Package: margotrs
 Title: Command-Line Client for the Pure-Rust 'Margot' LMTP Engine
-Version: 0.5.0
+Version: 0.6.0
 Authors@R: person("Joseph A", "Bulbulia", role = c("aut", "cre"), email = "joseph.bulbulia@gmail.com", comment = c(ORCID = "0000-0002-5861-2056"))
 Description: Prepare outcome-free specifications, learner libraries and
     modified treatment policies for longitudinal modified treatment policy
@@ -13,7 +13,7 @@ Imports: jsonlite (>= 1.8.0), stats, tools, utils
 Suggests: ife (>= 0.2.0), lmtp (>= 1.5.0)
 URL: https://github.com/go-bayes/margot-rs
 BugReports: https://github.com/go-bayes/margot-rs/issues
-SystemRequirements: margot-rs command-line executable (version >= 0.5.0)
+SystemRequirements: margot-rs command-line executable (version >= 0.6.0)
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 RoxygenNote: 8.0.0

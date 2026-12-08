@@ -2,8 +2,8 @@ cff-version: 1.2.0
 title: "margot-rs: Pure-Rust Longitudinal Modified Treatment Policy (LMTP) Estimation Engine"
 message: "If you use this software, please cite it using the metadata in this file."
 type: software
-version: "0.5.0"
-date-released: "2026-12-06"
+version: "0.6.0"
+date-released: "2026-12-08"
 doi: "10.5281/zenodo.24764991"
 identifiers:
   - type: doi
@@ -14,16 +14,17 @@ repository-code: "https://github.com/go-bayes/margot-rs"
 url: "https://go-bayes.github.io/margot-rs/"
 abstract: >-
   Pure-Rust (#![forbid(unsafe_code)], zero-FFI) sequentially doubly robust
-  estimation engine for longitudinal modified treatment policies (2 to 64
-  exposure occasions in paired mode, and 1 to 64 occasions in schema-v2
-  single-arm mode including one-occasion censoring-only AIPW and retained
-  stage predictions), including outcome-free positivity auditing, unified
-  exogenous transition kernels and binary risk-ratio incremental propensity
-  score interventions, configurable trimming with labelled plug-in intervals
-  and diagnostics, pure-Rust weighted linear, ordinal, random-forest,
-  histogram gradient boosting and XBART learners, atomic schema-v2 law
-  checkpointing, O(1)-memory streaming report assembly and export, and an
-  installable zero-FFI R client.
+  estimation engine for discrete and deterministic continuous-exposure
+  longitudinal modified treatment policies (1 to 64 exposure occasions in
+  paired and single-arm modes, including stacked/nested target-trial clustered
+  SDR, one-occasion censoring-only AIPW, and retained stage predictions),
+  including outcome-free positivity auditing with terminal final_mask warming
+  and paired contrast-weight leverage diagnostics, positive-weight and
+  per-occasion trim_scope options with labelled plug-in intervals, pure-Rust
+  weighted linear, ordinal, random-forest, histogram gradient boosting, XBART,
+  and screened zero-order HAL learners, atomic schema-v2 law checkpointing,
+  O(1)-memory streaming report assembly and export, and an installable zero-FFI
+  R client.
 authors:
   - given-names: "Joseph A."
     family-names: "Bulbulia"

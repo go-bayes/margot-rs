@@ -9,7 +9,7 @@
       "orcid": "0000-0002-5861-2056"
     }
   ],
-  "description": "Pure-Rust (#![forbid(unsafe_code)], zero-FFI) sequentially doubly robust (SDR) estimation engine for longitudinal modified treatment policies (LMTPs) across 2 to 64 exposure occasions in paired mode and 1 to 64 occasions in schema-v2 single-arm mode (including one-occasion censoring-only AIPW and retained held-out stage predictions), with outcome-free positivity auditing, structured degraded-law diagnostics, framed binary shared nuisance-law storage, constant-memory streaming reports, and an installable zero-FFI R client (margotrs) with streaming JSON transport and lazy atomic EIF extraction.",
+  "description": "Pure-Rust (#![forbid(unsafe_code)], zero-FFI) sequentially doubly robust (SDR) estimation engine for discrete and deterministic continuous-exposure longitudinal modified treatment policies (LMTPs) across 1 to 64 exposure occasions in paired and single-arm modes (including stacked/nested target-trial clustered SDR, one-occasion censoring-only AIPW, and retained held-out stage predictions), with outcome-free positivity auditing (including terminal final_mask warming and paired contrast-weight leverage diagnostics), positive-weight and per-occasion trim_scope options, structured degraded-law diagnostics, pure-Rust weighted GLM, forest, hist-GBM, XBART, and screened zero-order HAL learners, framed binary shared nuisance-law storage, constant-memory streaming reports, and an installable zero-FFI R client (margotrs) with streaming JSON transport and lazy atomic EIF extraction.",
   "keywords": [
     "causal inference",
     "lmtp",

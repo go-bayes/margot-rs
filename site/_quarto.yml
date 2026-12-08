@@ -26,7 +26,7 @@ website:
       - text: "Changelog"
         href: changelog.qmd
     right:
-      - text: "v0.5.0 (Alpha)"
+      - text: "v0.6.0 (Alpha)"
         href: https://github.com/go-bayes/margot-rs/releases
       - text: "Agent Guide"
         href: https://raw.githubusercontent.com/go-bayes/margot-rs/main/skills/margot-rs/SKILL.md
@@ -34,7 +34,7 @@ website:
         href: https://github.com/go-bayes/margot-rs
   page-footer:
     left: "Built on the methodological foundations of Iván Díaz, Nicholas Williams and collaborators (`lmtp`)."
-    right: "MIT Licence · v0.5.0 (Alpha)"
+    right: "MIT Licence · v0.6.0 (Alpha)"
 
 format:
   html:

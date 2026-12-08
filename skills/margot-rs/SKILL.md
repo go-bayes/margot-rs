@@ -1,11 +1,11 @@
 ---
 name: margot-rs
-description: "Run, audit, and recover longitudinal modified treatment policy (LMTP) and schema-v2 single-arm policy average (1 to 64 occasions, including T = 1 censoring-only AIPW) analyses with margot-rs (Rust CLI and margotrs v0.5.0 R package). Use when preparing outcome-free specs, auditing positivity without outcomes, running outcome-wide batches with shared law stores, reading retained stage predictions, inspecting diagnostics and trimming labels, or converting estimates for lmtp."
+description: "Run, audit, and recover discrete, continuous-exposure, and nested target-trial longitudinal modified treatment policy (LMTP) and schema-v2 single-arm policy average (1 to 64 occasions, including T = 1 paired and censoring-only AIPW) analyses with margot-rs (Rust CLI and margotrs v0.6.0 R package). Use when preparing outcome-free specs, auditing positivity with final_mask and paired leverage diagnostics, running outcome-wide batches with shared law stores and trim_scope, reading retained stage predictions, inspecting diagnostics and trimming labels, or converting estimates for lmtp."
 ---
 
-# `margot-rs` Agent Operating Guide (`v0.5.0`)
+# `margot-rs` Agent Operating Guide (`v0.6.0`)
 
-Use this guide whenever you run or audit a longitudinal modified treatment policy (LMTP) study with `margot-rs` or the `margotrs` R package (`v0.5.0`, requires `margot-rs >= 0.5.0`).
+Use this guide whenever you run or audit a longitudinal modified treatment policy (LMTP) study with `margot-rs` or the `margotrs` R package (`v0.6.0`, requires `margot-rs >= 0.6.0`).
 
 ## Speed and memory profile (read before sizing jobs)
 
@@ -14,20 +14,20 @@ Use this guide whenever you run or audit a longitudinal modified treatment polic
 
 ## 1. Choose the right tool
 
-- **Use `margot-rs` (`margotrs`)** for discrete longitudinal shift regimes, static regimes, exogenous transition kernels, and binary Díaz–Williams risk-ratio incremental propensity score interventions (`margotrs_lmtp_policy_risk_ratio_ipsi()`), in paired mode across 2 to 64 exposure occasions (`margotrs_lmtp_paired()`) or schema-v2 single-arm mode across 1 to 64 occasions (`margotrs_lmtp_policy_mean()`, including `T = 1` censoring-only AIPW via `exposures = NULL` and retained stage predictions).
-- **Use R's `lmtp`** for continuous exposures or arbitrary R shift functions that dynamically depend on covariates outside discrete transition matrices or risk-ratio kernels.
+- **Use `margot-rs` (`margotrs`)** for discrete longitudinal shift regimes, static regimes, exogenous transition kernels, binary Díaz–Williams risk-ratio IPSI (`margotrs_lmtp_policy_risk_ratio_ipsi()`), deterministic continuous-exposure LMTPs (`exposure_type = "continuous"` with `margotrs_lmtp_policy_shift_continuous()`, `_threshold()`, `_fn()`, `_natural()`), and stacked/nested target-trial clustered SDR (`margotrs_lmtp_nested_spec()`), in paired mode (`margotrs_lmtp_paired()`) or schema-v2 single-arm mode (`margotrs_lmtp_policy_mean()`, including `T = 1` censoring-only AIPW via `exposures = NULL` and retained stage predictions) across 1 to 64 occasions.
+- **Use R's `lmtp`** for non-deterministic continuous stochastic policies or custom SuperLearner/mlr3 learner stacks not built into `margot-rs`.
 
 ## 2. Verify installation before running
 
 ```sh
-margot-rs --version   # expect: margot-rs 0.5.0 (schema 1)
+margot-rs --version   # expect: margot-rs 0.6.0 (schema 1)
 ```
 
 ```r
 margotrs::margotrs_version()
 ```
 
-When `margot-rs` is absent from `PATH`, download a prebuilt release binary from GitHub Releases once published, or build `v0.5.0` from source (Rust 1.89+, `cargo build --release --locked --bin margot-rs`) and set `MARGOT_RS_BIN=/path/to/target/release/margot-rs`. Install the pure-R client with `R CMD INSTALL r/margotrs`.
+When `margot-rs` is absent from `PATH`, download a prebuilt release binary from GitHub Releases, or build `v0.6.0` from source (Rust 1.89+, `cargo build --release --locked --bin margot-rs`) and set `MARGOT_RS_BIN=/path/to/target/release/margot-rs`. Install the pure-R client with `R CMD INSTALL r/margotrs`.
 
 ## 3. Non-negotiable operational invariants
 
@@ -45,12 +45,14 @@ Follow all eight rules before writing code, launching a run, or reporting estima
 7. **Keep checkpoints and law stores isolated per engine version.** Law store v3 (`laws/v3/`) and outcome checkpoints bind the engine build stamp and configuration digest. Start a fresh directory after upgrading `margot-rs`, or clean obsolete files with `margotrs_prune_law_store(dir, stale_builds = TRUE, dry_run = TRUE)` before pruning.
 8. **Respect directory layout rules.** In CLI `run-batch`, `--law-store-dir` may match `--checkpoint-dir` or sit in any separate non-nested directory (for example, a sibling directory). In CLI `run` / `positivity` and R `margotrs_lmtp_positivity()`, pass either one or the same path rather than two distinct directories; in R `margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`, `law_store_dir` must not nest with any per-policy `checkpoint_dir/<policy>` subdirectory (a distinct sibling directory is the clearest layout). Keep both paths under exclusive write control.
 
-## 4. Canonical R workflow (`margotrs 0.5.0`)
+## 4. Canonical R workflow (`margotrs 0.6.0`)
 
 ```r
 library(margotrs)
 
 # 1. outcome-free cohort spec & learner bundle (zero-copy; shared across all verbs)
+#    (use margotrs_lmtp_nested_spec() for stacked person-trial designs, or
+#     exposure_type = "continuous" for deterministic continuous-exposure LMTPs)
 spec <- margotrs_lmtp_spec(
   data = blind_df, id = "pid",
   exposures = c("a1", "a2", "a3"), exposure_domain = 0:3,
@@ -60,7 +62,7 @@ spec <- margotrs_lmtp_spec(
   weight_dependencies = character(0), cluster = "cluster_id"
 )
 learners <- margotrs_lmtp_learners(
-  preset = "trees_4fam", # or "five_fam_xbart"
+  preset = "five_fam_xbart", # recommended default; opt-in "six_fam_hal" / "hal" available
   exposure_preset = "exposure_nonlinear",
   observation_preset = "observation_nonlinear"
 )
@@ -70,17 +72,18 @@ policies <- list(
 )
 law_store <- file.path(study_out, "law_store")
 
-# 2. positivity audit without outcomes (populates shared law_store)
+# 2. positivity audit without outcomes (final_mask warms q_T and emits paired leverage)
 pos <- margotrs_lmtp_positivity(
   spec = spec, policies = policies, learners = learners,
   folds = 10L, inner_folds = 5L, trim = 0.999,
+  trim_scope = "per_occasion_positive", final_mask = "r4",
   seed = 2026L, threads = 10L,
   out_dir = file.path(study_out, "positivity"),
   law_store_dir = law_store
 )
 print(pos)
 
-# 3. paired multi-outcome, multi-policy estimation reusing shared law_store
+# 3. paired multi-outcome, multi-policy estimation (T = 1..64) reusing shared law_store
 fit <- margotrs_lmtp_paired(
   spec = spec,
   outcomes = c("y_cont", "y_bin"),
@@ -90,6 +93,7 @@ fit <- margotrs_lmtp_paired(
   final_masks = "r4",
   learners = learners,
   folds = 10L, inner_folds = 5L, trim = 0.999,
+  trim_scope = "per_occasion_positive",
   inference = "interval_required",
   report_detail = "eif",
   seed = 2026L, threads = 10L,

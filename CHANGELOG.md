@@ -4,6 +4,19 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
+## [0.6.0] - 2026-12-08
+
+### Added
+- **Positive-weight and per-occasion trimming scopes (`trim_scope`, PR #14):** Added `trim_scope` (`"pooled_all"` default preserving `v0.5.0` semantics, `"pooled_positive"` over strictly positive step factors pooled across occasions, and `"per_occasion_positive"` over strictly positive step factors per occasion; canonicalises to `"pooled_all"` when `trim = 1.0`) across `margot-core`, `margot-sdr`, `margot-engine`, CLI positivity/run/batch reports, CSV exports, and `margotrs`.
+- **Deterministic continuous-exposure LMTP density-ratio estimation (PR #15):** Added split-first / stack-second binary-classification density-ratio estimation for continuous exposures (`exposure_type = "continuous"` on `margotrs_lmtp_spec()`, `density_ratio_preset` / `density_ratio` on `margotrs_lmtp_learners()`, `density_ratio_linear` and `density_ratio_nonlinear` in `margotrs_library()`), four continuous policy constructors (`margotrs_lmtp_policy_shift_continuous()` with guarded `boundary = "keep"` default and singular-mass guard, `margotrs_lmtp_policy_threshold()`, row-local `margotrs_lmtp_policy_fn()`, and `margotrs_lmtp_policy_natural()`), streamed shifted exposures, `laws/v3/` caching, and continuous positivity audits.
+- **Stacked / nested target-trial clustered SDR helper and cluster metadata (PR #16):** Added `margotrs_lmtp_nested_spec()` enforcing unique `(person, trial)` pairs, person-level clustered cross-fitting and EIF inference, automatic trial-origin baseline encoding, and `"supplied"` / `"equal_per_trial"` target-trial weighting, alongside cluster metadata in `margot-rs inspect` and unequal-cluster coverage tests.
+- **`T = 1` paired estimation, `final_mask` positivity warming, and paired contrast-weight leverage diagnostics (PR #18):** Extended `margotrs_lmtp_paired()` and the paired schema-v2 engine to `T = 1..64` occasions, added optional outcome-free `final_mask` (`R_{T+1}`) to `margotrs_lmtp_positivity()` (fitting and caching terminal retention `q_T` in `law_store_dir` for both `T = 1` and `T >= 2`), and surfaced paired contrast-weight leverage diagnostics (`paired_d2_sum`, `paired_sqrt_d2_sum`, `paired_top_1pct_d2_share`, `paired_max_unit_d2_share`, `paired_n_var`, plus `capped_paired_*` in positivity and `max_unit_contrast_variance_share` / `contrast_n_var` in estimation).
+- **Pure-Rust screened zero-order Highly Adaptive Lasso (`hal` and `six_fam_hal`, PR #19):** Implemented pure-Rust weighted screened zero-order HAL (1D and screened 2D indicator basis + warm-started coordinate-descent L1 path + inner CV) in `margot-learners`, exposed as opt-in `"hal"` (`mean + GLM + screened HAL`) and `"six_fam_hal"` (`five_fam_xbart + screened HAL`) presets in `margotrs_library()` and `margotrs_lmtp_learners()` while retaining `"five_fam_xbart"` / `"trees_4fam"` as fast production defaults.
+
+### Changed
+- **Multi-wave memory, law caching, and learner hot-path optimisations (PR #17):** Reduced multi-wave peak RSS, extended stage-one law caching (`laws/v3/`), and accelerated tree and linear hot paths with zero numerical drift against reference implementations.
+- **GitHub Actions Node 24 runtime & minimum engine version:** Upgraded workflow actions (`actions/checkout@v7`, `actions/upload-artifact@v7`, `actions/download-artifact@v8`, `actions/upload-pages-artifact@v5`, `actions/deploy-pages@v5`) and updated `margotrs` `SystemRequirements` / `.margotrs_min_engine_version` to `0.6.0`.
+
 ## [0.5.0] - 2026-12-06
 
 ### Added

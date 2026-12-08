@@ -96,7 +96,7 @@ jobs:
 
     steps:
       - name: Checkout exact tagged commit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: ${{ needs.resolve.outputs.sha }}
           persist-credentials: false
@@ -164,7 +164,7 @@ jobs:
           Get-Item "dist/$stem.zip" | Format-List Name, Length
 
       - name: Upload target artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.target }}
           path: dist/*
@@ -179,7 +179,7 @@ jobs:
 
     steps:
       - name: Download built release archives
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-*
           merge-multiple: true

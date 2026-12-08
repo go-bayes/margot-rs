@@ -3,7 +3,7 @@ title: "margot-rs"
 subtitle: "Pure-Rust longitudinal modified treatment policy estimation for outcome-wide causal studies"
 ---
 
-> **Current version:** [`v0.5.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases) · [Release history](changelog.qmd) · [Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets and R helpers may still evolve.
+> **Current version:** [`v0.6.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases) · [Release history](changelog.qmd) · [Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets and R helpers may still evolve.
 
 `margot-rs` estimates causal effects under *longitudinal modified treatment policies (LMTPs)* in pure safe Rust (`#![forbid(unsafe_code)]`, zero FFI, MSRV 1.89). The package builds directly on the methodological foundations and open-source design of Iván Díaz, Nicholas Williams and their collaborators in the [`lmtp`](https://github.com/nt-williams/lmtp) R package. For most applied studies, start with `lmtp`: it supports arbitrary custom shift functions and is well validated for standard cohort sizes.
 
@@ -30,7 +30,7 @@ Three design choices account for the speed and memory profile of `margot-rs`:
 
 ## Installation
 
-Download a prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases) once published, or build the `v0.5.0` Rust executable from the repository root (Rust 1.89 or later), then install the pure-R `margotrs` client (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
+Download a prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases), or build the `v0.6.0` Rust executable from the repository root (Rust 1.89 or later), then install the pure-R `margotrs` client (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
 
 ```sh
 git clone https://github.com/go-bayes/margot-rs.git
@@ -44,7 +44,7 @@ Confirm that the binary and R package match:
 
 ```sh
 "$MARGOT_RS_BIN" --version
-# margot-rs 0.5.0 (schema 1)
+# margot-rs 0.6.0 (schema 1)
 ```
 
 ```r
@@ -113,7 +113,7 @@ Every call to `margotrs_lmtp_paired()`, `margotrs_lmtp_policy_mean()`, and `marg
 
 ## Where to go next
 
-- **[Applied R Workflow](r-workflow.qmd):** outcome-free `margotrs_lmtp_spec()`, learner presets (`margotrs_lmtp_learners()`), policy constructors (`margotrs_lmtp_policy_*()`), single-arm estimation across 1 to 64 occasions (including `T = 1` censoring-only AIPW via `exposures = NULL` and retained stage predictions), lossless `margotrs_read()`, tidy contrasts, and `lmtp`/`ife` interoperability.
+- **[Applied R Workflow](r-workflow.qmd):** outcome-free `margotrs_lmtp_spec()`, stacked/nested target-trial `margotrs_lmtp_nested_spec()`, learner presets (`margotrs_lmtp_learners()`, including opt-in `"hal"` and `"six_fam_hal"`), discrete and continuous policy constructors (`margotrs_lmtp_policy_*()`), `T = 1..64` paired and single-arm estimation (including `final_mask` positivity warming, `trim_scope`, `T = 1` censoring-only AIPW via `exposures = NULL`, and retained stage predictions), lossless `margotrs_read()`, tidy contrasts, and `lmtp`/`ife` interoperability.
 - **[CLI, Batches & Checkpoints](cli-and-checkpoints.qmd):** running `plan`, `positivity`, `run-batch`, `inspect`, `export`, and `prune-law-store`, resuming across thread counts, and handling crash recovery.
 - **[Statistical Contract & Support Audits](methods-and-diagnostics.qmd):** causal and statistical estimands, SDR recursion, outcome-free positivity audits, trimming labels and degradation checks.
 - **[Technical Appendix: Validation & Performance](validation.qmd):** 1,000-replicate Monte Carlo coverage, 6-wave independent parity, streaming transport benchmarks and multi-model development disclosure.

@@ -1,3 +1,13 @@
+# margotrs 0.6.0
+
+* **26 exports (5 new constructors, zero breaking changes to the `v0.5.0` contract):**
+  * **Continuous-exposure LMTPs:** `exposure_type = "continuous"` in `margotrs_lmtp_spec()`, `density_ratio_preset` / `density_ratio` in `margotrs_lmtp_learners()`, `"density_ratio_linear"` / `"density_ratio_nonlinear"` in `margotrs_library()`, and four continuous policy constructors: `margotrs_lmtp_policy_shift_continuous()` (guarded `boundary = "keep"` default with singular-mass checks), `margotrs_lmtp_policy_threshold()`, `margotrs_lmtp_policy_fn()`, and `margotrs_lmtp_policy_natural()`.
+  * **Stacked / nested target-trial clustered SDR:** `margotrs_lmtp_nested_spec()` for person-trial panels with person-level clustered cross-fitting and EIF inference, automatic trial-origin baseline encoding, and `"supplied"` / `"equal_per_trial"` weighting.
+  * **`T = 1` paired estimation, `final_mask` positivity warming, and paired leverage diagnostics:** `margotrs_lmtp_paired()` now supports `T = 1..64`; `margotrs_lmtp_positivity()` accepts an outcome-free terminal `final_mask` (`R_{T+1}`) to fit/cache `q_T` in `law_store_dir` and report pre-outcome paired contrast-weight leverage (`paired_d2_sum`, `paired_sqrt_d2_sum`, `paired_top_1pct_d2_share`, `paired_max_unit_d2_share`, `paired_n_var`, and `capped_paired_*`); paired fits expose `max_unit_contrast_variance_share` and `contrast_n_var` alongside `top_1pct_contrast_variance_share`.
+  * **Positive-weight and per-occasion trimming:** `trim_scope` (`"pooled_all"`, `"pooled_positive"`, `"per_occasion_positive"`) on `margotrs_lmtp_positivity()`, `margotrs_lmtp_paired()`, and `margotrs_lmtp_policy_mean()`.
+  * **Opt-in pure-Rust screened HAL presets:** `"hal"` (`mean + GLM + screened zero-order HAL`) and `"six_fam_hal"` (`five_fam_xbart + screened HAL`) in `margotrs_library()` and `margotrs_lmtp_learners()` (`five_fam_xbart` / `trees_4fam` remain the recommended fast defaults).
+* Requires `margot-rs >= 0.6.0`.
+
 # margotrs 0.5.0
 
 * **Breaking clean-slate `margotrs_*` API (21 exports, 100% documented via `roxygen2`):**

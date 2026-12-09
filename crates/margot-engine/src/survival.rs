@@ -37,20 +37,48 @@ type CapResult = (Option<PooledCap<Vec<FactorCounts>>>, Vec<Vec<f64>>);
 type ArmTargets<const A: usize> = [BTreeMap<String, f64>; A];
 type PredMap<const A: usize> = BTreeMap<String, Vec<[Option<[f64; 2]>; A]>>;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct SurvivalRunConfig {
     /// 1-based requested horizons in `1..=tau`. Defaults to `1..=tau` when omitted.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub horizons: Option<Vec<usize>>,
     /// Positive interval widths for contiguous right-endpoint RMTL/RMST (default 1.0 per interval).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_widths: Option<Vec<f64>>,
     /// Compute bounded monotone PAVA projection alongside raw SDR horizon curves.
     pub monotone_projection: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nesting_depth_limit: Option<usize>,
-    #[serde(flatten)]
     pub fitting: PipelineConfig,
+}
+
+impl Serialize for SurvivalRunConfig {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        let serde_json::Value::Object(mut map) =
+            serde_json::to_value(&self.fitting).map_err(S::Error::custom)?
+        else {
+            return Err(S::Error::custom("expected pipeline config object"));
+        };
+        // Always emit trim_scope explicitly when trim < 1 so pooled_all round-trips losslessly.
+        if self.fitting.trim.is_trimmed() {
+            map.insert(
+                "trim_scope".into(),
+                serde_json::to_value(self.fitting.trim.scope()).map_err(S::Error::custom)?,
+            );
+        }
+        if let Some(h) = &self.horizons {
+            map.insert("horizons".into(), serde_json::to_value(h).map_err(S::Error::custom)?);
+        }
+        if let Some(w) = &self.interval_widths {
+            map.insert(
+                "interval_widths".into(),
+                serde_json::to_value(w).map_err(S::Error::custom)?,
+            );
+        }
+        map.insert("monotone_projection".into(), self.monotone_projection.into());
+        if let Some(d) = self.nesting_depth_limit {
+            map.insert("nesting_depth_limit".into(), d.into());
+        }
+        map.serialize(s)
+    }
 }
 
 impl<'de> Deserialize<'de> for SurvivalRunConfig {
@@ -73,12 +101,13 @@ impl<'de> Deserialize<'de> for SurvivalRunConfig {
         let nesting_depth_limit =
             serde_json::from_value(config.remove("nesting_depth_limit").unwrap_or(Value::Null))
                 .map_err(D::Error::custom)?;
-        let has_explicit_trim_scope =
-            matches!(config.get("trim_scope"), Some(v) if !v.is_null());
+        let has_explicit_trim_rule = matches!(config.get("trim_scope"), Some(v) if !v.is_null())
+            || matches!(config.get("profile"), Some(v) if !v.is_null());
         let mut fitting =
             PipelineConfig::deserialize(Value::Object(config)).map_err(D::Error::custom)?;
-        // Survival default trimming scope is PerOccasionPositive when trim < 1 and trim_scope is omitted.
-        if !has_explicit_trim_scope && fitting.trim.is_trimmed() {
+        // Survival default trimming scope is PerOccasionPositive when trim < 1 and neither
+        // trim_scope nor legacy profile was supplied.
+        if !has_explicit_trim_rule && fitting.trim.is_trimmed() {
             fitting.trim = Trim::with_scope(fitting.trim.value(), TrimScope::PerOccasionPositive)
                 .map_err(D::Error::custom)?;
         }
@@ -320,7 +349,8 @@ impl SurvivalPolicy {
         }
         match self {
             Self::None => "natural".to_owned(),
-            Self::Discrete(ks) => format!("discrete_policy({}_waves)", ks.len()),
+            Self::Discrete(ks) => serde_json::to_string(&PolicyInput::resolved(ks))
+                .unwrap_or_else(|_| format!("discrete_policy({}_waves)", ks.len())),
             Self::Continuous(c) => serde_json::to_string(&c.to_report())
                 .unwrap_or_else(|_| "continuous_shift".to_owned()),
         }
@@ -1536,23 +1566,13 @@ fn run_survival_core<const A: usize>(
                     false,
                 )?;
                 if let Some(c) = &cap_h {
-                    let ths = c.thresholds_for_waves(h);
-                    let mut pos_h = 0usize;
-                    let mut above_h = 0usize;
-                    for row in &raw_h {
-                        for (t, rf) in row.iter().enumerate() {
-                            if rf.value() > 0.0 {
-                                pos_h += 1;
-                                if ths[t].is_some_and(|th| rf.value() > th) {
-                                    above_h += 1;
-                                }
-                            }
-                        }
-                    }
-                    if pos_h > 0 && (above_h as f64 / pos_h as f64) > 0.01 {
+                    if c.counts()
+                        .iter()
+                        .any(|fc| fc.positive > 0 && (fc.above_cap as f64 / fc.positive as f64) > 0.01)
+                    {
                         trim_binding_warning = true;
                     }
-                    cap_thresholds_h.insert(arms[a].to_owned(), ths);
+                    cap_thresholds_h.insert(arms[a].to_owned(), c.thresholds_for_waves(h));
                 }
                 step_factors_h.push(build_step_factors(&raw_h, cap_h.as_ref(), cfg.trim, h)?);
             }

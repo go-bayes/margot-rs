@@ -80,6 +80,25 @@ margotrs_read <- function(path, bin = NULL) {
       rep_obj <- .margotrs_inspect_json(rpath, bin = bin_path)
       meta <- man$metadata
       if (is.null(meta$run_id) && !is.null(man$run_id)) meta$run_id <- man$run_id
+      # Verify manifest.json agrees with report.json (catches CLI overwrite of report.json alone).
+      if (!is.null(meta$cohort_digest) && nzchar(as.character(meta$cohort_digest)) &&
+          !identical(as.character(.margotrs_or(rep_obj$cohort_digest, "")), as.character(meta$cohort_digest))) {
+        stop("manifest.json and report.json disagree (cohort_digest mismatch); reload report.json directly", call. = FALSE)
+      }
+      if (!is.null(meta$fold_digest) && nzchar(as.character(meta$fold_digest)) &&
+          !identical(as.character(.margotrs_or(rep_obj$fold_digest, "")), as.character(meta$fold_digest))) {
+        stop("manifest.json and report.json disagree (fold_digest mismatch); reload report.json directly", call. = FALSE)
+      }
+      if (identical(rep_obj$estimation_mode, "survival_paired") &&
+          !is.null(rep_obj$reference_is_natural) &&
+          !is.null(meta$reference_is_natural) &&
+          !identical(isTRUE(rep_obj$reference_is_natural), isTRUE(meta$reference_is_natural))) {
+        stop("manifest.json and report.json disagree (reference policy mismatch); reload report.json directly", call. = FALSE)
+      }
+      if (!is.null(meta$policy_descriptions) && !is.null(rep_obj$policy_descriptions) &&
+          !identical(meta$policy_descriptions, rep_obj$policy_descriptions)) {
+        stop("manifest.json and report.json disagree (policy mismatch); reload report.json directly", call. = FALSE)
+      }
       ipath <- file.path(dir_path, "input.json")
       paths <- list(
         out_dir = dir_path,

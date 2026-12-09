@@ -1292,9 +1292,40 @@ test_live_workflows <- function(root) {
   )
   stopifnot(
     identical(margotrs_diagnostics(fit_wt_pa)$interval_status, "unavailable"),
-    "causal_interval_unavailable_weight_mechanism" %in% margotrs_diagnostics(fit_wt_pa)$interval_unavailable_reasons
+    "causal_interval_unavailable_weight_mechanism" %in% margotrs_diagnostics(fit_wt_pa)$interval_unavailable_reasons,
+    is.integer(margotrs_diagnostics(fit_wt_pa)$effective_nesting_depth)
   )
   expect_error(margotrs_eif(fit_wt_pa, horizon = 2L), "causal intervals are unavailable")
+
+  # Round 3 guards: failed overwrite preserves prior retained input.json, manifest/report mismatch fails closed,
+  # fractional horizon rejected in accessors, arm = "shift" alias works.
+  staged_dir <- file.path(root, "surv_staged_ow")
+  fit_staged <- margotrs_lmtp_survival(
+    spec = spec_surv, policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = staged_dir, report_detail = "eif", retain_input_json = TRUE, bin = bin
+  )
+  orig_in_md5 <- unname(tools::md5sum(file.path(staged_dir, "input.json")))
+  expect_error(
+    margotrs_lmtp_survival(
+      spec = spec_wt_unk, policy = margotrs_lmtp_policy_static(0L),
+      learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+      out_dir = staged_dir, report_detail = "eif", retain_input_json = TRUE, overwrite = TRUE, bin = bin
+    ),
+    "weight_mechanism"
+  )
+  stopifnot(identical(unname(tools::md5sum(file.path(staged_dir, "input.json"))), orig_in_md5))
+  # Out-of-band overwrite of report.json with a different policy must be caught by margotrs_read()
+  file.copy(file.path(ow_surv_dir, "report.json"), file.path(staged_dir, "report.json"), overwrite = TRUE)
+  expect_error(margotrs_read(staged_dir, bin = bin), "disagree")
+  # Fractional horizon rejected in accessors; arm = "shift" alias matches "shifted"
+  expect_error(margotrs_effects(fit_surv_b, horizon = 1.9), "integer")
+  expect_error(margotrs_contrast(fit_surv_b, horizon = 1.9), "integer")
+  expect_error(margotrs_eif(fit_surv_b, horizon = 1.9), "integer")
+  stopifnot(identical(
+    margotrs_eif(fit_surv_b, horizon = 2L, arm = "shift"),
+    margotrs_eif(fit_surv_b, horizon = 2L, arm = "shifted")
+  ))
 }
 
 run_all <- function() {

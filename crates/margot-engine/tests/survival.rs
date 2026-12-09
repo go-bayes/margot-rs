@@ -463,17 +463,26 @@ fn omitted_weight_mechanism_non_unit_weights_withholds_intervals_and_inspect_wor
     .to_string();
     assert!(r3_err.contains("observation_r3"));
 
-    // Omitted trim_scope in JSON defaults to PerOccasionPositive when trim < 1, while explicit pooled_all sticks.
-    let mut cfg_json = serde_json::to_value(&cfg).unwrap();
-    cfg_json.as_object_mut().unwrap().remove("trim_scope");
-    let parsed_default: SurvivalRunConfig = serde_json::from_value(cfg_json.clone()).unwrap();
+    // True serde round-trip preserves explicit PooledAll when trim < 1; omitted scope defaults to PerOccasionPositive;
+    // legacy trim_profile = "pooled_quantile99" without trim_scope stays PooledAll.
+    let mut pooled_cfg = cfg.clone();
+    pooled_cfg.fitting.trim = Trim::with_scope(0.95, TrimScope::PooledAll).unwrap();
+    let pooled_json = serde_json::to_value(&pooled_cfg).unwrap();
+    let pooled_rt: SurvivalRunConfig = serde_json::from_value(pooled_json).unwrap();
+    assert_eq!(pooled_rt.fitting.trim.scope(), TrimScope::PooledAll);
+
+    let mut omitted_json = serde_json::to_value(&cfg).unwrap();
+    omitted_json.as_object_mut().unwrap().remove("trim_scope");
+    let parsed_default: SurvivalRunConfig = serde_json::from_value(omitted_json.clone()).unwrap();
     assert_eq!(parsed_default.fitting.trim.scope(), TrimScope::PerOccasionPositive);
-    cfg_json
+    let mut legacy_json = omitted_json;
+    legacy_json.as_object_mut().unwrap().remove("trim");
+    legacy_json
         .as_object_mut()
         .unwrap()
-        .insert("trim_scope".into(), serde_json::json!("pooled_all"));
-    let parsed_explicit: SurvivalRunConfig = serde_json::from_value(cfg_json).unwrap();
-    assert_eq!(parsed_explicit.fitting.trim.scope(), TrimScope::PooledAll);
+        .insert("profile".into(), serde_json::json!("pooled_quantile99"));
+    let parsed_legacy: SurvivalRunConfig = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(parsed_legacy.fitting.trim.scope(), TrimScope::PooledAll);
 
     cfg.fitting.inference = InferenceRequest::PointAllowed;
     cfg.fitting.report_detail = ReportDetail::Full;
@@ -495,6 +504,14 @@ fn omitted_weight_mechanism_non_unit_weights_withholds_intervals_and_inspect_wor
     assert!((report.trim - 0.95).abs() < 1e-12);
     assert_eq!(report.reference_is_natural, Some(true));
     assert_eq!(report.policy_descriptions.get("natural").map(String::as_str), Some("natural"));
+    assert!(
+        report
+            .policy_descriptions
+            .get("shift")
+            .is_some_and(|d| d.contains("deterministic_map") && d.contains("[1,1]")),
+        "expected concrete discrete policy description, got: {:?}",
+        report.policy_descriptions
+    );
     assert!(report.rmtl.is_some());
     assert!(report.rmst.is_some());
     // RMTL/RMST linear summaries must report None (not Some(0.0)) for max_cumulative_weight_*.

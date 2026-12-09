@@ -566,6 +566,7 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
         interval_status = report$interval_status,
         interval_unavailable_reasons = unavail_reasons,
         trim_binding_warning = isTRUE(report$trim_binding_warning),
+        effective_nesting_depth = as.integer(.margotrs_or(report$effective_nesting_depth, NA_integer_)),
         monotone_projection_applied = report$monotone_projection_applied,
         policy_descriptions = report$policy_descriptions,
         degraded_exposure_laws = report$degraded_exposure_laws,
@@ -684,6 +685,7 @@ margotrs_lmtp_survival <- function(
   if (!is.numeric(trim) || length(trim) != 1L || !is.finite(trim) || trim <= 0 || trim > 1) {
     stop("trim must be in (0, 1]", call. = FALSE)
   }
+  if (is.null(trim_scope)) trim_scope <- "per_occasion_positive"
   trim_scope <- .margotrs_normalise_trim_scope(trim, trim_scope)
 
   if (spec$exposure_waves == 0L && (!is.null(policy) || !is.null(reference))) {
@@ -745,8 +747,10 @@ margotrs_lmtp_survival <- function(
   }
 
   bin_path <- .margotrs_locate_bin(bin = bin)
-  in_path <- if (retain_input_json) file.path(out_dir, "input.json") else tempfile("margotrs-surv-in-", fileext = ".json")
-  if (!retain_input_json) on.exit(unlink(in_path), add = TRUE)
+  # Always stage input.json in a temporary file first so a failed overwrite leaves any
+  # prior saved input.json, report.json, and manifest.json untouched.
+  tmp_in <- tempfile("margotrs-surv-in-", fileext = ".json")
+  on.exit(unlink(tmp_in), add = TRUE)
   rep_path <- file.path(out_dir, "report.json")
   stdout_path <- tempfile("margotrs-surv-out-")
   on.exit(unlink(stdout_path), add = TRUE)
@@ -788,17 +792,23 @@ margotrs_lmtp_survival <- function(
   if (!is.null(interval_widths)) config$interval_widths <- I(as.numeric(interval_widths))
   if (!is.null(nesting_depth_limit)) config$nesting_depth_limit <- nesting_depth_limit
 
-  .margotrs_write_survival_input(in_path, spec, natural_wire, shift_wire, policy_wire, config)
-  args <- c("run-survival", in_path, "--out", rep_path, "--report-detail", report_detail)
+  .margotrs_write_survival_input(tmp_in, spec, natural_wire, shift_wire, policy_wire, config)
+  args <- c("run-survival", tmp_in, "--out", rep_path, "--report-detail", report_detail)
   if (!is.null(threads)) args <- c(args, "--threads", as.character(as.integer(threads)))
   if (overwrite) args <- c(args, "--overwrite")
   .margotrs_call(bin_path, args, stdout_path)
 
-  # Retire stale input.json when overwriting without retain_input_json.
-  stale_in <- file.path(out_dir, "input.json")
-  if (!retain_input_json && file.exists(stale_in)) {
-    if (unlink(stale_in) != 0L || file.exists(stale_in)) {
-      stop("failed to remove stale input.json on overwrite: ", stale_in, call. = FALSE)
+  # Publish or retire input.json only after Rust succeeds.
+  saved_in <- file.path(out_dir, "input.json")
+  if (retain_input_json) {
+    staged_in <- file.path(out_dir, paste0(".input.json.tmp.", Sys.getpid()))
+    on.exit(unlink(staged_in), add = TRUE)
+    if (!isTRUE(file.copy(tmp_in, staged_in, overwrite = TRUE)) || !isTRUE(file.rename(staged_in, saved_in))) {
+      stop("failed to publish retained input.json: ", saved_in, call. = FALSE)
+    }
+  } else if (file.exists(saved_in)) {
+    if (unlink(saved_in) != 0L || file.exists(saved_in)) {
+      stop("failed to remove stale input.json on overwrite: ", saved_in, call. = FALSE)
     }
   }
 
@@ -807,6 +817,10 @@ margotrs_lmtp_survival <- function(
   run_id <- .margotrs_new_run_id()
   metadata <- list(
     run_id = run_id,
+    cohort_digest = as.character(.margotrs_or(report$cohort_digest, "")),
+    fold_digest = as.character(.margotrs_or(report$fold_digest, "")),
+    reference_is_natural = report$reference_is_natural,
+    policy_descriptions = report$policy_descriptions,
     policy = policy_name,
     reference = reference_name,
     tau = spec$tau,
@@ -826,7 +840,7 @@ margotrs_lmtp_survival <- function(
     out_dir = out_dir,
     manifest = man_path,
     report = rep_path,
-    input = if (retain_input_json) in_path else NULL
+    input = if (retain_input_json) saved_in else NULL
   )
   .margotrs_assemble_survival_fit(report, policy_name, reference_name, paths, metadata)
 }
@@ -847,7 +861,12 @@ margotrs_effects.margotrs_lmtp_survival_fit <- function(x, estimand = NULL, hori
   .margotrs_surv_check_degraded(x, allow_degraded)
   df <- x$estimates
   if (!is.null(estimand)) df <- df[df$estimand %in% estimand, , drop = FALSE]
-  if (!is.null(horizon)) df <- df[df$horizon %in% as.integer(horizon), , drop = FALSE]
+  if (!is.null(horizon)) {
+    if (!.margotrs_integer_levels(horizon)) {
+      stop("horizon must contain finite integer values", call. = FALSE)
+    }
+    df <- df[df$horizon %in% as.integer(horizon), , drop = FALSE]
+  }
   rownames(df) <- NULL
   df
 }
@@ -898,12 +917,20 @@ margotrs_eif.margotrs_lmtp_survival_fit <- function(
     arm <- if (paired) "shifted" else "policy"
   } else {
     arm <- as.character(arm[[1L]])
+    if (paired && identical(arm, "shift")) arm <- "shifted"
     valid <- if (paired) c("shifted", "natural") else "policy"
     if (!arm %in% valid) {
       stop("arm must be one of ", paste(valid, collapse = ", "), " for ", x$estimation_mode, call. = FALSE)
     }
   }
-  target_h <- if (is.null(horizon)) max(x$horizons) else as.integer(horizon[[1L]])
+  if (is.null(horizon)) {
+    target_h <- max(x$horizons)
+  } else {
+    if (length(horizon) != 1L || !.margotrs_integer_levels(horizon)) {
+      stop("horizon must be a single finite integer", call. = FALSE)
+    }
+    target_h <- as.integer(horizon)
+  }
   if (!target_h %in% x$horizons) stop("horizon ", target_h, " not present in survival fit", call. = FALSE)
   rpath <- x$paths$report
   if (is.null(rpath) || !file_test("-f", rpath)) {

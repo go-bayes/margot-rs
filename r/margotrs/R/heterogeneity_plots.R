@@ -14,10 +14,11 @@
   )
 }
 
-# Draw shaded confidence ribbons over contiguous finite runs without bridging NAs
-.margotrs_plot_ribbon <- function(x, lo, hi, col) {
+# Draw shaded confidence ribbons over contiguous finite runs without bridging NAs;
+# isolated single finite points are drawn as vertical error bars.
+.margotrs_plot_ribbon <- function(x, lo, hi, col, seg_col = col, seg_lwd = 3.0) {
   ok <- is.finite(x) & is.finite(lo) & is.finite(hi)
-  if (sum(ok) < 2L) return(invisible(NULL))
+  if (!any(ok)) return(invisible(NULL))
   r <- rle(ok)
   ends <- cumsum(r$lengths)
   starts <- ends - r$lengths + 1L
@@ -29,6 +30,8 @@
         c(lo[idx], rev(hi[idx])),
         col = col, border = NA
       )
+    } else {
+      graphics::segments(x[idx], lo[idx], x[idx], hi[idx], col = seg_col, lwd = seg_lwd)
     }
   }
   invisible(NULL)
@@ -129,24 +132,26 @@ plot.margotrs_curve <- function(
   )
   graphics::grid(col = pal$grid, lty = 1L)
 
-  if (has_band) .margotrs_plot_ribbon(xv, g$band_low, g$band_high, pal$band_fill)
-  if (has_ci) .margotrs_plot_ribbon(xv, g$ci_low, g$ci_high, pal$ci_fill)
-
-  if (length(xv) == 1L) {
-    if (has_band && is.finite(g$band_low[[1L]])) {
-      graphics::segments(xv, g$band_low, xv, g$band_high, col = pal$accent, lwd = 1.6)
-    }
-    if (has_ci && is.finite(g$ci_low[[1L]])) {
-      graphics::segments(xv, g$ci_low, xv, g$ci_high, col = pal$primary, lwd = 3.0)
-    }
-  }
+  if (has_band) .margotrs_plot_ribbon(xv, g$band_low, g$band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6)
+  if (has_ci) .margotrs_plot_ribbon(xv, g$ci_low, g$ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2)
 
   if (is_diff && isTRUE(show_zero)) graphics::abline(h = 0, col = pal$ref, lty = 3L)
-  if (isTRUE(show_marginal) && is.finite(x$reconciliation$marginal_estimate)) {
+  show_m <- isTRUE(show_marginal) && is.finite(x$reconciliation$marginal_estimate)
+  if (show_m) {
     graphics::abline(h = x$reconciliation$marginal_estimate, col = pal$muted, lty = 2L)
   }
   if (any(g$extrapolated) && length(x$reconciliation$modifier_range) == 2L) {
-    graphics::abline(v = x$reconciliation$modifier_range, col = pal$warn, lty = 3L)
+    mr <- x$reconciliation$modifier_range
+    bounds <- if (!is.null(m$boundary_knots) && length(m$boundary_knots) == 2L) {
+      c(max(mr[[1L]], m$boundary_knots[[1L]]), min(mr[[2L]], m$boundary_knots[[2L]]))
+    } else {
+      mr
+    }
+    if (bounds[[1L]] <= bounds[[2L]]) {
+      graphics::abline(v = bounds, col = pal$warn, lty = 3L)
+    } else {
+      graphics::abline(v = unique(c(mr, m$boundary_knots)), col = pal$warn, lty = 3L)
+    }
   }
 
   graphics::lines(xv, yv, col = pal$primary, lwd = 2.0)
@@ -165,25 +170,39 @@ plot.margotrs_curve <- function(
   graphics::mtext(main, side = 3L, line = 1.8, adj = 0, font = 2L, cex = 1.0)
   graphics::mtext(sub_txt, side = 3L, line = 0.5, adj = 0, col = pal$muted, cex = 0.82)
 
-  leg_lab <- c("Estimate")
-  leg_col <- c(pal$primary)
-  leg_lwd <- c(2.0)
-  leg_lty <- c(1L)
-  leg_pch <- c(19L)
+  marg_lab <- if (is_diff) "Marginal ATE" else "Marginal estimate"
+  entries <- list(list(lab = "Estimate", col = pal$primary, lwd = 2.0, lty = 1L, pch = 19L))
   if (has_ci) {
-    leg_lab <- c(leg_lab, paste0(round(100 * g$conf_level[[1L]]), "% pointwise CI"))
-    leg_col <- c(leg_col, pal$ci_fill); leg_lwd <- c(leg_lwd, 6.0); leg_lty <- c(leg_lty, 1L); leg_pch <- c(leg_pch, NA_integer_)
+    entries[[length(entries) + 1L]] <- list(
+      lab = paste0(round(100 * g$conf_level[[1L]]), "% pointwise CI"),
+      col = pal$ci_fill, lwd = 6.0, lty = 1L, pch = NA_integer_
+    )
   }
   if (has_band) {
-    leg_lab <- c(leg_lab, paste0(round(100 * sb$conf_level), "% simultaneous band"))
-    leg_col <- c(leg_col, pal$band_fill); leg_lwd <- c(leg_lwd, 6.0); leg_lty <- c(leg_lty, 1L); leg_pch <- c(leg_pch, NA_integer_)
+    entries[[length(entries) + 1L]] <- list(
+      lab = paste0(round(100 * sb$conf_level), "% simultaneous band"),
+      col = pal$band_fill, lwd = 6.0, lty = 1L, pch = NA_integer_
+    )
+  }
+  if (show_m) {
+    entries[[length(entries) + 1L]] <- list(
+      lab = marg_lab, col = pal$muted, lwd = 1.2, lty = 2L, pch = NA_integer_
+    )
   }
   if (any(g$extrapolated)) {
-    leg_lab <- c(leg_lab, "Extrapolated")
-    leg_col <- c(leg_col, pal$warn); leg_lwd <- c(leg_lwd, NA_real_); leg_lty <- c(leg_lty, NA_integer_); leg_pch <- c(leg_pch, 2L)
+    entries[[length(entries) + 1L]] <- list(
+      lab = "Extrapolated", col = pal$warn, lwd = NA_real_, lty = NA_integer_, pch = 2L
+    )
   }
-  graphics::legend("topleft", legend = leg_lab, col = leg_col, lwd = leg_lwd,
-                   lty = leg_lty, pch = leg_pch, bty = "n", cex = 0.78)
+  graphics::legend(
+    "topleft",
+    legend = vapply(entries, `[[`, character(1L), "lab"),
+    col = vapply(entries, `[[`, character(1L), "col"),
+    lwd = vapply(entries, `[[`, numeric(1L), "lwd"),
+    lty = vapply(entries, `[[`, integer(1L), "lty"),
+    pch = vapply(entries, `[[`, integer(1L), "pch"),
+    bty = "n", cex = 0.78
+  )
   invisible(x)
 }
 
@@ -295,7 +314,8 @@ plot.margotrs_subgroups <- function(
     leg_col <- c(leg_col, pal$accent); leg_lwd <- c(leg_lwd, 1.4); leg_lty <- c(leg_lty, 1L)
   }
   if (show_m) {
-    leg_lab <- c(leg_lab, "Marginal ATE")
+    marg_lab <- if (identical(m$estimand, "difference")) "Marginal ATE" else "Marginal estimate"
+    leg_lab <- c(leg_lab, marg_lab)
     leg_col <- c(leg_col, pal$muted); leg_lwd <- c(leg_lwd, 1.2); leg_lty <- c(leg_lty, 2L)
   }
   if (length(leg_lab)) {
@@ -329,12 +349,16 @@ plot.margotrs_subgroups <- function(
 #' @param show_pointwise Logical; draw pointwise confidence intervals when
 #'   available (default `TRUE`).
 #' @param main Optional title (single-panel mode) or outer title (`which = "both"`).
+#' @param xlim Optional length-2 numeric x-axis limits (default `c(0, 1)`).
+#' @param ylim Optional length-2 numeric y-axis limits (applied to the plotted
+#'   panel in single-panel mode, or both panels when supplied with
+#'   `which = "both"`).
 #' @param ... Additional graphical arguments passed to [graphics::plot()].
 #' @return Invisibly returns `x`.
 #' @export
 plot.margotrs_targeting <- function(
   x, which = c("both", "toc", "qini"), show_band = TRUE, show_pointwise = TRUE,
-  main = NULL, ...
+  main = NULL, xlim = c(0, 1), ylim = NULL, ...
 ) {
   which <- match.arg(which)
   .margotrs_flag(show_band, "show_band")
@@ -353,18 +377,20 @@ plot.margotrs_targeting <- function(
     has_band <- isTRUE(show_band) && all(c("toc_band_low", "toc_band_high") %in% names(td)) &&
       any(is.finite(td$toc_band_low) & is.finite(td$toc_band_high))
     has_ci <- isTRUE(show_pointwise) && any(is.finite(td$toc_ci_low) & is.finite(td$toc_ci_high))
-    ylim <- .margotrs_plot_range(
-      c(td$toc[ok], if (has_ci) c(td$toc_ci_low, td$toc_ci_high), if (has_band) c(td$toc_band_low, td$toc_band_high)),
-      include = 0.0
-    )
+    yl <- if (is.null(ylim)) {
+      .margotrs_plot_range(
+        c(td$toc[ok], if (has_ci) c(td$toc_ci_low, td$toc_ci_high), if (has_band) c(td$toc_band_low, td$toc_band_high)),
+        include = 0.0
+      )
+    } else ylim
     graphics::plot(
-      xv[ok], td$toc[ok], type = "n", xlim = c(0, 1), ylim = ylim,
+      xv[ok], td$toc[ok], type = "n", xlim = xlim, ylim = yl,
       xlab = "Treated fraction", ylab = "TOC (top-q contrast minus ATE)",
       main = "", bty = "l", las = 1L, ...
     )
     graphics::grid(col = pal$grid, lty = 1L)
-    if (has_band) .margotrs_plot_ribbon(xv, td$toc_band_low, td$toc_band_high, pal$band_fill)
-    if (has_ci) .margotrs_plot_ribbon(xv, td$toc_ci_low, td$toc_ci_high, pal$ci_fill)
+    if (has_band) .margotrs_plot_ribbon(xv, td$toc_band_low, td$toc_band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6)
+    if (has_ci) .margotrs_plot_ribbon(xv, td$toc_ci_low, td$toc_ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2)
     graphics::abline(h = 0, col = pal$ref, lty = 3L)
     if (any(ok)) {
       graphics::lines(xv[ok], td$toc[ok], col = pal$primary, lwd = 2.0)
@@ -393,23 +419,21 @@ plot.margotrs_targeting <- function(
     has_band <- isTRUE(show_band) && all(c("qini_band_low", "qini_band_high") %in% names(td)) &&
       any(is.finite(td$qini_band_low) & is.finite(td$qini_band_high))
     has_ci <- isTRUE(show_pointwise) && any(is.finite(td$qini_ci_low) & is.finite(td$qini_ci_high))
-    ylim <- .margotrs_plot_range(
-      c(td$qini_ordinate[ok], if (has_ci) c(td$qini_ci_low, td$qini_ci_high),
-        if (has_band) c(td$qini_band_low, td$qini_band_high)),
-      include = 0.0
-    )
+    yl <- if (is.null(ylim)) {
+      .margotrs_plot_range(
+        c(td$qini_ordinate[ok], if (has_ci) c(td$qini_ci_low, td$qini_ci_high),
+          if (has_band) c(td$qini_band_low, td$qini_band_high)),
+        include = 0.0
+      )
+    } else ylim
     graphics::plot(
-      c(0, xv[ok]), c(0, td$qini_ordinate[ok]), type = "n", xlim = c(0, 1), ylim = ylim,
-      xlab = "Treated fraction", ylab = "Qini ordinate (q * TOC)",
+      c(0, xv[ok]), c(0, td$qini_ordinate[ok]), type = "n", xlim = xlim, ylim = yl,
+      xlab = "Treated fraction", ylab = "Qini ordinate (treated share * TOC)",
       main = "", bty = "l", las = 1L, ...
     )
     graphics::grid(col = pal$grid, lty = 1L)
-    if (any(ok) && !has_ci && !has_band) {
-      qx <- c(0, xv[ok]); qy <- c(0, td$qini_ordinate[ok])
-      graphics::polygon(c(qx, rev(qx)), c(qy, rep(0, length(qx))), col = pal$band_fill, border = NA)
-    }
-    if (has_band) .margotrs_plot_ribbon(xv, td$qini_band_low, td$qini_band_high, pal$band_fill)
-    if (has_ci) .margotrs_plot_ribbon(xv, td$qini_ci_low, td$qini_ci_high, pal$ci_fill)
+    if (has_band) .margotrs_plot_ribbon(xv, td$qini_band_low, td$qini_band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6)
+    if (has_ci) .margotrs_plot_ribbon(xv, td$qini_ci_low, td$qini_ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2)
     graphics::abline(h = 0, col = pal$ref, lty = 3L)
     if (any(ok)) {
       graphics::lines(c(0, xv[ok]), c(0, td$qini_ordinate[ok]), col = pal$primary, lwd = 2.0)

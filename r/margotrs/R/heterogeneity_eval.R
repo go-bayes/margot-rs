@@ -679,14 +679,16 @@ print.margotrs_policy_value <- function(x, ...) {
 #' @param outcome,policy,reference,ref Optional score selectors (used when `x`
 #'   is a `"margotrs_fit"` or path).
 #' @param conf_level Confidence level in `(0, 1)` (default `0.95`).
-#' @param band_draws Number of Gaussian multiplier draws for simultaneous sup-t
-#'   bands across fixed-cutpoint TOC and Qini tiers (default `10000L`).
-#' @param band_seed Deterministic 32-bit integer seed for simultaneous sup-t
-#'   bands (default `1L`); caller RNG state is preserved.
 #' @param allow_partial,allow_degraded,allow_trimmed Logical override flags
 #'   (all default `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable.
 #' @param ... Reserved for S3 dispatch; unexpected arguments raise an error.
+#' @param band_draws Number of Gaussian multiplier draws for simultaneous sup-t
+#'   bands across fixed-cutpoint TOC and Qini tiers (default `10000L`; pass
+#'   `NULL` to scale automatically with `conf_level`). Must be named.
+#' @param band_seed Deterministic 32-bit integer seed for simultaneous sup-t
+#'   bands (default `1L`); caller RNG state and normal cache are untouched.
+#'   Must be named.
 #' @return An object of class `"margotrs_targeting"` containing `qini`, `toc`,
 #'   `simultaneous_band`, `calibration`, `mspe_reduction`, `marginal_leverage`,
 #'   `reconciliation`, and `metadata`.
@@ -709,9 +711,9 @@ margotrs_targeting.default <- function(
   dev_scores = NULL, dev_data = NULL,
   dev_id = id, dev_weight = weight, dev_cluster = cluster,
   outcome = NULL, policy = NULL, reference = NULL, ref = NULL,
-  conf_level = 0.95, band_draws = 10000L, band_seed = 1L,
-  allow_partial = FALSE, allow_degraded = FALSE,
-  allow_trimmed = FALSE, bin = NULL, ...
+  conf_level = 0.95, allow_partial = FALSE, allow_degraded = FALSE,
+  allow_trimmed = FALSE, bin = NULL, ...,
+  band_draws = 10000L, band_seed = 1L
 ) {
   .margotrs_reject_dots(...)
   score_scale <- match.arg(score_scale)
@@ -719,7 +721,7 @@ margotrs_targeting.default <- function(
   .margotrs_flag(allow_degraded, "allow_degraded")
   .margotrs_flag(allow_trimmed, "allow_trimmed")
   .margotrs_check_conf_level(conf_level)
-  .margotrs_check_band_args(band_draws, band_seed)
+  bargs_chk <- .margotrs_check_band_args(band_draws, band_seed, conf_level)
 
   if (!is.numeric(q) || !is.null(dim(q)) || !length(q) || any(!is.finite(q)) ||
       any(q <= 0 | q > 1) || (length(q) > 1L && any(diff(q) <= 0))) {
@@ -927,10 +929,11 @@ margotrs_targeting.default <- function(
     )
     sim_band <- list(
       method = "sup_t_gaussian", conf_level = conf_level,
-      draws = as.integer(band_draws), seed = as.integer(band_seed),
-      toc_crit_value = NA_real_, toc_n_active = 0L, toc_status = "unavailable",
-      qini_crit_value = NA_real_, qini_n_active = 0L, qini_status = "unavailable",
-      unavailable_reasons = "evaluation_quantile_cutpoints"
+      draws = bargs_chk$draws, seed = bargs_chk$seed,
+      toc_method = "sup_t_gaussian", toc_crit_value = NA_real_, toc_n_active = 0L, toc_rank = 0L,
+      toc_status = "unavailable", toc_unavailable_reasons = "evaluation_quantile_cutpoints",
+      qini_method = "sup_t_gaussian", qini_crit_value = NA_real_, qini_n_active = 0L, qini_rank = 0L,
+      qini_status = "unavailable", qini_unavailable_reasons = "evaluation_quantile_cutpoints"
     )
   } else {
     # Fixed-cutpoint tiers: analytic cluster-robust TOC and Qini ordinate intervals (Prop 6(2))
@@ -1039,13 +1042,14 @@ margotrs_targeting.default <- function(
       stringsAsFactors = FALSE
     )
     sim_band <- list(
-      method = "sup_t_gaussian", conf_level = conf_level,
-      draws = as.integer(band_draws), seed = as.integer(band_seed),
-      toc_crit_value = band_toc$crit_value, toc_n_active = band_toc$n_active,
-      toc_status = band_toc$status,
-      qini_crit_value = band_qo$crit_value, qini_n_active = band_qo$n_active,
-      qini_status = band_qo$status,
-      unavailable_reasons = if (identical(band_toc$status, "unavailable")) band_toc$unavailable_reasons else NA_character_
+      method = band_toc$method, conf_level = conf_level,
+      draws = band_toc$draws, seed = band_toc$seed,
+      toc_method = band_toc$method, toc_crit_value = band_toc$crit_value,
+      toc_n_active = band_toc$n_active, toc_rank = band_toc$rank,
+      toc_status = band_toc$status, toc_unavailable_reasons = band_toc$unavailable_reasons,
+      qini_method = band_qo$method, qini_crit_value = band_qo$crit_value,
+      qini_n_active = band_qo$n_active, qini_rank = band_qo$rank,
+      qini_status = band_qo$status, qini_unavailable_reasons = band_qo$unavailable_reasons
     )
   }
 

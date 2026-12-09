@@ -2534,9 +2534,69 @@ test_simultaneous_bands_and_plots <- function() {
     identical(cv_dup$simultaneous_band$rank, 1L)
   )
 
-  # Invalid band arguments fail closed
+  # Invalid band arguments & insufficient tail resolution fail closed
   expect_error(margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), id = "id", weight = "w", cluster = "cl", band_draws = 50L), "band_draws")
+  expect_error(margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), id = "id", weight = "w", cluster = "cl", band_draws = 100L, conf_level = 0.999), "too small")
   expect_error(margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), id = "id", weight = "w", cluster = "cl", band_seed = 1e12), "band_seed")
+
+  # Basis-rescaling invariance (Sol P1): scaling one basis column by 1e7 leaves crit_value & rank invariant
+  cv_unscaled <- margotrs_curve(
+    sc, df, modifier = "v", at = seq(-1.5, 1.5, length.out = 11L),
+    basis = function(v) cbind(intercept = rep(1.0, length(v)), lin = v),
+    id = "id", weight = "w", cluster = "cl", band_draws = 5000L, band_seed = 19L
+  )
+  cv_scaled <- margotrs_curve(
+    sc, df, modifier = "v", at = seq(-1.5, 1.5, length.out = 11L),
+    basis = function(v) cbind(intercept = rep(1.0, length(v)), lin = v * 1e7),
+    id = "id", weight = "w", cluster = "cl", band_draws = 5000L, band_seed = 19L
+  )
+  stopifnot(
+    identical(cv_unscaled$simultaneous_band$rank, cv_scaled$simultaneous_band$rank),
+    identical(cv_scaled$simultaneous_band$rank, 2L),
+    cv_scaled$simultaneous_band$crit_value > z95 + 0.25,
+    abs(cv_unscaled$simultaneous_band$crit_value - cv_scaled$simultaneous_band$crit_value) < 0.04,
+    max(abs(cv_unscaled$grid_vcov - cv_scaled$grid_vcov)) < 1e-12
+  )
+
+  # Box-Muller normal RNG cache preservation (Sol P1): caller's next rnorm(1) is completely untouched
+  old_rng <- RNGkind()
+  on.exit(suppressWarnings(do.call(RNGkind, as.list(old_rng))), add = TRUE)
+  RNGkind("Mersenne-Twister", "Box-Muller", "Rejection")
+  set.seed(1234L)
+  invisible(stats::rnorm(1L))
+  bm_expected <- stats::rnorm(1L)
+  set.seed(1234L)
+  invisible(stats::rnorm(1L))
+  invisible(margotrs_curve(sc, df, modifier = "v", at = c(-1, 0, 1), basis = "linear",
+                           id = "id", weight = "w", cluster = "cl", band_draws = 2000L, band_seed = 3L))
+  bm_actual <- stats::rnorm(1L)
+  stopifnot(identical(bm_actual, bm_expected))
+  suppressWarnings(do.call(RNGkind, as.list(old_rng)))
+
+  # Positional backwards compatibility (Sol P2): allow_partial remains in its original positional slot
+  tg_pos <- margotrs_targeting(
+    sc, df, "pred", seq(0.2, 1.0, by = 0.2), "outcome", NULL, NULL,
+    "id", "w", "cl", NULL, NULL, "id", "w", "cl",
+    NULL, NULL, NULL, NULL, 0.95, FALSE
+  )
+  stopifnot(inherits(tg_pos, "margotrs_targeting"))
+
+  # Zero-variance Qini tier with positive TOC variance retains separate unavailable reasons (Sol P3)
+  df_zv <- data.frame(
+    id = paste0("z", 1:8),
+    w = rep(1.0, 8L),
+    s = c(0, 0, 0, 0, 1, 1, 1, 1),
+    stringsAsFactors = FALSE
+  )
+  sc_zv <- make_sc(df_zv$id, rep(0.0, 8L), c(0, 0, 0, 0, 2, 2, 2, 2), df_zv$w)
+  tg_zv <- margotrs_targeting(sc_zv, df_zv, score = "s", q = 0.5, cutpoints = 0.5,
+                              id = "id", weight = "w")
+  stopifnot(
+    identical(tg_zv$simultaneous_band$qini_status, "unavailable"),
+    identical(tg_zv$simultaneous_band$qini_unavailable_reasons, "zero_standard_error"),
+    !identical(tg_zv$simultaneous_band$toc_status, "unavailable"),
+    is.na(tg_zv$simultaneous_band$toc_unavailable_reasons)
+  )
 
   # Subgroups simultaneous bands
   sg <- margotrs_subgroups(sc, df, group = "grp", id = "id", weight = "w", cluster = "cl",
@@ -2613,11 +2673,31 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(identical(plot(tg_desc, which = "both"), tg_desc))
   stopifnot(identical(graphics::par("mfrow"), mfrow_before))
   stopifnot(identical(plot(tg_fix, which = "both", main = "Fixed cutpoints"), tg_fix))
-  stopifnot(identical(plot(tg_fix, which = "toc"), tg_fix))
-  stopifnot(identical(plot(tg_fix, which = "qini"), tg_fix))
+  stopifnot(identical(plot(tg_fix, which = "toc", xlim = c(0, 0.9), ylim = c(-0.2, 1.5)), tg_fix))
+  stopifnot(identical(plot(tg_fix, which = "qini", xlim = c(0, 0.9), ylim = c(-0.1, 0.5)), tg_fix))
   stopifnot(identical(plot(pv), pv))
   stopifnot(identical(graphics::par("mfrow"), mfrow_before))
   stopifnot(all(abs(graphics::par("mar") - mar_before) < 1e-12))
+
+  # Opus regression checks: isolated finite curve intervals, single-tier targeting, and policy_mean legend
+  cv_iso <- cv_ns
+  keep_iso <- c(5L, 12L)
+  cv_iso$grid$ci_low[-keep_iso] <- NA_real_
+  cv_iso$grid$ci_high[-keep_iso] <- NA_real_
+  cv_iso$grid$band_low[-keep_iso] <- NA_real_
+  cv_iso$grid$band_high[-keep_iso] <- NA_real_
+  stopifnot(identical(plot(cv_iso), cv_iso))
+
+  tg_one <- margotrs_targeting(sc, df, score = "pred", q = 0.5, cutpoints = stats::median(df$pred),
+                               id = "id", weight = "w", cluster = "cl")
+  stopifnot(identical(plot(tg_one, which = "both"), tg_one))
+
+  sc_pm <- sc
+  sc_pm$estimand <- "policy_mean"
+  sc_pm$reference <- NA_character_
+  sc_pm$action_scores <- NULL
+  sg_pm <- margotrs_subgroups(sc_pm, df, group = "grp", id = "id", weight = "w", cluster = "cl")
+  stopifnot(identical(plot(sg_pm), sg_pm))
 
   sg_nc <- margotrs_subgroups(sc, df, group = "grp", contrasts = "none",
                               id = "id", weight = "w", cluster = "cl")

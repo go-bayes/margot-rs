@@ -149,8 +149,15 @@ surv_fit$restricted_time                                # RMTL (plus RMST when c
 surv_eif <- margotrs_eif(surv_fit, horizon = 4L, arm = "shifted")
 
 # 7. baseline policy heterogeneity (prespecified CATE + held-out targeting/policy value; see site/heterogeneity.qmd)
-#    Use report_detail = "scores" on margotrs_lmtp_paired() or margotrs_lmtp_policy_mean() (not survival fits).
-sc   <- margotrs_scores(fit, outcome = "y_cont", policy = "shift_up")
+#    Use a fit with report_detail = "scores" (and trim = 1.0, or pass allow_trimmed = TRUE on margotrs_scores()).
+het_fit <- margotrs_lmtp_paired(
+  spec = spec, outcomes = "y_cont", outcome_kinds = "continuous",
+  policies = policies["shift_up"], outcome_data = outcomes_df,
+  final_masks = "r4", learners = learners, folds = 10L, inner_folds = 5L,
+  trim = 1.0, report_detail = "scores", seed = 2026L, threads = 10L,
+  out_dir = file.path(study_out, "het_scores"), law_store_dir = law_store
+)
+sc   <- margotrs_scores(het_fit, outcome = "y_cont", policy = "shift_up")
 sg   <- margotrs_subgroups(sc, blind_df, group = "baseline_group", id = "pid", weight = "wt", cluster = "cluster_id")
 cv   <- margotrs_curve(sc, blind_df, modifier = "w1", at = seq(-2, 2, by = 0.25),
                        basis = "ns", knots = c(-0.5, 0.5), boundary_knots = c(-2, 2),

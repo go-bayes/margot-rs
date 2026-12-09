@@ -10,6 +10,8 @@
   show_band = TRUE,
   show_pointwise = TRUE,
   main = NULL,
+  xlim = c(0, 1),
+  ylim = NULL,
   ...
 )
 }
@@ -25,6 +27,12 @@
 available (default \code{TRUE}).}
 
 \item{main}{Optional title (single-panel mode) or outer title (\code{which = "both"}).}
+
+\item{xlim}{Optional length-2 numeric x-axis limits (default \code{c(0, 1)}).}
+
+\item{ylim}{Optional length-2 numeric y-axis limits (applied to the plotted
+panel in single-panel mode, or both panels when supplied with
+\code{which = "both"}).}
 
 \item{...}{Additional graphical arguments passed to \code{\link[graphics:plot]{graphics::plot()}}.}
 }

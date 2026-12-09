@@ -31,13 +31,13 @@ margotrs_targeting(x, ...)
   reference = NULL,
   ref = NULL,
   conf_level = 0.95,
-  band_draws = 10000L,
-  band_seed = 1L,
   allow_partial = FALSE,
   allow_degraded = FALSE,
   allow_trimmed = FALSE,
   bin = NULL,
-  ...
+  ...,
+  band_draws = 10000L,
+  band_seed = 1L
 )
 }
 \arguments{
@@ -97,14 +97,16 @@ is a \code{"margotrs_fit"} or path).}
 
 \item{conf_level}{Confidence level in \verb{(0, 1)} (default \code{0.95}).}
 
-\item{band_draws}{Number of Gaussian multiplier draws for simultaneous sup-t
-bands across fixed-cutpoint TOC and Qini tiers (default \code{10000L}).}
-
-\item{band_seed}{Deterministic 32-bit integer seed for simultaneous sup-t
-bands (default \code{1L}); caller RNG state is preserved.}
-
 \item{allow_partial, allow_degraded, allow_trimmed}{Logical override flags
 (all default \code{FALSE}).}
+
+\item{band_draws}{Number of Gaussian multiplier draws for simultaneous sup-t
+bands across fixed-cutpoint TOC and Qini tiers (default \code{10000L}; pass
+\code{NULL} to scale automatically with \code{conf_level}). Must be named.}
+
+\item{band_seed}{Deterministic 32-bit integer seed for simultaneous sup-t
+bands (default \code{1L}); caller RNG state and normal cache are untouched.
+Must be named.}
 }
 \value{
 An object of class \code{"margotrs_targeting"} containing \code{qini}, \code{toc},

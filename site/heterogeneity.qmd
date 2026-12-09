@@ -137,7 +137,7 @@ print(sg)
 plot(sg)
 ```
 
-In this cohort (`n = 2,400`, `600` clusters), the shift effect rises cleanly across baseline groups: `-0.005` (`SE = 0.073`) in `low`, `+0.047` (`SE = 0.085`) in `moderate`, and `+0.390` (`SE = 0.091`) in `high`. Both contrasts against `high` clear conventional and simultaneous thresholds (`high - low = +0.395`, `SE = 0.113`, $p = 0.0005$; `high - moderate = +0.343`, `SE = 0.126`, $p = 0.0067$; simultaneous sup-$t$ critical values `2.40` for groups and `2.34` for contrasts).
+In this cohort (`n = 2,400`, `600` clusters), the shift effect rises cleanly across baseline groups: `-0.005` (`SE = 0.073`) in `low`, `+0.047` (`SE = 0.085`) in `moderate`, and `+0.390` (`SE = 0.091`) in `high`. Both contrasts against `high` clear conventional and simultaneous thresholds (`high - low = +0.395`, `SE = 0.113`, $p = 0.0005$; `high - moderate = +0.343`, `SE = 0.126`, $p = 0.0067$; simultaneous sup-$t$ critical values `2.41` for groups and `2.38` for contrasts).
 
 ![Diagnostic base-R forest plot of prespecified baseline subgroup estimates showing pointwise 95% Wald intervals, simultaneous 95% sup-t bands, zero reference line, and marginal ATE.](assets/fig_het_subgroups.png)
 
@@ -164,7 +164,7 @@ cv$contrasts[, c("contrast", "estimate", "std_error", "ci_low", "ci_high", "band
 plot(cv)
 ```
 
-The joint constancy test strongly rejects a flat effect across `age_z` ($\chi^2(3) = 20.46$, $p = 0.00014$), with a simultaneous 95% sup-$t$ critical value of `2.695` across the 17 grid points (sharper than the Scheffé bound $\sqrt{\chi^2_{4, 0.95}} = 3.08$). The projected contrast between `age_z = +1` and `age_z = -1` is `+0.531` (`SE = 0.143`, 95% pointwise CI `[0.251, 0.812]`, 95% simultaneous band `[0.214, 0.848]`, $p = 0.00020$). Notice that `plot(cv)` also surfaces the maximum single-unit variance share in the subtitle (`max share 57.3%` at the extreme untrimmed boundary), signalling immediately when trimming or closer support inspection is warranted.
+The joint constancy test strongly rejects a flat effect across `age_z` ($\chi^2(3) = 20.46$, $p = 0.00014$), with a simultaneous 95% sup-$t$ critical value of `2.722` across the 17 grid points (sharper than the Scheffé bound $\sqrt{\chi^2_{4, 0.95}} = 3.08$). The projected contrast between `age_z = +1` and `age_z = -1` is `+0.531` (`SE = 0.143`, 95% pointwise CI `[0.251, 0.812]`, 95% simultaneous band `[0.209, 0.854]`, $p = 0.00020$). Notice that `plot(cv)` also surfaces the maximum single-unit variance share in the subtitle (`max share 57.3%` at the extreme untrimmed boundary), signalling immediately when trimming or closer support inspection is warranted.
 
 ![Diagnostic base-R curve plot of the natural-spline projection across age_z showing nested 95% pointwise Wald CI and 95% simultaneous sup-t band, zero line, and marginal ATE.](assets/fig_het_curve.png)
 
@@ -250,7 +250,7 @@ plot(tg, main = "Held-out targeting evaluation (development cutpoints)")
 On the independent evaluation split (`n = 1,200`, `300` clusters, `disjointness = verified_ids_clusters`):
 
 - **Qini targeting area:** `+0.0743` (`SE = 0.0228`, $p = 0.0011$), demonstrating strong prioritisation over random allocation.
-- **BLP calibration slope:** `0.911` (`SE = 0.306`, test against $0$: $p_0 = 0.0029$; test against $1$: $p_1 = 0.770$), confirming well-calibrated predicted effect magnitudes on the outcome scale.
+- **BLP calibration slope:** `0.911` (`SE = 0.306`, test against $0$: $p_0 = 0.0029$; test against $1$: $p_1 = 0.770$), so the slope is positive and its 95% confidence interval (`[0.311, 1.510]`) includes 1.
 - **Held-out MSPE reduction (vs development ATE):** `+0.0887` (`SE = 0.0663`, $p = 0.181$).
 - **TOC simultaneous sup-$t$ band (`sup-t = 2.53`):** The entire 95% simultaneous band lies strictly above `0` from `q = 0.2` through `q = 0.8`.
 

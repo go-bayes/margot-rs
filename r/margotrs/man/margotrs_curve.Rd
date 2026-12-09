@@ -28,13 +28,13 @@ margotrs_curve(x, ...)
   ref = NULL,
   arm = NULL,
   conf_level = 0.95,
-  band_draws = 10000L,
-  band_seed = 1L,
   allow_partial = FALSE,
   allow_degraded = FALSE,
   allow_trimmed = FALSE,
   bin = NULL,
-  ...
+  ...,
+  band_draws = 10000L,
+  band_seed = 1L
 )
 }
 \arguments{
@@ -82,14 +82,16 @@ in \code{data} (required when the fitted report uses cluster sampling).}
 
 \item{conf_level}{Confidence level in \verb{(0, 1)} (default \code{0.95}).}
 
-\item{band_draws}{Number of Gaussian multiplier draws for the simultaneous
-sup-t band across \code{at} and optional \code{contrasts} (default \code{10000L}).}
-
-\item{band_seed}{Deterministic 32-bit integer seed for the simultaneous
-sup-t band (default \code{1L}); caller RNG state is preserved.}
-
 \item{allow_partial, allow_degraded, allow_trimmed}{Logical flags (all default
 \code{FALSE}).}
+
+\item{band_draws}{Number of Gaussian multiplier draws for the simultaneous
+sup-t band across \code{at} and optional \code{contrasts} (default \code{10000L}; pass
+\code{NULL} to scale automatically with \code{conf_level}). Must be named.}
+
+\item{band_seed}{Deterministic 32-bit integer seed for the simultaneous
+sup-t band (default \code{1L}); caller RNG state and normal cache are untouched.
+Must be named.}
 }
 \value{
 An object of class \code{"margotrs_curve"} containing \code{grid}, \code{grid_vcov},

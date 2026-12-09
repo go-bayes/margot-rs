@@ -9,6 +9,8 @@ These documents define a proposed first Rust LMTP analysis and the interfaces ne
 
 The first profile uses two exposure occasions, a three-level ordinal exposure, a one-level decrease policy and a natural-course comparator. Baseline weights and monotone dropout are part of the initial design. The mathematical reference and the named capped analysis profile have distinct guarantees and result identities.
 
+For discrete-time survival and competing-risks cumulative incidence, see [Discrete-time survival and competing risks](survival.md). The derivation covers absorbing risk sets, single-pass stage-one laws, backward SDR, RMST/RMTL influence functions and monotone curve projection.
+
 For the Rust components and tests that implement these specifications, see the [implementation and test catalogue](../implementation/progress-and-test-catalogue.md).
 
 ## Requirements and corresponding tests

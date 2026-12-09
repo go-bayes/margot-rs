@@ -2277,8 +2277,8 @@ test_heterogeneity_stage2_offline <- function() {
   stopifnot(all(sg_dt$groups$interval_status == "approximate_degraded_laws"))
   sp_rng <- margotrs_split_clusters(atom_df, id = "id", cluster = "cl", prop = 0.5, seed = 7L)
   stopifnot(is.character(sp_rng$rng_kind), length(sp_rng$rng_kind) >= 2L)
-  # Extreme weight-scale invariance (w * 1e308) in subgroups (including na_action = "stratum") and curves
-  df_bigw <- atom_df; df_bigw$w_big <- atom_df$w * 1e308
+  # Extreme weight-scale invariance (w / max(w) * 1e308 -> finite entries, overflowing raw sum)
+  df_bigw <- atom_df; df_bigw$w_big <- (atom_df$w / max(atom_df$w)) * 1e308
   df_bigw$g_na <- ifelse(seq_len(nrow(df_bigw)) <= 2L, NA_character_, as.character(df_bigw$assign))
   sg_ref_na <- margotrs_subgroups(sc_atom, df_bigw, group = "g_na", na_action = "stratum",
                                   id = "id", weight = "w", cluster = "cl")

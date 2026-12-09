@@ -841,37 +841,35 @@
   estimation_mode <- if (single_arm) "single_arm" else "paired"
   run_id <- .margotrs_new_run_id()
   policy_def_json <- function(pol, compiled) {
-    # Store strictly data-free policy definitions (never participant-level shifted values)
-    # including treatment occasion count and exposure domain so cross-cohort comparisons match
-    # identical interventions and reject different waves or shift directions.
-    obj <- if (is_continuous) {
+    # Store strictly data-free canonical policy definitions (never participant-level shifted values
+    # and never user closure source) including resolved active waves and exposure domain.
+    all_waves <- seq_len(as.integer(spec$waves))
+    if (is_continuous) {
       if (is.null(pol) || identical(compiled$kind, "natural")) {
-        list(exposure_type = "continuous", waves = as.integer(spec$waves), kind = "natural")
+        obj <- list(exposure_type = "continuous", waves = as.integer(spec$waves), kind = "natural")
       } else if (identical(pol$kind, "shift_continuous")) {
-        list(
+        act_w <- if (is.null(pol$waves)) all_waves else as.integer(pol$waves)
+        delta_vec <- if (length(pol$delta) == 1L) rep(as.numeric(pol$delta), length(act_w)) else as.numeric(pol$delta)
+        obj <- list(
           exposure_type = "continuous", waves = as.integer(spec$waves),
-          kind = "shift_continuous", delta = pol$delta, min = pol$min, max = pol$max,
-          boundary = pol$boundary, active_waves = pol$waves,
+          kind = "shift_continuous", delta = delta_vec, min = pol$min, max = pol$max,
+          boundary = pol$boundary, active_waves = act_w,
           allow_singular_shift = isTRUE(pol$allow_singular_shift)
         )
       } else if (identical(pol$kind, "threshold")) {
-        list(
+        act_w <- if (is.null(pol$waves)) all_waves else as.integer(pol$waves)
+        obj <- list(
           exposure_type = "continuous", waves = as.integer(spec$waves),
           kind = "threshold", lower = pol$lower, upper = pol$upper,
-          active_waves = pol$waves, allow_singular_shift = isTRUE(pol$allow_singular_shift)
-        )
-      } else if (identical(pol$kind, "policy_fn")) {
-        list(
-          exposure_type = "continuous", waves = as.integer(spec$waves),
-          kind = "policy_fn", active_waves = pol$waves,
-          allow_singular_shift = isTRUE(pol$allow_singular_shift),
-          label = pol$label, body = paste(deparse(pol$fn), collapse = "\n")
+          active_waves = act_w, allow_singular_shift = isTRUE(pol$allow_singular_shift)
         )
       } else {
-        list(exposure_type = "continuous", waves = as.integer(spec$waves), kind = as.character(pol$kind))
+        # Custom user closures (policy_fn) cannot be canonically compared across environments
+        # without risking closure-captured data or literal leaks into manifest.json.
+        return(NA_character_)
       }
     } else {
-      list(
+      obj <- list(
         exposure_type = "discrete",
         waves = as.integer(spec$waves),
         exposure_domain = as.integer(exposure_domain),

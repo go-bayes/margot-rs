@@ -603,7 +603,7 @@
   }
   inference <- match.arg(inference, c("interval_required", "point_allowed", "point_only"))
   combiner <- match.arg(combiner, c("simplex", "normalised_nnls"))
-  report_detail <- match.arg(report_detail, c("eif", "compact", "full"))
+  report_detail <- match.arg(report_detail, c("eif", "scores", "compact", "full"))
   .margotrs_flag(retain_stage_predictions, "retain_stage_predictions")
   .margotrs_flag(continue_on_outcome_error, "continue_on_outcome_error")
   .margotrs_flag(fail_on_degraded_exposure_law, "fail_on_degraded_exposure_law")
@@ -850,6 +850,11 @@
     n_participants = spec$n_participants,
     independent_units = spec$independent_units,
     sampling_unit = spec$sampling_unit,
+    cohort_design_digest = .margotrs_cohort_design_digest(
+      spec$participant_ids,
+      if (!is.null(spec$weight)) spec$data[[spec$weight]] else NULL,
+      spec$cluster_ids
+    ),
     outcomes = as.character(resolved_outcomes$all_outcomes),
     outcome_kinds = as.list(resolved_outcomes$outcome_kinds),
     policies = as.character(policy_names),
@@ -1247,7 +1252,9 @@ margotrs_lmtp_positivity <- function(
 #'   `allow_in_repo = TRUE`).
 #' @param checkpoint_dir,law_store_dir Optional checkpoint and shared law store
 #'   directories (`law_store_dir` defaults to `file.path(out_dir, ".law_store")`).
-#' @param report_detail `"eif"` (default), `"compact"`, or `"full"`.
+#' @param report_detail `"eif"` (default), `"scores"` (retains compact arm
+#'   participant scores and outer fold membership alongside EIFs for
+#'   heterogeneity analyses), `"compact"`, or `"full"`.
 #' @param continue_on_outcome_error Logical flag (default `TRUE`).
 #' @param fail_on_degraded_exposure_law,fail_on_degraded_nuisance_law Logical
 #'   flags (default `TRUE`).
@@ -1284,7 +1291,7 @@ margotrs_lmtp_paired <- function(
   out_dir,
   checkpoint_dir = NULL,
   law_store_dir = NULL,
-  report_detail = c("eif", "compact", "full"),
+  report_detail = c("eif", "scores", "compact", "full"),
   continue_on_outcome_error = TRUE,
   fail_on_degraded_exposure_law = TRUE,
   fail_on_degraded_nuisance_law = TRUE,
@@ -1385,7 +1392,7 @@ margotrs_lmtp_policy_mean <- function(
   out_dir,
   checkpoint_dir = NULL,
   law_store_dir = NULL,
-  report_detail = c("eif", "compact", "full"),
+  report_detail = c("eif", "scores", "compact", "full"),
   retain_stage_predictions = FALSE,
   continue_on_outcome_error = TRUE,
   fail_on_degraded_exposure_law = TRUE,

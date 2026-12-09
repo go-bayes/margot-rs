@@ -848,9 +848,12 @@ impl BatchRunInput {
     }
 
     pub fn run_with_options(mut self, options: &PipelineOptions) -> Result<BatchRunReport> {
-        if self.config.report_detail == ReportDetail::Eif {
+        if matches!(
+            self.config.report_detail,
+            ReportDetail::Eif | ReportDetail::Scores
+        ) {
             return Err(EngineError::Invalid(
-                "report_detail = \"eif\" requires schema version 2".into(),
+                "report_detail = \"eif\" or \"scores\" requires schema version 2".into(),
             ));
         }
         if options.law_store_dir.is_some() {
@@ -2071,7 +2074,7 @@ impl MultiWaveBatchRunInput {
         spill_parent: Option<&Path>,
         writer: &mut impl Write,
     ) -> Result<bool> {
-        if !self.config.fitting.report_detail.is_full() {
+        if !self.config.fitting.report_detail.keeps_scores() {
             let report = self.run_with_options(options)?;
             let partial = report.status == "partial";
             serde_json::to_writer(&mut *writer, &report)
@@ -2164,7 +2167,7 @@ impl MultiWaveSingleArmBatchRunInput {
         spill_parent: Option<&Path>,
         writer: &mut impl Write,
     ) -> Result<bool> {
-        if !self.config.base.fitting.report_detail.is_full() {
+        if !self.config.base.fitting.report_detail.keeps_scores() {
             let report = self.run_with_options(options)?;
             let partial = report.status == "partial";
             serde_json::to_writer(&mut *writer, &report)

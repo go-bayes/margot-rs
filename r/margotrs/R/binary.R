@@ -40,7 +40,13 @@
   resolved
 }
 
+.margotrs_version_cache <- new.env(parent = emptyenv())
+
 .margotrs_query_version <- function(bin_path) {
+  fi <- file.info(bin_path)
+  cache_key <- paste(bin_path, fi$size, as.numeric(fi$mtime), sep = "|")
+  cached <- .margotrs_version_cache[[cache_key]]
+  if (!is.null(cached)) return(cached)
   out <- tryCatch(
     suppressWarnings(system2(bin_path, "--version", stdout = TRUE, stderr = TRUE)),
     error = function(e) stop("failed to execute margot-rs --version at ", bin_path, ": ", conditionMessage(e), call. = FALSE)
@@ -55,11 +61,13 @@
   if (length(hit) < 3L) {
     stop("unexpected margot-rs --version output at ", bin_path, ": ", line, call. = FALSE)
   }
-  list(
+  info <- list(
     engine_version = hit[[2L]],
     schema_version = as.integer(hit[[3L]]),
     raw = line
   )
+  .margotrs_version_cache[[cache_key]] <- info
+  info
 }
 
 #' Report package and engine versions
@@ -143,12 +151,14 @@ margotrs_version <- function(bin = NULL) {
 }
 
 .margotrs_inspect_projection <- function(report_path, bin, include_eif = FALSE,
-                                         include_stage_predictions = FALSE, outcome = NULL) {
+                                         include_stage_predictions = FALSE,
+                                         include_scores = FALSE, outcome = NULL) {
   stdout <- tempfile(fileext = ".json")
   on.exit(unlink(stdout), add = TRUE)
   args <- c("inspect", report_path, "--format", "json")
   if (isTRUE(include_eif)) args <- c(args, "--include-eif")
   if (isTRUE(include_stage_predictions)) args <- c(args, "--include-stage-predictions")
+  if (isTRUE(include_scores)) args <- c(args, "--include-scores")
   if (!is.null(outcome)) args <- c(args, paste0("--outcome=", outcome))
   .margotrs_call(bin, args, stdout)
   jsonlite::read_json(stdout, simplifyVector = FALSE)

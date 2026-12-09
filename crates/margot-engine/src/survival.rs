@@ -1325,6 +1325,11 @@ impl SurvivalRunInput {
                 "required causal interval unavailable: supply weight_mechanism = \"known_baseline_rule\" for non-unit baseline weights or set inference = \"point_allowed\"".into(),
             ));
         }
+        if cfg.report_detail == crate::ReportDetail::Scores {
+            return Err(EngineError::Invalid(
+                "report_detail = \"scores\" is not supported for survival runs; use \"full\", \"eif\", or \"compact\"".into(),
+            ));
+        }
         let retain_contributions = cfg.report_detail.is_full();
         let retain_unit_d = cfg.report_detail.keeps_eif();
 

@@ -10,7 +10,7 @@ Description: Prepare outcome-free specifications, learner libraries and
     function extraction and tidy contrast summaries.
 License: MIT + file LICENSE
 Depends: R (>= 4.1.0)
-Imports: jsonlite (>= 1.8.0), stats, tools, utils
+Imports: jsonlite (>= 1.8.0), splines, stats, tools, utils
 Suggests: ife (>= 0.2.0), lmtp (>= 1.5.0)
 URL: https://github.com/go-bayes/margot-rs
 BugReports: https://github.com/go-bayes/margot-rs/issues

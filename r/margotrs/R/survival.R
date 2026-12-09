@@ -548,6 +548,11 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
   } else {
     NA_real_
   }
+  report_md5 <- if (!is.null(paths$report) && file.exists(paths$report)) {
+    unname(tools::md5sum(paths$report))
+  } else {
+    NULL
+  }
 
   # Keep the fit object lean in memory: do not retain raw per-unit report JSON.
   structure(
@@ -575,6 +580,7 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
         timings = report$timings,
         fingerprint = list(
           report_size = report_size,
+          report_md5 = report_md5,
           cohort_digest = as.character(.margotrs_or(report$cohort_digest, "")),
           fold_digest = as.character(.margotrs_or(report$fold_digest, "")),
           run_id = if (is.null(metadata$run_id)) NULL else as.character(metadata$run_id)
@@ -738,12 +744,17 @@ margotrs_lmtp_survival <- function(
   }
 
   out_dir <- .margotrs_assert_external_dir(out_dir, allow_in_repo = allow_in_repo)
-  if (dir.exists(out_dir)) {
-    if (!overwrite && length(list.files(out_dir, all.files = TRUE, no.. = TRUE)) > 0L) {
-      stop("out_dir already exists and is non-empty; pass overwrite = TRUE to replace", call. = FALSE)
-    }
-  } else {
+  if (!dir.exists(out_dir)) {
     dir.create(out_dir, recursive = TRUE, showWarnings = FALSE)
+  }
+  lock_dir <- file.path(out_dir, ".margot-client.lock")
+  if (!dir.create(lock_dir, showWarnings = FALSE)) {
+    stop("out_dir is locked by another margot-rs run: ", out_dir, call. = FALSE)
+  }
+  on.exit(unlink(lock_dir, recursive = TRUE, expand = FALSE), add = TRUE)
+  existing_entries <- setdiff(list.files(out_dir, all.files = TRUE, no.. = TRUE), ".margot-client.lock")
+  if (!overwrite && length(existing_entries) > 0L) {
+    stop("out_dir already exists and is non-empty; pass overwrite = TRUE to replace", call. = FALSE)
   }
 
   bin_path <- .margotrs_locate_bin(bin = bin)
@@ -1016,6 +1027,10 @@ margotrs_eif.margotrs_lmtp_survival_fit <- function(
     if (!is.finite(cur_sz) || !identical(cur_sz, fp$report_size)) {
       stop("report.json on disk no longer matches this survival fit (file size changed)", call. = FALSE)
     }
+  }
+  if (!is.null(fp$report_md5) && nzchar(fp$report_md5) &&
+      !identical(unname(tools::md5sum(rpath)), fp$report_md5)) {
+    stop("report.json on disk no longer matches this survival fit (content hash changed)", call. = FALSE)
   }
   rep_obj <- .margotrs_read_json(rpath)
   if (!is.null(fp$cohort_digest) && nzchar(fp$cohort_digest) &&

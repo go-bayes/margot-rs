@@ -1288,6 +1288,15 @@ impl SurvivalRunInput {
             Some(d) => d.min(max_h.saturating_sub(1)),
             None => if max_h <= 3 { max_h.saturating_sub(1) } else { 1 },
         };
+        let planned_nodes = usize::from(cfg.inner_folds)
+            .checked_pow(effective_depth as u32)
+            .unwrap_or(usize::MAX);
+        if planned_nodes > 4096 {
+            return Err(EngineError::Invalid(format!(
+                "requested survival nesting depth {effective_depth} with inner_folds = {} exceeds maximum nested tree budget (4096 partitions per outer fold); lower nesting_depth_limit",
+                cfg.inner_folds
+            )));
+        }
 
         let folds = cohort.assign_folds(cfg.outer_folds, cfg.root_seed)?;
         let sampling_unit = if cohort.baseline_rows().next().is_some_and(|r| r.cluster.is_some()) {

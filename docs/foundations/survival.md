@@ -196,7 +196,7 @@ $$
 $$
 Passing these linear scores into the weighted cluster-robust estimator of [M5](mathematics.md) yields influence-function-based cross-horizon variance and paired-contrast intervals for $\mathrm{RMTL}_d(H) - \mathrm{RMTL}_e(H)$ and (when $D_t \equiv 0$) $\mathrm{RMST}_d(H) - \mathrm{RMST}_e(H)$.
 
-**Proof.** Linearity of weighted averages and of the efficient influence function under finite-dimensional linear combinations gives $D_i(\sum_h \Delta_h \theta_d(h)) = \sum_h \Delta_h D_i(\theta_d(h)) = \frac{w_i}{\bar w}(\hat\phi_i^{\mathrm{RMTL}, d} - \widehat{\mathrm{RMTL}}_d(\tau))$. Subtracting arm scores before centring accounts for both within-participant and within-cluster cross-horizon covariance. $\square$
+**Proof.** Linearity of weighted averages and of the efficient influence function under finite-dimensional linear combinations gives $D_i(\sum_h \Delta_h \theta_d(h)) = \sum_h \Delta_h D_i(\theta_d(h)) = \frac{w_i}{\bar w}(\hat\phi_i^{\mathrm{RMTL}, d} - \widehat{\mathrm{RMTL}}_d(H))$. Subtracting arm scores before centring accounts for both within-participant and within-cluster cross-horizon covariance. $\square$
 
 ### Monotone (isotonic) curve projection
 

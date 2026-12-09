@@ -106,15 +106,16 @@ margotrs_read <- function(path, bin = NULL) {
         stop("manifest.json and report.json disagree (policy mismatch); reload report.json directly", call. = FALSE)
       }
       ipath <- file.path(dir_path, "input.json")
-      if (!is.null(meta$input_md5) && nzchar(as.character(meta$input_md5)) && file_test("-f", ipath) &&
-          !identical(unname(tools::md5sum(ipath)), as.character(meta$input_md5))) {
-        stop("manifest.json and input.json disagree (input_md5 mismatch); reload report.json directly", call. = FALSE)
+      has_declared_input <- !is.null(meta$input_md5) && nzchar(as.character(meta$input_md5))
+      if (has_declared_input &&
+          (!file_test("-f", ipath) || !identical(unname(tools::md5sum(ipath)), as.character(meta$input_md5)))) {
+        stop("manifest.json and input.json disagree (input_md5 mismatch or missing input.json); reload report.json directly", call. = FALSE)
       }
       paths <- list(
         out_dir = dir_path,
         manifest = manifest_path,
         report = rpath,
-        input = if (file_test("-f", ipath)) ipath else NULL
+        input = if (has_declared_input && file_test("-f", ipath)) ipath else NULL
       )
       return(.margotrs_assemble_survival_fit(
         rep_obj,

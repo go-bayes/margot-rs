@@ -104,7 +104,10 @@ fn eval_survival_arm(
         };
         *h = p.factors[t].checked(arm, t, trim, state, arm_scores.threshold_slot(t))?;
     }
-    arm_scores.record(&p.factors, weight, |t| {
+    // Record cumulative weight over the at-risk prefix so early-absorbed rows retain their
+    // true cumulative factor rather than multiplying by post-absorption structural zeros.
+    let active_len = at_risk.iter().take(horizon).take_while(|&&ar| ar).count();
+    arm_scores.record(&p.factors[..active_len], weight, |t| {
         let next = if t + 1 == horizon {
             Some(f64::from(event[t]))
         } else if event[t] == 1 {
@@ -324,6 +327,10 @@ pub fn evaluate_linear_paired<'a>(
     let mut n_scores = ArmScores::new(units.len(), 1, spec.trim);
     s_scores.correction_shift = None;
     n_scores.correction_shift = None;
+    s_scores.max_unweighted = None;
+    s_scores.max_weighted = None;
+    n_scores.max_unweighted = None;
+    n_scores.max_weighted = None;
     for (&s, &n) in shifted_phi.iter().zip(natural_phi) {
         s_scores.augmented.push(finite(s)?);
         n_scores.augmented.push(finite(n)?);
@@ -361,6 +368,8 @@ pub fn evaluate_linear_single_arm<'a>(
         .collect();
     let mut scores = ArmScores::new(units.len(), 1, spec.trim);
     scores.correction_shift = None;
+    scores.max_unweighted = None;
+    scores.max_weighted = None;
     for &v in policy_phi {
         scores.augmented.push(finite(v)?);
     }

@@ -443,10 +443,40 @@ fn omitted_weight_mechanism_non_unit_weights_withholds_intervals_and_inspect_wor
     };
     let req_err = req_input.run().unwrap_err().to_string();
     assert!(
-        req_err.contains("interval unavailable"),
-        "expected interval unavailable error under IntervalRequired, got: {req_err}"
+        req_err.contains("weight_mechanism"),
+        "expected fail-fast weight_mechanism error under IntervalRequired, got: {req_err}"
     );
+    // observation_r3 is rejected for survival runs so q_t stays invariant across horizon sets.
+    let mut r3_cfg = cfg.clone();
+    r3_cfg.fitting.weight_mechanism = Some(WeightMechanism::KnownBaselineRule);
+    r3_cfg.fitting.observation_r3 = Some(vec![cand(Algorithm::Mean)]);
+    let r3_err = SurvivalRunInput {
+        schema_version: SURVIVAL_SCHEMA,
+        cohort: cohort.clone(),
+        natural: Some(MultiWavePolicyImages::Shared(vec![0, 1])),
+        shift: Some(MultiWavePolicyImages::Shared(vec![1, 1])),
+        policy: None,
+        config: r3_cfg,
+    }
+    .run()
+    .unwrap_err()
+    .to_string();
+    assert!(r3_err.contains("observation_r3"));
+
+    // Omitted trim_scope in JSON defaults to PerOccasionPositive when trim < 1, while explicit pooled_all sticks.
+    let mut cfg_json = serde_json::to_value(&cfg).unwrap();
+    cfg_json.as_object_mut().unwrap().remove("trim_scope");
+    let parsed_default: SurvivalRunConfig = serde_json::from_value(cfg_json.clone()).unwrap();
+    assert_eq!(parsed_default.fitting.trim.scope(), TrimScope::PerOccasionPositive);
+    cfg_json
+        .as_object_mut()
+        .unwrap()
+        .insert("trim_scope".into(), serde_json::json!("pooled_all"));
+    let parsed_explicit: SurvivalRunConfig = serde_json::from_value(cfg_json).unwrap();
+    assert_eq!(parsed_explicit.fitting.trim.scope(), TrimScope::PooledAll);
+
     cfg.fitting.inference = InferenceRequest::PointAllowed;
+    cfg.fitting.report_detail = ReportDetail::Full;
     let input = SurvivalRunInput {
         schema_version: SURVIVAL_SCHEMA,
         cohort,
@@ -456,15 +486,22 @@ fn omitted_weight_mechanism_non_unit_weights_withholds_intervals_and_inspect_wor
         config: cfg,
     };
     let report = input.run().unwrap();
-    // Header echoes config and prefix horizons [1, 2] still produce RMTL & RMST.
+    // Header echoes config, policy provenance, and prefix horizons [1, 2] produce RMTL & RMST.
     assert_eq!(report.horizons, vec![1, 2]);
     assert_eq!(report.outer_folds, 3);
     assert_eq!(report.inner_folds, 2);
     assert_eq!(report.root_seed, 42);
     assert_eq!(report.trim_scope, TrimScope::PerOccasionPositive);
     assert!((report.trim - 0.95).abs() < 1e-12);
+    assert_eq!(report.reference_is_natural, Some(true));
+    assert_eq!(report.policy_descriptions.get("natural").map(String::as_str), Some("natural"));
     assert!(report.rmtl.is_some());
     assert!(report.rmst.is_some());
+    // RMTL/RMST linear summaries must report None (not Some(0.0)) for max_cumulative_weight_*.
+    if let Some(SurvivalLinearSummary::Paired { shifted, .. }) = &report.rmtl {
+        assert!(shifted.diagnostics.max_cumulative_weight_unweighted.is_none());
+        assert!(shifted.diagnostics.max_cumulative_weight_weighted.is_none());
+    }
     let tim = report.timings.as_ref().expect("timings recorded");
     assert!(tim.stage_one_laws_seconds >= 0.0 && tim.backward_sdr_seconds >= 0.0);
     // Omitted weight_mechanism with non-unit weights must withhold intervals.
@@ -474,12 +511,24 @@ fn omitted_weight_mechanism_non_unit_weights_withholds_intervals_and_inspect_wor
     assert!(h2.shifted_ci.standard_error.is_none());
     assert!(!h2.interval_unavailable_reasons.is_empty());
     assert!(!h2.cap_thresholds.is_empty());
-    // Inspect (summary + text) succeeds and strips EIFs; export refuses survival cleanly.
+    assert!(h2.shifted_ci.diagnostics.max_cumulative_weight_unweighted.is_some_and(|w| w > 0.0));
+    // Full report has augmented_outcome populated, and inspect summary strips ALL four per-unit maps.
+    assert!(!h2.shifted_ci.augmented_outcome.is_empty());
     let bytes = serde_json::to_vec(&report).unwrap();
     let summary = margot_engine::report_export::summary(&bytes).unwrap();
     let summary_json = serde_json::to_value(&summary).unwrap();
     assert_eq!(summary_json["report_type"], "survival");
-    assert!(summary_json["horizon_results"][0]["shifted_ci"]["unit_d"].is_null());
+    for field in ["unit_d", "participant_d", "augmented_outcome", "unit_u"] {
+        assert!(
+            summary_json["horizon_results"][0]["shifted_ci"][field].is_null(),
+            "inspect summary leaked {field} in horizon_results"
+        );
+        assert!(
+            summary_json["rmtl"]["shifted"][field].is_null(),
+            "inspect summary leaked {field} in rmtl"
+        );
+    }
+    assert!(summary_json["outer_membership"].is_null());
     let mut text = Vec::new();
     margot_engine::report_export::write_text(&mut text, &summary).unwrap();
     let rendered = String::from_utf8(text).unwrap();

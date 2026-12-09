@@ -249,7 +249,7 @@ margotrs_lmtp_survival_spec <- function(
       acol <- .margotrs_check_numeric_col(data[[exposures[[t]]]], exposures[[t]])
       ar <- acol[at_risk[[t]]]
       if (anyNA(ar)) stop("missing at-risk exposure in ", exposures[[t]], call. = FALSE)
-      if (identical(exposure_type, "discrete")) {
+      if (identical(exposure_type, "discrete") && length(ar) > 0L) {
         if (!.margotrs_integer_levels(ar)) {
           stop("discrete at-risk exposures must be finite integers in ", exposures[[t]], call. = FALSE)
         }
@@ -539,6 +539,16 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
   support_df <- if (length(supp_rows)) do.call(rbind, supp_rows) else data.frame()
   rownames(support_df) <- NULL
 
+  unavail_reasons <- unique(as.character(unlist(lapply(
+    report$horizon_results,
+    function(hr) hr$interval_unavailable_reasons
+  ))))
+  report_size <- if (!is.null(paths$report) && file.exists(paths$report)) {
+    as.numeric(file.info(paths$report)$size)
+  } else {
+    NA_real_
+  }
+
   # Keep the fit object lean in memory: do not retain raw per-unit report JSON.
   structure(
     list(
@@ -554,12 +564,20 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
         regularisation_status = report$regularisation_status,
         regularisation_note = report$regularisation_note,
         interval_status = report$interval_status,
+        interval_unavailable_reasons = unavail_reasons,
         trim_binding_warning = isTRUE(report$trim_binding_warning),
         monotone_projection_applied = report$monotone_projection_applied,
+        policy_descriptions = report$policy_descriptions,
         degraded_exposure_laws = report$degraded_exposure_laws,
         degraded_nuisance_laws = report$degraded_nuisance_laws,
         support = support_df,
-        timings = report$timings
+        timings = report$timings,
+        fingerprint = list(
+          report_size = report_size,
+          cohort_digest = as.character(.margotrs_or(report$cohort_digest, "")),
+          fold_digest = as.character(.margotrs_or(report$fold_digest, "")),
+          run_id = if (is.null(metadata$run_id)) NULL else as.character(metadata$run_id)
+        )
       ),
       metadata = metadata,
       paths = paths
@@ -668,6 +686,9 @@ margotrs_lmtp_survival <- function(
   }
   trim_scope <- .margotrs_normalise_trim_scope(trim, trim_scope)
 
+  if (spec$exposure_waves == 0L && (!is.null(policy) || !is.null(reference))) {
+    stop("censoring-only survival (exposures = NULL) does not accept policy or reference", call. = FALSE)
+  }
   if (is.null(paired)) {
     paired <- spec$exposure_waves > 0L && !is.null(policy)
   } else {
@@ -696,10 +717,16 @@ margotrs_lmtp_survival <- function(
   }
 
   if (!is.null(horizons)) {
-    horizons <- as.integer(horizons)
-    if (!length(horizons) || anyNA(horizons) || any(horizons < 1L | horizons > spec$tau)) {
-      stop("horizons must contain integers in 1..tau", call. = FALSE)
+    if (!.margotrs_integer_levels(horizons)) {
+      stop("horizons must contain finite integer values in 1..tau", call. = FALSE)
     }
+    horizons <- as.integer(horizons)
+    if (anyDuplicated(horizons) || any(horizons < 1L | horizons > spec$tau)) {
+      stop("horizons must contain unique integers in 1..tau", call. = FALSE)
+    }
+  }
+  if (!is.null(nesting_depth_limit)) {
+    nesting_depth_limit <- .margotrs_count(nesting_depth_limit, "nesting_depth_limit", 0L)
   }
   if (!is.null(interval_widths)) {
     interval_widths <- as.numeric(interval_widths)
@@ -751,7 +778,7 @@ margotrs_lmtp_survival <- function(
     inference = inference,
     record_timings = record_timings
   )
-  if (!identical(trim_scope, "pooled_all")) config$trim_scope <- trim_scope
+  if (trim < 1) config$trim_scope <- trim_scope
   if (!is.null(spec$weight_mechanism)) {
     config$weight_mechanism <- spec$weight_mechanism
   } else if (is.null(spec$weight)) {
@@ -759,7 +786,7 @@ margotrs_lmtp_survival <- function(
   }
   if (!is.null(horizons)) config$horizons <- I(as.integer(horizons))
   if (!is.null(interval_widths)) config$interval_widths <- I(as.numeric(interval_widths))
-  if (!is.null(nesting_depth_limit)) config$nesting_depth_limit <- as.integer(nesting_depth_limit)
+  if (!is.null(nesting_depth_limit)) config$nesting_depth_limit <- nesting_depth_limit
 
   .margotrs_write_survival_input(in_path, spec, natural_wire, shift_wire, policy_wire, config)
   args <- c("run-survival", in_path, "--out", rep_path, "--report-detail", report_detail)
@@ -775,8 +802,11 @@ margotrs_lmtp_survival <- function(
     }
   }
 
-  report <- .margotrs_read_json(rep_path)
+  # Read compact summary via Rust inspect so large per-unit EIF maps are never parsed into R RAM.
+  report <- .margotrs_inspect_json(rep_path, bin = bin_path)
+  run_id <- .margotrs_new_run_id()
   metadata <- list(
+    run_id = run_id,
     policy = policy_name,
     reference = reference_name,
     tau = spec$tau,
@@ -788,7 +818,7 @@ margotrs_lmtp_survival <- function(
     seed = as.integer(seed),
     pkg_version = .margotrs_pkg_version()
   )
-  manifest <- list(kind = "lmtp_survival", report = "report.json", metadata = metadata)
+  manifest <- list(kind = "lmtp_survival", run_id = run_id, report = "report.json", metadata = metadata)
   man_path <- file.path(out_dir, "manifest.json")
   .margotrs_write_json(manifest, man_path)
 
@@ -879,14 +909,58 @@ margotrs_eif.margotrs_lmtp_survival_fit <- function(
   if (is.null(rpath) || !file_test("-f", rpath)) {
     .margotrs_eif_unavailable_error("survival report.json is not available on disk")
   }
+  fp <- x$diagnostics$fingerprint
+  if (!is.null(fp$run_id) && nzchar(fp$run_id) && !is.null(x$paths$manifest)) {
+    if (!file_test("-f", x$paths$manifest)) {
+      stop("manifest.json on disk is missing; saved survival run was overwritten", call. = FALSE)
+    }
+    cur_man <- tryCatch(.margotrs_read_json(x$paths$manifest), error = function(e) NULL)
+    if (is.null(cur_man) || !identical(as.character(.margotrs_or(cur_man$run_id, "")), fp$run_id)) {
+      stop("saved survival run on disk no longer matches this fit (manifest run_id changed)", call. = FALSE)
+    }
+  }
+  if (!is.null(fp$report_size) && is.finite(fp$report_size)) {
+    cur_sz <- as.numeric(file.info(rpath)$size)
+    if (!is.finite(cur_sz) || !identical(cur_sz, fp$report_size)) {
+      stop("report.json on disk no longer matches this survival fit (file size changed)", call. = FALSE)
+    }
+  }
   rep_obj <- .margotrs_read_json(rpath)
+  if (!is.null(fp$cohort_digest) && nzchar(fp$cohort_digest) &&
+      !identical(as.character(.margotrs_or(rep_obj$cohort_digest, "")), fp$cohort_digest)) {
+    stop("report.json on disk no longer matches this survival fit (cohort_digest changed)", call. = FALSE)
+  }
+  if (!is.null(fp$fold_digest) && nzchar(fp$fold_digest) &&
+      !identical(as.character(.margotrs_or(rep_obj$fold_digest, "")), fp$fold_digest)) {
+    stop("report.json on disk no longer matches this survival fit (fold_digest changed)", call. = FALSE)
+  }
   hrs <- rep_obj$horizon_results
   match_idx <- which(vapply(hrs, function(hr) as.integer(hr$horizon) == target_h, logical(1)))
+  if (!length(match_idx)) {
+    stop("report.json on disk no longer contains horizon ", target_h, call. = FALSE)
+  }
   hr <- hrs[[match_idx[[1L]]]]
   est_obj <- if (paired) {
     if (identical(arm, "natural")) hr$natural_ci else hr$shifted_ci
   } else {
     hr$policy_ci
+  }
+  exp_est_name <- if (paired) {
+    if (identical(arm, "natural")) "cumulative_incidence_reference" else "cumulative_incidence_shifted"
+  } else {
+    "cumulative_incidence"
+  }
+  cached_row <- x$estimates[x$estimates$horizon == target_h & x$estimates$estimand == exp_est_name, , drop = FALSE]
+  if (nrow(cached_row) == 1L && is.finite(cached_row$estimate[[1L]]) && !is.null(est_obj$point)) {
+    if (abs(as.numeric(est_obj$point) - cached_row$estimate[[1L]]) > 1e-10 * max(1, abs(cached_row$estimate[[1L]]))) {
+      stop("report.json on disk no longer matches this survival fit (estimate changed)", call. = FALSE)
+    }
+  }
+  if (length(hr$interval_unavailable_reasons) > 0L) {
+    .margotrs_eif_unavailable_error(
+      "cannot extract survival EIF when causal intervals are unavailable: ",
+      paste(unlist(hr$interval_unavailable_reasons), collapse = ", ")
+    )
   }
   ud <- est_obj$unit_d
   if (is.null(ud) || !length(ud)) {

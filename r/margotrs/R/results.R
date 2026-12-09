@@ -76,8 +76,10 @@ margotrs_read <- function(path, bin = NULL) {
     if (identical(kind, "lmtp_survival")) {
       rpath <- file.path(dir_path, as.character(.margotrs_or(man$report, "report.json")))
       if (!file_test("-f", rpath)) stop("missing report.json in ", dir_path, call. = FALSE)
-      rep_obj <- .margotrs_read_json(rpath)
+      # Use Rust inspect summary so large EIF maps are never materialized in R memory.
+      rep_obj <- .margotrs_inspect_json(rpath, bin = bin_path)
       meta <- man$metadata
+      if (is.null(meta$run_id) && !is.null(man$run_id)) meta$run_id <- man$run_id
       ipath <- file.path(dir_path, "input.json")
       paths <- list(
         out_dir = dir_path,
@@ -137,19 +139,25 @@ margotrs_read <- function(path, bin = NULL) {
   }
   summary_rep <- .margotrs_inspect_json(rpath, bin = bin_path)
   if (identical(summary_rep$report_type, "survival")) {
-    rep_obj <- .margotrs_read_json(rpath)
     ipath <- file.path(dir_path, "input.json")
-    paired <- identical(rep_obj$estimation_mode, "survival_paired")
+    paired <- identical(summary_rep$estimation_mode, "survival_paired")
+    ref_label <- if (!paired) {
+      NA_character_
+    } else if (isTRUE(summary_rep$reference_is_natural)) {
+      "natural"
+    } else {
+      "reference"
+    }
     meta <- list(
       policy = "policy",
-      reference = if (paired) "natural" else NA_character_,
-      tau = as.integer(.margotrs_or(rep_obj$occasions, NA_integer_)),
-      exposure_waves = as.integer(.margotrs_or(rep_obj$exposure_waves, NA_integer_)),
-      has_competing = isTRUE(rep_obj$has_competing),
-      trim = as.numeric(.margotrs_or(rep_obj$trim, NA_real_)),
-      trim_scope = as.character(.margotrs_or(rep_obj$trim_scope, NA_character_)),
-      folds = as.integer(.margotrs_or(rep_obj$outer_folds, NA_integer_)),
-      seed = as.integer(.margotrs_or(rep_obj$root_seed, NA_integer_)),
+      reference = ref_label,
+      tau = as.integer(.margotrs_or(summary_rep$occasions, NA_integer_)),
+      exposure_waves = as.integer(.margotrs_or(summary_rep$exposure_waves, NA_integer_)),
+      has_competing = isTRUE(summary_rep$has_competing),
+      trim = as.numeric(.margotrs_or(summary_rep$trim, NA_real_)),
+      trim_scope = as.character(.margotrs_or(summary_rep$trim_scope, NA_character_)),
+      folds = as.integer(.margotrs_or(summary_rep$outer_folds, NA_integer_)),
+      seed = as.integer(.margotrs_or(summary_rep$root_seed, NA_integer_)),
       pkg_version = .margotrs_pkg_version()
     )
     paths <- list(
@@ -159,7 +167,7 @@ margotrs_read <- function(path, bin = NULL) {
       input = if (file_test("-f", ipath)) ipath else NULL
     )
     return(.margotrs_assemble_survival_fit(
-      rep_obj,
+      summary_rep,
       policy_name = meta$policy,
       reference_name = meta$reference,
       paths = paths,

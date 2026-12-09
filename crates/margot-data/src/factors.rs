@@ -243,11 +243,14 @@ impl MultiWaveCap {
 
     /// Fit caps for discrete-time survival step factors where an observed interval
     /// may transition to `Unreached` on the next interval via an absorbing event.
+    /// Set `allow_initial_unreached = true` when fitting a suffix window starting after
+    /// interval 0 where some rows have already exited.
     pub fn fit_survival_with_trim(
         arm: &str,
         scope: CapScope,
         rows: &[Vec<RawJointStepFactor>],
         trim: Trim,
+        allow_initial_unreached: bool,
     ) -> Result<Option<Self>> {
         if !trim.is_trimmed() {
             return Ok(None);
@@ -256,8 +259,15 @@ impl MultiWaveCap {
         if !(1..=crate::MAX_OCCASIONS).contains(&waves) {
             return Err(DataError("invalid cap pool width"));
         }
-        let (thresholds, counts) =
-            fit_cap_thresholds(arm, &scope, rows, waves, trim, false, true)?;
+        let (thresholds, counts) = fit_cap_thresholds(
+            arm,
+            &scope,
+            rows,
+            waves,
+            trim,
+            allow_initial_unreached,
+            true,
+        )?;
         Ok(Some(Self {
             arm: arm.into(),
             scope,

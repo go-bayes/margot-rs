@@ -1388,6 +1388,8 @@ enum FilterContainer {
     LearningObj,
     CandidateObj,
     EstimateObj,
+    SurvivalHorizonObj,
+    SurvivalLinearObj,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1437,6 +1439,8 @@ fn filter_field_action(container: FilterContainer, key: &str, opts: FilterOption
             "natural" | "shift" | "contrast" | "policy" => {
                 FilterAction::DescendObject(FilterContainer::EstimateObj)
             }
+            "horizon_results" => FilterAction::DescendArray(FilterContainer::SurvivalHorizonObj),
+            "rmtl" | "rmst" => FilterAction::DescendObject(FilterContainer::SurvivalLinearObj),
             _ => FilterAction::Copy,
         },
         // Keys in `outcomes` are arbitrary user outcome labels: never skip them unless filtered by --outcome.
@@ -1472,6 +1476,8 @@ fn filter_field_action(container: FilterContainer, key: &str, opts: FilterOption
             "natural" | "shift" | "contrast" | "policy" => {
                 FilterAction::DescendObject(FilterContainer::EstimateObj)
             }
+            "horizon_results" => FilterAction::DescendArray(FilterContainer::SurvivalHorizonObj),
+            "rmtl" | "rmst" => FilterAction::DescendObject(FilterContainer::SurvivalLinearObj),
             _ => FilterAction::Copy,
         },
         FilterContainer::FactorsObj => match key {
@@ -1490,6 +1496,18 @@ fn filter_field_action(container: FilterContainer, key: &str, opts: FilterOption
         FilterContainer::EstimateObj => match key {
             "augmented_outcome" => FilterAction::Skip,
             "participant_d" | "unit_d" | "unit_u" if !opts.include_eif => FilterAction::Skip,
+            _ => FilterAction::Copy,
+        },
+        FilterContainer::SurvivalHorizonObj => match key {
+            "shifted_ci" | "natural_ci" | "contrast_ci" | "policy_ci" => {
+                FilterAction::DescendObject(FilterContainer::EstimateObj)
+            }
+            _ => FilterAction::Copy,
+        },
+        FilterContainer::SurvivalLinearObj => match key {
+            "shifted" | "natural" | "contrast" | "policy" => {
+                FilterAction::DescendObject(FilterContainer::EstimateObj)
+            }
             _ => FilterAction::Copy,
         },
     }
@@ -2137,37 +2155,10 @@ pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<
                 header.schema_version
             )));
         }
-        let mut rep: crate::SurvivalRunReport = serde_json::from_slice(&filtered)?;
-        let clear_est = |e: &mut crate::pipeline::Estimate| {
-            e.unit_d.clear();
-            e.participant_d.clear();
-        };
-        for hr in &mut rep.horizon_results {
-            match hr {
-                crate::SurvivalHorizonReport::Paired(p) => {
-                    clear_est(&mut p.shifted_ci);
-                    clear_est(&mut p.natural_ci);
-                    clear_est(&mut p.contrast_ci);
-                }
-                crate::SurvivalHorizonReport::SingleArm(s) => clear_est(&mut s.policy_ci),
-            }
-        }
-        for lin in rep.rmtl.iter_mut().chain(rep.rmst.iter_mut()) {
-            match lin {
-                crate::SurvivalLinearSummary::Paired {
-                    shifted,
-                    natural,
-                    contrast,
-                    ..
-                } => {
-                    clear_est(shifted);
-                    clear_est(natural);
-                    clear_est(contrast);
-                }
-                crate::SurvivalLinearSummary::SingleArm { policy, .. } => clear_est(policy),
-            }
-        }
-        let mut obj = serde_json::to_value(&rep)?;
+        // FilterOptions::COMPACT already stripped augmented_outcome, participant_d, unit_d,
+        // unit_u, and outer_membership while streaming. Validate schema then return compact JSON.
+        let _: crate::SurvivalRunReport = serde_json::from_slice(&filtered)?;
+        let mut obj: Value = serde_json::from_slice(&filtered)?;
         if let Some(map) = obj.as_object_mut() {
             map.insert("report_type".into(), Value::String("survival".into()));
         }

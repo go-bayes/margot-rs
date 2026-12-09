@@ -148,6 +148,17 @@ margotrs_contrast(surv_fit, scale = "event_free_ratio") # use "survival_ratio" w
 surv_fit$restricted_time                                # RMTL (plus RMST when competing = NULL)
 surv_eif <- margotrs_eif(surv_fit, horizon = 4L, arm = "shifted")
 
+# 7. baseline policy heterogeneity (prespecified CATE + held-out targeting/policy value; see site/heterogeneity.qmd)
+#    Use report_detail = "scores" on margotrs_lmtp_paired() or margotrs_lmtp_policy_mean() (not survival fits).
+sc   <- margotrs_scores(fit, outcome = "y_cont", policy = "shift_up")
+sg   <- margotrs_subgroups(sc, blind_df, group = "baseline_group", id = "pid", weight = "wt", cluster = "cluster_id")
+cv   <- margotrs_curve(sc, blind_df, modifier = "w1", at = seq(-2, 2, by = 0.25),
+                       basis = "ns", knots = c(-0.5, 0.5), boundary_knots = c(-2, 2),
+                       id = "pid", weight = "wt", cluster = "cluster_id")
+plot(sg); plot(cv) # lean base-R diagnostic plots with pointwise CIs and simultaneous sup-t bands
+# For learned scores/rules, split clusters with margotrs_split_clusters(), run two INDEPENDENT engine fits,
+# freeze dev predictions/rules, and evaluate with margotrs_targeting() + margotrs_policy_value() + plot().
+
 # 7. optional lmtp / ife adapters (requires Suggests packages ife for margotrs_as_lmtp(),
 #    lmtp for lmtp::lmtp_contrast())
 # lmtp_up <- margotrs_as_lmtp(fit, outcome = "y_cont", policy = "shift_up", arm = "shift")

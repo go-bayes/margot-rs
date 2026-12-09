@@ -2403,6 +2403,227 @@ test_heterogeneity_stage2_offline <- function() {
             grepl("paired contrast scores", err_sa2, fixed = TRUE))
 }
 
+test_simultaneous_bands_and_plots <- function() {
+  # Synthetic fixture helper for offline simultaneous band & plot tests
+  make_sc <- function(ids, y_ctrl, y_trt, w, cl = NULL, sampling_unit = "participant") {
+    n <- length(ids)
+    w_s <- (w / max(w)) / sum(w / max(w))
+    s_con <- y_trt - y_ctrl
+    pt <- sum(w_s * s_con)
+    if (is.null(cl)) {
+      u <- w_s * (s_con - pt)
+      se <- sqrt((n / (n - 1)) * sum(u * u))
+      u_p <- w_s * (y_trt - sum(w_s * y_trt))
+      u_r <- w_s * (y_ctrl - sum(w_s * y_ctrl))
+      se_p <- sqrt((n / (n - 1)) * sum(u_p * u_p))
+      se_r <- sqrt((n / (n - 1)) * sum(u_r * u_r))
+      ind_units <- as.integer(n)
+    } else {
+      cl_i <- match(as.character(cl), unique(as.character(cl)))
+      g <- max(cl_i)
+      u <- drop(rowsum(w_s * (s_con - pt), cl_i, reorder = FALSE))
+      se <- sqrt((g / (g - 1)) * sum(u * u))
+      u_p <- drop(rowsum(w_s * (y_trt - sum(w_s * y_trt)), cl_i, reorder = FALSE))
+      u_r <- drop(rowsum(w_s * (y_ctrl - sum(w_s * y_ctrl)), cl_i, reorder = FALSE))
+      se_p <- sqrt((g / (g - 1)) * sum(u_p * u_p))
+      se_r <- sqrt((g / (g - 1)) * sum(u_r * u_r))
+      ind_units <- as.integer(g)
+    }
+    structure(
+      list(
+        id = as.character(ids),
+        score = as.numeric(s_con),
+        action_scores = cbind(control = as.numeric(y_ctrl), treated = as.numeric(y_trt)),
+        outer_fold = rep(0L, n),
+        estimand = "difference",
+        marginal_source = "paired_report",
+        policy = "shift",
+        reference = "natural",
+        outcome = "y",
+        outcome_kind = "continuous",
+        marginal_point = pt,
+        marginal_se = se,
+        policy_point = sum(w_s * y_trt),
+        policy_se = se_p,
+        reference_point = sum(w_s * y_ctrl),
+        reference_se = se_r,
+        sampling_unit = sampling_unit,
+        independent_units = ind_units,
+        trim = 1.0,
+        trim_scope = "pooled_all",
+        trim_binding_warning = FALSE,
+        regularisation_status = "untrimmed",
+        engine_interval_status = "nominal",
+        interval_unavailable_reasons = character(0),
+        degraded_exposure_laws = 0L,
+        degraded_nuisance_laws = 0L,
+        cohort_digest = "sim_band_coh",
+        cohort_design_digest = NA_character_,
+        fold_digest = "sim_band_fold",
+        policy_definition = NA_character_,
+        reference_definition = NA_character_
+      ),
+      class = "margotrs_scores"
+    )
+  }
+
+  # 1. RNG isolation & determinism across curve, subgroups, and targeting
+  set.seed(2026L)
+  n <- 300L
+  df <- data.frame(
+    id = sprintf("id%03d", seq_len(n)),
+    cl = sprintf("c%02d", rep(seq_len(60L), each = 5L)),
+    w = stats::runif(n, 0.6, 1.8),
+    v = stats::rnorm(n),
+    grp = factor(sample(c("low", "mid", "high"), n, replace = TRUE), levels = c("low", "mid", "high")),
+    stringsAsFactors = FALSE
+  )
+  y0 <- 0.5 + 0.2 * df$v + stats::rnorm(n, 0, 0.8)
+  tau_true <- 0.3 + 0.45 * df$v - 0.15 * (df$v^2) + ifelse(df$grp == "high", 0.35, 0.0)
+  y1 <- y0 + tau_true + stats::rnorm(n, 0, 0.6)
+  df$pred <- 0.25 + 0.4 * df$v + ifelse(df$grp == "high", 0.3, 0.0)
+  df$assign <- as.integer(df$pred > 0.35)
+  sc <- make_sc(df$id, y0, y1, df$w, cl = df$cl, sampling_unit = "cluster")
+
+  RNGkind("Mersenne-Twister", "Inversion", "Rejection")
+  set.seed(999L)
+  seed_before <- get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+
+  at_grid <- seq(-2.0, 2.0, length.out = 21L)
+  cv_ns <- margotrs_curve(
+    sc, df, modifier = "v", at = at_grid, basis = "ns",
+    knots = c(-0.5, 0.5), boundary_knots = c(-1.8, 1.8),
+    contrasts = list(hi_lo = c(1.5, -1.5), mid_lo = c(0.0, -1.5)),
+    id = "id", weight = "w", cluster = "cl", band_draws = 5000L, band_seed = 7L
+  )
+  stopifnot(identical(get(".Random.seed", envir = .GlobalEnv, inherits = FALSE), seed_before))
+
+  z95 <- stats::qnorm(0.975)
+  sb_c <- cv_ns$simultaneous_band
+  stopifnot(
+    identical(sb_c$method, "sup_t_gaussian"),
+    is.finite(sb_c$crit_value),
+    sb_c$crit_value >= z95,
+    sb_c$crit_value <= sqrt(stats::qchisq(0.95, df = sb_c$rank)) + 0.05,
+    identical(sb_c$n_active, 21L),
+    identical(sb_c$status, "approximate_extrapolation"),
+    all(cv_ns$grid$band_low <= cv_ns$grid$ci_low + 1e-12),
+    all(cv_ns$grid$band_high >= cv_ns$grid$ci_high - 1e-12),
+    all(cv_ns$contrasts$band_low <= cv_ns$contrasts$ci_low + 1e-12),
+    all(cv_ns$contrasts$band_high >= cv_ns$contrasts$ci_high - 1e-12),
+    is.finite(sb_c$contrasts_crit_value),
+    sb_c$contrasts_crit_value >= z95
+  )
+
+  # Exact determinism across calls and custom RNGkind
+  cv_ns2 <- margotrs_curve(
+    sc, df, modifier = "v", at = at_grid, basis = "ns",
+    knots = c(-0.5, 0.5), boundary_knots = c(-1.8, 1.8),
+    id = "id", weight = "w", cluster = "cl", band_draws = 5000L, band_seed = 7L
+  )
+  stopifnot(identical(cv_ns$simultaneous_band$crit_value, cv_ns2$simultaneous_band$crit_value))
+
+  # 1-point grid & duplicated grid collapse exactly to pointwise z without MC noise
+  cv_1 <- margotrs_curve(sc, df, modifier = "v", at = 0.0, basis = "linear",
+                         id = "id", weight = "w", cluster = "cl")
+  cv_dup <- margotrs_curve(sc, df, modifier = "v", at = c(0.0, 0.0, 0.0), basis = "linear",
+                           id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    abs(cv_1$simultaneous_band$crit_value - z95) < 1e-12,
+    abs(cv_dup$simultaneous_band$crit_value - z95) < 1e-12,
+    identical(cv_dup$simultaneous_band$rank, 1L)
+  )
+
+  # Invalid band arguments fail closed
+  expect_error(margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), id = "id", weight = "w", cluster = "cl", band_draws = 50L), "band_draws")
+  expect_error(margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), id = "id", weight = "w", cluster = "cl", band_seed = 1e12), "band_seed")
+
+  # Subgroups simultaneous bands
+  sg <- margotrs_subgroups(sc, df, group = "grp", id = "id", weight = "w", cluster = "cl",
+                           band_draws = 5000L, band_seed = 11L)
+  stopifnot(
+    is.finite(sg$simultaneous_band$groups_crit_value),
+    sg$simultaneous_band$groups_crit_value >= z95,
+    all(sg$groups$band_low <= sg$groups$ci_low + 1e-12),
+    all(sg$groups$band_high >= sg$groups$ci_high - 1e-12),
+    is.finite(sg$simultaneous_band$contrasts_crit_value),
+    sg$simultaneous_band$contrasts_crit_value >= z95,
+    all(sg$contrasts$band_low <= sg$contrasts$ci_low + 1e-12),
+    all(sg$contrasts$band_high >= sg$contrasts$ci_high - 1e-12)
+  )
+
+  # Targeting simultaneous bands: NA in descriptive quantile mode, valid in fixed-cutpoint mode
+  tg_desc <- margotrs_targeting(sc, df, score = "pred", q = seq(0.2, 1.0, by = 0.2),
+                                id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    all(is.na(tg_desc$toc$toc_band_low)),
+    all(is.na(tg_desc$toc$qini_band_low)),
+    identical(tg_desc$simultaneous_band$toc_status, "unavailable")
+  )
+  cuts <- as.numeric(stats::quantile(df$pred, probs = c(0.8, 0.6, 0.4, 0.2)))
+  tg_fix <- margotrs_targeting(sc, df, score = "pred", q = c(0.2, 0.4, 0.6, 0.8),
+                               cutpoints = cuts, id = "id", weight = "w", cluster = "cl",
+                               band_draws = 5000L, band_seed = 13L)
+  stopifnot(
+    is.finite(tg_fix$simultaneous_band$toc_crit_value),
+    tg_fix$simultaneous_band$toc_crit_value >= z95,
+    is.finite(tg_fix$simultaneous_band$qini_crit_value),
+    tg_fix$simultaneous_band$qini_crit_value >= z95,
+    all(tg_fix$toc$toc_band_low <= tg_fix$toc$toc_ci_low + 1e-12),
+    all(tg_fix$toc$toc_band_high >= tg_fix$toc$toc_ci_high - 1e-12),
+    all(tg_fix$toc$qini_band_low <= tg_fix$toc$qini_ci_low + 1e-12),
+    all(tg_fix$toc$qini_band_high >= tg_fix$toc$qini_ci_high - 1e-12)
+  )
+
+  # 2. Empirical simultaneous coverage check for spline projection (200 replicates, 95% nominal)
+  set.seed(404L)
+  at_cov <- seq(-1.5, 1.5, length.out = 15L)
+  bk_cov <- c(-2.0, 2.0)
+  kn_cov <- c(-0.5, 0.5)
+  B_cov <- cbind(1.0, unclass(splines::ns(at_cov, knots = kn_cov, Boundary.knots = bk_cov, intercept = FALSE)))
+  beta_true <- c(0.3, 0.5, -0.2, 0.4)
+  theta_true <- drop(B_cov %*% beta_true)
+  covered <- logical(200L)
+  for (r in seq_len(200L)) {
+    nr <- 200L
+    vr <- stats::runif(nr, -1.9, 1.9)
+    Br <- cbind(1.0, unclass(splines::ns(vr, knots = kn_cov, Boundary.knots = bk_cov, intercept = FALSE)))
+    sr <- drop(Br %*% beta_true) + stats::rnorm(nr, 0, 1.0)
+    dfr <- data.frame(id = sprintf("p%03d", seq_len(nr)), v = vr, w = rep(1.0, nr), stringsAsFactors = FALSE)
+    scr <- make_sc(dfr$id, rep(0.0, nr), sr, dfr$w)
+    cvr <- margotrs_curve(scr, dfr, modifier = "v", at = at_cov, basis = "ns",
+                          knots = kn_cov, boundary_knots = bk_cov,
+                          id = "id", weight = "w", band_draws = 3000L, band_seed = r)
+    covered[[r]] <- all(theta_true >= cvr$grid$band_low & theta_true <= cvr$grid$band_high)
+  }
+  cov_rate <- mean(covered)
+  stopifnot(cov_rate >= 0.89 && cov_rate <= 0.99)
+
+  # 3. Base-R diagnostic plots render cleanly without mutating par()
+  pv <- margotrs_policy_value(sc, df, assign = "assign", threshold = 0.35,
+                              id = "id", weight = "w", cluster = "cl")
+  grDevices::pdf(NULL)
+  on.exit(grDevices::dev.off(), add = TRUE)
+  mfrow_before <- graphics::par("mfrow")
+  mar_before <- graphics::par("mar")
+  stopifnot(identical(plot(cv_ns), cv_ns))
+  stopifnot(identical(plot(cv_1), cv_1))
+  stopifnot(identical(plot(sg, which = "groups"), sg))
+  stopifnot(identical(plot(sg, which = "contrasts"), sg))
+  stopifnot(identical(plot(tg_desc, which = "both"), tg_desc))
+  stopifnot(identical(graphics::par("mfrow"), mfrow_before))
+  stopifnot(identical(plot(tg_fix, which = "both", main = "Fixed cutpoints"), tg_fix))
+  stopifnot(identical(plot(tg_fix, which = "toc"), tg_fix))
+  stopifnot(identical(plot(tg_fix, which = "qini"), tg_fix))
+  stopifnot(identical(plot(pv), pv))
+  stopifnot(identical(graphics::par("mfrow"), mfrow_before))
+  stopifnot(all(abs(graphics::par("mar") - mar_before) < 1e-12))
+
+  sg_nc <- margotrs_subgroups(sc, df, group = "grp", contrasts = "none",
+                              id = "id", weight = "w", cluster = "cl")
+  expect_error(plot(sg_nc, which = "contrasts"), "no subgroup contrasts")
+}
+
 run_all <- function() {
   root <- tempfile("margotrs-v050-")
   dir.create(root, recursive = TRUE)
@@ -2413,6 +2634,7 @@ run_all <- function() {
   test_external_dir_and_lock_recovery(root)
   test_heterogeneity_helpers()
   test_heterogeneity_stage2_offline()
+  test_simultaneous_bands_and_plots()
   test_live_workflows(root)
   cat("All margotrs package tests passed.\n")
 }

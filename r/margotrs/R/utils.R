@@ -1,6 +1,8 @@
+#' @importFrom grDevices adjustcolor
+#' @importFrom graphics abline axis grid legend lines mtext par plot points polygon segments
 #' @importFrom jsonlite fromJSON read_json toJSON write_json
 #' @importFrom splines ns
-#' @importFrom stats pchisq pnorm qnorm setNames var
+#' @importFrom stats pchisq pnorm qnorm quantile rnorm setNames var
 #' @importFrom tools md5sum
 #' @importFrom utils file_test head packageVersion read.csv
 NULL

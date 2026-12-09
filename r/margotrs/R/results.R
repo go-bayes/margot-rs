@@ -73,6 +73,26 @@ margotrs_read <- function(path, bin = NULL) {
   if (file_test("-f", manifest_path)) {
     man <- .margotrs_read_json(manifest_path)
     kind <- as.character(.margotrs_or(man$kind, ""))
+    if (identical(kind, "lmtp_survival")) {
+      rpath <- file.path(dir_path, as.character(.margotrs_or(man$report, "report.json")))
+      if (!file_test("-f", rpath)) stop("missing report.json in ", dir_path, call. = FALSE)
+      rep_obj <- .margotrs_read_json(rpath)
+      meta <- man$metadata
+      ipath <- file.path(dir_path, "input.json")
+      paths <- list(
+        out_dir = dir_path,
+        manifest = manifest_path,
+        report = rpath,
+        input = if (file_test("-f", ipath)) ipath else NULL
+      )
+      return(.margotrs_assemble_survival_fit(
+        rep_obj,
+        policy_name = as.character(.margotrs_or(meta$policy, "policy")),
+        reference_name = if (is.null(meta$reference)) NA_character_ else as.character(meta$reference),
+        paths = paths,
+        metadata = meta
+      ))
+    }
     if (identical(kind, "lmtp_positivity")) {
       run <- read_one_dir(dir_path, .margotrs_positivity_table_names)
       meta <- man$metadata

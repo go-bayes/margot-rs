@@ -4,6 +4,7 @@
 \alias{margotrs_eif}
 \alias{margotrs_eif.character}
 \alias{margotrs_eif.margotrs_fit}
+\alias{margotrs_eif.margotrs_lmtp_survival_fit}
 \title{Lazily load one outcome's atomic influence function from disk}
 \usage{
 margotrs_eif(x, ...)
@@ -18,6 +19,13 @@ margotrs_eif(x, ...)
   cluster = NULL,
   allow_degraded = FALSE,
   bin = NULL,
+  ...
+)
+
+\method{margotrs_eif}{margotrs_lmtp_survival_fit}(
+  x,
+  horizon = NULL,
+  arm = c("shifted", "natural", "policy"),
   ...
 )
 }
@@ -39,6 +47,8 @@ margotrs_eif(x, ...)
 \code{cluster_id} (only required for legacy \code{participant_d}-only cluster reports).}
 
 \item{allow_degraded}{Logical scalar (default \code{FALSE}).}
+
+\item{horizon}{Optional single integer horizon for survival fits (defaults to maximum horizon).}
 }
 \value{
 A \code{"margotrs_eif"} list containing atomic \code{eif}, \code{id}, \code{weights},

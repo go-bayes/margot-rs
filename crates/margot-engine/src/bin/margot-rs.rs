@@ -7,7 +7,7 @@ use margot_engine::{
     prune_law_store_with_options, report_export, BatchOutcomeFailure, BatchRunInput, EngineError,
     MultiWaveBatchRunInput, MultiWaveRunInput, MultiWaveSingleArmBatchRunInput,
     MultiWaveSingleArmRunInput, PipelineOptions, PositivityInput, ReportDetail, RunConfig,
-    RunInput,
+    RunInput, SurvivalRunInput,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,6 +22,7 @@ use std::{
 const HELP: &str = "margot-rs plan REQUEST.json|- [--out FILE] [--overwrite]
 margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
 margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--continue-on-outcome-error] [--preflight-failures-json FILE] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
+margot-rs run-survival INPUT.json|- [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
 margot-rs positivity INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
 margot-rs prune-law-store DIR [--dry-run] [--stale-builds] [--out FILE] [--overwrite]
 margot-rs inspect REPORT.json|- [--format text|json] [--include-eif] [--include-stage-predictions] [--outcome NAME]
@@ -61,13 +62,14 @@ impl Options {
                     .ok_or_else(|| invalid(format!("expected a value for {flag}")))
             };
             match (command, flag.as_str()) {
-                ("plan" | "run" | "run-batch" | "positivity" | "prune-law-store", "--out")
-                    if opts.out.is_none() =>
-                {
-                    opts.out = Some(value()?.into())
-                }
                 (
-                    "plan" | "run" | "run-batch" | "positivity" | "export" | "prune-law-store",
+                    "plan" | "run" | "run-batch" | "run-survival" | "positivity"
+                    | "prune-law-store",
+                    "--out",
+                ) if opts.out.is_none() => opts.out = Some(value()?.into()),
+                (
+                    "plan" | "run" | "run-batch" | "run-survival" | "positivity" | "export"
+                    | "prune-law-store",
                     "--overwrite",
                 ) if !opts.overwrite => opts.overwrite = true,
                 ("run" | "run-batch" | "positivity", "--checkpoint-dir")
@@ -94,7 +96,9 @@ impl Options {
                 ("prune-law-store", "--stale-builds") if !opts.stale_builds => {
                     opts.stale_builds = true;
                 }
-                ("run" | "run-batch" | "positivity", "--threads") if opts.threads.is_none() => {
+                ("run" | "run-batch" | "run-survival" | "positivity", "--threads")
+                    if opts.threads.is_none() =>
+                {
                     opts.threads = Some(
                         value()?
                             .parse::<usize>()
@@ -103,7 +107,7 @@ impl Options {
                             .ok_or_else(|| invalid("--threads requires a positive integer"))?,
                     );
                 }
-                ("run" | "run-batch" | "positivity", "--report-detail")
+                ("run" | "run-batch" | "run-survival" | "positivity", "--report-detail")
                     if opts.report_detail.is_none() =>
                 {
                     opts.report_detail = Some(match value()?.as_str() {
@@ -291,6 +295,12 @@ fn execute() -> Result<ExitCode, EngineError> {
                 opts.stale_builds,
             )?;
             opts.emit(&report)?;
+        }
+        "run-survival" => {
+            let mut input: SurvivalRunInput =
+                serde_json::from_reader(reader(&path).map_err(invalid)?).map_err(invalid)?;
+            opts.configure_run(&mut input.config.fitting);
+            opts.emit(&input.run_with_options(&PipelineOptions::default())?)?;
         }
         "positivity" => {
             let mut input: PositivityInput =

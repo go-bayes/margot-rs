@@ -4,6 +4,7 @@
 \alias{margotrs_diagnostics}
 \alias{margotrs_diagnostics.character}
 \alias{margotrs_diagnostics.margotrs_fit}
+\alias{margotrs_diagnostics.margotrs_lmtp_survival_fit}
 \alias{margotrs_diagnostics.margotrs_positivity}
 \title{Extract diagnostics tables}
 \usage{
@@ -12,6 +13,8 @@ margotrs_diagnostics(x, ...)
 \method{margotrs_diagnostics}{character}(x, ..., bin = NULL)
 
 \method{margotrs_diagnostics}{margotrs_fit}(x, ...)
+
+\method{margotrs_diagnostics}{margotrs_lmtp_survival_fit}(x, ...)
 
 \method{margotrs_diagnostics}{margotrs_positivity}(x, ...)
 }

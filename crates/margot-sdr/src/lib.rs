@@ -13,6 +13,9 @@ use margot_data::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+mod survival;
+pub use survival::*;
+
 /// Two-sided asymptotic normal interval with confidence level 0.95.
 pub const NORMAL_975: f64 = 1.959963984540054;
 type Result<T> = std::result::Result<T, DataError>;
@@ -392,6 +395,7 @@ fn correction_shift(
     finite(shift)
 }
 
+#[derive(Clone, Copy)]
 struct WeightedId<'a> {
     id: &'a str,
     cluster: Option<&'a str>,

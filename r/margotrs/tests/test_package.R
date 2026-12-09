@@ -1049,6 +1049,91 @@ test_live_workflows <- function(root) {
     any(vapply(rec$candidates, function(cnd) length(cnd$tuning) > 0L && is.null(cnd$failure), logical(1L)))
   }, logical(1L)))
   stopifnot(saw_hal_tuning)
+
+  # Discrete-time survival and competing risks end-to-end live workflows
+  set.seed(505)
+  n_s <- 240L
+  df_s <- data.frame(
+    id = sprintf("s_%03d", seq_len(n_s)),
+    cl = sprintf("c_%02d", ((seq_len(n_s) - 1L) %/% 4L) + 1L),
+    w = stats::rnorm(n_s),
+    wt = 1.0,
+    stringsAsFactors = FALSE
+  )
+  df_s$wt <- ifelse(df_s$w > 0, 1.4, 0.8)
+  df_s$a1 <- stats::rbinom(n_s, 1L, stats::plogis(0.3 * df_s$w))
+  df_s$r2 <- stats::rbinom(n_s, 1L, stats::plogis(1.8 - 0.2 * df_s$w))
+  df_s$y1 <- ifelse(df_s$r2 == 1L, stats::rbinom(n_s, 1L, stats::plogis(-1.5 + 0.4 * df_s$w - 0.6 * df_s$a1)), NA_integer_)
+  df_s$d1 <- ifelse(df_s$r2 == 1L & df_s$y1 == 0L, stats::rbinom(n_s, 1L, stats::plogis(-2.0 + 0.3 * df_s$w)), ifelse(df_s$r2 == 1L, 0L, NA_integer_))
+  at_risk2_no_comp <- df_s$r2 == 1L & df_s$y1 == 0L
+  df_s$l2 <- ifelse(at_risk2_no_comp, 0.4 * df_s$w + 0.3 * df_s$a1 + stats::rnorm(n_s, 0, 0.5), NA_real_)
+  df_s$a2 <- ifelse(at_risk2_no_comp, stats::rbinom(n_s, 1L, stats::plogis(0.4 * df_s$l2)), NA_integer_)
+  df_s$r3 <- ifelse(at_risk2_no_comp, stats::rbinom(n_s, 1L, stats::plogis(1.7 - 0.2 * df_s$l2)), NA_integer_)
+  df_s$y2 <- ifelse(at_risk2_no_comp & df_s$r3 == 1L,
+                    stats::rbinom(n_s, 1L, stats::plogis(-1.3 + 0.4 * df_s$l2 - 0.7 * df_s$a2)),
+                    ifelse(df_s$r2 == 1L & df_s$y1 == 1L, 1L, NA_integer_))
+  # Competing-risk dataset: mask interval 2 after d1 == 1
+  df_cr <- df_s
+  at_risk2_cr <- df_cr$r2 == 1L & df_cr$y1 == 0L & df_cr$d1 == 0L
+  df_cr$y2 <- ifelse(at_risk2_cr & df_cr$r3 == 1L, df_cr$y2,
+                     ifelse(df_cr$r2 == 1L & df_cr$y1 == 1L, 1L,
+                            ifelse(df_cr$r2 == 1L & df_cr$d1 == 1L, 0L, NA_integer_)))
+  df_cr$d2 <- ifelse(at_risk2_cr & df_cr$r3 == 1L & df_cr$y2 == 0L,
+                     stats::rbinom(n_s, 1L, stats::plogis(-2.0 + 0.3 * df_cr$l2)),
+                     ifelse(at_risk2_cr & df_cr$r3 == 1L, 0L,
+                            ifelse(df_cr$r2 == 1L & df_cr$d1 == 1L, 1L,
+                                   ifelse(df_cr$r2 == 1L & df_cr$y1 == 1L, 0L, NA_integer_))))
+
+  spec_surv <- margotrs_lmtp_survival_spec(
+    data = df_s, id = "id", cluster = "cl", weight = "wt",
+    weight_mechanism = "known_baseline_rule", weight_dependencies = "w",
+    events = c("y1", "y2"), exposures = c("a1", "a2"), exposure_domain = 0:1,
+    baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+  )
+  fit_surv <- margotrs_lmtp_survival(
+    spec = spec_surv,
+    policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn,
+    folds = 3L, inner_folds = 2L, trim = 0.99, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_paired"), report_detail = "eif",
+    fail_on_degraded_exposure_law = FALSE, fail_on_degraded_nuisance_law = FALSE,
+    bin = bin
+  )
+  eff_s <- margotrs_effects(fit_surv, estimand = "cumulative_incidence_difference")
+  stopifnot(
+    nrow(eff_s) == 2L,
+    all(is.finite(eff_s$estimate)),
+    all(is.finite(eff_s$se)),
+    !is.null(fit_surv$restricted_time),
+    any(grepl("^rmst_", fit_surv$restricted_time$summary)),
+    any(grepl("^rmtl_", fit_surv$restricted_time$summary)),
+    length(margotrs_eif(fit_surv, horizon = 2L, arm = "shifted")) == length(unique(df_s$cl))
+  )
+  fit_surv_re <- margotrs_read(file.path(root, "surv_paired"), bin = bin)
+  stopifnot(inherits(fit_surv_re, "margotrs_lmtp_survival_fit"),
+            identical(fit_surv_re$horizons, c(1L, 2L)))
+
+  # Competing risks must withhold RMST and retain cause-specific RMTL
+  spec_cr <- margotrs_lmtp_survival_spec(
+    data = df_cr, id = "id", events = c("y1", "y2"), competing = c("d1", "d2"),
+    exposures = "a1", exposure_domain = 0:1,
+    baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+  )
+  fit_cr <- margotrs_lmtp_survival(
+    spec = spec_cr,
+    policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn,
+    folds = 3L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_cr"), report_detail = "eif",
+    fail_on_degraded_exposure_law = FALSE, fail_on_degraded_nuisance_law = FALSE,
+    bin = bin
+  )
+  stopifnot(
+    isTRUE(fit_cr$has_competing),
+    !any(grepl("^rmst", fit_cr$restricted_time$summary)),
+    any(grepl("^rmtl", fit_cr$restricted_time$summary)),
+    "event_free_ratio" %in% fit_cr$estimates$estimand
+  )
 }
 
 run_all <- function() {

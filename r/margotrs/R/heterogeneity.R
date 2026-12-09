@@ -925,11 +925,11 @@ margotrs_subgroups.default <- function(
   B <- matrix(0.0, nrow = n, ncol = k, dimnames = list(NULL, obs_levels))
   B[cbind(seq_len(n), g_idx)] <- 1.0
   n_g <- tabulate(g_idx, nbins = k)
-  w_sum_g <- as.numeric(rowsum(aligned$weight, g_idx, reorder = TRUE))
-  w2_sum_g <- as.numeric(rowsum(aligned$weight^2, g_idx, reorder = TRUE))
+  w_sum_g <- as.numeric(rowsum(aligned$w_share, g_idx, reorder = TRUE))
+  w2_sum_g <- as.numeric(rowsum(aligned$w_share^2, g_idx, reorder = TRUE))
   eff_n_g <- (w_sum_g^2) / w2_sum_g
-  max_w_g <- vapply(seq_len(k), function(j) max(aligned$weight[g_idx == j]) / w_sum_g[[j]], numeric(1L))
-  shares <- w_sum_g / sum(w_sum_g)
+  max_w_g <- vapply(seq_len(k), function(j) max(aligned$w_share[g_idx == j]) / w_sum_g[[j]], numeric(1L))
+  shares <- w_sum_g
   cl_by_g <- rowsum(B, aligned$cluster, reorder = FALSE) > 0
   n_cl_g <- as.integer(colSums(cl_by_g))
 

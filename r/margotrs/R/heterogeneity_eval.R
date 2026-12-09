@@ -192,8 +192,8 @@ margotrs_split_clusters <- function(data, id = "id", cluster = NULL, prop = 0.5,
     stop("prop must be a single finite number strictly between 0 and 1", call. = FALSE)
   }
   if (!is.numeric(seed) || length(seed) != 1L || !is.null(dim(seed)) ||
-      !is.finite(seed) || seed != as.integer(seed)) {
-    stop("seed must be a single finite integer", call. = FALSE)
+      !is.finite(seed) || abs(seed) > .Machine$integer.max || seed != as.integer(seed)) {
+    stop("seed must be a single finite 32-bit integer", call. = FALSE)
   }
   seed_int <- as.integer(seed)
 

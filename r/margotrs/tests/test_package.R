@@ -1957,7 +1957,7 @@ test_heterogeneity_helpers <- function() {
     stopifnot(
       abs(lev$top_1pct_variance_share[[j]] - ref_top1) < 1e-14,
       abs(lev$max_unit_variance_share[[j]] - max(p)) < 1e-14,
-      abs(lev$n_eff_units[[j]] - 1 / sum(p * p)) < 1e-12
+      abs(lev$variance_n_eff[[j]] - 1 / sum(p * p)) < 1e-12
     )
   }
   stopifnot(is.na(lev$top_1pct_variance_share[[6L]]), is.na(lev$top_1pct_variance_share[[7L]]))
@@ -2270,7 +2270,10 @@ test_heterogeneity_stage2_offline <- function() {
     all(sg_atom$groups$max_normalised_weight > 0 & sg_atom$groups$max_normalised_weight <= 1)
   )
   sc_deg_trim <- sc_atom; sc_deg_trim$trim <- 0.99; sc_deg_trim$degraded_exposure_laws <- 1L
-  sg_dt <- margotrs_subgroups(sc_deg_trim, atom_df, group = "assign", id = "id", weight = "w", cluster = "cl")
+  sg_dt <- margotrs_subgroups(
+    sc_deg_trim, atom_df, group = "assign", id = "id", weight = "w", cluster = "cl",
+    allow_trimmed = TRUE, allow_degraded = TRUE
+  )
   stopifnot(all(sg_dt$groups$interval_status == "approximate_degraded_laws"))
   sp_rng <- margotrs_split_clusters(atom_df, id = "id", cluster = "cl", prop = 0.5, seed = 7L)
   stopifnot(is.character(sp_rng$rng_kind), length(sp_rng$rng_kind) >= 2L)

@@ -64,6 +64,16 @@
     if (!identical(dev_sc$outcome_kind, eval_sc$outcome_kind)) {
       stop("dev_scores outcome_kind does not match evaluation scores", call. = FALSE)
     }
+    if (!is.null(dev_sc$policy_definition) && !is.null(eval_sc$policy_definition) &&
+        !is.na(dev_sc$policy_definition) && !is.na(eval_sc$policy_definition) &&
+        !identical(dev_sc$policy_definition, eval_sc$policy_definition)) {
+      stop("dev_scores policy definition does not match evaluation scores", call. = FALSE)
+    }
+    if (!is.null(dev_sc$reference_definition) && !is.null(eval_sc$reference_definition) &&
+        !is.na(dev_sc$reference_definition) && !is.na(eval_sc$reference_definition) &&
+        !identical(dev_sc$reference_definition, eval_sc$reference_definition)) {
+      stop("dev_scores reference policy definition does not match evaluation scores", call. = FALSE)
+    }
     if (length(intersect(eval_sc$id, dev_sc$id)) > 0L) {
       stop("development and evaluation participant identifiers overlap", call. = FALSE)
     }

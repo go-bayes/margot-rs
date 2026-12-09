@@ -154,12 +154,14 @@
   marginal_point, marginal_se, marginal_source,
   policy_point, policy_se, reference_point, reference_se,
   imeta, is_partial, cohort_digest, fold_digest, cohort_design_digest,
-  report, reference_report, fit_signature
+  report, reference_report, fit_signature,
+  policy_definition = NA_character_, reference_definition = NA_character_
 ) {
   structure(
     list(
       outcome = outcome, outcome_kind = outcome_kind, estimand = estimand,
       policy = policy, reference = reference, arm = arm_selected,
+      policy_definition = policy_definition, reference_definition = reference_definition,
       id = id, score = score, action_scores = action_scores, action_labels = action_labels,
       outer_membership = outer_membership, sampling_unit = sampling_unit,
       independent_units = independent_units, marginal_point = marginal_point,
@@ -309,6 +311,11 @@ margotrs_scores.margotrs_fit <- function(
     sig <- .margotrs_scalar_signature(list(report = ld$report, outcome = outcome, arm = arm,
                                            cohort_digest = fit$cohort_digest, fold_digest = fit$fold_digest,
                                            trim = ld$imeta$trim, trim_scope = ld$imeta$trim_scope))
+    pol_def <- if (identical(arm, "natural")) {
+      as.character(.margotrs_or(x$metadata$reference_definition, NA_character_))
+    } else {
+      as.character(.margotrs_or(x$metadata$policy_definitions[[policy]], NA_character_))
+    }
     return(.margotrs_new_scores(
       outcome, as.character(.margotrs_or(fit$config$outcome_kind, "continuous")),
       "policy_mean", pol_label, NA_character_, arm,
@@ -316,7 +323,8 @@ margotrs_scores.margotrs_fit <- function(
       as.character(fit$sampling_unit), as.integer(fit$independent_units),
       pt, se, "engine", pt, se, NA_real_, NA_real_,
       ld$imeta, ld$is_partial, as.character(fit$cohort_digest), as.character(fit$fold_digest),
-      ld$cohort_design_digest, ld$report, NA_character_, sig
+      ld$cohort_design_digest, ld$report, NA_character_, sig,
+      policy_definition = pol_def, reference_definition = NA_character_
     ))
   }
 
@@ -348,6 +356,8 @@ margotrs_scores.margotrs_fit <- function(
     pol_pt <- .margotrs_scalar_num(fa$shift$point); pol_se <- .margotrs_scalar_num(fa$shift$standard_error)
     ref_pt <- .margotrs_scalar_num(fa$natural$point); ref_se <- .margotrs_scalar_num(fa$natural$standard_error)
     is_part <- la$is_partial; dd <- la$cohort_design_digest; ref_rep <- la$report
+    pol_def <- as.character(.margotrs_or(x$metadata$policy_definitions[[policy]], NA_character_))
+    ref_def <- as.character(.margotrs_or(x$metadata$reference_definition, NA_character_))
   } else {
     ref_obj <- if (is.null(ref)) x else ref
     single_arm_ref <- identical(ref_obj$metadata$estimation_mode, "single_arm")
@@ -422,6 +432,12 @@ margotrs_scores.margotrs_fit <- function(
     is_part <- isTRUE(la$is_partial || lb$is_partial)
     dd <- if (!is.na(la$cohort_design_digest)) la$cohort_design_digest else lb$cohort_design_digest
     ref_rep <- lb$report
+    pol_def <- as.character(.margotrs_or(x$metadata$policy_definitions[[policy]], NA_character_))
+    ref_def <- if (identical(ref_arm, "natural")) {
+      as.character(.margotrs_or(ref_obj$metadata$reference_definition, NA_character_))
+    } else {
+      as.character(.margotrs_or(ref_obj$metadata$policy_definitions[[ref_pol]], NA_character_))
+    }
   }
 
   act <- cbind(control = sb$value, treated = sa$value)
@@ -439,7 +455,8 @@ margotrs_scores.margotrs_fit <- function(
     as.character(fa$sampling_unit), as.integer(fa$independent_units),
     marg_pt, marg_se, marg_src, pol_pt, pol_se, ref_pt, ref_se,
     imeta, is_part, as.character(fa$cohort_digest), as.character(fa$fold_digest),
-    dd, la$report, ref_rep, sig
+    dd, la$report, ref_rep, sig,
+    policy_definition = pol_def, reference_definition = ref_def
   )
 }
 
@@ -1234,10 +1251,26 @@ margotrs_curve.default <- function(
   }
   v <- as.numeric(v); v_range <- range(v)
 
+  align_basis <- function(B_new, label) {
+    if (ncol(B_new) != p) {
+      stop("basis function returned inconsistent column counts for ", label, call. = FALSE)
+    }
+    cn_ref <- colnames(B)
+    cn_new <- colnames(B_new)
+    if (!is.null(cn_ref) && !is.null(cn_new) &&
+        all(!is.na(cn_ref) & nzchar(cn_ref)) && all(!is.na(cn_new) & nzchar(cn_new)) &&
+        !anyDuplicated(cn_ref) && !anyDuplicated(cn_new)) {
+      if (!setequal(cn_ref, cn_new)) {
+        stop("basis function returned inconsistent column names for ", label, call. = FALSE)
+      }
+      B_new <- B_new[, cn_ref, drop = FALSE]
+    }
+    B_new
+  }
   bspec <- .margotrs_build_curve_basis_fn(basis, knots = knots, boundary_knots = boundary_knots)
-  B <- bspec$fn(v); B_at <- bspec$fn(at)
+  B <- bspec$fn(v)
   p <- ncol(B); m_at <- length(at)
-  if (ncol(B_at) != p) stop("basis function returned inconsistent column counts between data and at", call. = FALSE)
+  B_at <- align_basis(bspec$fn(at), "at")
 
   # Parse contrasts up front so all cluster support counts run in ONE matrix rowsum()
   has_con <- !is.null(contrasts)
@@ -1256,8 +1289,8 @@ margotrs_curve.default <- function(
       at_a[[r]] <- pr[[1L]]; at_b[[r]] <- pr[[2L]]
       if (!nzchar(c_nms[[r]])) c_nms[[r]] <- paste0(sprintf("%.12g", pr[[1L]]), " - ", sprintf("%.12g", pr[[2L]]))
     }
-    B_ca <- bspec$fn(at_a); B_cb <- bspec$fn(at_b)
-    if (ncol(B_ca) != p || ncol(B_cb) != p) stop("basis function returned inconsistent column counts for contrasts", call. = FALSE)
+    B_ca <- align_basis(bspec$fn(at_a), "contrasts")
+    B_cb <- align_basis(bspec$fn(at_b), "contrasts")
     B_cd <- B_ca - B_cb
   } else {
     nc <- 0L

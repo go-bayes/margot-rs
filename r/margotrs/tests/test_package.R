@@ -2277,6 +2277,31 @@ test_heterogeneity_stage2_offline <- function() {
   stopifnot(all(sg_dt$groups$interval_status == "approximate_degraded_laws"))
   sp_rng <- margotrs_split_clusters(atom_df, id = "id", cluster = "cl", prop = 0.5, seed = 7L)
   stopifnot(is.character(sp_rng$rng_kind), length(sp_rng$rng_kind) >= 2L)
+  # Mismatched policy_definition under identical policy name must fail
+  sc_ev_def <- sc_atom; sc_ev_def$policy_definition <- '{"kind":"shift","delta":1}'
+  sc_dev_def <- sc_dev_ok; sc_dev_def$policy_definition <- '{"kind":"shift","delta":-1}'
+  err_def <- tryCatch(
+    margotrs_targeting(sc_ev_def, atom_df, score = "s", dev_scores = sc_dev_def, dev_data = dev_ok,
+                       id = "id", weight = "w", cluster = "cl"),
+    error = function(e) conditionMessage(e)
+  )
+  stopifnot(grepl("policy definition", err_def, fixed = TRUE))
+  # Custom curve basis aligns permuted named columns and rejects mismatched names
+  df_b <- atom_df; df_b$v <- seq(-1, 1, length.out = nrow(df_b))
+  bf_ref <- function(x) cbind(intercept = 1, slope = x)
+  bf_swap <- function(x) if (length(x) == nrow(df_b)) cbind(intercept = 1, slope = x) else cbind(slope = x, intercept = 1)
+  bf_bad <- function(x) if (length(x) == nrow(df_b)) cbind(intercept = 1, slope = x) else cbind(intercept = 1, bogus = x)
+  cv_ref <- margotrs_curve(sc_atom, df_b, modifier = "v", basis = bf_ref, at = c(-0.5, 0.5),
+                           id = "id", weight = "w", cluster = "cl")
+  cv_swap <- margotrs_curve(sc_atom, df_b, modifier = "v", basis = bf_swap, at = c(-0.5, 0.5),
+                            id = "id", weight = "w", cluster = "cl")
+  stopifnot(max(abs(cv_ref$curve$estimate - cv_swap$curve$estimate)) < 1e-14)
+  err_bnm <- tryCatch(
+    margotrs_curve(sc_atom, df_b, modifier = "v", basis = bf_bad, at = c(-0.5, 0.5),
+                   id = "id", weight = "w", cluster = "cl"),
+    error = function(e) conditionMessage(e)
+  )
+  stopifnot(grepl("inconsistent column names", err_bnm, fixed = TRUE))
 
   # Disjointness checks: shared cluster with disjoint IDs must fail
   dev_ok <- data.frame(id = paste0("d", 1:4), cl = c("d1", "d1", "d2", "d2"),

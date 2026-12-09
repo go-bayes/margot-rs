@@ -859,6 +859,11 @@
     outcome_kinds = as.list(resolved_outcomes$outcome_kinds),
     policies = as.character(policy_names),
     reference = if (single_arm) NA_character_ else as.character(reference_name),
+    policy_definitions = setNames(
+      lapply(compiled_policies, function(w) as.character(jsonlite::toJSON(w, auto_unbox = TRUE, digits = NA))),
+      policy_names
+    ),
+    reference_definition = if (single_arm) NA_character_ else as.character(jsonlite::toJSON(compiled_ref, auto_unbox = TRUE, digits = NA)),
     exposure_type = .margotrs_or(spec$exposure_type, "discrete"),
     exposure_domain = as.integer(exposure_domain),
     censoring_only = isTRUE(spec$censoring_only),

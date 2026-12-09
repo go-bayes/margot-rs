@@ -565,7 +565,7 @@ impl<'a> Baseline<'a> {
             let weighted_residual = finite(self.weight_share(w) * residual)?;
             let normalised = normalised_totals.entry(unit).or_insert(0.0);
             *normalised = finite(*normalised + weighted_residual)?;
-            if retain_audit {
+            if retain_audit || retain_scores {
                 contributions.push(Contribution {
                     participant_id: row.id,
                     phi,
@@ -573,14 +573,10 @@ impl<'a> Baseline<'a> {
                         (w / self.scale) * (self.rows.len() as f64 / self.scaled_total) * residual,
                     )?,
                 });
+            }
+            if retain_audit {
                 let total = unit_totals.entry(unit).or_insert(0.0);
                 *total = finite(*total + w * residual)?;
-            } else if retain_scores {
-                contributions.push(Contribution {
-                    participant_id: row.id,
-                    phi,
-                    d: 0.0,
-                });
             }
         }
         let unit_ids: Vec<_> = normalised_totals.keys().copied().collect();
@@ -1277,5 +1273,28 @@ mod tests {
         let huge = StepFactor::Capped(cap.apply(raw(f64::MAX)).unwrap());
         assert_eq!(correction_shift(&[huge, huge], |_| Ok(0.0)).unwrap(), 0.0);
         assert!(correction_shift(&[huge, huge], |_| Ok(2.0)).is_err());
+    }
+
+    #[test]
+    fn retain_scores_without_audit_computes_exact_contribution_d() {
+        let ids = vec![
+            WeightedId {
+                id: "p1",
+                cluster: None,
+                baseline_population_weight: 1.0,
+            },
+            WeightedId {
+                id: "p2",
+                cluster: None,
+                baseline_population_weight: 3.0,
+            },
+        ];
+        let baseline = Baseline::new(ids, SamplingUnit::Participant).unwrap();
+        let vals = [1.0, 5.0];
+        let full = baseline.estimate(&vals, true, true).unwrap();
+        let scores_only = baseline.estimate(&vals, false, true).unwrap();
+        assert_eq!(full.estimate.contributions, scores_only.estimate.contributions);
+        assert!(scores_only.estimate.unit_totals.is_empty());
+        assert!(!full.estimate.unit_totals.is_empty());
     }
 }

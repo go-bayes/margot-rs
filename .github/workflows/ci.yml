@@ -3,8 +3,28 @@ name: CI
 on:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "site/**"
+      - "docs/**"
+      - "skills/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "CITATION.cff"
+      - ".zenodo.json"
+      - "LICENSE"
   push:
     branches: [main]
+    paths-ignore:
+      - "site/**"
+      - "docs/**"
+      - "skills/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "CITATION.cff"
+      - ".zenodo.json"
+      - "LICENSE"
+  schedule:
+    - cron: "0 14 * * 1"
   workflow_dispatch:
 
 permissions:
@@ -14,19 +34,17 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
-jobs:
-  check:
-    name: Rust & R (${{ matrix.label }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            label: linux-x86_64
-          - os: macos-latest
-            label: macos-arm64
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_OPT_LEVEL: "2"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: always
 
+jobs:
+  rust-clippy:
+    name: Clippy (linux-x86_64)
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -38,15 +56,57 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: clippy-linux
 
       - name: Run Clippy
         run: cargo clippy --workspace --locked --all-targets -- -D warnings
+
+  rust-test:
+    name: Rust tests (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON((github.event_name == 'pull_request') && '[{"os":"ubuntu-latest","label":"linux-x86_64"}]' || '[{"os":"ubuntu-latest","label":"linux-x86_64"},{"os":"macos-latest","label":"macos-arm64"}]') }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-opt2-${{ matrix.label }}
 
       - name: Run Rust workspace tests
         run: cargo test --workspace --locked
 
       - name: Run Rust doctests
         run: cargo test --workspace --locked --doc
+
+  r-check:
+    name: R client & parity (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON((github.event_name == 'pull_request') && '[{"os":"ubuntu-latest","label":"linux-x86_64"}]' || '[{"os":"ubuntu-latest","label":"linux-x86_64"},{"os":"macos-latest","label":"macos-arm64"}]') }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.label }}
 
       - name: Build release binary
         run: |
@@ -112,6 +172,7 @@ jobs:
 
   windows-smoke:
     name: Rust build & smoke (windows-x86_64)
+    if: ${{ github.event_name != 'pull_request' }}
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -122,6 +183,8 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows-x86_64
 
       - name: Build and smoke-test Windows binary
         shell: pwsh

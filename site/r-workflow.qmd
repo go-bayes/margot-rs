@@ -3,7 +3,7 @@ title: "Applied R Workflow"
 subtitle: "Running outcome-wide LMTP studies with margotrs and lmtp"
 ---
 
-The pure-R `margotrs` package (`v0.6.0`) separates outcome-free cohort specification from estimation, supports both discrete and deterministic continuous-exposure LMTPs across `1..64` occasions (as well as stacked/nested target-trial clustered SDR), streams wide cohorts directly to the compiled `margot-rs` binary in bounded memory, verifies outputs, writes an atomic `manifest.json` for lossless reloading, and returns lean disk-backed result objects (`< 5 MB`) with lazy influence-function loading. Because `margotrs` contains no compiled C or Rust FFI code (`NeedsCompilation: no`), installing or updating the R package takes seconds and avoids cross-language memory issues.
+The pure-R `margotrs` package (`v0.7.0`) separates outcome-free cohort specification from estimation, supports discrete, deterministic continuous-exposure, and discrete-time survival / competing-risks LMTPs across `1..64` occasions (as well as stacked/nested target-trial clustered SDR), streams wide cohorts directly to the compiled `margot-rs` binary in bounded memory, verifies outputs, writes an atomic `manifest.json` for lossless reloading, and returns lean disk-backed result objects (`< 5 MB`) with lazy influence-function loading. For time-to-event outcomes and competing risks, see the dedicated [Survival & Competing Risks](survival.qmd) tutorial. Because `margotrs` contains no compiled C or Rust FFI code (`NeedsCompilation: no`), installing or updating the R package takes seconds and avoids cross-language memory issues.
 
 ## Outcome-free cohort specification (`margotrs_lmtp_spec()`)
 
@@ -273,6 +273,6 @@ lmtp::lmtp_contrast(lmtp_up, ref = lmtp_down)
 ctr_lmtp  <- margotrs_as_lmtp_contrast(fit, scale = "difference", outcome = "y_cont", policy = "shift_up")
 ```
 
-`margotrs` intentionally keeps plotting, publication tables, and prose templates out of the package shell. Downstream packages (such as `margot` or `mo`) consume `margotrs_fit`'s versioned five-field contract (`estimates`, `status`, `diagnostics`, `metadata`, `paths`) and the unified 23-column `margotrs_effects()` / `margotrs_contrast()` schema directly.
+`margotrs` intentionally keeps plotting, publication tables, and prose templates out of the package shell. Downstream packages (such as `margot`) consume `margotrs_fit`'s versioned contract (`estimates`, `status`, `diagnostics`, `metadata`, `paths`) and the unified `margotrs_effects()` / `margotrs_contrast()` schemas directly.
 
 One variance convention deserves care when comparing `margotrs_as_lmtp()` against a fresh fit from R's `lmtp` package. `margot-rs` computes finite-cluster standard errors using centred unit influence functions (`unit_d`), and `margotrs_as_lmtp()` populates the `ife` object from those centred scores so `lmtp::lmtp_contrast()` reproduces `margot-rs` standard errors to machine precision (`< 3e-17`). A native `lmtp::lmtp_sdr()` fit uses an uncentred weighted-score variance formula that can differ slightly under unequal baseline weights or unequal cluster sizes.

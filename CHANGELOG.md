@@ -4,6 +4,18 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
+## [0.7.0] - 2026-12-09
+
+### Added
+- **Discrete-time survival and competing-risks LMTP SDR engine (`margot-data`, `margot-sdr`, `margot-engine`, CLI `run-survival`, PR #20):**
+  - Added `SurvivalCohort` validation (`tau = 1..64` intervals, absorbing binary event indicators `Y_1..Y_tau`, optional mutually exclusive competing-event indicators `D_1..D_tau`, optional censoring masks `R_2..R_{tau+1}`, prefix discrete or continuous exposures `T_A = 0..tau`, baseline weights, and clustered cross-fitting).
+  - Implemented multi-horizon sequentially doubly robust (SDR) survival and cause-specific cumulative incidence estimation with single-pass per-occasion and nested-fold exposure/censoring nuisance reuse across all requested horizons (`1..tau`).
+  - Added survival-specific positivity and trimming accounting (`at_risk_observed`, `at_risk_censored`, `unreached_censored`, `absorbed_event`, `absorbed_competing`, `policy_zero`, defaulting survival `trim_scope` to `"per_occasion_positive"`), optional bounded monotone pool-adjacent-violators (PAVA) curve projection alongside raw SDR horizon estimates, right-endpoint restricted mean time lost (RMTL) for contiguous horizons `1..H` (and single-event RMST, intentionally withheld when competing events are declared), paired difference / risk-ratio / survival-ratio / event-free-ratio inference, and CLI `margot-rs run-survival` + survival `margot-rs inspect` support.
+- **R survival and competing-risks client (`r/margotrs`, 28 exports, PR #20):**
+  - Added `margotrs_lmtp_survival_spec()` and `margotrs_lmtp_survival()`, plus S3 methods for `margotrs_effects()`, `margotrs_contrast()`, `margotrs_diagnostics()`, lazy fingerprint-verified `margotrs_eif()`, `print()`, and `margotrs_read()` (supporting both directory `manifest.json` and standalone `report.json` reload).
+  - Updated `margotrs` `SystemRequirements` and `.margotrs_min_engine_version` to `0.7.0`.
+- **Mathematical foundations & survival tutorial (`docs/foundations/survival.md`, `site/survival.qmd`):** Added the discrete-time survival and competing-risks mathematical specification and an applied R tutorial covering single-event survival, correlated competing risks, continuous-exposure and censoring-only survival, RMTL/RMST, monotone PAVA projection, and clustered inference.
+
 ## [0.6.0] - 2026-12-08
 
 ### Added

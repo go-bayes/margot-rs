@@ -1,0 +1,284 @@
+---
+title: "Survival & Competing Risks"
+subtitle: "Discrete-time cumulative incidence, survival curves, RMTL, RMST, and competing-risks LMTPs with margotrs"
+---
+
+Longitudinal studies often track whether an absorbing event occurs before each follow-up wave, rather than measuring a single outcome at the end of follow-up. `margotrs` (`v0.7.0`) estimates discrete-time *cumulative incidence*, *survival* (or *event-free*) curves, paired differences and ratios, optional bounded monotone projections, and *restricted mean time lost (RMTL)* across 1 to 64 intervals using the compiled `margot-rs run-survival` engine. When no competing event is declared, `margot-rs` also computes *restricted mean survival time (RMST)*.
+
+The engine fits exposure and interval-censoring models once per occasion and cross-fitting partition (across both outer and nested inner folds), then reuses those fitted laws across every requested horizon instead of refitting propensity and censoring models for each wave.
+
+## Wide-table layout and temporal ordering
+
+Each row in the input data frame represents one baseline participant followed across $\tau$ discrete intervals ($1 \le \tau \le 64$). Within every interval $t = 1, \dots, \tau$, variables follow the chronological order $L_t \to A_t \to R_{t+1} \to (Y_t, D_t)$, where:
+
+- $L_t$ denotes covariates measured before interval $t$ (`baseline` at $t = 1$ and `time_varying` at $t = 2, \dots, \tau$);
+- $A_t$ denotes exposure at interval $t$, supplied for the first $T_A$ intervals ($0 \le T_A \le \tau$; setting `exposures = NULL` gives a censoring-only survival analysis with $T_A = 0$);
+- $R_{t+1} \in \{0, 1\}$ (or logical `TRUE`/`FALSE`) denotes whether the participant remains uncensored through the end of interval $t$ (`censoring`, length $\tau$ or `NULL` for complete ascertainment);
+- $Y_t \in \{0, 1\}$ denotes the cumulative absorbing indicator for the event of interest by the end of interval $t$ (`events`, length $\tau$);
+- $D_t \in \{0, 1\}$ denotes the optional cumulative absorbing indicator for a competing event by the end of interval $t$ (`competing`, length $\tau$, mutually exclusive with $Y_t$).
+
+For example, consider a four-interval cohort ($\tau = 4$, $T_A = 4$):
+
+| Interval | Columns (left $\to$ right) | Role in `margotrs_lmtp_survival_spec()` |
+|---|---|---|
+| Interval 1 | `pid`, `cluster_id`, `wt`, `w1`, `w2`, `a1`, **`r2`**, `y1`, (`d1`) | `baseline`, `exposures[1]`, `censoring[1]`, `events[1]`, (`competing[1]`) |
+| Interval 2 | `l2`, `a2`, **`r3`**, `y2`, (`d2`) | `time_varying[[1]]`, `exposures[2]`, `censoring[2]`, `events[2]`, (`competing[2]`) |
+| Interval 3 | `l3`, `a3`, **`r4`**, `y3`, (`d3`) | `time_varying[[2]]`, `exposures[3]`, `censoring[3]`, `events[3]`, (`competing[3]`) |
+| Interval 4 | `l4`, `a4`, **`r5`**, `y4`, (`d4`) | `time_varying[[3]]`, `exposures[4]`, `censoring[4]`, `events[4]`, (`competing[4]`) |
+
+Three validation rules apply to every survival cohort:
+
+1. **Absorbing event indicators:** Once $Y_t = 1$ (or $D_t = 1$), later observed event columns remain fixed at $1$ for that cause and $0$ for the other cause. Simultaneous $Y_t = 1$ and $D_t = 1$ in the same interval fails closed.
+2. **Post-absorption missingness:** Once a participant experiences $Y_t = 1$ or $D_t = 1$, later covariates ($L_{s}$), exposures ($A_s$), and censoring masks ($R_{s+1}$) for $s > t$ are ignored by the engine and may be `NA`.
+3. **Monotone censoring before absorption:** At-risk participants who drop out ($R_{t+1} = 0$) before an event remain censored in later intervals; covariates, exposures, and censoring masks must be non-missing on every at-risk row.
+
+## Single-event discrete-time survival
+
+Suppose we want to estimate how shifting a discrete four-level exposure up by one level at every wave ($d(a) = \min(a + 1, 3)$) changes cumulative incidence, survival probability, RMTL, and RMST across four follow-up intervals compared with the natural course. The self-contained script below simulates a synthetic clustered cohort with informative censoring, fits the paired four-horizon survival model, and extracts curves, contrasts, restricted-time summaries, support diagnostics, and lazy influence functions.
+
+```r
+library(margotrs)
+
+# 1. simulate a 4-interval discrete-time survival cohort (tau = 4, T_A = 4)
+simulate_survival_cohort <- function(n = 600L, seed = 2026L, include_competing = FALSE) {
+  set.seed(seed)
+  expit <- function(z) 1 / (1 + exp(-z))
+
+  w1 <- rnorm(n)
+  w2 <- rbinom(n, 1L, 0.45)
+  wt <- exp(0.15 * pmin(pmax(w1, -2), 2))
+  cluster_id <- sprintf("c%03d", rep(seq_len(n / 4L), each = 4L))
+
+  df <- data.frame(
+    pid = sprintf("p%04d", seq_len(n)),
+    cluster_id = cluster_id,
+    wt = wt,
+    w1 = w1,
+    w2 = w2,
+    stringsAsFactors = FALSE
+  )
+
+  at_risk <- rep(TRUE, n)
+  ev_ever <- rep(0L, n)
+  cp_ever <- rep(0L, n)
+  prev_a <- rep(1L, n)
+  prev_l <- w1
+
+  for (t in 1:4) {
+    if (t > 1L) {
+      lt <- ifelse(at_risk, 0.35 * prev_l - 0.25 * (prev_a - 1.5) + rnorm(n, 0, 0.7), NA_real_)
+      df[[paste0("l", t)]] <- lt
+      prev_l <- ifelse(at_risk, lt, prev_l)
+    }
+
+    p_high <- expit(-0.2 + 0.45 * prev_l + 0.3 * w2)
+    at <- ifelse(at_risk, rbinom(n, 3L, p_high), NA_integer_)
+    df[[paste0("a", t)]] <- at
+    prev_a <- ifelse(at_risk, at, prev_a)
+
+    # informative interval observation mask R_{t+1}
+    p_obs <- expit(2.2 - 0.35 * prev_l + 0.15 * prev_a)
+    r_next <- ifelse(at_risk, rbinom(n, 1L, p_obs), NA_integer_)
+    df[[paste0("r", t + 1L)]] <- r_next
+
+    obs_risk <- at_risk & (r_next == 1L)
+    h_y <- expit(-2.3 + 0.45 * prev_l - 0.35 * prev_a + 0.15 * t)
+
+    if (include_competing) {
+      h_d <- expit(-2.7 - 0.25 * prev_l + 0.20 * w2 + 0.10 * t)
+      u <- runif(n)
+      new_y <- obs_risk & (u < h_y)
+      new_d <- obs_risk & !new_y & (u < h_y + h_d)
+      ev_ever[new_y] <- 1L
+      cp_ever[new_d] <- 1L
+      df[[paste0("y", t)]] <- ifelse(obs_risk | ev_ever == 1L | cp_ever == 1L, ev_ever, NA_integer_)
+      df[[paste0("d", t)]] <- ifelse(obs_risk | ev_ever == 1L | cp_ever == 1L, cp_ever, NA_integer_)
+      at_risk <- obs_risk & (ev_ever == 0L) & (cp_ever == 0L)
+    } else {
+      new_y <- obs_risk & (runif(n) < h_y)
+      ev_ever[new_y] <- 1L
+      df[[paste0("y", t)]] <- ifelse(obs_risk | ev_ever == 1L, ev_ever, NA_integer_)
+      at_risk <- obs_risk & (ev_ever == 0L)
+    }
+  }
+  df
+}
+
+surv_df <- simulate_survival_cohort(n = 600L, seed = 2026L, include_competing = FALSE)
+
+# 2. specify cohort, learners, and modified treatment policy
+spec <- margotrs_lmtp_survival_spec(
+  data = surv_df,
+  id = "pid",
+  events = c("y1", "y2", "y3", "y4"),
+  exposures = c("a1", "a2", "a3", "a4"),
+  exposure_domain = 0:3,
+  baseline = c("w1", "w2"),
+  time_varying = list("l2", "l3", "l4"),
+  censoring = c("r2", "r3", "r4", "r5"),
+  weight = "wt",
+  weight_mechanism = "known_baseline_rule",
+  weight_dependencies = "w1",
+  cluster = "cluster_id"
+)
+print(spec)
+
+learners <- margotrs_lmtp_learners(
+  preset = "trees_4fam",
+  exposure_preset = "exposure_nonlinear",
+  observation_preset = "observation_nonlinear"
+)
+
+# 3. estimate paired survival curves across all four horizons
+out_dir <- tempfile("margot-surv-single-")
+fit <- margotrs_lmtp_survival(
+  spec = spec,
+  policy = margotrs_lmtp_policy_shift(1L),
+  horizons = 1:4,
+  interval_widths = c(1, 1, 1, 1),
+  monotone_projection = TRUE,
+  learners = learners,
+  folds = 5L,
+  inner_folds = 3L,
+  trim = 0.999,
+  trim_scope = "per_occasion_positive",
+  report_detail = "eif",
+  seed = 2026L,
+  threads = 4L,
+  out_dir = out_dir,
+  allow_in_repo = FALSE
+)
+print(fit)
+
+# 4. inspect curves, contrasts, restricted-time summaries, diagnostics, and lazy EIF
+margotrs_effects(fit, estimand = c("cumulative_incidence_shifted", "cumulative_incidence_reference"))
+margotrs_contrast(fit, scale = "difference")
+margotrs_contrast(fit, scale = "risk_ratio")
+margotrs_contrast(fit, scale = "survival_ratio")
+fit$restricted_time
+margotrs_diagnostics(fit)$support
+eif_h4 <- margotrs_eif(fit, horizon = 4L, arm = "shifted")
+```
+
+### Monotone projection, restricted time, and survival trimming
+
+Three statistical conventions govern the outputs of `margotrs_lmtp_survival()`:
+
+1. **Raw SDR curves alongside bounded monotone PAVA projections:** Finite-sample SDR cumulative incidence estimates $\hat{F}(1), \dots, \hat{F}(\tau)$ are asymptotically monotone in $[0, 1]$ but can dip slightly between adjacent horizons in finite samples. When `monotone_projection = TRUE` (the default), `margot-rs` reports the unmodified SDR curve and its influence-function standard error and confidence interval in `estimate`, `se`, `ci_low`, and `ci_high`, and reports the bounded pool-adjacent-violators (PAVA) monotone projection in `projected`. Keeping raw SDR estimates separate from the monotone projection preserves valid influence-function inference on every horizon.
+2. **Right-endpoint RMTL and RMST:** When the requested `horizons` form a contiguous prefix `1:H`, `margot-rs` computes right-endpoint restricted mean time lost $\text{RMTL}(H) = \sum_{h=1}^{H} \Delta_h F(h)$ (where $\Delta_h$ comes from `interval_widths`, defaulting to `1` per interval) together with its joint influence-function standard error and 95% confidence interval across all horizons. In a single-event analysis (`competing = NULL`), `margot-rs` also emits right-endpoint restricted mean survival time $\text{RMST}(H) = \sum_{h=1}^{H} \Delta_h \{1 - F(h)\}$.
+3. **Survival trimming (`trim_scope = "per_occasion_positive"`):** In survival analyses, participants who already experienced an event or were censored in earlier waves contribute structural zero step factors at later intervals. Pooling structural zeros into a single quantile would shrink the empirical cap and distort trimming across horizons. `margotrs_lmtp_survival()` therefore defaults `trim_scope` to `"per_occasion_positive"`, computing a separate quantile cap over strictly positive step factors at each interval and reporting exact per-occasion counts (`at_risk_observed`, `at_risk_censored`, `unreached_censored`, `absorbed_event`, `absorbed_competing`, `policy_zero`, `positive`, `above_cap`) inside `margotrs_diagnostics(fit)$support`.
+
+## Correlated competing risks
+
+When another absorbing event (for example, death from another cause) prevents the event of interest from occurring, supply the mutually exclusive competing-event columns through `competing`. The estimator targets the cause-specific cumulative incidence $F_Y(h) = P\{Y_h(\bar{d}, \bar{R} = 1) = 1\}$ under the modified treatment policy while censoring is prevented, rather than treating competing events as censoring.
+
+```r
+cr_df <- simulate_survival_cohort(n = 600L, seed = 2027L, include_competing = TRUE)
+
+cr_spec <- margotrs_lmtp_survival_spec(
+  data = cr_df,
+  id = "pid",
+  events = c("y1", "y2", "y3", "y4"),
+  competing = c("d1", "d2", "d3", "d4"),
+  exposures = c("a1", "a2", "a3", "a4"),
+  exposure_domain = 0:3,
+  baseline = c("w1", "w2"),
+  time_varying = list("l2", "l3", "l4"),
+  censoring = c("r2", "r3", "r4", "r5"),
+  weight = "wt",
+  weight_mechanism = "known_baseline_rule",
+  weight_dependencies = "w1",
+  cluster = "cluster_id"
+)
+
+cr_fit <- margotrs_lmtp_survival(
+  spec = cr_spec,
+  policy = margotrs_lmtp_policy_shift(1L),
+  horizons = 1:4,
+  learners = learners,
+  folds = 5L,
+  inner_folds = 3L,
+  trim = 0.999,
+  seed = 2027L,
+  threads = 4L,
+  out_dir = tempfile("margot-surv-competing-"),
+  allow_in_repo = FALSE
+)
+
+print(cr_fit)
+margotrs_contrast(cr_fit, scale = "difference")
+margotrs_contrast(cr_fit, scale = "risk_ratio")
+margotrs_contrast(cr_fit, scale = "event_free_ratio")
+cr_fit$restricted_time
+```
+
+When `competing` is supplied, `margotrs` automatically adjusts three output contracts so cause-specific quantities are never confused with single-event survival:
+
+- **Event-free labels replace survival labels:** The complement $1 - F_Y(h)$ is labelled `event_free_shifted`, `event_free_reference`, and `event_free_difference` (or `event_free` in single-arm mode), representing the probability of not having experienced the event of interest by horizon $h$.
+- **Explicit ratio scale:** `margotrs_contrast(cr_fit, scale = "event_free_ratio")` returns the ratio of $1 - F_Y(h)$ between shifted and reference arms, whereas `scale = "survival_ratio"` stops with an error reminding you to use `"event_free_ratio"` when competing events are present.
+- **Cause-specific RMTL without RMST:** `cr_fit$restricted_time` reports cause-specific `rmtl` (shifted, reference, and difference) and intentionally withholds `rmst`, because summing $1 - F_Y(h)$ mixes event-free time with time already elapsed after a competing event.
+
+## Prefix exposures, continuous shifts, and censoring-only survival
+
+`margotrs_lmtp_survival_spec()` supports three additional longitudinal designs without changing the downstream accessor workflow:
+
+- **Prefix exposure interventions ($1 \le T_A < \tau$):** Supply fewer exposure columns than survival intervals—for example, `exposures = c("a1", "a2")` with `events = c("y1", "y2", "y3", "y4")`. The engine fits exposure laws only on intervals $1, \dots, T_A$ and continues adjusting for interval censoring and time-varying covariates through interval $\tau$.
+- **Deterministic continuous-exposure survival (`exposure_type = "continuous"`):** Pass continuous exposure columns with `exposure_type = "continuous"` and `exposure_domain = NULL`, select a density-ratio learner preset in `margotrs_lmtp_learners(density_ratio_preset = "density_ratio_nonlinear")`, and pass any continuous policy (`margotrs_lmtp_policy_shift_continuous()`, `margotrs_lmtp_policy_threshold()`, `margotrs_lmtp_policy_fn()`, or `margotrs_lmtp_policy_natural()`).
+- **Censoring-only survival (`exposures = NULL`, $T_A = 0$):** Omit `exposures` and pass `policy = NULL` to `margotrs_lmtp_survival()`. The engine switches automatically to single-arm estimation (`paired = FALSE`) and estimates the covariate-adjusted, censoring-adjusted cumulative incidence, survival (or event-free) curve, and RMTL/RMST without requiring a dummy exposure column:
+
+```r
+co_spec <- margotrs_lmtp_survival_spec(
+  data = surv_df,
+  id = "pid",
+  events = c("y1", "y2", "y3", "y4"),
+  exposures = NULL,
+  baseline = c("w1", "w2"),
+  time_varying = list("l2", "l3", "l4"),
+  censoring = c("r2", "r3", "r4", "r5"),
+  weight = "wt",
+  weight_mechanism = "known_baseline_rule",
+  weight_dependencies = "w1",
+  cluster = "cluster_id"
+)
+
+co_fit <- margotrs_lmtp_survival(
+  spec = co_spec,
+  learners = learners,
+  folds = 5L,
+  inner_folds = 3L,
+  trim = 0.999,
+  seed = 2026L,
+  threads = 4L,
+  out_dir = tempfile("margot-surv-censonly-"),
+  allow_in_repo = FALSE
+)
+
+margotrs_effects(co_fit)
+co_fit$restricted_time
+```
+
+## Reloading saved survival runs and using the CLI
+
+Every call to `margotrs_lmtp_survival()` stages `report.json` and an atomic `manifest.json` in `out_dir` while keeping the returned `"margotrs_lmtp_survival_fit"` object lean in memory. Reopen a saved run in a later R session with `margotrs_read()`:
+
+```r
+reloaded <- margotrs_read(out_dir)
+margotrs_contrast(reloaded, scale = "difference")
+eif_h4 <- margotrs_eif(reloaded, horizon = 4L, arm = "shifted")
+```
+
+`margotrs_read()` also opens a standalone survival `report.json` written by the CLI executable:
+
+```sh
+margot-rs run-survival survival_request.json \
+  --threads 8 \
+  --report-detail eif \
+  --out "$WORK/report.json"
+
+margot-rs inspect "$WORK/report.json"
+margot-rs inspect "$WORK/report.json" --format json
+```
+
+Before extracting `unit_d` via `margotrs_eif()`, `margotrs` verifies the saved `manifest.json` run identifier (when present), `report.json` file size, MD5 digest, `cohort_digest`, `fold_digest`, and cached point estimate, failing closed if the files on disk were replaced or modified.
+
+For the full mathematical derivation of the discrete-time survival and competing-risks SDR recursion, nested-fold nuisance sharing, right-endpoint RMTL/RMST influence functions, and PAVA projection properties, see [`docs/foundations/survival.md`](https://github.com/go-bayes/margot-rs/blob/main/docs/foundations/survival.md) and [Statistical Contract, Trimming & Diagnostics](methods-and-diagnostics.qmd).

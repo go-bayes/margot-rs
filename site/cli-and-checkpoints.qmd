@@ -7,7 +7,7 @@ Every analysis in `margot-rs` runs inside a compiled executable, whether launche
 
 ## Command-line subcommands
 
-The `margot-rs` binary divides an LMTP study into seven explicit commands:
+The `margot-rs` binary divides an LMTP study into eight explicit commands:
 
 ```sh
 bin=target/release/margot-rs
@@ -46,12 +46,19 @@ work=$(mktemp -d)
   --out "$work/stage-report.json"
 "$bin" inspect "$work/stage-report.json" --format json --include-stage-predictions --outcome=y_cont > "$work/stage_y_cont.json"
 
+# estimate discrete-time survival and competing-risks curves across 1..64 intervals
+"$bin" run-survival survival_request.json \
+  --threads 10 \
+  --report-detail eif \
+  --out "$work/survival-report.json"
+"$bin" inspect "$work/survival-report.json" --format json
+
 # preview and remove obsolete law-store entries after an engine upgrade
 "$bin" prune-law-store "$work/law_store" --stale-builds --dry-run
 "$bin" prune-law-store "$work/law_store" --stale-builds
 ```
 
-Use `-` for commands that read JSON input (`prune-law-store` takes a directory; `inspect` prints text by default, and `export` writes CSVs to `--out-dir`). Commands that emit JSON write to standard output unless `--out FILE` is supplied. Both `run` and `run-batch` automatically dispatch between paired inputs (`natural` and `shift`: schema v1 at two occasions, or schema v2 across 2 to 64 occasions) and single-arm inputs (`policy` only, schema v2 across 1 to 64 occasions), failing closed when `policy` is mixed with `natural` or `shift` or paired with schema v1. Invalid requests, degraded-law gates, checkpoint mismatches and fatal worker errors exit with code `2` and emit structured JSON describing the failure.
+Use `-` for commands that read JSON input (`prune-law-store` takes a directory; `inspect` prints text by default, and `export` writes CSVs to `--out-dir`). Commands that emit JSON write to standard output unless `--out FILE` is supplied. Both `run` and `run-batch` automatically dispatch between paired inputs (`natural` and `shift`: schema v1 at two occasions, or schema v2 across 2 to 64 occasions) and single-arm inputs (`policy` only, schema v2 across 1 to 64 occasions), failing closed when `policy` is mixed with `natural` or `shift` or paired with schema v1; `run-survival` dispatches between paired (`natural` and `shift`) and single-arm (`policy` or censoring-only `exposure_waves = 0`) survival requests across 1 to 64 intervals. Invalid requests, degraded-law gates, checkpoint mismatches and fatal worker errors exit with code `2` and emit structured JSON describing the failure.
 
 ## Sharing fitted laws across shifts and outcomes (`--law-store-dir`)
 

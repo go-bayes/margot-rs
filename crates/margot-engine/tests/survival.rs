@@ -592,15 +592,15 @@ fn omitted_weight_mechanism_non_unit_weights_withholds_intervals_and_inspect_wor
 
 #[test]
 fn survival_rejects_report_detail_scores() {
-    let mut cfg = make_survival_config();
+    let mut cfg = base_config(Trim::untrimmed(), false);
     cfg.fitting.report_detail = ReportDetail::Scores;
-    let cohort = synth_survival_cohort(60, 2, false);
+    let cohort = simulate_survival(60, 2, 2, false, false, false, 707);
     let input = SurvivalRunInput {
         schema_version: SURVIVAL_SCHEMA,
         config: cfg,
         cohort,
-        natural: Some(Policy::Natural),
-        shift: Some(Policy::DeterministicMap(vec![1, 1])),
+        natural: Some(MultiWavePolicyImages::Shared(vec![0, 1])),
+        shift: Some(MultiWavePolicyImages::Shared(vec![1, 1])),
         policy: None,
     };
     let err = input

@@ -2581,7 +2581,8 @@ test_simultaneous_bands_and_plots <- function() {
   )
   stopifnot(inherits(tg_pos, "margotrs_targeting"))
 
-  # Zero-variance Qini tier with positive TOC variance retains separate unavailable reasons (Sol P3)
+  # Zero-variance Qini tier with positive TOC variance retains separate unavailable reasons
+  # and must NEVER emit a false singleton [est, est] band (Astra #1, Sol P3)
   df_zv <- data.frame(
     id = paste0("z", 1:8),
     w = rep(1.0, 8L),
@@ -2594,8 +2595,54 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(
     identical(tg_zv$simultaneous_band$qini_status, "unavailable"),
     identical(tg_zv$simultaneous_band$qini_unavailable_reasons, "zero_standard_error"),
+    all(is.na(tg_zv$toc$qini_band_low)),
+    all(is.na(tg_zv$toc$qini_band_high)),
     !identical(tg_zv$simultaneous_band$toc_status, "unavailable"),
     is.na(tg_zv$simultaneous_band$toc_unavailable_reasons)
+  )
+
+  # High conf_level = 0.999 works out of the box with default band_draws = NULL (Fable #1),
+  # single-coordinate analytic quantile works even with small band_draws, tiny conf_level fails closed,
+  # extreme 1 - 2^-53 stays finite via Sidak fallback, and Sidak caps simulated crit_value (Astra #5, Fable #2)
+  cv_999 <- margotrs_curve(sc, df, modifier = "v", at = c(-1, 0, 1), basis = "linear",
+                           id = "id", weight = "w", cluster = "cl", conf_level = 0.999)
+  sidak_3_999 <- stats::qnorm(-expm1(log1p(-0.001) / 3) / 2, lower.tail = FALSE)
+  stopifnot(
+    is.finite(cv_999$simultaneous_band$crit_value),
+    cv_999$simultaneous_band$crit_value <= sidak_3_999 + 1e-12,
+    cv_999$simultaneous_band$draws >= 50000L
+  )
+  cv_1_999 <- margotrs_curve(sc, df, modifier = "v", at = 0.0, basis = "linear",
+                             id = "id", weight = "w", cluster = "cl",
+                             conf_level = 0.999, band_draws = 100L)
+  stopifnot(is.finite(cv_1_999$simultaneous_band$crit_value))
+  expect_error(
+    margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), basis = "linear",
+                   id = "id", weight = "w", cluster = "cl", conf_level = 0.001, band_draws = 1000L),
+    "too small"
+  )
+  cv_tiny_cl <- margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), basis = "linear",
+                               id = "id", weight = "w", cluster = "cl", conf_level = 1e-6, band_draws = 10000L)
+  stopifnot(
+    identical(cv_tiny_cl$simultaneous_band$method, "sidak_tail_fallback"),
+    is.finite(cv_tiny_cl$simultaneous_band$crit_value),
+    cv_tiny_cl$simultaneous_band$crit_value < 0.002
+  )
+  cv_ext <- margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), basis = "linear",
+                           id = "id", weight = "w", cluster = "cl", conf_level = 1 - 2^-53)
+  stopifnot(
+    is.finite(cv_ext$simultaneous_band$crit_value),
+    identical(cv_ext$simultaneous_band$method, "sidak_tail_fallback")
+  )
+
+  # Extreme outcome rescaling (1e-180) must preserve positive SE and rank (Astra #2)
+  sc_tiny <- make_sc(df$id, y0 * 1e-180, y1 * 1e-180, df$w, cl = df$cl, sampling_unit = "cluster")
+  cv_tiny <- margotrs_curve(sc_tiny, df, modifier = "v", at = c(-1, 0, 1), basis = "linear",
+                            id = "id", weight = "w", cluster = "cl", band_draws = 2000L, band_seed = 5L)
+  stopifnot(
+    all(is.finite(cv_tiny$grid$std_error) & cv_tiny$grid$std_error > 0),
+    identical(cv_tiny$simultaneous_band$rank, 2L),
+    is.finite(cv_tiny$simultaneous_band$crit_value)
   )
 
   # Subgroups simultaneous bands

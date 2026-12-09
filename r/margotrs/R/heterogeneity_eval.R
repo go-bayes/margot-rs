@@ -403,7 +403,7 @@ margotrs_policy_value.default <- function(
   w_share <- aligned$w_share
   cl_int <- aligned$cluster
   g_units <- aligned$n_clusters
-  z <- stats::qnorm(1 - (1 - conf_level) / 2)
+  z <- stats::qnorm((1 - conf_level) / 2, lower.tail = FALSE)
   base_avail <- g_units >= 2L && !identical(sc$engine_interval_status, "unavailable")
 
   phi_ctrl <- sc$action_scores[, "control"]
@@ -684,8 +684,9 @@ print.margotrs_policy_value <- function(x, ...) {
 #' @param bin Optional path to the `margot-rs` executable.
 #' @param ... Reserved for S3 dispatch; unexpected arguments raise an error.
 #' @param band_draws Number of Gaussian multiplier draws for simultaneous sup-t
-#'   bands across fixed-cutpoint TOC and Qini tiers (default `10000L`; pass
-#'   `NULL` to scale automatically with `conf_level`). Must be named.
+#'   bands across fixed-cutpoint TOC and Qini tiers (`NULL`, the default, uses
+#'   at least `10000L` draws and scales automatically with `conf_level`). Must
+#'   be named.
 #' @param band_seed Deterministic 32-bit integer seed for simultaneous sup-t
 #'   bands (default `1L`); caller RNG state and normal cache are untouched.
 #'   Must be named.
@@ -713,7 +714,7 @@ margotrs_targeting.default <- function(
   outcome = NULL, policy = NULL, reference = NULL, ref = NULL,
   conf_level = 0.95, allow_partial = FALSE, allow_degraded = FALSE,
   allow_trimmed = FALSE, bin = NULL, ...,
-  band_draws = 10000L, band_seed = 1L
+  band_draws = NULL, band_seed = 1L
 ) {
   .margotrs_reject_dots(...)
   score_scale <- match.arg(score_scale)
@@ -721,7 +722,7 @@ margotrs_targeting.default <- function(
   .margotrs_flag(allow_degraded, "allow_degraded")
   .margotrs_flag(allow_trimmed, "allow_trimmed")
   .margotrs_check_conf_level(conf_level)
-  bargs_chk <- .margotrs_check_band_args(band_draws, band_seed, conf_level)
+  bargs_chk <- .margotrs_check_band_args(band_draws, band_seed, conf_level, check_tail = FALSE)
 
   if (!is.numeric(q) || !is.null(dim(q)) || !length(q) || any(!is.finite(q)) ||
       any(q <= 0 | q > 1) || (length(q) > 1L && any(diff(q) <= 0))) {
@@ -795,7 +796,7 @@ margotrs_targeting.default <- function(
   w_share <- aligned$w_share
   cl_int <- aligned$cluster
   g_units <- aligned$n_clusters
-  z <- stats::qnorm(1 - (1 - conf_level) / 2)
+  z <- stats::qnorm((1 - conf_level) / 2, lower.tail = FALSE)
   base_avail <- g_units >= 2L && !identical(sc$engine_interval_status, "unavailable")
   theta_hat <- aligned$reconciliation$marginal_estimate
   y <- S - theta_hat

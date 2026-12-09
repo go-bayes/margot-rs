@@ -36,7 +36,7 @@ margotrs_targeting(x, ...)
   allow_trimmed = FALSE,
   bin = NULL,
   ...,
-  band_draws = 10000L,
+  band_draws = NULL,
   band_seed = 1L
 )
 }
@@ -101,8 +101,9 @@ is a \code{"margotrs_fit"} or path).}
 (all default \code{FALSE}).}
 
 \item{band_draws}{Number of Gaussian multiplier draws for simultaneous sup-t
-bands across fixed-cutpoint TOC and Qini tiers (default \code{10000L}; pass
-\code{NULL} to scale automatically with \code{conf_level}). Must be named.}
+bands across fixed-cutpoint TOC and Qini tiers (\code{NULL}, the default, uses
+at least \code{10000L} draws and scales automatically with \code{conf_level}). Must
+be named.}
 
 \item{band_seed}{Deterministic 32-bit integer seed for simultaneous sup-t
 bands (default \code{1L}); caller RNG state and normal cache are untouched.

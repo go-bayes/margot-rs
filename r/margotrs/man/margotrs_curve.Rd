@@ -33,7 +33,7 @@ margotrs_curve(x, ...)
   allow_trimmed = FALSE,
   bin = NULL,
   ...,
-  band_draws = 10000L,
+  band_draws = NULL,
   band_seed = 1L
 )
 }
@@ -86,8 +86,9 @@ in \code{data} (required when the fitted report uses cluster sampling).}
 \code{FALSE}).}
 
 \item{band_draws}{Number of Gaussian multiplier draws for the simultaneous
-sup-t band across \code{at} and optional \code{contrasts} (default \code{10000L}; pass
-\code{NULL} to scale automatically with \code{conf_level}). Must be named.}
+sup-t band across \code{at} and optional \code{contrasts} (\code{NULL}, the default, uses
+at least \code{10000L} draws and scales automatically with \code{conf_level}). Must
+be named.}
 
 \item{band_seed}{Deterministic 32-bit integer seed for the simultaneous
 sup-t band (default \code{1L}); caller RNG state and normal cache are untouched.

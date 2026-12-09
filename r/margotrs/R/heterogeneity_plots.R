@@ -60,7 +60,7 @@
   ms <- max_shares[is.finite(max_shares)]
   if (!length(ms)) return("")
   mx <- max(ms)
-  if (mx > 0.10) sprintf(" | max share %.1f%%", 100 * mx) else ""
+  if (mx > 0.10) sprintf(" | max var share %.1f%%", 100 * mx) else ""
 }
 
 #' Diagnostic plot for a baseline curve projection
@@ -174,13 +174,13 @@ plot.margotrs_curve <- function(
   entries <- list(list(lab = "Estimate", col = pal$primary, lwd = 2.0, lty = 1L, pch = 19L))
   if (has_ci) {
     entries[[length(entries) + 1L]] <- list(
-      lab = paste0(round(100 * g$conf_level[[1L]]), "% pointwise CI"),
+      lab = paste0(.margotrs_fmt_pct(g$conf_level[[1L]]), " pointwise CI"),
       col = pal$ci_fill, lwd = 6.0, lty = 1L, pch = NA_integer_
     )
   }
   if (has_band) {
     entries[[length(entries) + 1L]] <- list(
-      lab = paste0(round(100 * sb$conf_level), "% simultaneous band"),
+      lab = paste0(.margotrs_fmt_pct(sb$conf_level), " simultaneous grid band"),
       col = pal$band_fill, lwd = 6.0, lty = 1L, pch = NA_integer_
     )
   }
@@ -306,11 +306,11 @@ plot.margotrs_subgroups <- function(
 
   leg_lab <- character(0); leg_col <- character(0); leg_lwd <- numeric(0); leg_lty <- integer(0)
   if (has_ci) {
-    leg_lab <- c(leg_lab, paste0(round(100 * df$conf_level[[1L]]), "% pointwise CI"))
+    leg_lab <- c(leg_lab, paste0(.margotrs_fmt_pct(df$conf_level[[1L]]), " pointwise CI"))
     leg_col <- c(leg_col, pal$primary); leg_lwd <- c(leg_lwd, 3.0); leg_lty <- c(leg_lty, 1L)
   }
   if (has_band) {
-    leg_lab <- c(leg_lab, paste0(round(100 * df$conf_level[[1L]]), "% simultaneous band"))
+    leg_lab <- c(leg_lab, paste0(.margotrs_fmt_pct(df$conf_level[[1L]]), " simultaneous band"))
     leg_col <- c(leg_col, pal$accent); leg_lwd <- c(leg_lwd, 1.4); leg_lty <- c(leg_lty, 1L)
   }
   if (show_m) {
@@ -397,8 +397,8 @@ plot.margotrs_targeting <- function(
       graphics::points(xv[ok], td$toc[ok], pch = 19L, cex = 0.8, col = pal$primary)
     }
     if (has_ci || has_band) {
-      cl_pct <- round(100 * sb$conf_level)
-      ll <- c(if (has_ci) paste0(cl_pct, "% pointwise CI"), if (has_band) paste0(cl_pct, "% simultaneous band"))
+      cl_lbl <- .margotrs_fmt_pct(sb$conf_level)
+      ll <- c(if (has_ci) paste0(cl_lbl, " pointwise CI"), if (has_band) paste0(cl_lbl, " simultaneous band"))
       lc <- c(if (has_ci) pal$ci_fill, if (has_band) pal$band_fill)
       graphics::legend("topright", legend = ll, col = lc, lwd = 6.0, bty = "n", cex = 0.75)
     }
@@ -439,14 +439,25 @@ plot.margotrs_targeting <- function(
       graphics::lines(c(0, xv[ok]), c(0, td$qini_ordinate[ok]), col = pal$primary, lwd = 2.0)
       graphics::points(xv[ok], td$qini_ordinate[ok], pch = 19L, cex = 0.8, col = pal$primary)
     }
+    if ((has_ci || has_band) && identical(which, "qini")) {
+      cl_lbl <- .margotrs_fmt_pct(sb$conf_level)
+      ll <- c(if (has_ci) paste0(cl_lbl, " pointwise CI"), if (has_band) paste0(cl_lbl, " simultaneous band"))
+      lc <- c(if (has_ci) pal$ci_fill, if (has_band) pal$band_fill)
+      graphics::legend("topleft", legend = ll, col = lc, lwd = 6.0, bty = "n", cex = 0.75)
+    }
     ttl <- if (!is.null(panel_title)) panel_title else "Qini Prioritisation Curve"
-    sub <- paste0(
+    sub_base <- paste0(
       "Qini = ", format(q1$estimate, digits = 3L),
       if (is.finite(q1$p_value)) paste0(" (p = ", .margotrs_fmt_p(q1$p_value), ")") else "",
-      if (is.finite(cal$slope)) paste0(" | BLP slope = ", format(cal$slope, digits = 3L)) else ""
+      if (is.finite(cal$slope)) paste0(" | BLP = ", format(cal$slope, digits = 3L)) else ""
     )
+    sub_extra <- if (identical(m$cutpoint_source, "evaluation_quantile") && identical(which, "qini")) {
+      " | descriptive tiers"
+    } else if (!is.null(sb) && is.finite(sb$qini_crit_value)) {
+      paste0(" | sup-t = ", format(sb$qini_crit_value, digits = 3L))
+    } else ""
     graphics::mtext(ttl, side = 3L, line = 1.4, adj = 0, font = 2L, cex = 0.95)
-    graphics::mtext(sub, side = 3L, line = 0.3, adj = 0, col = pal$muted, cex = 0.78)
+    graphics::mtext(paste0(sub_base, sub_extra), side = 3L, line = 0.3, adj = 0, col = pal$muted, cex = 0.76)
   }
 
   if (identical(which, "both")) {

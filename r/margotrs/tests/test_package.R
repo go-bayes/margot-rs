@@ -2280,9 +2280,10 @@ test_heterogeneity_stage2_offline <- function() {
   # Extreme weight-scale invariance (w / max(w) * 1e308 -> finite entries, overflowing raw sum)
   df_bigw <- atom_df; df_bigw$w_big <- (atom_df$w / max(atom_df$w)) * 1e308
   df_bigw$g_na <- ifelse(seq_len(nrow(df_bigw)) <= 2L, NA_character_, as.character(df_bigw$assign))
+  sc_bigw <- make_scores_fixture(df_bigw$id, phi_ctrl, phi_trt, df_bigw$w_big, cl = df_bigw$cl)
   sg_ref_na <- margotrs_subgroups(sc_atom, df_bigw, group = "g_na", na_action = "stratum",
                                   id = "id", weight = "w", cluster = "cl")
-  sg_big_na <- margotrs_subgroups(sc_atom, df_bigw, group = "g_na", na_action = "stratum",
+  sg_big_na <- margotrs_subgroups(sc_bigw, df_bigw, group = "g_na", na_action = "stratum",
                                   id = "id", weight = "w_big", cluster = "cl")
   stopifnot(
     all(is.finite(sg_big_na$groups$std_error)),

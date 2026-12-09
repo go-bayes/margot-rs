@@ -4,8 +4,11 @@ message: "If you use this software, please cite it using the metadata in this fi
 type: software
 version: "0.8.0"
 date-released: "2026-12-10"
-doi: "10.5281/zenodo.24764991"
+doi: "10.5281/zenodo.25011211"
 identifiers:
+  - type: doi
+    value: "10.5281/zenodo.25011211"
+    description: "Version DOI for margot-rs v0.8.0"
   - type: doi
     value: "10.5281/zenodo.24764991"
     description: "Concept DOI representing all versions of margot-rs"

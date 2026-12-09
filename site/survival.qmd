@@ -227,13 +227,17 @@ When `competing` is supplied, `margotrs` automatically adjusts three output cont
 - **Censoring-only survival (`exposures = NULL`, $T_A = 0$):** Omit `exposures` and pass `policy = NULL` to `margotrs_lmtp_survival()`. The engine switches automatically to single-arm estimation (`paired = FALSE`) and estimates the covariate-adjusted, censoring-adjusted cumulative incidence, survival (or event-free) curve, and RMTL/RMST without requiring a dummy exposure column:
 
 ```r
+# include observed exposures under non-reserved covariate names so censoring stays exchangeable
+co_df <- surv_df
+for (t in 1:4) co_df[[paste0("obs_a", t)]] <- co_df[[paste0("a", t)]]
+
 co_spec <- margotrs_lmtp_survival_spec(
-  data = surv_df,
+  data = co_df,
   id = "pid",
   events = c("y1", "y2", "y3", "y4"),
   exposures = NULL,
-  baseline = c("w1", "w2"),
-  time_varying = list("l2", "l3", "l4"),
+  baseline = c("w1", "w2", "obs_a1"),
+  time_varying = list(c("l2", "obs_a2"), c("l3", "obs_a3"), c("l4", "obs_a4")),
   censoring = c("r2", "r3", "r4", "r5"),
   weight = "wt",
   weight_mechanism = "known_baseline_rule",

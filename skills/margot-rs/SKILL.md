@@ -34,7 +34,7 @@ When `margot-rs` is absent from `PATH`, download a prebuilt release binary from 
 Follow all eight rules before writing code, launching a run, or reporting estimates:
 
 1. **Keep outputs outside Git repositories.** Leave `allow_in_repo = FALSE` on real study data; write `out_dir`, `checkpoint_dir`, and `law_store_dir` to dedicated scratch or study output directories.
-2. **Default to `report_detail = "eif"` for estimation (`"compact"` for positivity).** For `margotrs_lmtp_paired()`, `margotrs_lmtp_policy_mean()`, and `margotrs_lmtp_survival()`, `"eif"` produces compact reports (~0.5 MB per outcome at $N = 40{,}000$) while keeping centred unit influence functions (`unit_d`) needed by `margotrs_eif()`, cross-policy `margotrs_contrast()`, `margotrs_as_lmtp()`, and `margotrs_as_lmtp_contrast()`; use `"compact"` only when no cross-policy EIF contrasts are needed, and `"full"` only when auditing fold-level predictions or setting `retain_stage_predictions = TRUE` on `margotrs_lmtp_policy_mean()`. For `margotrs_lmtp_positivity()`, leave the default `"compact"` (positivity accepts `"compact"` or `"full"`, not `"eif"`).
+2. **Default to `report_detail = "eif"` for estimation (`"compact"` for positivity).** For `margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`, `"eif"` produces compact reports (~0.5 MB per outcome at $N = 40{,}000$) while keeping centred unit influence functions (`unit_d`) needed by `margotrs_eif()`, cross-policy `margotrs_contrast()`, `margotrs_as_lmtp()`, and `margotrs_as_lmtp_contrast()`; use `"compact"` only when no cross-policy EIF contrasts are needed, and `"full"` only when auditing fold-level predictions or setting `retain_stage_predictions = TRUE` on `margotrs_lmtp_policy_mean()`. For `margotrs_lmtp_survival()`, `"eif"` likewise retains horizon `unit_d` for lazy `margotrs_eif()` extraction; to compare two non-natural survival policies, pass both `policy` and `reference` to `margotrs_lmtp_survival()` (survival `margotrs_contrast()` extracts the stored paired contrast rather than contrasting two separate survival fits). For `margotrs_lmtp_positivity()`, leave the default `"compact"` (positivity accepts `"compact"` or `"full"`, not `"eif"`).
 3. **Audit positivity before touching outcomes.** Build one outcome-free `spec <- margotrs_lmtp_spec(...)` (`censoring` strictly `R2..RT` or `NULL`), run `margotrs_lmtp_positivity()` with a shared `law_store_dir`, then pass the same `spec`, `learners`, and `law_store_dir` (plus optional separate `outcome_data`) to estimation.
 4. **Honestly declare baseline weight mechanics.** When supplying `weight` under `inference = "interval_required"`, set `weight_mechanism = "known_baseline_rule"` only for weights from a known baseline design rule, and list every baseline covariate used to form those weights in `weight_dependencies` (or `character(0)` if independent). Unknown or estimated weights cannot use `inference = "interval_required"`; set `inference = "point_allowed"` or `"point_only"`.
 5. **Inspect `interval_status` before quoting confidence intervals.** Read `interval_status` from `margotrs_effects()`, `margotrs_contrast()`, or `estimates.csv`:
@@ -126,11 +126,12 @@ sp <- margotrs_stage_predictions(co_fit, outcome = "y_cont")
 # two-policy single-arm contrast: margotrs_contrast(sa_a, ref = sa_b, scale = "difference")
 
 # 6. discrete-time survival & competing-risks LMTP (tau = 1..64; trim_scope defaults to "per_occasion_positive")
+#    (for censoring-only survival with exposures = NULL, omit exposure_domain and policy and use margotrs_effects() / arm = "policy"; see site/survival.qmd)
 surv_spec <- margotrs_lmtp_survival_spec(
   data = surv_df, id = "pid",
   events = c("y1", "y2", "y3", "y4"),
   competing = c("d1", "d2", "d3", "d4"), # omit for single-event survival + RMST
-  exposures = c("a1", "a2", "a3", "a4"), exposure_domain = 0:3, # or exposures = NULL for censoring-only
+  exposures = c("a1", "a2", "a3", "a4"), exposure_domain = 0:3,
   baseline = c("w1", "w2"), time_varying = list("l2", "l3", "l4"),
   censoring = c("r2", "r3", "r4", "r5"),
   weight = "wt", weight_mechanism = "known_baseline_rule",
@@ -138,8 +139,9 @@ surv_spec <- margotrs_lmtp_survival_spec(
 )
 surv_fit <- margotrs_lmtp_survival(
   spec = surv_spec, policy = margotrs_lmtp_policy_shift(1L),
+  reference = NULL, # pass a second margotrs_lmtp_policy_*() to contrast two non-natural survival regimes
   horizons = 1:4, learners = learners, folds = 5L, inner_folds = 3L,
-  trim = 0.999, report_detail = "eif", seed = 2026L, threads = 10L,
+  trim = 0.999, report_detail = "eif", seed = 2026L, threads = 4L,
   out_dir = file.path(study_out, "survival")
 )
 margotrs_contrast(surv_fit, scale = "event_free_ratio") # use "survival_ratio" when competing = NULL

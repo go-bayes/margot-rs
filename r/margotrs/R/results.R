@@ -18,12 +18,14 @@ margotrs_read <- function(path, bin = NULL) {
     stop("path must be a single nonempty directory or file path", call. = FALSE)
   }
   path <- normalizePath(path.expand(path), mustWork = TRUE)
+  direct_report <- FALSE
   if (file_test("-f", path)) {
     fname <- basename(path)
     if (fname == "manifest.json") {
       dir_path <- dirname(path)
     } else if (fname == "report.json") {
       dir_path <- dirname(path)
+      direct_report <- TRUE
     } else {
       stop("expected an output directory, manifest.json, or report.json: ", path, call. = FALSE)
     }
@@ -70,7 +72,7 @@ margotrs_read <- function(path, bin = NULL) {
     )
   }
 
-  if (file_test("-f", manifest_path)) {
+  if (!direct_report && file_test("-f", manifest_path)) {
     man <- .margotrs_read_json(manifest_path)
     kind <- as.character(.margotrs_or(man$kind, ""))
     if (identical(kind, "lmtp_survival")) {
@@ -80,7 +82,11 @@ margotrs_read <- function(path, bin = NULL) {
       rep_obj <- .margotrs_inspect_json(rpath, bin = bin_path)
       meta <- man$metadata
       if (is.null(meta$run_id) && !is.null(man$run_id)) meta$run_id <- man$run_id
-      # Verify manifest.json agrees with report.json (catches CLI overwrite of report.json alone).
+      # Verify manifest.json agrees with report.json (catches any out-of-band CLI overwrite).
+      if (!is.null(meta$report_md5) && nzchar(as.character(meta$report_md5)) &&
+          !identical(unname(tools::md5sum(rpath)), as.character(meta$report_md5))) {
+        stop("manifest.json and report.json disagree (report_md5 mismatch); reload report.json directly", call. = FALSE)
+      }
       if (!is.null(meta$cohort_digest) && nzchar(as.character(meta$cohort_digest)) &&
           !identical(as.character(.margotrs_or(rep_obj$cohort_digest, "")), as.character(meta$cohort_digest))) {
         stop("manifest.json and report.json disagree (cohort_digest mismatch); reload report.json directly", call. = FALSE)

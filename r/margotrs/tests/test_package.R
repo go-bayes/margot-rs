@@ -1315,9 +1315,12 @@ test_live_workflows <- function(root) {
     "weight_mechanism"
   )
   stopifnot(identical(unname(tools::md5sum(file.path(staged_dir, "input.json"))), orig_in_md5))
-  # Out-of-band overwrite of report.json with a different policy must be caught by margotrs_read()
+  # Out-of-band overwrite of report.json with a different policy must be caught by margotrs_read(dir),
+  # while reloading report.json directly bypasses the stale manifest as advised.
   file.copy(file.path(ow_surv_dir, "report.json"), file.path(staged_dir, "report.json"), overwrite = TRUE)
   expect_error(margotrs_read(staged_dir, bin = bin), "disagree")
+  fit_direct <- margotrs_read(file.path(staged_dir, "report.json"), bin = bin)
+  stopifnot(inherits(fit_direct, "margotrs_lmtp_survival_fit"))
   # Fractional horizon rejected in accessors; arm = "shift" alias matches "shifted"
   expect_error(margotrs_effects(fit_surv_b, horizon = 1.9), "integer")
   expect_error(margotrs_contrast(fit_surv_b, horizon = 1.9), "integer")

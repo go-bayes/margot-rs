@@ -747,13 +747,15 @@ margotrs_lmtp_survival <- function(
   }
 
   bin_path <- .margotrs_locate_bin(bin = bin)
-  # Always stage input.json in a temporary file first so a failed overwrite leaves any
-  # prior saved input.json, report.json, and manifest.json untouched.
+  # Stage both input.json and report.json before publishing so any engine or R-side failure
+  # leaves a prior saved run's input.json, report.json, and manifest.json untouched.
   tmp_in <- tempfile("margotrs-surv-in-", fileext = ".json")
-  on.exit(unlink(tmp_in), add = TRUE)
+  on.exit(unlink(tmp_in, expand = FALSE), add = TRUE)
   rep_path <- file.path(out_dir, "report.json")
+  staged_rep <- file.path(out_dir, paste0(".report.json.tmp.", Sys.getpid()))
+  on.exit(unlink(staged_rep, expand = FALSE), add = TRUE)
   stdout_path <- tempfile("margotrs-surv-out-")
-  on.exit(unlink(stdout_path), add = TRUE)
+  on.exit(unlink(stdout_path, expand = FALSE), add = TRUE)
 
   exp_lib <- if (identical(spec$exposure_type, "continuous")) {
     .margotrs_or(learners$density_ratio, learners$observation)
@@ -793,30 +795,28 @@ margotrs_lmtp_survival <- function(
   if (!is.null(nesting_depth_limit)) config$nesting_depth_limit <- nesting_depth_limit
 
   .margotrs_write_survival_input(tmp_in, spec, natural_wire, shift_wire, policy_wire, config)
-  args <- c("run-survival", tmp_in, "--out", rep_path, "--report-detail", report_detail)
+  args <- c("run-survival", tmp_in, "--out", staged_rep, "--report-detail", report_detail, "--overwrite")
   if (!is.null(threads)) args <- c(args, "--threads", as.character(as.integer(threads)))
-  if (overwrite) args <- c(args, "--overwrite")
   .margotrs_call(bin_path, args, stdout_path)
 
-  # Publish or retire input.json only after Rust succeeds.
+  # Read compact summary via Rust inspect and stage retained input.json before touching live files.
+  report <- .margotrs_inspect_json(staged_rep, bin = bin_path)
+  report_md5 <- unname(tools::md5sum(staged_rep))
   saved_in <- file.path(out_dir, "input.json")
+  staged_in <- NULL
   if (retain_input_json) {
     staged_in <- file.path(out_dir, paste0(".input.json.tmp.", Sys.getpid()))
-    on.exit(unlink(staged_in), add = TRUE)
-    if (!isTRUE(file.copy(tmp_in, staged_in, overwrite = TRUE)) || !isTRUE(file.rename(staged_in, saved_in))) {
-      stop("failed to publish retained input.json: ", saved_in, call. = FALSE)
+    on.exit(unlink(staged_in, expand = FALSE), add = TRUE)
+    if (!isTRUE(file.copy(tmp_in, staged_in, overwrite = TRUE))) {
+      stop("failed to stage retained input.json: ", saved_in, call. = FALSE)
     }
-  } else if (file.exists(saved_in)) {
-    if (unlink(saved_in) != 0L || file.exists(saved_in)) {
-      stop("failed to remove stale input.json on overwrite: ", saved_in, call. = FALSE)
-    }
+    if (.Platform$OS.type == "unix") suppressWarnings(Sys.chmod(staged_in, mode = "0600"))
   }
 
-  # Read compact summary via Rust inspect so large per-unit EIF maps are never parsed into R RAM.
-  report <- .margotrs_inspect_json(rep_path, bin = bin_path)
   run_id <- .margotrs_new_run_id()
   metadata <- list(
     run_id = run_id,
+    report_md5 = report_md5,
     cohort_digest = as.character(.margotrs_or(report$cohort_digest, "")),
     fold_digest = as.character(.margotrs_or(report$fold_digest, "")),
     reference_is_natural = report$reference_is_natural,
@@ -834,7 +834,26 @@ margotrs_lmtp_survival <- function(
   )
   manifest <- list(kind = "lmtp_survival", run_id = run_id, report = "report.json", metadata = metadata)
   man_path <- file.path(out_dir, "manifest.json")
-  .margotrs_write_json(manifest, man_path)
+  staged_man <- file.path(out_dir, paste0(".manifest.json.tmp.", Sys.getpid()))
+  on.exit(unlink(staged_man, expand = FALSE), add = TRUE)
+  .margotrs_write_json(manifest, staged_man)
+
+  # Commit staged files into place via atomic same-directory renames.
+  if (!isTRUE(file.rename(staged_rep, rep_path))) {
+    stop("failed to publish survival report.json: ", rep_path, call. = FALSE)
+  }
+  if (!isTRUE(file.rename(staged_man, man_path))) {
+    stop("failed to publish survival manifest.json: ", man_path, call. = FALSE)
+  }
+  if (!is.null(staged_in)) {
+    if (!isTRUE(file.rename(staged_in, saved_in))) {
+      stop("failed to publish retained input.json: ", saved_in, call. = FALSE)
+    }
+  } else if (file.exists(saved_in)) {
+    if (unlink(saved_in, expand = FALSE) != 0L || file.exists(saved_in)) {
+      stop("failed to remove stale input.json on overwrite: ", saved_in, call. = FALSE)
+    }
+  }
 
   paths <- list(
     out_dir = out_dir,

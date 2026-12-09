@@ -378,6 +378,42 @@ fn continuous_exposure_survival_runs_end_to_end() {
         panic!("expected paired horizon");
     };
     assert!(h2.shifted_ci.point < h2.natural_ci.point);
+    // Single-arm natural course on continuous cohort succeeds even when skip_identity_exposure_laws = false (CLI default).
+    let mut nat_cfg = base_config(Trim::with_scope(1.0, TrimScope::PooledAll).unwrap(), true);
+    nat_cfg.fitting.skip_identity_exposure_laws = false;
+    let nat_cohort = SurvivalCohortColumns {
+        participant_id: (0..n).map(|i| format!("cn_{i:04}")).collect(),
+        cluster_id: None,
+        baseline_population_weight: vec![1.0; n],
+        exposure_domain: Vec::new(),
+        exposure: Vec::new(),
+        exposure_continuous: Some(vec![
+            (0..n).map(|i| Some((i as f64) / (n as f64))).collect(),
+        ]),
+        covariates: BTreeMap::from([(
+            "W1".into(),
+            MultiWaveCovariate {
+                available_occasion: 1,
+                values: (0..n).map(|i| Some((i as f64) * 0.01)).collect(),
+            },
+        )]),
+        history_map: vec![vec!["W1".into()]],
+        weight_dependencies: vec!["W1".into()],
+        censoring_masks: None,
+        events: vec![(0..n).map(|i| Some(u8::from(i % 4 == 0))).collect()],
+        competing: None,
+    };
+    let nat_rep = SurvivalRunInput {
+        schema_version: SURVIVAL_SCHEMA,
+        cohort: nat_cohort,
+        natural: None,
+        shift: None,
+        policy: Some(MultiWavePolicyImages::Tagged(PolicyInput::Natural)),
+        config: nat_cfg,
+    }
+    .run()
+    .unwrap();
+    assert_eq!(nat_rep.estimation_mode, "survival_single_arm");
     // Hard clamp on continuous exposure must fail closed via check_singular().
     let clamped_a1: Vec<Option<f64>> = (0..n).map(|_| Some(1.0)).collect();
     let clamped_a2: Vec<Option<f64>> = (0..n).map(|_| Some(1.0)).collect();

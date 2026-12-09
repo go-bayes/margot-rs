@@ -521,7 +521,7 @@ fn fit_partition_stage_one<const A: usize>(
         }
 
         let skip_g = t >= t_a
-            || (config.skip_identity_exposure_laws
+            || ((cohort.is_continuous() || config.skip_identity_exposure_laws)
                 && policies.iter().all(|p| p.is_identity_at(t)));
         let mut g_preds: [Vec<Vec<f64>>; 2] = [Vec::new(), Vec::new()];
         if !skip_g {

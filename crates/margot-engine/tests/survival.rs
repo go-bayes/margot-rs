@@ -592,7 +592,10 @@ fn omitted_weight_mechanism_non_unit_weights_withholds_intervals_and_inspect_wor
 
 #[test]
 fn survival_rejects_report_detail_scores() {
-    let mut cfg = base_config(Trim::untrimmed(), false);
+    let mut cfg = base_config(
+        Trim::with_scope(1.0, TrimScope::PerOccasionPositive).unwrap(),
+        false,
+    );
     cfg.fitting.report_detail = ReportDetail::Scores;
     let cohort = simulate_survival(60, 2, 2, false, false, false, 707);
     let input = SurvivalRunInput {

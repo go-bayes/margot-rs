@@ -195,11 +195,17 @@ margotrs_lmtp_survival_spec <- function(
     stop("weight_dependencies must name baseline covariates", call. = FALSE)
   }
 
-  # Inductive at-risk masks for local continuous policy compilation & early validation.
+  # Validate covariates, events, competing events, censoring, and exposures strictly (reject factors).
   at_risk <- vector("list", tau)
   cur_risk <- rep(TRUE, n)
   for (t in seq_len(tau)) {
     at_risk[[t]] <- cur_risk
+    for (cname in covariates_by_occasion[[t]]) {
+      ccol <- .margotrs_check_numeric_col(data[[cname]], cname)
+      if (anyNA(ccol[cur_risk])) {
+        stop("missing at-risk covariate value in ", cname, call. = FALSE)
+      }
+    }
     r_next <- if (is.null(censoring)) {
       rep(TRUE, n)
     } else {
@@ -209,22 +215,26 @@ margotrs_lmtp_survival_spec <- function(
       }
       if (is.logical(raw_r)) {
         raw_r
-      } else if (is.numeric(raw_r) && all(raw_r[!is.na(raw_r)] %in% c(0, 1))) {
+      } else if (is.numeric(raw_r) && !is.factor(raw_r) && all(raw_r[!is.na(raw_r)] %in% c(0, 1))) {
         raw_r == 1
       } else {
-        stop("censoring column must be logical or 0/1: ", censoring[[t]], call. = FALSE)
+        stop("censoring column must be logical or numeric 0/1: ", censoring[[t]], call. = FALSE)
       }
     }
-    comp_t <- cur_risk & isTRUE(TRUE) & !is.na(r_next) & r_next
-    y_col <- data[[events[[t]]]]
+    comp_t <- cur_risk & !is.na(r_next) & r_next
+    y_col <- .margotrs_check_numeric_col(data[[events[[t]]]], events[[t]])
     if (anyNA(y_col[comp_t]) || !all(y_col[comp_t] %in% c(0, 1))) {
-      stop("event column must be non-missing 0/1 on observed intervals: ", events[[t]], call. = FALSE)
+      stop("event column must be non-missing numeric 0/1 on observed intervals: ",
+           events[[t]], call. = FALSE)
     }
     if (!is.null(competing)) {
-      d_col <- data[[competing[[t]]]]
+      d_col <- .margotrs_check_numeric_col(data[[competing[[t]]]], competing[[t]])
       if (anyNA(d_col[comp_t]) || !all(d_col[comp_t] %in% c(0, 1))) {
-        stop("competing column must be non-missing 0/1 on observed intervals: ",
+        stop("competing column must be non-missing numeric 0/1 on observed intervals: ",
              competing[[t]], call. = FALSE)
+      }
+      if (any(y_col[comp_t] == 1 & d_col[comp_t] == 1)) {
+        stop("simultaneous event and competing event at interval ", t, call. = FALSE)
       }
       cur_risk <- comp_t & (y_col == 0) & (d_col == 0)
     } else {
@@ -232,21 +242,29 @@ margotrs_lmtp_survival_spec <- function(
     }
   }
 
-  # Infer discrete exposure domain from at-risk rows if omitted and T_A >= 1.
-  if (exposure_waves > 0L && identical(exposure_type, "discrete") && is.null(exposure_domain)) {
+  # Validate exposures on at-risk rows regardless of whether exposure_domain was supplied.
+  if (exposure_waves > 0L) {
     vals <- integer(0)
     for (t in seq_len(exposure_waves)) {
       acol <- .margotrs_check_numeric_col(data[[exposures[[t]]]], exposures[[t]])
       ar <- acol[at_risk[[t]]]
       if (anyNA(ar)) stop("missing at-risk exposure in ", exposures[[t]], call. = FALSE)
-      if (!.margotrs_integer_levels(ar)) {
-        stop("discrete exposures must be finite integers in ", exposures[[t]], call. = FALSE)
+      if (identical(exposure_type, "discrete")) {
+        if (!.margotrs_integer_levels(ar)) {
+          stop("discrete at-risk exposures must be finite integers in ", exposures[[t]], call. = FALSE)
+        }
+        ar_int <- as.integer(ar)
+        if (!is.null(exposure_domain) && !all(ar_int %in% exposure_domain)) {
+          stop("at-risk exposure outside declared exposure_domain in ", exposures[[t]], call. = FALSE)
+        }
+        vals <- c(vals, ar_int)
       }
-      vals <- c(vals, as.integer(ar))
     }
-    exposure_domain <- sort(unique(vals))
-    if (length(exposure_domain) < 2L) {
-      stop("discrete exposure_domain must contain at least two distinct levels", call. = FALSE)
+    if (identical(exposure_type, "discrete") && is.null(exposure_domain)) {
+      exposure_domain <- sort(unique(vals))
+      if (length(exposure_domain) < 2L) {
+        stop("discrete exposure_domain must contain at least two distinct levels", call. = FALSE)
+      }
     }
   }
 
@@ -301,55 +319,7 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
   if (identical(spec$exposure_type, "discrete")) {
     return(.margotrs_compile_policy(policy, domain = spec$exposure_domain, waves = t_a))
   }
-  # Continuous exposure survival policy compiled against inductive at_risk masks.
-  if (!policy$kind %in% c("natural", "shift_continuous", "threshold", "policy_fn")) {
-    stop("discrete policy '", policy$kind, "' cannot be used with continuous survival exposures",
-         call. = FALSE)
-  }
-  if (identical(policy$kind, "natural")) {
-    return(list(kind = "natural"))
-  }
-  if (!is.null(policy$waves) && any(policy$waves > t_a)) {
-    stop("policy waves exceed exposure_waves = ", t_a, call. = FALSE)
-  }
-  active_waves <- if (is.null(policy$waves)) seq_len(t_a) else policy$waves
-  n <- spec$n_participants
-  values <- vector("list", t_a)
-  for (t in seq_len(t_a)) {
-    if (!t %in% active_waves) {
-      values[t] <- list(NULL)
-      next
-    }
-    reached <- spec$at_risk[[t]]
-    obs <- as.numeric(spec$data[[spec$exposures[[t]]]])
-    a_r <- obs[reached]
-    if (identical(policy$kind, "shift_continuous")) {
-      d_t <- if (length(policy$delta) == 1L) policy$delta[[1L]] else policy$delta[[t]]
-      cand <- a_r + d_t
-      sh_r <- if (identical(policy$boundary, "keep")) {
-        ifelse(cand >= policy$min & cand <= policy$max, cand, a_r)
-      } else {
-        pmin(pmax(cand, policy$min), policy$max)
-      }
-    } else if (identical(policy$kind, "threshold")) {
-      sh_r <- if (identical(policy$direction, "lower")) pmax(a_r, policy$threshold) else pmin(a_r, policy$threshold)
-    } else {
-      sh_r <- as.numeric(policy$fn(spec$data[reached, , drop = FALSE], spec$exposures[[t]], t))
-    }
-    if (length(sh_r) != sum(reached) || any(!is.finite(sh_r))) {
-      stop("continuous survival policy produced non-finite shifted values at wave ", t, call. = FALSE)
-    }
-    full <- rep(NA_real_, n)
-    full[reached] <- sh_r
-    values[[t]] <- full
-  }
-  out <- list(
-    kind = "shifted_exposure",
-    values = values,
-    allow_singular_shift = isTRUE(policy$allow_singular_shift)
-  )
-  if (!is.null(policy$label)) out$label <- policy$label
-  out
+  .margotrs_compile_continuous_policy(policy, spec, reached_list = spec$at_risk[seq_len(t_a)])
 }
 
 .margotrs_write_survival_input <- function(
@@ -365,7 +335,6 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
   tau <- spec$tau
   t_a <- spec$exposure_waves
 
-  # Build covariates and history_map (wrap every JSON sequence in I() to block auto_unbox).
   covariates <- list()
   history_map <- vector("list", tau)
   running <- character(0)
@@ -414,11 +383,7 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
     cohort$competing <- lapply(spec$competing, function(col) I(as.integer(data[[col]])))
   }
 
-  payload <- list(
-    schema_version = 1L,
-    cohort = cohort,
-    config = config
-  )
+  payload <- list(schema_version = 1L, cohort = cohort, config = config)
   if (!is.null(natural_wire) && !is.null(shift_wire)) {
     payload$natural <- natural_wire
     payload$shift <- shift_wire
@@ -428,161 +393,119 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
   .margotrs_write_json(payload, path)
 }
 
+.margotrs_surv_row <- function(h, pol, ref, estimand, est, proj = NA_real_, se = NA_real_,
+                               log_se = NA_real_, ci_low = NA_real_, ci_high = NA_real_,
+                               oor = FALSE) {
+  data.frame(
+    horizon = as.integer(h),
+    policy = pol,
+    reference = ref,
+    estimand = estimand,
+    estimate = as.numeric(est),
+    projected = as.numeric(proj),
+    se = as.numeric(se),
+    log_se = as.numeric(log_se),
+    ci_low = as.numeric(ci_low),
+    ci_high = as.numeric(ci_high),
+    out_of_range = isTRUE(oor),
+    stringsAsFactors = FALSE
+  )
+}
+
 .margotrs_assemble_survival_fit <- function(report, policy_name, reference_name, paths, metadata) {
   paired <- identical(report$estimation_mode, "survival_paired")
   has_comp <- isTRUE(report$has_competing)
   ef_label <- if (has_comp) "event_free" else "survival"
   rr_ef_label <- if (has_comp) "event_free_ratio" else "survival_ratio"
+  num_or_na <- function(x) if (is.null(x)) NA_real_ else as.numeric(x)
 
   rows <- list()
+  push <- function(df) rows[[length(rows) + 1L]] <<- df
   for (hr in report$horizon_results) {
     h <- as.integer(hr$horizon)
+    oor <- isTRUE(hr$estimate_out_of_range)
     if (paired) {
-      add_row <- function(est_name, est_obj, proj = NA_real_) {
-        ci <- est_obj$confidence_interval
-        data.frame(
-          horizon = h,
-          policy = policy_name,
-          reference = reference_name,
-          estimand = est_name,
-          estimate = as.numeric(est_obj$point),
-          projected = as.numeric(proj),
-          se = if (is.null(est_obj$standard_error)) NA_real_ else as.numeric(est_obj$standard_error),
-          ci_low = if (is.null(ci)) NA_real_ else as.numeric(ci[[1L]]),
-          ci_high = if (is.null(ci)) NA_real_ else as.numeric(ci[[2L]]),
-          out_of_range = isTRUE(hr$estimate_out_of_range),
-          stringsAsFactors = FALSE
-        )
+      for (item in list(
+        list("cumulative_incidence_shifted", hr$shifted_ci, hr$projected_shifted_ci),
+        list("cumulative_incidence_reference", hr$natural_ci, hr$projected_natural_ci),
+        list("cumulative_incidence_difference", hr$contrast_ci, NULL)
+      )) {
+        e <- item[[2L]]; ci <- e$confidence_interval
+        push(.margotrs_surv_row(
+          h, policy_name, reference_name, item[[1L]], e$point, num_or_na(item[[3L]]),
+          se = num_or_na(e$standard_error),
+          ci_low = if (is.null(ci)) NA_real_ else ci[[1L]],
+          ci_high = if (is.null(ci)) NA_real_ else ci[[2L]], oor = oor
+        ))
       }
-      rows[[length(rows) + 1L]] <- add_row("cumulative_incidence_shifted", hr$shifted_ci,
-                                           .margotrs_or(hr$projected_shifted_ci, NA_real_))
-      rows[[length(rows) + 1L]] <- add_row("cumulative_incidence_reference", hr$natural_ci,
-                                           .margotrs_or(hr$projected_natural_ci, NA_real_))
-      rows[[length(rows) + 1L]] <- add_row("cumulative_incidence_difference", hr$contrast_ci, NA_real_)
-      # Event-free / survival arm and contrast rows (exact affine duality: same SE, reflected CI).
-      make_ef <- function(est_name, pt, se_obj, proj = NA_real_) {
-        se <- if (is.null(se_obj$standard_error)) NA_real_ else as.numeric(se_obj$standard_error)
-        ci <- se_obj$confidence_interval
-        data.frame(
-          horizon = h,
-          policy = policy_name,
-          reference = reference_name,
-          estimand = est_name,
-          estimate = as.numeric(pt),
-          projected = as.numeric(proj),
-          se = se,
-          ci_low = if (is.null(ci)) NA_real_ else 1.0 - as.numeric(ci[[2L]]),
-          ci_high = if (is.null(ci)) NA_real_ else 1.0 - as.numeric(ci[[1L]]),
-          out_of_range = isTRUE(hr$estimate_out_of_range),
-          stringsAsFactors = FALSE
-        )
+      for (item in list(
+        list(paste0(ef_label, "_shifted"), hr$shifted_event_free, hr$shifted_ci, hr$projected_shifted_event_free, FALSE),
+        list(paste0(ef_label, "_reference"), hr$natural_event_free, hr$natural_ci, hr$projected_natural_event_free, FALSE),
+        list(paste0(ef_label, "_difference"), hr$contrast_event_free, hr$contrast_ci, NULL, TRUE)
+      )) {
+        e <- item[[3L]]; ci <- e$confidence_interval; is_diff <- item[[5L]]
+        lo <- if (is.null(ci)) NA_real_ else if (is_diff) -as.numeric(ci[[2L]]) else 1.0 - as.numeric(ci[[2L]])
+        hi <- if (is.null(ci)) NA_real_ else if (is_diff) -as.numeric(ci[[1L]]) else 1.0 - as.numeric(ci[[1L]])
+        push(.margotrs_surv_row(
+          h, policy_name, reference_name, item[[1L]], item[[2L]], num_or_na(item[[4L]]),
+          se = num_or_na(e$standard_error), ci_low = lo, ci_high = hi, oor = oor
+        ))
       }
-      rows[[length(rows) + 1L]] <- make_ef(paste0(ef_label, "_shifted"), hr$shifted_event_free,
-                                           hr$shifted_ci, .margotrs_or(hr$projected_shifted_event_free, NA_real_))
-      rows[[length(rows) + 1L]] <- make_ef(paste0(ef_label, "_reference"), hr$natural_event_free,
-                                           hr$natural_ci, .margotrs_or(hr$projected_natural_event_free, NA_real_))
-      c_ci <- hr$contrast_ci$confidence_interval
-      rows[[length(rows) + 1L]] <- data.frame(
-        horizon = h,
-        policy = policy_name,
-        reference = reference_name,
-        estimand = paste0(ef_label, "_difference"),
-        estimate = as.numeric(hr$contrast_event_free),
-        projected = NA_real_,
-        se = if (is.null(hr$contrast_ci$standard_error)) NA_real_ else as.numeric(hr$contrast_ci$standard_error),
-        ci_low = if (is.null(c_ci)) NA_real_ else -as.numeric(c_ci[[2L]]),
-        ci_high = if (is.null(c_ci)) NA_real_ else -as.numeric(c_ci[[1L]]),
-        out_of_range = isTRUE(hr$estimate_out_of_range),
-        stringsAsFactors = FALSE
-      )
-      add_rr <- function(est_name, rr_obj) {
-        ci <- rr_obj$confidence_interval
-        data.frame(
-          horizon = h,
-          policy = policy_name,
-          reference = reference_name,
-          estimand = est_name,
-          estimate = if (is.null(rr_obj$ratio)) NA_real_ else as.numeric(rr_obj$ratio),
-          projected = NA_real_,
-          se = if (is.null(rr_obj$log_standard_error)) NA_real_ else as.numeric(rr_obj$log_standard_error),
-          ci_low = if (is.null(ci)) NA_real_ else as.numeric(ci[[1L]]),
-          ci_high = if (is.null(ci)) NA_real_ else as.numeric(ci[[2L]]),
-          out_of_range = isTRUE(hr$estimate_out_of_range),
-          stringsAsFactors = FALSE
-        )
+      for (item in list(
+        list("risk_ratio", hr$risk_ratio_ci),
+        list(rr_ef_label, hr$event_free_ratio)
+      )) {
+        rr <- item[[2L]]; ci <- rr$confidence_interval
+        push(.margotrs_surv_row(
+          h, policy_name, reference_name, item[[1L]], num_or_na(rr$ratio),
+          se = NA_real_, log_se = num_or_na(rr$log_standard_error),
+          ci_low = if (is.null(ci)) NA_real_ else ci[[1L]],
+          ci_high = if (is.null(ci)) NA_real_ else ci[[2L]], oor = oor
+        ))
       }
-      rows[[length(rows) + 1L]] <- add_rr("risk_ratio", hr$risk_ratio_ci)
-      rows[[length(rows) + 1L]] <- add_rr(rr_ef_label, hr$event_free_ratio)
     } else {
-      ci <- hr$policy_ci$confidence_interval
-      rows[[length(rows) + 1L]] <- data.frame(
-        horizon = h,
-        policy = policy_name,
-        reference = NA_character_,
-        estimand = "cumulative_incidence",
-        estimate = as.numeric(hr$policy_ci$point),
-        projected = as.numeric(.margotrs_or(hr$projected_policy_ci, NA_real_)),
-        se = if (is.null(hr$policy_ci$standard_error)) NA_real_ else as.numeric(hr$policy_ci$standard_error),
-        ci_low = if (is.null(ci)) NA_real_ else as.numeric(ci[[1L]]),
-        ci_high = if (is.null(ci)) NA_real_ else as.numeric(ci[[2L]]),
-        out_of_range = isTRUE(hr$estimate_out_of_range),
-        stringsAsFactors = FALSE
-      )
-      rows[[length(rows) + 1L]] <- data.frame(
-        horizon = h,
-        policy = policy_name,
-        reference = NA_character_,
-        estimand = ef_label,
-        estimate = as.numeric(hr$policy_event_free),
-        projected = as.numeric(.margotrs_or(hr$projected_policy_event_free, NA_real_)),
-        se = if (is.null(hr$policy_ci$standard_error)) NA_real_ else as.numeric(hr$policy_ci$standard_error),
+      e <- hr$policy_ci; ci <- e$confidence_interval
+      push(.margotrs_surv_row(
+        h, policy_name, NA_character_, "cumulative_incidence", e$point, num_or_na(hr$projected_policy_ci),
+        se = num_or_na(e$standard_error),
+        ci_low = if (is.null(ci)) NA_real_ else ci[[1L]],
+        ci_high = if (is.null(ci)) NA_real_ else ci[[2L]], oor = oor
+      ))
+      push(.margotrs_surv_row(
+        h, policy_name, NA_character_, ef_label, hr$policy_event_free, num_or_na(hr$projected_policy_event_free),
+        se = num_or_na(e$standard_error),
         ci_low = if (is.null(ci)) NA_real_ else 1.0 - as.numeric(ci[[2L]]),
-        ci_high = if (is.null(ci)) NA_real_ else 1.0 - as.numeric(ci[[1L]]),
-        out_of_range = isTRUE(hr$estimate_out_of_range),
-        stringsAsFactors = FALSE
-      )
+        ci_high = if (is.null(ci)) NA_real_ else 1.0 - as.numeric(ci[[1L]]), oor = oor
+      ))
     }
   }
   estimates_df <- do.call(rbind, rows)
   rownames(estimates_df) <- NULL
 
-  # Assemble contiguous right-endpoint RMTL and RMST table when present.
   build_lin <- function(obj, prefix) {
     if (is.null(obj)) return(NULL)
-    if (identical(obj$mode, "paired")) {
-      mk <- function(nm, e) {
-        ci <- e$confidence_interval
-        data.frame(
-          summary = nm,
-          convention = as.character(obj$convention),
-          policy = policy_name,
-          reference = reference_name,
-          estimate = as.numeric(e$point),
-          se = if (is.null(e$standard_error)) NA_real_ else as.numeric(e$standard_error),
-          ci_low = if (is.null(ci)) NA_real_ else as.numeric(ci[[1L]]),
-          ci_high = if (is.null(ci)) NA_real_ else as.numeric(ci[[2L]]),
-          stringsAsFactors = FALSE
-        )
-      }
-      rbind(
-        mk(paste0(prefix, "_shifted"), obj$shifted),
-        mk(paste0(prefix, "_reference"), obj$natural),
-        mk(paste0(prefix, "_difference"), obj$contrast)
-      )
-    } else {
-      e <- obj$policy
+    mk <- function(nm, e, ref_val) {
       ci <- e$confidence_interval
       data.frame(
-        summary = prefix,
+        summary = nm,
         convention = as.character(obj$convention),
         policy = policy_name,
-        reference = NA_character_,
+        reference = ref_val,
         estimate = as.numeric(e$point),
-        se = if (is.null(e$standard_error)) NA_real_ else as.numeric(e$standard_error),
+        se = num_or_na(e$standard_error),
         ci_low = if (is.null(ci)) NA_real_ else as.numeric(ci[[1L]]),
         ci_high = if (is.null(ci)) NA_real_ else as.numeric(ci[[2L]]),
         stringsAsFactors = FALSE
       )
+    }
+    if (identical(obj$mode, "paired")) {
+      rbind(
+        mk(paste0(prefix, "_shifted"), obj$shifted, reference_name),
+        mk(paste0(prefix, "_reference"), obj$natural, reference_name),
+        mk(paste0(prefix, "_difference"), obj$contrast, reference_name)
+      )
+    } else {
+      mk(prefix, obj$policy, NA_character_)
     }
   }
   restricted_time_df <- do.call(rbind, Filter(Negate(is.null), list(
@@ -591,7 +514,6 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
   )))
   if (!is.null(restricted_time_df)) rownames(restricted_time_df) <- NULL
 
-  # Support diagnostics data.frame.
   supp_rows <- list()
   for (arm_nm in names(report$support)) {
     for (entry in report$support[[arm_nm]]) {
@@ -606,10 +528,10 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
         policy_zero = as.integer(entry$policy_zero),
         positive = as.integer(entry$positive),
         above_cap = as.integer(entry$above_cap),
-        threshold = if (is.null(entry$threshold)) NA_real_ else as.numeric(entry$threshold),
-        effective_positive_quantile_level = if (is.null(entry$effective_positive_quantile_level)) NA_real_ else as.numeric(entry$effective_positive_quantile_level),
+        threshold = num_or_na(entry$threshold),
+        effective_positive_quantile_level = num_or_na(entry$effective_positive_quantile_level),
         max_raw_factor = as.numeric(entry$max_raw_factor),
-        min_observation_prob = if (is.null(entry$min_observation_prob)) NA_real_ else as.numeric(entry$min_observation_prob),
+        min_observation_prob = num_or_na(entry$min_observation_prob),
         stringsAsFactors = FALSE
       )
     }
@@ -617,6 +539,7 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
   support_df <- if (length(supp_rows)) do.call(rbind, supp_rows) else data.frame()
   rownames(support_df) <- NULL
 
+  # Keep the fit object lean in memory: do not retain raw per-unit report JSON.
   structure(
     list(
       kind = "lmtp_survival",
@@ -635,11 +558,11 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
         monotone_projection_applied = report$monotone_projection_applied,
         degraded_exposure_laws = report$degraded_exposure_laws,
         degraded_nuisance_laws = report$degraded_nuisance_laws,
-        support = support_df
+        support = support_df,
+        timings = report$timings
       ),
       metadata = metadata,
-      paths = paths,
-      report = report
+      paths = paths
     ),
     class = c("margotrs_lmtp_survival_fit", "margotrs_fit")
   )
@@ -653,8 +576,9 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
 #' projections, and contiguous right-endpoint RMTL (plus RMST when no
 #' competing event is declared).
 #'
-#' Stage-one exposure and censoring laws are fitted once per occasion and outer
-#' fold and reused across all requested horizons.
+#' Stage-one exposure and censoring laws are fitted once per occasion and
+#' partition (both outer and nested inner folds) and reused across all
+#' requested horizons.
 #'
 #' @param spec A `"margotrs_lmtp_survival_spec"` object.
 #' @param policy Optional `"margotrs_lmtp_policy"` object. Required when
@@ -827,29 +751,29 @@ margotrs_lmtp_survival <- function(
     inference = inference,
     record_timings = record_timings
   )
+  if (!identical(trim_scope, "pooled_all")) config$trim_scope <- trim_scope
   if (!is.null(spec$weight_mechanism)) {
     config$weight_mechanism <- spec$weight_mechanism
   } else if (is.null(spec$weight)) {
     config$weight_mechanism <- "known_baseline_rule"
   }
-  if (!identical(trim_scope, "pooled_all")) {
-    config$trim_scope <- trim_scope
-  }
-  if (!is.null(horizons)) {
-    config$horizons <- I(as.integer(horizons))
-  }
-  if (!is.null(interval_widths)) {
-    config$interval_widths <- I(as.numeric(interval_widths))
-  }
-  if (!is.null(nesting_depth_limit)) {
-    config$nesting_depth_limit <- as.integer(nesting_depth_limit)
-  }
+  if (!is.null(horizons)) config$horizons <- I(as.integer(horizons))
+  if (!is.null(interval_widths)) config$interval_widths <- I(as.numeric(interval_widths))
+  if (!is.null(nesting_depth_limit)) config$nesting_depth_limit <- as.integer(nesting_depth_limit)
 
   .margotrs_write_survival_input(in_path, spec, natural_wire, shift_wire, policy_wire, config)
   args <- c("run-survival", in_path, "--out", rep_path, "--report-detail", report_detail)
   if (!is.null(threads)) args <- c(args, "--threads", as.character(as.integer(threads)))
   if (overwrite) args <- c(args, "--overwrite")
   .margotrs_call(bin_path, args, stdout_path)
+
+  # Retire stale input.json when overwriting without retain_input_json.
+  stale_in <- file.path(out_dir, "input.json")
+  if (!retain_input_json && file.exists(stale_in)) {
+    if (unlink(stale_in) != 0L || file.exists(stale_in)) {
+      stop("failed to remove stale input.json on overwrite: ", stale_in, call. = FALSE)
+    }
+  }
 
   report <- .margotrs_read_json(rep_path)
   metadata <- list(
@@ -864,11 +788,7 @@ margotrs_lmtp_survival <- function(
     seed = as.integer(seed),
     pkg_version = .margotrs_pkg_version()
   )
-  manifest <- list(
-    kind = "lmtp_survival",
-    report = "report.json",
-    metadata = metadata
-  )
+  manifest <- list(kind = "lmtp_survival", report = "report.json", metadata = metadata)
   man_path <- file.path(out_dir, "manifest.json")
   .margotrs_write_json(manifest, man_path)
 
@@ -881,14 +801,50 @@ margotrs_lmtp_survival <- function(
   .margotrs_assemble_survival_fit(report, policy_name, reference_name, paths, metadata)
 }
 
+.margotrs_surv_check_degraded <- function(x, allow_degraded) {
+  .margotrs_flag(allow_degraded, "allow_degraded")
+  n_deg <- length(x$diagnostics$degraded_exposure_laws) + length(x$diagnostics$degraded_nuisance_laws)
+  if (!allow_degraded && n_deg > 0L) {
+    stop("survival fit contains degraded nuisance/exposure laws; pass allow_degraded = TRUE to inspect anyway",
+         call. = FALSE)
+  }
+}
+
 #' @rdname margotrs_effects
 #' @export
-margotrs_effects.margotrs_lmtp_survival_fit <- function(x, estimand = NULL, horizon = NULL, ...) {
+margotrs_effects.margotrs_lmtp_survival_fit <- function(x, estimand = NULL, horizon = NULL,
+                                                        allow_degraded = FALSE, ...) {
+  .margotrs_surv_check_degraded(x, allow_degraded)
   df <- x$estimates
   if (!is.null(estimand)) df <- df[df$estimand %in% estimand, , drop = FALSE]
   if (!is.null(horizon)) df <- df[df$horizon %in% as.integer(horizon), , drop = FALSE]
   rownames(df) <- NULL
   df
+}
+
+#' @rdname margotrs_contrast
+#' @export
+margotrs_contrast.margotrs_lmtp_survival_fit <- function(
+  x,
+  scale = c("difference", "risk_ratio", "survival_ratio", "event_free_ratio"),
+  horizon = NULL,
+  allow_degraded = FALSE,
+  ...
+) {
+  if (!identical(x$estimation_mode, "survival_paired")) {
+    stop("margotrs_contrast() requires a paired survival fit", call. = FALSE)
+  }
+  scale <- match.arg(scale)
+  est_name <- switch(
+    scale,
+    difference = "cumulative_incidence_difference",
+    risk_ratio = "risk_ratio",
+    survival_ratio = if (isTRUE(x$has_competing)) {
+      stop("use scale = 'event_free_ratio' when competing events are declared", call. = FALSE)
+    } else "survival_ratio",
+    event_free_ratio = if (isTRUE(x$has_competing)) "event_free_ratio" else "survival_ratio"
+  )
+  margotrs_effects(x, estimand = est_name, horizon = horizon, allow_degraded = allow_degraded)
 }
 
 #' @rdname margotrs_diagnostics
@@ -899,14 +855,35 @@ margotrs_diagnostics.margotrs_lmtp_survival_fit <- function(x, ...) {
 
 #' @rdname margotrs_eif
 #' @export
-margotrs_eif.margotrs_lmtp_survival_fit <- function(x, horizon = NULL, arm = c("shifted", "natural", "policy"), ...) {
-  arm <- match.arg(arm)
-  hrs <- x$report$horizon_results
+margotrs_eif.margotrs_lmtp_survival_fit <- function(
+  x,
+  horizon = NULL,
+  arm = NULL,
+  allow_degraded = FALSE,
+  ...
+) {
+  .margotrs_surv_check_degraded(x, allow_degraded)
+  paired <- identical(x$estimation_mode, "survival_paired")
+  if (is.null(arm)) {
+    arm <- if (paired) "shifted" else "policy"
+  } else {
+    arm <- as.character(arm[[1L]])
+    valid <- if (paired) c("shifted", "natural") else "policy"
+    if (!arm %in% valid) {
+      stop("arm must be one of ", paste(valid, collapse = ", "), " for ", x$estimation_mode, call. = FALSE)
+    }
+  }
   target_h <- if (is.null(horizon)) max(x$horizons) else as.integer(horizon[[1L]])
+  if (!target_h %in% x$horizons) stop("horizon ", target_h, " not present in survival fit", call. = FALSE)
+  rpath <- x$paths$report
+  if (is.null(rpath) || !file_test("-f", rpath)) {
+    .margotrs_eif_unavailable_error("survival report.json is not available on disk")
+  }
+  rep_obj <- .margotrs_read_json(rpath)
+  hrs <- rep_obj$horizon_results
   match_idx <- which(vapply(hrs, function(hr) as.integer(hr$horizon) == target_h, logical(1)))
-  if (!length(match_idx)) stop("horizon ", target_h, " not present in survival fit", call. = FALSE)
   hr <- hrs[[match_idx[[1L]]]]
-  est_obj <- if (identical(hr$mode, "paired")) {
+  est_obj <- if (paired) {
     if (identical(arm, "natural")) hr$natural_ci else hr$shifted_ci
   } else {
     hr$policy_ci
@@ -924,7 +901,7 @@ margotrs_eif.margotrs_lmtp_survival_fit <- function(x, horizon = NULL, arm = c("
 print.margotrs_lmtp_survival_fit <- function(x, ...) {
   cat("margotrs survival LMTP fit (", x$estimation_mode, ")\n", sep = "")
   cat("  horizons:       ", paste(x$horizons, collapse = ", "), "\n", sep = "")
-  cat("  competing risk: ", if (x$has_competing) "yes (cause-specific CIF)" else "no", "\n", sep = "")
+  cat("  competing risk: ", if (x$has_competing) "yes (cumulative incidence)" else "no", "\n", sep = "")
   cat("  intervals:      ", as.character(.margotrs_or(x$diagnostics$interval_status, "unknown")), "\n", sep = "")
   if (!is.null(x$restricted_time)) {
     cat("  restricted time:\n")

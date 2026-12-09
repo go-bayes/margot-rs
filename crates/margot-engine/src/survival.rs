@@ -1,17 +1,17 @@
 //! Discrete-time survival and competing-risks LMTP SDR engine.
-//! Fits raw stage-one exposure and observation laws once per occasion and partition,
-//! then runs backward SDR across requested horizons with strict outer/nested isolation.
+//! Fits raw stage-one exposure and observation laws once per occasion and partition
+//! (both outer and nested inner folds), then runs backward SDR across requested horizons
+//! with strict outer/nested isolation.
 use crate::ensemble::{
     degraded_exposure_laws, degraded_nuisance_laws, fit_with, map_ordered_budgeted,
     DegradedExposureLaw, Ensemble, FitOptions, LearningRecord, ThreadBudget, Views,
 };
 use crate::pipeline::{
     ensemble_spec, predict, predict_continuous_shift, thread_budget, PipelineConfig,
-    PipelineOptions,
 };
 use crate::{EngineError, Estimate, MultiWavePolicyImages, Result, RiskRatioEstimate};
 use margot_core::{
-    encoding::ordered_digest, OutcomeKind, RegularisationStatus, SamplingUnit, Trim,
+    encoding::ordered_digest, OutcomeKind, RegularisationStatus, SamplingUnit, Trim, TrimScope,
     WeightMechanism,
 };
 use margot_data::*;
@@ -46,7 +46,6 @@ pub struct SurvivalRunConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interval_widths: Option<Vec<f64>>,
     /// Compute bounded monotone PAVA projection alongside raw SDR horizon curves.
-    #[serde(default = "default_true")]
     pub monotone_projection: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nesting_depth_limit: Option<usize>,
@@ -132,6 +131,8 @@ pub struct SurvivalHorizonPairedReport {
     pub projected_natural_ci: Option<f64>,
     pub projected_shifted_event_free: Option<f64>,
     pub projected_natural_event_free: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cap_thresholds: BTreeMap<String, Vec<Option<f64>>>,
     pub estimate_out_of_range: bool,
     pub interval_unavailable_reasons: Vec<String>,
 }
@@ -143,6 +144,8 @@ pub struct SurvivalHorizonSingleArmReport {
     pub policy_event_free: f64,
     pub projected_policy_ci: Option<f64>,
     pub projected_policy_event_free: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cap_thresholds: BTreeMap<String, Vec<Option<f64>>>,
     pub estimate_out_of_range: bool,
     pub interval_unavailable_reasons: Vec<String>,
 }
@@ -189,6 +192,11 @@ pub struct SurvivalRunReport {
     pub has_competing: bool,
     pub horizons: Vec<usize>,
     pub interval_widths: Vec<f64>,
+    pub trim: f64,
+    pub trim_scope: TrimScope,
+    pub outer_folds: u16,
+    pub inner_folds: u16,
+    pub root_seed: u64,
     pub regularisation_status: RegularisationStatus,
     pub regularisation_note: Option<String>,
     pub cohort_digest: String,
@@ -253,6 +261,7 @@ impl SurvivalPolicy {
                     ))
                 }
             };
+            cont.check_singular()?;
             Ok(Self::Continuous(cont))
         } else {
             let domain = cohort.exposure_domain();
@@ -297,7 +306,6 @@ struct IntervalLaw {
     q: f64,
 }
 
-/// Fitted outcome regression or constant shortcut (for rare-event single-class binary Y_h).
 enum OutcomeModel {
     Constant(f64),
     Fitted(Ensemble),
@@ -335,11 +343,77 @@ impl OutcomeModel {
     }
 }
 
-/// Per-partition raw stage-one laws for occasions `0..max_h` on training (`[0]`) and validation (`[1]`).
 struct PartitionStageOne {
-    /// Side -> participant_id -> Vec<Option<IntervalLaw>> of length `max_h`.
     laws: [BTreeMap<String, Vec<Option<IntervalLaw>>>; 2],
     learning: Vec<LearningRecord>,
+}
+
+/// Recursive cache of nested child splits and their stage-one laws, shared across all horizons
+/// inside one outer fold so stage-one laws are fitted once per (partition, occasion) rather than
+/// once per horizon.
+struct SharedNestedTree<'a> {
+    stage_one: PartitionStageOne,
+    children: Option<(FoldAssignment<'a, SurvivalCohort>, Vec<SharedNestedTree<'a>>)>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_nested_tree<'a, const A: usize>(
+    part: &SurvivalPartition<'a>,
+    cohort: &'a SurvivalCohort,
+    policies: &[SurvivalPolicy; A],
+    max_h: usize,
+    depth: usize,
+    outer: bool,
+    path: &str,
+    config: &PipelineConfig,
+    options: &FitOptions,
+) -> Result<SharedNestedTree<'a>> {
+    let include_train = !outer || (depth == 0 && max_h > 1);
+    let stage_one = fit_partition_stage_one(
+        part,
+        cohort,
+        policies,
+        max_h,
+        path,
+        config,
+        options,
+        include_train,
+    )?;
+    let children = if depth > 0 && max_h > 1 {
+        let splits = part.nested_folds(config.inner_folds, config.root_seed, path)?;
+        let mut child_trees = Vec::with_capacity(usize::from(config.inner_folds));
+        for f in 0..config.inner_folds {
+            let child_part = splits.partition(f)?;
+            let child_path = format!("{path}/inner/{f}");
+            child_trees.push(build_nested_tree(
+                &child_part,
+                cohort,
+                policies,
+                max_h,
+                depth - 1,
+                false,
+                &child_path,
+                config,
+                options,
+            )?);
+        }
+        Some((splits, child_trees))
+    } else {
+        None
+    };
+    Ok(SharedNestedTree {
+        stage_one,
+        children,
+    })
+}
+
+fn collect_tree_learning(tree: &SharedNestedTree<'_>, out: &mut Vec<LearningRecord>) {
+    out.extend(tree.stage_one.learning.iter().cloned());
+    if let Some((_, children)) = &tree.children {
+        for c in children {
+            collect_tree_learning(c, out);
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -383,22 +457,12 @@ fn fit_partition_stage_one<const A: usize>(
             continue;
         }
 
-        // 1. Exposure law g_t (when t < T_A).
         let skip_g = t >= t_a
             || (config.skip_identity_exposure_laws
                 && policies.iter().all(|p| p.is_identity_at(t)));
         let mut g_preds: [Vec<Vec<f64>>; 2] = [Vec::new(), Vec::new()];
         if !skip_g {
             if cohort.is_continuous() {
-                // Find the active non-identity continuous policy wave at occasion t.
-                let active_arm = policies
-                    .iter()
-                    .position(|p| !p.is_identity_at(t))
-                    .ok_or_else(|| EngineError::Invalid("missing active continuous policy".into()))?;
-                let shifted = policies[active_arm]
-                    .continuous_shift_at(t)
-                    .ok_or_else(|| EngineError::Invalid("missing shifted exposure values".into()))?;
-                // Check if multiple arms have distinct non-identity continuous shifts.
                 let mut distinct_shifts: Vec<&[Option<f64>]> = Vec::new();
                 for p in policies {
                     if let Some(s) = p.continuous_shift_at(t) {
@@ -412,17 +476,22 @@ fn fit_partition_stage_one<const A: usize>(
                         "paired survival with two distinct non-identity continuous shifts at the same interval is unsupported".into(),
                     ));
                 }
+                let shifted = distinct_shifts
+                    .first()
+                    .copied()
+                    .ok_or_else(|| EngineError::Invalid("missing shifted exposure values".into()))?;
                 let kind = ResponseKind::Binary;
                 let spec = ensemble_spec(config, &kind, &config.exposure);
                 let task = format!("{path}/g{}", t + 1);
-                let (model, rec) = fit_with(part, spec, &task, &task, options.clone(), &mut |p, _, score| {
-                    Ok(Views {
-                        train: p.paired_exposure_training(Side::Training, t, shifted, true)?,
-                        score: score
-                            .then(|| p.paired_exposure_scoring(t, shifted))
-                            .transpose()?,
-                    })
-                })?;
+                let (model, rec) =
+                    fit_with(part, spec, &task, &task, options.clone(), &mut |p, _, score| {
+                        Ok(Views {
+                            train: p.paired_exposure_training(Side::Training, t, shifted, true)?,
+                            score: score
+                                .then(|| p.paired_exposure_scoring(t, shifted))
+                                .transpose()?,
+                        })
+                    })?;
                 learning.push(rec);
                 for (s, side) in SIDES
                     .into_iter()
@@ -441,14 +510,15 @@ fn fit_partition_stage_one<const A: usize>(
                 let kind = ResponseKind::Categorical(cohort.exposure_domain().to_vec());
                 let spec = ensemble_spec(config, &kind, &config.exposure);
                 let task = format!("{path}/g{}", t + 1);
-                let (model, rec) = fit_with(part, spec, &task, &task, options.clone(), &mut |p, _, score| {
-                    Ok(Views {
-                        train: p.training_view(Side::Training, Role::Exposure(t), None, false)?,
-                        score: score
-                            .then(|| p.scoring_view(Role::Exposure(t), None, false))
-                            .transpose()?,
-                    })
-                })?;
+                let (model, rec) =
+                    fit_with(part, spec, &task, &task, options.clone(), &mut |p, _, score| {
+                        Ok(Views {
+                            train: p.training_view(Side::Training, Role::Exposure(t), None, false)?,
+                            score: score
+                                .then(|| p.scoring_view(Role::Exposure(t), None, false))
+                                .transpose()?,
+                        })
+                    })?;
                 learning.push(rec);
                 let k = cohort.exposure_domain().len();
                 for (s, side) in SIDES
@@ -467,7 +537,6 @@ fn fit_partition_stage_one<const A: usize>(
             }
         }
 
-        // 2. Observation (censoring) law q_t on E_t = 1 with response F_t (R_{t+1}).
         let train_obs_view = part.training_view(Side::Training, Role::Observation(t), None, false)?;
         let all_observed = train_obs_view.response().iter().all(|&v| v == 1.0);
         let all_censored = train_obs_view.response().iter().all(|&v| v == 0.0);
@@ -497,14 +566,15 @@ fn fit_partition_stage_one<const A: usize>(
             };
             let spec = ensemble_spec(config, &kind, obs_lib);
             let task = format!("{path}/q{}", t + 1);
-            let (model, rec) = fit_with(part, spec, &task, &task, options.clone(), &mut |p, _, score| {
-                Ok(Views {
-                    train: p.training_view(Side::Training, Role::Observation(t), None, false)?,
-                    score: score
-                        .then(|| p.scoring_view(Role::Observation(t), None, false))
-                        .transpose()?,
-                })
-            })?;
+            let (model, rec) =
+                fit_with(part, spec, &task, &task, options.clone(), &mut |p, _, score| {
+                    Ok(Views {
+                        train: p.training_view(Side::Training, Role::Observation(t), None, false)?,
+                        score: score
+                            .then(|| p.scoring_view(Role::Observation(t), None, false))
+                            .transpose()?,
+                    })
+                })?;
             learning.push(rec);
             for (s, side) in SIDES
                 .into_iter()
@@ -520,7 +590,6 @@ fn fit_partition_stage_one<const A: usize>(
             }
         }
 
-        // Populate IntervalLaw for at-risk rows on each side.
         for s in usize::from(!include_training)..2 {
             let mut risk_pos = 0usize;
             for row in &rows[s] {
@@ -542,7 +611,6 @@ fn fit_partition_stage_one<const A: usize>(
     Ok(PartitionStageOne { laws, learning })
 }
 
-/// Build raw step factors for one arm over `0..horizon` from pre-fitted stage-one laws.
 fn build_raw_step_factors<'a>(
     rows: &[SurvivalRow<'_>],
     laws: &BTreeMap<String, Vec<Option<IntervalLaw>>>,
@@ -581,10 +649,9 @@ fn build_raw_step_factors<'a>(
                         ks[t].ratio(a_obs, &law.g)?
                     }
                     SurvivalPolicy::Continuous(c) => {
-                        let p = *law
-                            .g
-                            .first()
-                            .ok_or_else(|| EngineError::Invalid("missing continuous classifier prob".into()))?;
+                        let p = *law.g.first().ok_or_else(|| {
+                            EngineError::Invalid("missing continuous classifier prob".into())
+                        })?;
                         c.waves()[t].ratio(row.row_index, p)?
                     }
                 }
@@ -596,7 +663,24 @@ fn build_raw_step_factors<'a>(
     Ok(out)
 }
 
-/// Apply trim cap (if enabled) and return numeric step factors for training/validation recursion.
+fn apply_cap_to_rows<'a>(
+    raw: &[Vec<RawJointStepFactor<'a>>],
+    cap: Option<&PooledCap<Vec<FactorCounts>>>,
+) -> Result<Vec<Vec<f64>>> {
+    let mut numeric = Vec::with_capacity(raw.len());
+    for row_factors in raw {
+        let mut vals = Vec::with_capacity(row_factors.len());
+        for (t, &rf) in row_factors.iter().enumerate() {
+            vals.push(match cap {
+                Some(c) => c.apply_at(t, rf)?.value(),
+                None => rf.value(),
+            });
+        }
+        numeric.push(vals);
+    }
+    Ok(numeric)
+}
+
 fn apply_step_caps<'a>(
     raw: &[Vec<RawJointStepFactor<'a>>],
     arm: &str,
@@ -608,18 +692,7 @@ fn apply_step_caps<'a>(
     } else {
         None
     };
-    let mut numeric = Vec::with_capacity(raw.len());
-    for row_factors in raw {
-        let mut vals = Vec::with_capacity(row_factors.len());
-        for (t, &rf) in row_factors.iter().enumerate() {
-            let v = match &cap {
-                Some(c) => c.apply_at(t, rf)?.value(),
-                None => rf.value(),
-            };
-            vals.push(v);
-        }
-        numeric.push(vals);
-    }
+    let numeric = apply_cap_to_rows(raw, cap.as_ref())?;
     Ok((cap, numeric))
 }
 
@@ -632,14 +705,12 @@ fn fit_outcome_interval(
     config: &PipelineConfig,
     options: &FitOptions,
 ) -> Result<(OutcomeModel, Option<LearningRecord>)> {
-    let train_view = part.training_view(Side::Training, Role::Outcome(t), targets, horizon_terminal)?;
-    if horizon_terminal {
-        let resp = train_view.response();
-        if resp.iter().all(|&y| y == 0.0) {
-            return Ok((OutcomeModel::Constant(0.0), None));
-        }
-        if resp.iter().all(|&y| y == 1.0) {
-            return Ok((OutcomeModel::Constant(1.0), None));
+    let train_view =
+        part.training_view(Side::Training, Role::Outcome(t), targets, horizon_terminal)?;
+    let resp = train_view.response();
+    if let Some(&first) = resp.first() {
+        if resp.iter().all(|&y| y == first) {
+            return Ok((OutcomeModel::Constant(first), None));
         }
     }
     let kind = if horizon_terminal {
@@ -679,13 +750,13 @@ fn fit_outcome_interval(
 }
 
 struct HorizonFoldPreds<const A: usize> {
-    /// Held-out participant_id -> Vec<[Option<[nat, shift]>; A]> of length `horizon`.
-    predictions: BTreeMap<String, Vec<[Option<[f64; 2]>; A]>>,
+    predictions: PredMap<A>,
     learning: Vec<LearningRecord>,
 }
 
-/// Construct backward SDR predictions for a single horizon `h` on partition `part`
-/// using already-fitted stage-one laws (and nested child folds up to `depth`).
+/// Construct backward SDR predictions for a single horizon `h` on `part` using the shared
+/// nested stage-one tree. Inner child calls (`!outer`) start at `min_t = 1` (skipping unused
+/// `t = 0` regressions because parents only consume downstream `t >= 1` targets).
 #[allow(clippy::too_many_arguments)]
 fn run_horizon_chain<const A: usize>(
     part: &SurvivalPartition<'_>,
@@ -695,8 +766,9 @@ fn run_horizon_chain<const A: usize>(
     horizon: usize,
     depth: usize,
     outer: bool,
+    min_t: usize,
     path: &str,
-    stage_one: &PartitionStageOne,
+    tree: &SharedNestedTree<'_>,
     config: &PipelineConfig,
     options: &FitOptions,
 ) -> Result<(HorizonFoldPreds<A>, Vec<ArmTargets<A>>)> {
@@ -704,7 +776,6 @@ fn run_horizon_chain<const A: usize>(
     let rows = SIDES.map(|s| part.baseline_rows(s).collect::<Vec<_>>());
     let need_train = depth == 0 && (!outer || horizon > 1);
 
-    // Compute per-horizon training caps and numeric step factors (train side [0], valid side [1]).
     let train_scope = CapScope::Training(format!("{path}/h{horizon}"));
     let mut step_nums: [[Vec<Vec<f64>>; A]; 2] =
         std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
@@ -712,7 +783,7 @@ fn run_horizon_chain<const A: usize>(
         for a in 0..A {
             let raw_train = build_raw_step_factors(
                 &rows[0],
-                &stage_one.laws[0],
+                &tree.stage_one.laws[0],
                 &policies[a],
                 arms[a],
                 &train_scope,
@@ -725,50 +796,29 @@ fn run_horizon_chain<const A: usize>(
             if !outer {
                 let raw_val = build_raw_step_factors(
                     &rows[1],
-                    &stage_one.laws[1],
+                    &tree.stage_one.laws[1],
                     &policies[a],
                     arms[a],
                     &train_scope,
                     horizon,
                     t_a,
                 )?;
-                let mut val_nums = Vec::with_capacity(raw_val.len());
-                for rf_row in &raw_val {
-                    let mut v_row = Vec::with_capacity(horizon);
-                    for (t, &rf) in rf_row.iter().enumerate() {
-                        let v = match &train_cap {
-                            Some(c) => c.apply_at(t, rf)?.value(),
-                            None => rf.value(),
-                        };
-                        v_row.push(v);
-                    }
-                    val_nums.push(v_row);
-                }
-                step_nums[1][a] = val_nums;
+                step_nums[1][a] = apply_cap_to_rows(&raw_val, train_cap.as_ref())?;
             }
         }
     }
 
-    // Nested child target construction when depth > 0 and horizon > 1.
     let mut learning = Vec::new();
-    let mut child_valid_targets: Vec<[BTreeMap<String, f64>; A]> =
+    let mut child_valid_targets: Vec<ArmTargets<A>> =
         (0..horizon).map(|_| std::array::from_fn(|_| BTreeMap::new())).collect();
     if depth > 0 && horizon > 1 {
-        let splits = part.nested_folds(config.inner_folds, config.root_seed, &format!("{path}/h{horizon}"))?;
-        for f in 0..config.inner_folds {
-            let child_part = splits.partition(f)?;
-            let child_path = format!("{path}/h{horizon}/inner/{f}");
-            let child_s1 = fit_partition_stage_one(
-                &child_part,
-                cohort,
-                policies,
-                horizon,
-                &child_path,
-                config,
-                options,
-                true,
-            )?;
-            learning.extend(child_s1.learning.iter().cloned());
+        let (splits, child_trees) = tree
+            .children
+            .as_ref()
+            .ok_or_else(|| EngineError::Invalid("missing shared nested child tree".into()))?;
+        for (f, child_tree) in child_trees.iter().enumerate() {
+            let child_part = splits.partition(f as u16)?;
+            let child_path = format!("{path}/inner/{f}");
             let (child_preds, child_targets) = run_horizon_chain(
                 &child_part,
                 cohort,
@@ -777,13 +827,14 @@ fn run_horizon_chain<const A: usize>(
                 horizon,
                 depth - 1,
                 false,
+                min_t + 1,
                 &child_path,
-                &child_s1,
+                child_tree,
                 config,
                 options,
             )?;
             learning.extend(child_preds.learning);
-            for t in 1..horizon {
+            for t in (min_t + 1)..horizon {
                 for a in 0..A {
                     for (id, val) in &child_targets[t][a] {
                         child_valid_targets[t][a].insert(id.clone(), *val);
@@ -793,12 +844,10 @@ fn run_horizon_chain<const A: usize>(
         }
     }
 
-    // Backwards recursion from t = horizon - 1 down to 0.
-    // `targets[t][s][a]` stores Phi_t on `at_risk[t]` rows of side `s`.
-    let mut targets: Vec<[[BTreeMap<String, f64>; A]; 2]> = (0..horizon)
+    let mut targets: Vec<[ArmTargets<A>; 2]> = (0..horizon)
         .map(|_| std::array::from_fn(|_| std::array::from_fn(|_| BTreeMap::new())))
         .collect();
-    let mut predictions: BTreeMap<String, Vec<[Option<[f64; 2]>; A]>> = if outer {
+    let mut predictions: PredMap<A> = if outer {
         rows[1]
             .iter()
             .map(|r| (r.id.to_owned(), vec![[None; A]; horizon]))
@@ -807,7 +856,7 @@ fn run_horizon_chain<const A: usize>(
         BTreeMap::new()
     };
 
-    for t in (0..horizon).rev() {
+    for t in (min_t..horizon).rev() {
         let terminal = t + 1 == horizon;
         if !cohort.has_any_at_risk(t) {
             continue;
@@ -824,7 +873,7 @@ fn run_horizon_chain<const A: usize>(
             continue;
         }
 
-        let include_train_pred = need_train && (!outer || t > 0);
+        let include_train_pred = need_train && (!outer || t > min_t);
         let mut arm_models: Vec<OutcomeModel> = Vec::with_capacity(if terminal { 1 } else { A });
         if terminal {
             let task = format!("{path}/h{horizon}/m{}", t + 1);
@@ -835,7 +884,6 @@ fn run_horizon_chain<const A: usize>(
             arm_models.push(model);
         } else {
             for a in 0..A {
-                // Build Psi_{t+1} targets for completed training rows at interval t!
                 let downstream = if depth > 0 {
                     &child_valid_targets[t + 1][a]
                 } else {
@@ -917,10 +965,7 @@ fn run_horizon_chain<const A: usize>(
         }
     }
 
-    let valid_targets: Vec<[BTreeMap<String, f64>; A]> = targets
-        .into_iter()
-        .map(|[_, valid]| valid)
-        .collect();
+    let valid_targets: Vec<ArmTargets<A>> = targets.into_iter().map(|[_, valid]| valid).collect();
     Ok((
         HorizonFoldPreds {
             predictions,
@@ -941,7 +986,6 @@ fn build_support_counts(
     let n = rows.len();
     let mut out = Vec::with_capacity(max_h);
     let thresholds = cap.map_or_else(|| vec![None; max_h], |c| c.thresholds_for_waves(max_h));
-    // Under pooled_all, track zero share pi_h for effective positive quantile level.
     let total_pool = (n * max_h) as f64;
     let total_zeros = raw
         .iter()
@@ -986,14 +1030,11 @@ fn build_support_counts(
             }
             if row.at_risk[t] {
                 if let Some(law) = laws.get(row.id).and_then(|v| v[t].as_ref()) {
-                    c.min_observation_prob = Some(
-                        c.min_observation_prob
-                            .map_or(law.q, |cur| cur.min(law.q)),
-                    );
+                    c.min_observation_prob =
+                        Some(c.min_observation_prob.map_or(law.q, |cur| cur.min(law.q)));
                 }
             }
-            let rf = raw[i][t];
-            let v = rf.value();
+            let v = raw[i][t].value();
             if v > c.max_raw_factor {
                 c.max_raw_factor = v;
             }
@@ -1002,10 +1043,8 @@ fn build_support_counts(
                     c.policy_zero += 1;
                 } else {
                     c.positive += 1;
-                    if let Some(th) = thresholds[t] {
-                        if v > th {
-                            c.above_cap += 1;
-                        }
+                    if thresholds[t].is_some_and(|th| v > th) {
+                        c.above_cap += 1;
                     }
                 }
             }
@@ -1052,11 +1091,12 @@ fn build_step_factors<'a>(
     raw: &[Vec<RawJointStepFactor<'a>>],
     cap: Option<&PooledCap<Vec<FactorCounts>>>,
     trim: Trim,
+    horizon: usize,
 ) -> Result<Vec<Vec<StepFactor<'a>>>> {
     let mut out = Vec::with_capacity(raw.len());
     for row in raw {
-        let mut row_out = Vec::with_capacity(row.len());
-        for (t, &rf) in row.iter().enumerate() {
+        let mut row_out = Vec::with_capacity(horizon);
+        for (t, &rf) in row.iter().take(horizon).enumerate() {
             let sf = if trim.is_trimmed() {
                 let c = cap.ok_or_else(|| EngineError::Invalid("missing final cap".into()))?;
                 StepFactor::Capped(c.apply_at(t, rf)?)
@@ -1070,12 +1110,69 @@ fn build_step_factors<'a>(
     Ok(out)
 }
 
+/// Reflect an RMTL estimate onto RMST via exact affine duality (`total_width - x` for levels,
+/// `-x` for differences), preserving variance and SE identically with negated influence scores.
+fn reflect_estimate(est: &Estimate, offset: Option<f64>) -> Estimate {
+    let (point, ci) = match offset {
+        Some(c) => (
+            c - est.point,
+            est.confidence_interval.map(|[lo, hi]| [c - hi, c - lo]),
+        ),
+        None => (
+            -est.point,
+            est.confidence_interval.map(|[lo, hi]| [-hi, -lo]),
+        ),
+    };
+    Estimate {
+        point,
+        variance: est.variance,
+        standard_error: est.standard_error,
+        confidence_interval: ci,
+        diagnostics: est.diagnostics.clone(),
+        augmented_outcome: est
+            .augmented_outcome
+            .iter()
+            .map(|(k, &v)| (k.clone(), offset.map_or(-v, |c| c - v)))
+            .collect(),
+        participant_d: est
+            .participant_d
+            .iter()
+            .map(|(k, &v)| (k.clone(), -v))
+            .collect(),
+        unit_u: est.unit_u.iter().map(|(k, &v)| (k.clone(), -v)).collect(),
+        unit_d: est.unit_d.iter().map(|(k, &v)| (k.clone(), -v)).collect(),
+    }
+}
+
+fn reflect_rmtl_to_rmst(rmtl: &SurvivalLinearSummary, total_width: f64) -> SurvivalLinearSummary {
+    match rmtl {
+        SurvivalLinearSummary::Paired {
+            convention,
+            shifted,
+            natural,
+            contrast,
+            interval_unavailable_reasons,
+        } => SurvivalLinearSummary::Paired {
+            convention: convention.clone(),
+            shifted: Box::new(reflect_estimate(shifted, Some(total_width))),
+            natural: Box::new(reflect_estimate(natural, Some(total_width))),
+            contrast: Box::new(reflect_estimate(contrast, None)),
+            interval_unavailable_reasons: interval_unavailable_reasons.clone(),
+        },
+        SurvivalLinearSummary::SingleArm {
+            convention,
+            policy,
+            interval_unavailable_reasons,
+        } => SurvivalLinearSummary::SingleArm {
+            convention: convention.clone(),
+            policy: Box::new(reflect_estimate(policy, Some(total_width))),
+            interval_unavailable_reasons: interval_unavailable_reasons.clone(),
+        },
+    }
+}
+
 impl SurvivalRunInput {
     pub fn run(self) -> Result<SurvivalRunReport> {
-        self.run_with_options(&PipelineOptions::default())
-    }
-
-    pub fn run_with_options(self, _options: &PipelineOptions) -> Result<SurvivalRunReport> {
         let total_start = Instant::now();
         if self.schema_version != SURVIVAL_SCHEMA {
             return Err(EngineError::Invalid(
@@ -1089,7 +1186,6 @@ impl SurvivalRunInput {
         let max_h = *horizons.last().expect("nonempty horizons");
         let widths = resolve_widths(tau, self.config.interval_widths.as_deref())?;
 
-        // Determine paired vs single-arm mode.
         let paired = match (&self.natural, &self.shift, &self.policy) {
             (Some(_), Some(_), None) => {
                 if t_a == 0 {
@@ -1129,9 +1225,15 @@ impl SurvivalRunInput {
         } else {
             SamplingUnit::Participant
         };
-        let weight_mechanism = cfg
-            .weight_mechanism
-            .unwrap_or(WeightMechanism::KnownBaselineRule);
+        // Fail closed on omitted weight_mechanism unless weights are identically 1.0 (unweighted).
+        let all_unit_weights = cohort
+            .baseline_rows()
+            .all(|r| (r.weight - 1.0).abs() == 0.0);
+        let weight_mechanism = cfg.weight_mechanism.unwrap_or(if all_unit_weights {
+            WeightMechanism::KnownBaselineRule
+        } else {
+            WeightMechanism::Unknown
+        });
         let retain_contributions = cfg.report_detail.is_full();
         let retain_unit_d = cfg.report_detail.keeps_eif();
 
@@ -1200,9 +1302,7 @@ fn run_survival_core<const A: usize>(
     let workers = cfg.max_threads.min(fold_count);
     let budget = Arc::new(ThreadBudget::new(cfg.max_threads));
 
-    // Step 1: Fit stage-one laws ONCE per outer fold across 0..max_h, then run all requested horizons
-    // inside each outer fold reusing those laws.
-    let s1_start = Instant::now();
+    // Fit outer + nested inner stage-one laws ONCE per outer fold, then run all requested horizons.
     let fold_outputs = map_ordered_budgeted(
         (0..cfg.outer_folds).collect(),
         workers,
@@ -1218,20 +1318,24 @@ fn run_survival_core<const A: usize>(
                 cancel: None,
                 recursive_targets: false,
             };
-            let include_train = effective_depth == 0 && max_h > 1;
-            let stage_one = fit_partition_stage_one(
+            let t_s1 = Instant::now();
+            let tree = build_nested_tree(
                 &part,
                 cohort,
                 &policies,
                 max_h,
+                effective_depth,
+                true,
                 &path,
                 cfg,
                 &fit_opts,
-                include_train,
             )?;
-            let s1_elapsed = s1_start.elapsed().as_secs_f64();
+            let s1_secs = t_s1.elapsed().as_secs_f64();
+
+            let t_sdr = Instant::now();
             let mut per_h_preds = Vec::with_capacity(horizons.len());
-            let mut all_learning = stage_one.learning.clone();
+            let mut all_learning = Vec::new();
+            collect_tree_learning(&tree, &mut all_learning);
             for &h in horizons {
                 let h_depth = effective_depth.min(h.saturating_sub(1));
                 let (hp, _) = run_horizon_chain(
@@ -1242,29 +1346,37 @@ fn run_survival_core<const A: usize>(
                     h,
                     h_depth,
                     true,
+                    0,
                     &path,
-                    &stage_one,
+                    &tree,
                     cfg,
                     &fit_opts,
                 )?;
                 all_learning.extend(hp.learning);
                 per_h_preds.push((h, hp.predictions));
             }
-            Ok::<_, EngineError>((stage_one.laws[1].clone(), per_h_preds, all_learning, s1_elapsed))
+            let sdr_secs = t_sdr.elapsed().as_secs_f64();
+            Ok::<_, EngineError>((
+                tree.stage_one.laws[1].clone(),
+                per_h_preds,
+                all_learning,
+                s1_secs,
+                sdr_secs,
+            ))
         },
     )?
     .into_iter()
     .collect::<Result<Vec<_>>>()?;
 
-    let sdr_start = Instant::now();
-    // Assemble held-out stage-one laws and held-out outcome predictions across outer folds.
     let mut held_out_laws: BTreeMap<String, Vec<Option<IntervalLaw>>> = BTreeMap::new();
     let mut per_h_held_out: BTreeMap<usize, PredMap<A>> =
         horizons.iter().map(|&h| (h, BTreeMap::new())).collect();
     let mut all_learning = Vec::new();
-    let mut max_s1_secs = 0.0_f64;
-    for (fold_laws, fold_h_preds, fold_learning, s1_sec) in fold_outputs {
-        max_s1_secs = max_s1_secs.max(s1_sec);
+    let mut s1_total_secs = 0.0_f64;
+    let mut sdr_total_secs = 0.0_f64;
+    for (fold_laws, fold_h_preds, fold_learning, s1_s, sdr_s) in fold_outputs {
+        s1_total_secs += s1_s;
+        sdr_total_secs += sdr_s;
         held_out_laws.extend(fold_laws);
         all_learning.extend(fold_learning);
         for (h, preds) in fold_h_preds {
@@ -1272,7 +1384,6 @@ fn run_survival_core<const A: usize>(
         }
     }
 
-    // Audit degraded laws.
     let deg_exp = degraded_exposure_laws(&all_learning);
     let deg_nuis = degraded_nuisance_laws(&all_learning);
     if cfg.fail_on_degraded_exposure_law && !deg_exp.is_empty() {
@@ -1291,7 +1402,6 @@ fn run_survival_core<const A: usize>(
     let baseline_rows: Vec<_> = cohort.baseline_rows().collect();
     let final_scope = CapScope::FinalCohort;
 
-    // Build raw held-out step factors ONCE up to max_h for every arm.
     let mut raw_full_vec: Vec<Vec<Vec<RawJointStepFactor<'_>>>> = Vec::with_capacity(A);
     for a in 0..A {
         raw_full_vec.push(build_raw_step_factors(
@@ -1307,8 +1417,8 @@ fn run_survival_core<const A: usize>(
     let raw_full: [Vec<Vec<RawJointStepFactor<'_>>>; A] =
         raw_full_vec.try_into().expect("exact arm count");
 
-    // Support summary on the full max_h grid.
     let mut support = BTreeMap::new();
+    let mut caps_full: Vec<Option<PooledCap<Vec<FactorCounts>>>> = Vec::with_capacity(A);
     let mut trim_binding_warning = false;
     for a in 0..A {
         let cap_full = if cfg.trim.is_trimmed() {
@@ -1328,38 +1438,48 @@ fn run_survival_core<const A: usize>(
             trim_binding_warning = true;
         }
         support.insert(arms[a].to_owned(), counts);
+        caps_full.push(cap_full);
     }
 
-    // Evaluate each requested horizon h using per-horizon final cap (exact for pooled_all /
-    // pooled_positive, and identical to per-occasion caps for per_occasion_positive).
     let mut horizon_reports = Vec::with_capacity(horizons.len());
     let mut all_shifted_scores: Vec<Vec<f64>> = Vec::with_capacity(horizons.len());
     let mut all_natural_scores: Vec<Vec<f64>> = Vec::with_capacity(horizons.len());
-    let mut raw_arm_curves: [Vec<f64>; A] = std::array::from_fn(|_| Vec::with_capacity(horizons.len()));
+    let mut raw_arm_curves: [Vec<f64>; A] =
+        std::array::from_fn(|_| Vec::with_capacity(horizons.len()));
     let mut any_interval_unavailable = false;
+    let per_occ_reuse = cfg.trim.scope().is_per_occasion();
 
     for &h in horizons {
         let preds_h = &per_h_held_out[&h];
-        // Slice raw factors to 0..h and fit per-horizon final cap.
         let mut step_factors_h: Vec<Vec<Vec<StepFactor<'_>>>> = Vec::with_capacity(A);
+        let mut cap_thresholds_h: BTreeMap<String, Vec<Option<f64>>> = BTreeMap::new();
         for a in 0..A {
-            let raw_h: Vec<Vec<RawJointStepFactor<'_>>> =
-                raw_full[a].iter().map(|r| r[..h].to_vec()).collect();
-            let cap_h = if cfg.trim.is_trimmed() {
-                PooledCap::fit_survival_with_trim(arms[a], final_scope.clone(), &raw_h, cfg.trim)?
-            } else {
-                None
-            };
-            if let Some(c) = &cap_h {
-                let ths = c.thresholds_for_waves(h);
-                if raw_h
-                    .iter()
-                    .any(|row| row.iter().enumerate().any(|(t, rf)| ths[t].is_some_and(|th| rf.value() > th)))
-                {
-                    trim_binding_warning = true;
+            if !cfg.trim.is_trimmed() {
+                step_factors_h.push(build_step_factors(&raw_full[a], None, cfg.trim, h)?);
+            } else if per_occ_reuse {
+                let cap_ref = caps_full[a].as_ref();
+                if let Some(c) = cap_ref {
+                    cap_thresholds_h.insert(arms[a].to_owned(), c.thresholds_for_waves(max_h)[..h].to_vec());
                 }
+                step_factors_h.push(build_step_factors(&raw_full[a], cap_ref, cfg.trim, h)?);
+            } else {
+                let raw_h: Vec<Vec<RawJointStepFactor<'_>>> =
+                    raw_full[a].iter().map(|r| r[..h].to_vec()).collect();
+                let cap_h =
+                    PooledCap::fit_survival_with_trim(arms[a], final_scope.clone(), &raw_h, cfg.trim)?;
+                if let Some(c) = &cap_h {
+                    let ths = c.thresholds_for_waves(h);
+                    if raw_h.iter().any(|row| {
+                        row.iter()
+                            .enumerate()
+                            .any(|(t, rf)| ths[t].is_some_and(|th| rf.value() > th))
+                    }) {
+                        trim_binding_warning = true;
+                    }
+                    cap_thresholds_h.insert(arms[a].to_owned(), ths);
+                }
+                step_factors_h.push(build_step_factors(&raw_h, cap_h.as_ref(), cfg.trim, h)?);
             }
-            step_factors_h.push(build_step_factors(&raw_h, cap_h.as_ref(), cfg.trim)?);
         }
 
         if A == 2 {
@@ -1439,6 +1559,7 @@ fn run_survival_core<const A: usize>(
                     projected_natural_ci: None,
                     projected_shifted_event_free: None,
                     projected_natural_event_free: None,
+                    cap_thresholds: cap_thresholds_h,
                     estimate_out_of_range: oor,
                     interval_unavailable_reasons: ci
                         .interval_unavailable_reasons
@@ -1502,6 +1623,7 @@ fn run_survival_core<const A: usize>(
                     policy_event_free: ef,
                     projected_policy_ci: None,
                     projected_policy_event_free: None,
+                    cap_thresholds: cap_thresholds_h,
                     estimate_out_of_range: oor,
                     interval_unavailable_reasons: ci
                         .interval_unavailable_reasons
@@ -1513,7 +1635,6 @@ fn run_survival_core<const A: usize>(
         }
     }
 
-    // Optional bounded monotone PAVA projection across requested horizons.
     let mut monotone_projection_applied = BTreeMap::new();
     if monotone_projection {
         let mut proj_curves: Vec<Vec<f64>> = Vec::with_capacity(A);
@@ -1525,8 +1646,7 @@ fn run_survival_core<const A: usize>(
         for (idx, hr) in horizon_reports.iter_mut().enumerate() {
             match hr {
                 SurvivalHorizonReport::Paired(p) => {
-                    let pn = proj_curves[0][idx];
-                    let ps = proj_curves[1][idx];
+                    let (pn, ps) = (proj_curves[0][idx], proj_curves[1][idx]);
                     p.projected_natural_ci = Some(pn);
                     p.projected_shifted_ci = Some(ps);
                     p.projected_natural_event_free = Some(1.0 - pn);
@@ -1541,11 +1661,11 @@ fn run_survival_core<const A: usize>(
         }
     }
 
-    // Contiguous right-endpoint RMTL (and RMST strictly when !has_competing).
-    let is_contiguous = horizons.len() == tau && horizons.iter().enumerate().all(|(i, &h)| h == i + 1);
+    // Contiguous prefix `1..=max_h` supports right-endpoint RMTL (and RMST when !has_competing).
+    let is_prefix = horizons.iter().enumerate().all(|(i, &h)| h == i + 1);
     let mut rmtl = None;
     let mut rmst = None;
-    if is_contiguous {
+    if is_prefix {
         let units: Vec<SurvivalBaselineUnit<'_>> = baseline_rows
             .iter()
             .map(|r| SurvivalBaselineUnit {
@@ -1555,11 +1675,12 @@ fn run_survival_core<const A: usize>(
             })
             .collect();
         let n = units.len();
-        let total_width: f64 = widths.iter().sum();
-        if A == 2 {
+        let active_widths = &widths[..max_h];
+        let total_width: f64 = active_widths.iter().sum();
+        let rmtl_summary = if A == 2 {
             let mut rmtl_sh = vec![0.0; n];
             let mut rmtl_nat = vec![0.0; n];
-            for (h_idx, &w_h) in widths.iter().enumerate() {
+            for (h_idx, &w_h) in active_widths.iter().enumerate() {
                 for i in 0..n {
                     rmtl_sh[i] += w_h * all_shifted_scores[h_idx][i];
                     rmtl_nat[i] += w_h * all_natural_scores[h_idx][i];
@@ -1572,7 +1693,7 @@ fn run_survival_core<const A: usize>(
                 sampling_unit,
                 weight_mechanism,
             };
-            let rmtl_est = evaluate_linear_paired(
+            let est = evaluate_linear_paired(
                 spec,
                 &units,
                 &rmtl_sh,
@@ -1581,44 +1702,20 @@ fn run_survival_core<const A: usize>(
                 retain_contributions,
                 retain_unit_d,
             )?;
-            rmtl = Some(SurvivalLinearSummary::Paired {
+            SurvivalLinearSummary::Paired {
                 convention: "discrete_right_endpoint".into(),
-                shifted: Box::new(Estimate::from_sdr(rmtl_est.shifted)),
-                natural: Box::new(Estimate::from_sdr(rmtl_est.natural)),
-                contrast: Box::new(Estimate::from_sdr(rmtl_est.contrast)),
-                interval_unavailable_reasons: rmtl_est
+                shifted: Box::new(Estimate::from_sdr(est.shifted)),
+                natural: Box::new(Estimate::from_sdr(est.natural)),
+                contrast: Box::new(Estimate::from_sdr(est.contrast)),
+                interval_unavailable_reasons: est
                     .interval_unavailable_reasons
                     .into_iter()
                     .map(str::to_owned)
                     .collect(),
-            });
-            if !cohort.has_competing() {
-                let rmst_sh: Vec<f64> = rmtl_sh.iter().map(|&v| total_width - v).collect();
-                let rmst_nat: Vec<f64> = rmtl_nat.iter().map(|&v| total_width - v).collect();
-                let rmst_est = evaluate_linear_paired(
-                    spec,
-                    &units,
-                    &rmst_sh,
-                    &rmst_nat,
-                    cfg.inference,
-                    retain_contributions,
-                    retain_unit_d,
-                )?;
-                rmst = Some(SurvivalLinearSummary::Paired {
-                    convention: "discrete_right_endpoint".into(),
-                    shifted: Box::new(Estimate::from_sdr(rmst_est.shifted)),
-                    natural: Box::new(Estimate::from_sdr(rmst_est.natural)),
-                    contrast: Box::new(Estimate::from_sdr(rmst_est.contrast)),
-                    interval_unavailable_reasons: rmst_est
-                        .interval_unavailable_reasons
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                });
             }
         } else {
             let mut rmtl_pol = vec![0.0; n];
-            for (h_idx, &w_h) in widths.iter().enumerate() {
+            for (h_idx, &w_h) in active_widths.iter().enumerate() {
                 for i in 0..n {
                     rmtl_pol[i] += w_h * all_shifted_scores[h_idx][i];
                 }
@@ -1629,7 +1726,7 @@ fn run_survival_core<const A: usize>(
                 sampling_unit,
                 weight_mechanism,
             };
-            let rmtl_est = evaluate_linear_single_arm(
+            let est = evaluate_linear_single_arm(
                 spec,
                 &units,
                 &rmtl_pol,
@@ -1637,36 +1734,20 @@ fn run_survival_core<const A: usize>(
                 retain_contributions,
                 retain_unit_d,
             )?;
-            rmtl = Some(SurvivalLinearSummary::SingleArm {
+            SurvivalLinearSummary::SingleArm {
                 convention: "discrete_right_endpoint".into(),
-                policy: Box::new(Estimate::from_sdr(rmtl_est.estimate)),
-                interval_unavailable_reasons: rmtl_est
+                policy: Box::new(Estimate::from_sdr(est.estimate)),
+                interval_unavailable_reasons: est
                     .interval_unavailable_reasons
                     .into_iter()
                     .map(str::to_owned)
                     .collect(),
-            });
-            if !cohort.has_competing() {
-                let rmst_pol: Vec<f64> = rmtl_pol.iter().map(|&v| total_width - v).collect();
-                let rmst_est = evaluate_linear_single_arm(
-                    spec,
-                    &units,
-                    &rmst_pol,
-                    cfg.inference,
-                    retain_contributions,
-                    retain_unit_d,
-                )?;
-                rmst = Some(SurvivalLinearSummary::SingleArm {
-                    convention: "discrete_right_endpoint".into(),
-                    policy: Box::new(Estimate::from_sdr(rmst_est.estimate)),
-                    interval_unavailable_reasons: rmst_est
-                        .interval_unavailable_reasons
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                });
             }
+        };
+        if !cohort.has_competing() {
+            rmst = Some(reflect_rmtl_to_rmst(&rmtl_summary, total_width));
         }
+        rmtl = Some(rmtl_summary);
     }
 
     let regularisation_status = cfg.trim.status();
@@ -1695,8 +1776,8 @@ fn run_survival_core<const A: usize>(
             .len(),
     };
     let timings = cfg.record_timings.then(|| SurvivalTimings {
-        stage_one_laws_seconds: max_s1_secs,
-        backward_sdr_seconds: sdr_start.elapsed().as_secs_f64(),
+        stage_one_laws_seconds: s1_total_secs / (workers as f64),
+        backward_sdr_seconds: sdr_total_secs / (workers as f64),
         total_seconds: total_start.elapsed().as_secs_f64(),
     });
 
@@ -1714,6 +1795,11 @@ fn run_survival_core<const A: usize>(
         has_competing: cohort.has_competing(),
         horizons: horizons.to_vec(),
         interval_widths: widths.to_vec(),
+        trim: cfg.trim.value(),
+        trim_scope: cfg.trim.scope(),
+        outer_folds: cfg.outer_folds,
+        inner_folds: cfg.inner_folds,
+        root_seed: cfg.root_seed,
         regularisation_status,
         regularisation_note,
         cohort_digest: cohort.content_digest(),

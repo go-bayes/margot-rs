@@ -307,7 +307,7 @@ fn execute() -> Result<ExitCode, EngineError> {
             let mut input: SurvivalRunInput =
                 serde_json::from_reader(reader(&path).map_err(invalid)?).map_err(invalid)?;
             opts.configure_run(&mut input.config.fitting);
-            opts.emit(&input.run_with_options(&PipelineOptions::default())?)?;
+            opts.emit(&input.run()?)?;
         }
         "positivity" => {
             let mut input: PositivityInput =

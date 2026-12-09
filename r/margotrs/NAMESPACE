@@ -2,6 +2,7 @@
 
 S3method(margotrs_contrast,character)
 S3method(margotrs_contrast,margotrs_fit)
+S3method(margotrs_contrast,margotrs_lmtp_survival_fit)
 S3method(margotrs_diagnostics,character)
 S3method(margotrs_diagnostics,margotrs_fit)
 S3method(margotrs_diagnostics,margotrs_lmtp_survival_fit)

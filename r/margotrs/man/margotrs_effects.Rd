@@ -21,7 +21,7 @@ margotrs_effects(x, ...)
   ...
 )
 
-\method{margotrs_effects}{margotrs_lmtp_survival_fit}(x, estimand = NULL, horizon = NULL, ...)
+\method{margotrs_effects}{margotrs_lmtp_survival_fit}(x, estimand = NULL, horizon = NULL, allow_degraded = FALSE, ...)
 }
 \arguments{
 \item{x}{A \code{"margotrs_fit"} object or path to a saved output directory.}

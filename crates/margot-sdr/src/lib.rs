@@ -163,7 +163,7 @@ pub struct Estimate<'a> {
     pub diagnostics: EstimateDiagnostics,
 }
 
-#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct EstimateDiagnostics {
     pub max_cumulative_weight_unweighted: Option<f64>,
     pub max_cumulative_weight_weighted: Option<f64>,

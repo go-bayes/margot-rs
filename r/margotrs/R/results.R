@@ -136,6 +136,36 @@ margotrs_read <- function(path, bin = NULL) {
     stop("directory contains neither manifest.json nor report.json: ", dir_path, call. = FALSE)
   }
   summary_rep <- .margotrs_inspect_json(rpath, bin = bin_path)
+  if (identical(summary_rep$report_type, "survival")) {
+    rep_obj <- .margotrs_read_json(rpath)
+    ipath <- file.path(dir_path, "input.json")
+    paired <- identical(rep_obj$estimation_mode, "survival_paired")
+    meta <- list(
+      policy = "policy",
+      reference = if (paired) "natural" else NA_character_,
+      tau = as.integer(.margotrs_or(rep_obj$occasions, NA_integer_)),
+      exposure_waves = as.integer(.margotrs_or(rep_obj$exposure_waves, NA_integer_)),
+      has_competing = isTRUE(rep_obj$has_competing),
+      trim = as.numeric(.margotrs_or(rep_obj$trim, NA_real_)),
+      trim_scope = as.character(.margotrs_or(rep_obj$trim_scope, NA_character_)),
+      folds = as.integer(.margotrs_or(rep_obj$outer_folds, NA_integer_)),
+      seed = as.integer(.margotrs_or(rep_obj$root_seed, NA_integer_)),
+      pkg_version = .margotrs_pkg_version()
+    )
+    paths <- list(
+      out_dir = dir_path,
+      manifest = NULL,
+      report = rpath,
+      input = if (file_test("-f", ipath)) ipath else NULL
+    )
+    return(.margotrs_assemble_survival_fit(
+      rep_obj,
+      policy_name = meta$policy,
+      reference_name = meta$reference,
+      paths = paths,
+      metadata = meta
+    ))
+  }
   if (identical(summary_rep$report_type, "positivity")) {
     run <- read_one_dir(dir_path, .margotrs_positivity_table_names)
     meta <- list(

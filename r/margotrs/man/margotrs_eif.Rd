@@ -25,7 +25,8 @@ margotrs_eif(x, ...)
 \method{margotrs_eif}{margotrs_lmtp_survival_fit}(
   x,
   horizon = NULL,
-  arm = c("shifted", "natural", "policy"),
+  arm = NULL,
+  allow_degraded = FALSE,
   ...
 )
 }

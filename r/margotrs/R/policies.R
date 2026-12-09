@@ -475,14 +475,14 @@ print.margotrs_lmtp_policy <- function(x, ...) {
   stop("unknown policy kind: ", policy$kind, call. = FALSE)
 }
 
-.margotrs_compile_continuous_policy <- function(policy, spec) {
+.margotrs_compile_continuous_policy <- function(policy, spec, reached_list = NULL) {
   if (!inherits(policy, "margotrs_lmtp_policy")) {
     stop("policies must be constructed with margotrs_lmtp_policy_*()", call. = FALSE)
   }
   if (!policy$kind %in% c("natural", "shift_continuous", "threshold", "policy_fn")) {
     stop("discrete policy '", policy$kind, "' cannot be used with a continuous exposure spec", call. = FALSE)
   }
-  waves <- spec$waves
+  waves <- if (!is.null(spec$waves)) spec$waves else spec$exposure_waves
   n <- spec$n_participants
   if (!is.null(policy$waves) && any(policy$waves > waves)) {
     stop("policy waves exceed occasion count T = ", waves, call. = FALSE)
@@ -492,12 +492,14 @@ print.margotrs_lmtp_policy <- function(x, ...) {
   }
   active_waves <- if (is.null(policy$waves)) seq_len(waves) else policy$waves
   data <- spec$data
-  reached_list <- vector("list", waves)
-  for (t in seq_len(waves)) {
-    reached_list[[t]] <- if (t == 1L || is.null(spec$censoring)) {
-      rep(TRUE, n)
-    } else {
-      as.logical(data[[spec$censoring[[t - 1L]]]])
+  if (is.null(reached_list)) {
+    reached_list <- vector("list", waves)
+    for (t in seq_len(waves)) {
+      reached_list[[t]] <- if (t == 1L || is.null(spec$censoring)) {
+        rep(TRUE, n)
+      } else {
+        as.logical(data[[spec$censoring[[t - 1L]]]])
+      }
     }
   }
   values <- vector("list", waves)

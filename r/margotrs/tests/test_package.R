@@ -1052,7 +1052,7 @@ test_live_workflows <- function(root) {
 
   # Discrete-time survival and competing risks end-to-end live workflows
   set.seed(505)
-  n_s <- 240L
+  n_s <- 360L
   df_s <- data.frame(
     id = sprintf("s_%03d", seq_len(n_s)),
     cl = sprintf("c_%02d", ((seq_len(n_s) - 1L) %/% 4L) + 1L),
@@ -1063,14 +1063,16 @@ test_live_workflows <- function(root) {
   df_s$wt <- ifelse(df_s$w > 0, 1.4, 0.8)
   df_s$a1 <- stats::rbinom(n_s, 1L, stats::plogis(0.3 * df_s$w))
   df_s$r2 <- stats::rbinom(n_s, 1L, stats::plogis(1.8 - 0.2 * df_s$w))
-  df_s$y1 <- ifelse(df_s$r2 == 1L, stats::rbinom(n_s, 1L, stats::plogis(-1.5 + 0.4 * df_s$w - 0.6 * df_s$a1)), NA_integer_)
-  df_s$d1 <- ifelse(df_s$r2 == 1L & df_s$y1 == 0L, stats::rbinom(n_s, 1L, stats::plogis(-2.0 + 0.3 * df_s$w)), ifelse(df_s$r2 == 1L, 0L, NA_integer_))
+  df_s$y1 <- ifelse(df_s$r2 == 1L, stats::rbinom(n_s, 1L, stats::plogis(-0.9 + 0.4 * df_s$w - 0.6 * df_s$a1)), NA_integer_)
+  df_s$d1 <- ifelse(df_s$r2 == 1L & df_s$y1 == 0L, stats::rbinom(n_s, 1L, stats::plogis(-1.8 + 0.3 * df_s$w)), ifelse(df_s$r2 == 1L, 0L, NA_integer_))
   at_risk2_no_comp <- df_s$r2 == 1L & df_s$y1 == 0L
   df_s$l2 <- ifelse(at_risk2_no_comp, 0.4 * df_s$w + 0.3 * df_s$a1 + stats::rnorm(n_s, 0, 0.5), NA_real_)
-  df_s$a2 <- ifelse(at_risk2_no_comp, stats::rbinom(n_s, 1L, stats::plogis(0.4 * df_s$l2)), NA_integer_)
-  df_s$r3 <- ifelse(at_risk2_no_comp, stats::rbinom(n_s, 1L, stats::plogis(1.7 - 0.2 * df_s$l2)), NA_integer_)
+  l2_safe <- ifelse(at_risk2_no_comp, df_s$l2, 0.0)
+  df_s$a2 <- ifelse(at_risk2_no_comp, stats::rbinom(n_s, 1L, stats::plogis(0.4 * l2_safe)), NA_integer_)
+  a2_safe <- ifelse(at_risk2_no_comp, df_s$a2, 0L)
+  df_s$r3 <- ifelse(at_risk2_no_comp, stats::rbinom(n_s, 1L, stats::plogis(1.7 - 0.2 * l2_safe)), NA_integer_)
   df_s$y2 <- ifelse(at_risk2_no_comp & df_s$r3 == 1L,
-                    stats::rbinom(n_s, 1L, stats::plogis(-1.3 + 0.4 * df_s$l2 - 0.7 * df_s$a2)),
+                    stats::rbinom(n_s, 1L, stats::plogis(-0.3 + 0.4 * l2_safe - 0.6 * a2_safe)),
                     ifelse(df_s$r2 == 1L & df_s$y1 == 1L, 1L, NA_integer_))
   # Competing-risk dataset: mask interval 2 after d1 == 1
   df_cr <- df_s
@@ -1079,10 +1081,32 @@ test_live_workflows <- function(root) {
                      ifelse(df_cr$r2 == 1L & df_cr$y1 == 1L, 1L,
                             ifelse(df_cr$r2 == 1L & df_cr$d1 == 1L, 0L, NA_integer_)))
   df_cr$d2 <- ifelse(at_risk2_cr & df_cr$r3 == 1L & df_cr$y2 == 0L,
-                     stats::rbinom(n_s, 1L, stats::plogis(-2.0 + 0.3 * df_cr$l2)),
+                     stats::rbinom(n_s, 1L, stats::plogis(-1.8 + 0.3 * l2_safe)),
                      ifelse(at_risk2_cr & df_cr$r3 == 1L, 0L,
                             ifelse(df_cr$r2 == 1L & df_cr$d1 == 1L, 1L,
                                    ifelse(df_cr$r2 == 1L & df_cr$y1 == 1L, 0L, NA_integer_))))
+
+  # Discrete-time survival input validation (non-integer discrete exposure & factor columns)
+  df_bad_exp <- df_s
+  df_bad_exp$a1[1L] <- 0.9
+  expect_error(
+    margotrs_lmtp_survival_spec(
+      data = df_bad_exp, id = "id", events = c("y1", "y2"),
+      exposures = c("a1", "a2"), exposure_domain = 0:1,
+      baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+    ),
+    "integer"
+  )
+  df_bad_fac <- df_s
+  df_bad_fac$y1 <- factor(df_bad_fac$y1)
+  expect_error(
+    margotrs_lmtp_survival_spec(
+      data = df_bad_fac, id = "id", events = c("y1", "y2"),
+      exposures = c("a1", "a2"), exposure_domain = 0:1,
+      baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+    ),
+    "numeric"
+  )
 
   spec_surv <- margotrs_lmtp_survival_spec(
     data = df_s, id = "id", cluster = "cl", weight = "wt",
@@ -1090,30 +1114,77 @@ test_live_workflows <- function(root) {
     events = c("y1", "y2"), exposures = c("a1", "a2"), exposure_domain = 0:1,
     baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
   )
+  surv_dir <- file.path(root, "surv_paired")
   fit_surv <- margotrs_lmtp_survival(
     spec = spec_surv,
     policy = margotrs_lmtp_policy_static(1L),
     learners = fast_lrn,
     folds = 3L, inner_folds = 2L, trim = 0.99, seed = 42L, threads = 1L,
-    out_dir = file.path(root, "surv_paired"), report_detail = "eif",
+    out_dir = surv_dir, report_detail = "eif", retain_input_json = TRUE,
     fail_on_degraded_exposure_law = FALSE, fail_on_degraded_nuisance_law = FALSE,
     bin = bin
   )
+  stopifnot(file.exists(file.path(surv_dir, "input.json")), is.null(fit_surv$report))
+  # Overwriting with retain_input_json = FALSE must remove stale input.json
+  fit_surv <- margotrs_lmtp_survival(
+    spec = spec_surv,
+    policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn,
+    folds = 3L, inner_folds = 2L, trim = 0.99, seed = 42L, threads = 1L,
+    out_dir = surv_dir, report_detail = "eif", retain_input_json = FALSE, overwrite = TRUE,
+    fail_on_degraded_exposure_law = FALSE, fail_on_degraded_nuisance_law = FALSE,
+    bin = bin
+  )
+  stopifnot(!file.exists(file.path(surv_dir, "input.json")))
   eff_s <- margotrs_effects(fit_surv, estimand = "cumulative_incidence_difference")
+  rr_s <- margotrs_contrast(fit_surv, scale = "risk_ratio")
+  sr_s <- margotrs_contrast(fit_surv, scale = "survival_ratio")
   stopifnot(
     nrow(eff_s) == 2L,
     all(is.finite(eff_s$estimate)),
     all(is.finite(eff_s$se)),
+    nrow(rr_s) == 2L, all(is.na(rr_s$se)), all(is.finite(rr_s$log_se)),
+    nrow(sr_s) == 2L, all(is.na(sr_s$se)), all(is.finite(sr_s$log_se)),
     !is.null(fit_surv$restricted_time),
     any(grepl("^rmst_", fit_surv$restricted_time$summary)),
     any(grepl("^rmtl_", fit_surv$restricted_time$summary)),
     length(margotrs_eif(fit_surv, horizon = 2L, arm = "shifted")) == length(unique(df_s$cl))
   )
-  fit_surv_re <- margotrs_read(file.path(root, "surv_paired"), bin = bin)
+  expect_error(margotrs_eif(fit_surv, horizon = 2L, arm = "policy"), "shifted, natural")
+  fit_surv_re <- margotrs_read(surv_dir, bin = bin)
   stopifnot(inherits(fit_surv_re, "margotrs_lmtp_survival_fit"),
             identical(fit_surv_re$horizons, c(1L, 2L)))
+  # Standalone report.json without manifest.json must load cleanly via margotrs_read()
+  surv_sa_dir <- file.path(root, "surv_standalone")
+  dir.create(surv_sa_dir)
+  file.copy(file.path(surv_dir, "report.json"), file.path(surv_sa_dir, "report.json"))
+  fit_surv_sa <- margotrs_read(surv_sa_dir, bin = bin)
+  stopifnot(inherits(fit_surv_sa, "margotrs_lmtp_survival_fit"),
+            identical(fit_surv_sa$horizons, c(1L, 2L)),
+            identical(fit_surv_sa$metadata$tau, 2L))
 
-  # Competing risks must withhold RMST and retain cause-specific RMTL
+  # Continuous-exposure survival with dynamic policy_fn (checking temporal isolation)
+  df_sc <- df_s
+  df_sc$a1c <- pmin(pmax(0.2 + 0.4 * stats::plogis(df_sc$w) + stats::rnorm(n_s, 0, 0.12), 0.05), 0.95)
+  df_sc$a2c <- ifelse(at_risk2_no_comp, pmin(pmax(0.2 + 0.4 * stats::plogis(l2_safe) + stats::rnorm(n_s, 0, 0.12), 0.05), 0.95), NA_real_)
+  spec_sc <- margotrs_lmtp_survival_spec(
+    data = df_sc, id = "id", events = c("y1", "y2"),
+    exposures = c("a1c", "a2c"), exposure_type = "continuous",
+    baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+  )
+  pol_surv_fn <- margotrs_lmtp_policy_fn(function(d, trt) {
+    if (identical(trt, "a1c")) stopifnot(!("l2" %in% names(d)))
+    ifelse(d[[trt]] + 0.1 <= 0.95, d[[trt]] + 0.1, d[[trt]])
+  })
+  fit_sc <- margotrs_lmtp_survival(
+    spec = spec_sc, policy = pol_surv_fn, learners = lrn_c,
+    folds = 2L, inner_folds = 2L, trim = 0.99, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_cont_fn"), report_detail = "eif",
+    bin = bin
+  )
+  stopifnot(all(is.finite(margotrs_contrast(fit_sc, scale = "difference")$estimate)))
+
+  # Competing risks must withhold RMST, retain cause-specific RMTL, and refuse survival_ratio
   spec_cr <- margotrs_lmtp_survival_spec(
     data = df_cr, id = "id", events = c("y1", "y2"), competing = c("d1", "d2"),
     exposures = "a1", exposure_domain = 0:1,
@@ -1125,15 +1196,31 @@ test_live_workflows <- function(root) {
     learners = fast_lrn,
     folds = 3L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
     out_dir = file.path(root, "surv_cr"), report_detail = "eif",
-    fail_on_degraded_exposure_law = FALSE, fail_on_degraded_nuisance_law = FALSE,
     bin = bin
   )
   stopifnot(
     isTRUE(fit_cr$has_competing),
     !any(grepl("^rmst", fit_cr$restricted_time$summary)),
     any(grepl("^rmtl", fit_cr$restricted_time$summary)),
-    "event_free_ratio" %in% fit_cr$estimates$estimand
+    "event_free_ratio" %in% fit_cr$estimates$estimand,
+    nrow(margotrs_contrast(fit_cr, scale = "event_free_ratio")) == 2L
   )
+  expect_error(margotrs_contrast(fit_cr, scale = "survival_ratio"), "event_free_ratio")
+
+  # Degraded survival fit must block accessors unless allow_degraded = TRUE
+  fit_surv_deg <- margotrs_lmtp_survival(
+    spec = spec_surv,
+    policy = margotrs_lmtp_policy_static(1L),
+    learners = deg_lrn,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_deg"), report_detail = "eif",
+    fail_on_degraded_exposure_law = FALSE, fail_on_degraded_nuisance_law = FALSE,
+    bin = bin
+  )
+  expect_error(margotrs_effects(fit_surv_deg), "allow_degraded = TRUE")
+  expect_error(margotrs_contrast(fit_surv_deg), "allow_degraded = TRUE")
+  expect_error(margotrs_eif(fit_surv_deg, horizon = 2L), "allow_degraded = TRUE")
+  stopifnot(nrow(margotrs_effects(fit_surv_deg, allow_degraded = TRUE)) > 0L)
 }
 
 run_all <- function() {

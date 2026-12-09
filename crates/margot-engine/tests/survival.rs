@@ -211,13 +211,19 @@ fn simulate_survival(
 #[test]
 fn paired_time_varying_survival_with_rmst_rmtl_and_clusters() {
     let cohort = simulate_survival(360, 3, 3, false, false, true, 101);
+    let mut cfg = base_config(
+        Trim::with_scope(0.99, TrimScope::PerOccasionPositive).unwrap(),
+        false,
+    );
+    // Exercise full default nesting depth (effective_depth = tau - 1 = 2) across shared nested tree.
+    cfg.nesting_depth_limit = None;
     let input = SurvivalRunInput {
         schema_version: SURVIVAL_SCHEMA,
         cohort,
         natural: Some(MultiWavePolicyImages::Shared(vec![0, 1])),
         shift: Some(MultiWavePolicyImages::Shared(vec![1, 1])),
         policy: None,
-        config: base_config(Trim::with_scope(0.99, TrimScope::PerOccasionPositive).unwrap(), false),
+        config: cfg,
     };
     let report = input.run().unwrap();
     assert_eq!(report.estimation_mode, "survival_paired");
@@ -372,4 +378,112 @@ fn continuous_exposure_survival_runs_end_to_end() {
         panic!("expected paired horizon");
     };
     assert!(h2.shifted_ci.point < h2.natural_ci.point);
+    // Hard clamp on continuous exposure must fail closed via check_singular().
+    let clamped_a1: Vec<Option<f64>> = (0..n).map(|_| Some(1.0)).collect();
+    let clamped_a2: Vec<Option<f64>> = (0..n).map(|_| Some(1.0)).collect();
+    let singular_cohort = SurvivalCohortColumns {
+        participant_id: (0..n).map(|i| format!("s_{i:04}")).collect(),
+        cluster_id: None,
+        baseline_population_weight: vec![1.0; n],
+        exposure_domain: Vec::new(),
+        exposure: Vec::new(),
+        exposure_continuous: Some(vec![
+            (0..n).map(|i| Some(i as f64 / n as f64)).collect(),
+            (0..n).map(|i| Some(i as f64 / n as f64)).collect(),
+        ]),
+        covariates: BTreeMap::from([(
+            "W1".into(),
+            MultiWaveCovariate {
+                available_occasion: 1,
+                values: (0..n).map(|i| Some((i as f64) * 0.01)).collect(),
+            },
+        )]),
+        history_map: vec![vec!["W1".into()], vec!["W1".into(), "A1".into()]],
+        weight_dependencies: vec!["W1".into()],
+        censoring_masks: None,
+        events: vec![vec![Some(0u8); n], vec![Some(0u8); n]],
+        competing: None,
+    };
+    let singular_input = SurvivalRunInput {
+        schema_version: SURVIVAL_SCHEMA,
+        cohort: singular_cohort,
+        natural: Some(MultiWavePolicyImages::Tagged(PolicyInput::Natural)),
+        shift: Some(MultiWavePolicyImages::Tagged(PolicyInput::ShiftedExposure {
+            values: vec![Some(clamped_a1), Some(clamped_a2)],
+            structural_zero: None,
+            allow_singular_shift: false,
+            label: None,
+        })),
+        policy: None,
+        config: base_config(Trim::with_scope(1.0, TrimScope::PooledAll).unwrap(), true),
+    };
+    let err = singular_input.run().unwrap_err().to_string();
+    assert!(
+        err.to_lowercase().contains("singular"),
+        "expected singular error, got: {err}"
+    );
+}
+
+#[test]
+fn omitted_weight_mechanism_non_unit_weights_withholds_intervals_and_inspect_works() {
+    let cohort = simulate_survival(240, 3, 2, false, false, false, 505);
+    let mut cfg = base_config(
+        Trim::with_scope(0.95, TrimScope::PerOccasionPositive).unwrap(),
+        false,
+    );
+    cfg.horizons = Some(vec![1, 2]);
+    cfg.fitting.weight_mechanism = None;
+    let req_input = SurvivalRunInput {
+        schema_version: SURVIVAL_SCHEMA,
+        cohort: cohort.clone(),
+        natural: Some(MultiWavePolicyImages::Shared(vec![0, 1])),
+        shift: Some(MultiWavePolicyImages::Shared(vec![1, 1])),
+        policy: None,
+        config: cfg.clone(),
+    };
+    let req_err = req_input.run().unwrap_err().to_string();
+    assert!(
+        req_err.contains("interval unavailable"),
+        "expected interval unavailable error under IntervalRequired, got: {req_err}"
+    );
+    cfg.fitting.inference = InferenceRequest::PointAllowed;
+    let input = SurvivalRunInput {
+        schema_version: SURVIVAL_SCHEMA,
+        cohort,
+        natural: Some(MultiWavePolicyImages::Shared(vec![0, 1])),
+        shift: Some(MultiWavePolicyImages::Shared(vec![1, 1])),
+        policy: None,
+        config: cfg,
+    };
+    let report = input.run().unwrap();
+    // Header echoes config and prefix horizons [1, 2] still produce RMTL & RMST.
+    assert_eq!(report.horizons, vec![1, 2]);
+    assert_eq!(report.outer_folds, 3);
+    assert_eq!(report.inner_folds, 2);
+    assert_eq!(report.root_seed, 42);
+    assert_eq!(report.trim_scope, TrimScope::PerOccasionPositive);
+    assert!((report.trim - 0.95).abs() < 1e-12);
+    assert!(report.rmtl.is_some());
+    assert!(report.rmst.is_some());
+    let tim = report.timings.as_ref().expect("timings recorded");
+    assert!(tim.stage_one_laws_seconds >= 0.0 && tim.backward_sdr_seconds >= 0.0);
+    // Omitted weight_mechanism with non-unit weights must withhold intervals.
+    let SurvivalHorizonReport::Paired(h2) = &report.horizon_results[1] else {
+        panic!("expected paired horizon");
+    };
+    assert!(h2.shifted_ci.standard_error.is_none());
+    assert!(!h2.interval_unavailable_reasons.is_empty());
+    assert!(!h2.cap_thresholds.is_empty());
+    // Inspect (summary + text) succeeds and strips EIFs; export refuses survival cleanly.
+    let bytes = serde_json::to_vec(&report).unwrap();
+    let summary = margot_engine::report_export::summary(&bytes).unwrap();
+    let summary_json = serde_json::to_value(&summary).unwrap();
+    assert_eq!(summary_json["report_type"], "survival");
+    assert!(summary_json["horizon_results"][0]["shifted_ci"]["unit_d"].is_null());
+    let mut text = Vec::new();
+    margot_engine::report_export::write_text(&mut text, &summary).unwrap();
+    let rendered = String::from_utf8(text).unwrap();
+    assert!(rendered.contains("survival_paired"));
+    let tmp = std::env::temp_dir().join("margot_rs_surv_export_reject_test");
+    assert!(margot_engine::report_export::export(&tmp, true, &summary).is_err());
 }

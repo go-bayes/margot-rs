@@ -182,19 +182,19 @@ Setting $h = h'$ gives paired variance and contrasts at horizon $h$, including l
 
 Regularisation status from [M7](mathematics.md) and [v0.2 trimming](../design/v0-2-trimming-positivity-kernels.md) applies uniformly to all horizon estimates, contrasts, ratios and restricted-time summaries: uncapped runs ($p = 1$) carry asymptotic causal Wald intervals under the stated nuisance-rate and moment conditions, whereas trimmed runs ($p < 1$) label intervals as approximate trimmed Wald intervals holding empirical caps and fitted nuisances fixed (and record `trim_binding_warning` whenever trimming binds).
 
-**Proposition 3 (Influence-function inference for right-endpoint RMTL and RMST).** When all contiguous horizons $h = 1, \dots, \tau$ are estimated on the same baseline cohort and outer partition with fixed positive widths $\Delta_1, \dots, \Delta_\tau > 0$, the plug-in right-endpoint RMTL estimator (and, strictly when $D_t \equiv 0$, the right-endpoint RMST estimator)
+**Proposition 3 (Influence-function inference for right-endpoint RMTL and RMST).** When contiguous prefix horizons $h = 1, \dots, H$ ($H \le \tau$) are estimated on the same baseline cohort and outer partition with fixed positive widths $\Delta_1, \dots, \Delta_H > 0$, the plug-in right-endpoint RMTL estimator (and, strictly when $D_t \equiv 0$, the right-endpoint RMST estimator)
 $$
-\widehat{\mathrm{RMTL}}_d(\tau) = \sum_{h=1}^\tau \Delta_h\, \hat\theta_d^{\mathrm{CI}}(h),
+\widehat{\mathrm{RMTL}}_d(H) = \sum_{h=1}^H \Delta_h\, \hat\theta_d^{\mathrm{CI}}(h),
 \qquad
-\widehat{\mathrm{RMST}}_d(\tau) = \sum_{h=1}^\tau \Delta_h\, \hat\theta_d^{\mathrm{S}}(h) \quad (D_t \equiv 0)
+\widehat{\mathrm{RMST}}_d(H) = \sum_{h=1}^H \Delta_h\, \hat\theta_d^{\mathrm{S}}(h) \quad (D_t \equiv 0)
 $$
 have participant augmented scores
 $$
-\hat\phi_i^{\mathrm{RMTL}, d} = \sum_{h=1}^\tau \Delta_h\, \hat\phi_i^{d,(h)},
+\hat\phi_i^{\mathrm{RMTL}, d} = \sum_{h=1}^H \Delta_h\, \hat\phi_i^{d,(h)},
 \qquad
-\hat\phi_i^{\mathrm{RMST}, d} = \sum_{h=1}^\tau \Delta_h\left(1 - \hat\phi_i^{d,(h)}\right) \quad (D_t \equiv 0).
+\hat\phi_i^{\mathrm{RMST}, d} = \sum_{h=1}^H \Delta_h\left(1 - \hat\phi_i^{d,(h)}\right) \quad (D_t \equiv 0).
 $$
-Passing these linear scores into the weighted cluster-robust estimator of [M5](mathematics.md) yields influence-function-based cross-horizon variance and paired-contrast intervals for $\mathrm{RMTL}_d(\tau) - \mathrm{RMTL}_e(\tau)$ and (when $D_t \equiv 0$) $\mathrm{RMST}_d(\tau) - \mathrm{RMST}_e(\tau)$.
+Passing these linear scores into the weighted cluster-robust estimator of [M5](mathematics.md) yields influence-function-based cross-horizon variance and paired-contrast intervals for $\mathrm{RMTL}_d(H) - \mathrm{RMTL}_e(H)$ and (when $D_t \equiv 0$) $\mathrm{RMST}_d(H) - \mathrm{RMST}_e(H)$.
 
 **Proof.** Linearity of weighted averages and of the efficient influence function under finite-dimensional linear combinations gives $D_i(\sum_h \Delta_h \theta_d(h)) = \sum_h \Delta_h D_i(\theta_d(h)) = \frac{w_i}{\bar w}(\hat\phi_i^{\mathrm{RMTL}, d} - \widehat{\mathrm{RMTL}}_d(\tau))$. Subtracting arm scores before centring accounts for both within-participant and within-cluster cross-horizon covariance. $\square$
 

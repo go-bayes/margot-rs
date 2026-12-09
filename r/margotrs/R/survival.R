@@ -804,19 +804,32 @@ margotrs_lmtp_survival <- function(
   report_md5 <- unname(tools::md5sum(staged_rep))
   saved_in <- file.path(out_dir, "input.json")
   staged_in <- NULL
+  input_md5 <- NULL
   if (retain_input_json) {
     staged_in <- file.path(out_dir, paste0(".input.json.tmp.", Sys.getpid()))
     on.exit(unlink(staged_in, expand = FALSE), add = TRUE)
-    if (!isTRUE(file.copy(tmp_in, staged_in, overwrite = TRUE))) {
+    if (.Platform$OS.type == "unix") {
+      old_umask <- Sys.umask("0077")
+      created <- tryCatch(file.create(staged_in), finally = Sys.umask(old_umask))
+      if (!isTRUE(created) || !isTRUE(Sys.chmod(staged_in, mode = "0600"))) {
+        stop("failed to create owner-only retained input.json: ", saved_in, call. = FALSE)
+      }
+      raw_in <- readBin(tmp_in, what = "raw", n = file.info(tmp_in)$size)
+      writeBin(raw_in, staged_in)
+      if (!isTRUE(Sys.chmod(staged_in, mode = "0600"))) {
+        stop("failed to secure permissions on retained input.json: ", saved_in, call. = FALSE)
+      }
+    } else if (!isTRUE(file.copy(tmp_in, staged_in, overwrite = TRUE))) {
       stop("failed to stage retained input.json: ", saved_in, call. = FALSE)
     }
-    if (.Platform$OS.type == "unix") suppressWarnings(Sys.chmod(staged_in, mode = "0600"))
+    input_md5 <- unname(tools::md5sum(staged_in))
   }
 
   run_id <- .margotrs_new_run_id()
   metadata <- list(
     run_id = run_id,
     report_md5 = report_md5,
+    input_md5 = input_md5,
     cohort_digest = as.character(.margotrs_or(report$cohort_digest, "")),
     fold_digest = as.character(.margotrs_or(report$fold_digest, "")),
     reference_is_natural = report$reference_is_natural,
@@ -838,20 +851,53 @@ margotrs_lmtp_survival <- function(
   on.exit(unlink(staged_man, expand = FALSE), add = TRUE)
   .margotrs_write_json(manifest, staged_man)
 
-  # Commit staged files into place via atomic same-directory renames.
-  if (!isTRUE(file.rename(staged_rep, rep_path))) {
-    stop("failed to publish survival report.json: ", rep_path, call. = FALSE)
-  }
-  if (!isTRUE(file.rename(staged_man, man_path))) {
-    stop("failed to publish survival manifest.json: ", man_path, call. = FALSE)
-  }
-  if (!is.null(staged_in)) {
-    if (!isTRUE(file.rename(staged_in, saved_in))) {
-      stop("failed to publish retained input.json: ", saved_in, call. = FALSE)
+  # Commit staged files: enforce no-overwrite atomically via link(2) when overwrite = FALSE,
+  # and publish input.json before report.json and manifest.json so manifest.json is the commit point.
+  if (!overwrite) {
+    if (file.exists(rep_path) || file.exists(man_path) || (!is.null(staged_in) && file.exists(saved_in))) {
+      stop("refusing to overwrite existing survival output in ", out_dir, call. = FALSE)
     }
-  } else if (file.exists(saved_in)) {
-    if (unlink(saved_in, expand = FALSE) != 0L || file.exists(saved_in)) {
-      stop("failed to remove stale input.json on overwrite: ", saved_in, call. = FALSE)
+    if (.Platform$OS.type == "unix") {
+      if (!is.null(staged_in)) {
+        if (!isTRUE(suppressWarnings(file.link(staged_in, saved_in)))) {
+          stop("refusing to overwrite existing input.json: ", saved_in, call. = FALSE)
+        }
+        unlink(staged_in, expand = FALSE)
+      }
+      if (!isTRUE(suppressWarnings(file.link(staged_rep, rep_path)))) {
+        stop("refusing to overwrite existing report.json: ", rep_path, call. = FALSE)
+      }
+      unlink(staged_rep, expand = FALSE)
+      if (!isTRUE(suppressWarnings(file.link(staged_man, man_path)))) {
+        stop("refusing to overwrite existing manifest.json: ", man_path, call. = FALSE)
+      }
+      unlink(staged_man, expand = FALSE)
+    } else {
+      if (!is.null(staged_in) && !isTRUE(file.rename(staged_in, saved_in))) {
+        stop("failed to publish retained input.json: ", saved_in, call. = FALSE)
+      }
+      if (!isTRUE(file.rename(staged_rep, rep_path))) {
+        stop("failed to publish survival report.json: ", rep_path, call. = FALSE)
+      }
+      if (!isTRUE(file.rename(staged_man, man_path))) {
+        stop("failed to publish survival manifest.json: ", man_path, call. = FALSE)
+      }
+    }
+  } else {
+    if (!is.null(staged_in)) {
+      if (!isTRUE(file.rename(staged_in, saved_in))) {
+        stop("failed to publish retained input.json: ", saved_in, call. = FALSE)
+      }
+    } else if (file.exists(saved_in)) {
+      if (unlink(saved_in, expand = FALSE) != 0L || file.exists(saved_in)) {
+        stop("failed to remove stale input.json on overwrite: ", saved_in, call. = FALSE)
+      }
+    }
+    if (!isTRUE(file.rename(staged_rep, rep_path))) {
+      stop("failed to publish survival report.json: ", rep_path, call. = FALSE)
+    }
+    if (!isTRUE(file.rename(staged_man, man_path))) {
+      stop("failed to publish survival manifest.json: ", man_path, call. = FALSE)
     }
   }
 

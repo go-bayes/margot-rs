@@ -1321,6 +1321,9 @@ test_live_workflows <- function(root) {
   expect_error(margotrs_read(staged_dir, bin = bin), "disagree")
   fit_direct <- margotrs_read(file.path(staged_dir, "report.json"), bin = bin)
   stopifnot(inherits(fit_direct, "margotrs_lmtp_survival_fit"))
+  # Direct report.json read on positivity preserves manifest metadata (no regression)
+  pos_direct <- margotrs_read(file.path(root, "positivity", "report.json"), bin = bin)
+  stopifnot(identical(pos_direct$metadata$seed, pos$metadata$seed))
   # Fractional horizon rejected in accessors; arm = "shift" alias matches "shifted"
   expect_error(margotrs_effects(fit_surv_b, horizon = 1.9), "integer")
   expect_error(margotrs_contrast(fit_surv_b, horizon = 1.9), "integer")

@@ -72,10 +72,10 @@ margotrs_read <- function(path, bin = NULL) {
     )
   }
 
-  if (!direct_report && file_test("-f", manifest_path)) {
+  if (file_test("-f", manifest_path)) {
     man <- .margotrs_read_json(manifest_path)
     kind <- as.character(.margotrs_or(man$kind, ""))
-    if (identical(kind, "lmtp_survival")) {
+    if (identical(kind, "lmtp_survival") && !direct_report) {
       rpath <- file.path(dir_path, as.character(.margotrs_or(man$report, "report.json")))
       if (!file_test("-f", rpath)) stop("missing report.json in ", dir_path, call. = FALSE)
       # Use Rust inspect summary so large EIF maps are never materialized in R memory.
@@ -106,6 +106,10 @@ margotrs_read <- function(path, bin = NULL) {
         stop("manifest.json and report.json disagree (policy mismatch); reload report.json directly", call. = FALSE)
       }
       ipath <- file.path(dir_path, "input.json")
+      if (!is.null(meta$input_md5) && nzchar(as.character(meta$input_md5)) && file_test("-f", ipath) &&
+          !identical(unname(tools::md5sum(ipath)), as.character(meta$input_md5))) {
+        stop("manifest.json and input.json disagree (input_md5 mismatch); reload report.json directly", call. = FALSE)
+      }
       paths <- list(
         out_dir = dir_path,
         manifest = manifest_path,
@@ -120,7 +124,8 @@ margotrs_read <- function(path, bin = NULL) {
         metadata = meta
       ))
     }
-    if (identical(kind, "lmtp_positivity")) {
+    if (!identical(kind, "lmtp_survival")) {
+      if (identical(kind, "lmtp_positivity")) {
       run <- read_one_dir(dir_path, .margotrs_positivity_table_names)
       meta <- man$metadata
       meta$trim_scope <- .margotrs_normalise_trim_scope(if (is.null(meta$trim)) 1 else meta$trim, meta$trim_scope)
@@ -154,7 +159,8 @@ margotrs_read <- function(path, bin = NULL) {
         paths = paths
       ))
     }
-    stop("unsupported manifest kind: ", kind, call. = FALSE)
+      stop("unsupported manifest kind: ", kind, call. = FALSE)
+    }
   }
 
   # fallback: standalone Rust report.json directory without manifest.json

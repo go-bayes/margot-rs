@@ -637,6 +637,13 @@ pub struct RawExposureRatio {
 }
 
 impl RawExposureRatio {
+    pub fn identity() -> Self {
+        Self {
+            value: 1.0,
+            state: PolicyRatioState::Identity,
+            observed_mass_zero: false,
+        }
+    }
     pub fn value(self) -> f64 {
         self.value
     }

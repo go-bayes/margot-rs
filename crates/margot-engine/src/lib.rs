@@ -11,6 +11,8 @@ mod policy_report;
 pub mod positivity;
 pub use positivity::{PositivityConfig, PositivityInput, PositivityReport};
 pub mod report_export;
+pub mod survival;
+pub use survival::*;
 pub use batch::*;
 pub use pipeline::*;
 pub use pipeline::{LmtpRunReport as RunReport, PipelineConfig as RunConfig};

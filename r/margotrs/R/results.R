@@ -18,12 +18,14 @@ margotrs_read <- function(path, bin = NULL) {
     stop("path must be a single nonempty directory or file path", call. = FALSE)
   }
   path <- normalizePath(path.expand(path), mustWork = TRUE)
+  direct_report <- FALSE
   if (file_test("-f", path)) {
     fname <- basename(path)
     if (fname == "manifest.json") {
       dir_path <- dirname(path)
     } else if (fname == "report.json") {
       dir_path <- dirname(path)
+      direct_report <- TRUE
     } else {
       stop("expected an output directory, manifest.json, or report.json: ", path, call. = FALSE)
     }
@@ -73,7 +75,58 @@ margotrs_read <- function(path, bin = NULL) {
   if (file_test("-f", manifest_path)) {
     man <- .margotrs_read_json(manifest_path)
     kind <- as.character(.margotrs_or(man$kind, ""))
-    if (identical(kind, "lmtp_positivity")) {
+    if (identical(kind, "lmtp_survival") && !direct_report) {
+      rpath <- file.path(dir_path, as.character(.margotrs_or(man$report, "report.json")))
+      if (!file_test("-f", rpath)) stop("missing report.json in ", dir_path, call. = FALSE)
+      # Use Rust inspect summary so large EIF maps are never materialized in R memory.
+      rep_obj <- .margotrs_inspect_json(rpath, bin = bin_path)
+      meta <- man$metadata
+      if (is.null(meta$run_id) && !is.null(man$run_id)) meta$run_id <- man$run_id
+      # Verify manifest.json agrees with report.json (catches any out-of-band CLI overwrite).
+      if (!is.null(meta$report_md5) && nzchar(as.character(meta$report_md5)) &&
+          !identical(unname(tools::md5sum(rpath)), as.character(meta$report_md5))) {
+        stop("manifest.json and report.json disagree (report_md5 mismatch); reload report.json directly", call. = FALSE)
+      }
+      if (!is.null(meta$cohort_digest) && nzchar(as.character(meta$cohort_digest)) &&
+          !identical(as.character(.margotrs_or(rep_obj$cohort_digest, "")), as.character(meta$cohort_digest))) {
+        stop("manifest.json and report.json disagree (cohort_digest mismatch); reload report.json directly", call. = FALSE)
+      }
+      if (!is.null(meta$fold_digest) && nzchar(as.character(meta$fold_digest)) &&
+          !identical(as.character(.margotrs_or(rep_obj$fold_digest, "")), as.character(meta$fold_digest))) {
+        stop("manifest.json and report.json disagree (fold_digest mismatch); reload report.json directly", call. = FALSE)
+      }
+      if (identical(rep_obj$estimation_mode, "survival_paired") &&
+          !is.null(rep_obj$reference_is_natural) &&
+          !is.null(meta$reference_is_natural) &&
+          !identical(isTRUE(rep_obj$reference_is_natural), isTRUE(meta$reference_is_natural))) {
+        stop("manifest.json and report.json disagree (reference policy mismatch); reload report.json directly", call. = FALSE)
+      }
+      if (!is.null(meta$policy_descriptions) && !is.null(rep_obj$policy_descriptions) &&
+          !identical(meta$policy_descriptions, rep_obj$policy_descriptions)) {
+        stop("manifest.json and report.json disagree (policy mismatch); reload report.json directly", call. = FALSE)
+      }
+      ipath <- file.path(dir_path, "input.json")
+      has_declared_input <- !is.null(meta$input_md5) && nzchar(as.character(meta$input_md5))
+      if (has_declared_input &&
+          (!file_test("-f", ipath) || !identical(unname(tools::md5sum(ipath)), as.character(meta$input_md5)))) {
+        stop("manifest.json and input.json disagree (input_md5 mismatch or missing input.json); reload report.json directly", call. = FALSE)
+      }
+      paths <- list(
+        out_dir = dir_path,
+        manifest = manifest_path,
+        report = rpath,
+        input = if (has_declared_input && file_test("-f", ipath)) ipath else NULL
+      )
+      return(.margotrs_assemble_survival_fit(
+        rep_obj,
+        policy_name = as.character(.margotrs_or(meta$policy, "policy")),
+        reference_name = if (is.null(meta$reference)) NA_character_ else as.character(meta$reference),
+        paths = paths,
+        metadata = meta
+      ))
+    }
+    if (!identical(kind, "lmtp_survival")) {
+      if (identical(kind, "lmtp_positivity")) {
       run <- read_one_dir(dir_path, .margotrs_positivity_table_names)
       meta <- man$metadata
       meta$trim_scope <- .margotrs_normalise_trim_scope(if (is.null(meta$trim)) 1 else meta$trim, meta$trim_scope)
@@ -107,7 +160,8 @@ margotrs_read <- function(path, bin = NULL) {
         paths = paths
       ))
     }
-    stop("unsupported manifest kind: ", kind, call. = FALSE)
+      stop("unsupported manifest kind: ", kind, call. = FALSE)
+    }
   }
 
   # fallback: standalone Rust report.json directory without manifest.json
@@ -116,6 +170,42 @@ margotrs_read <- function(path, bin = NULL) {
     stop("directory contains neither manifest.json nor report.json: ", dir_path, call. = FALSE)
   }
   summary_rep <- .margotrs_inspect_json(rpath, bin = bin_path)
+  if (identical(summary_rep$report_type, "survival")) {
+    ipath <- file.path(dir_path, "input.json")
+    paired <- identical(summary_rep$estimation_mode, "survival_paired")
+    ref_label <- if (!paired) {
+      NA_character_
+    } else if (isTRUE(summary_rep$reference_is_natural)) {
+      "natural"
+    } else {
+      "reference"
+    }
+    meta <- list(
+      policy = "policy",
+      reference = ref_label,
+      tau = as.integer(.margotrs_or(summary_rep$occasions, NA_integer_)),
+      exposure_waves = as.integer(.margotrs_or(summary_rep$exposure_waves, NA_integer_)),
+      has_competing = isTRUE(summary_rep$has_competing),
+      trim = as.numeric(.margotrs_or(summary_rep$trim, NA_real_)),
+      trim_scope = as.character(.margotrs_or(summary_rep$trim_scope, NA_character_)),
+      folds = as.integer(.margotrs_or(summary_rep$outer_folds, NA_integer_)),
+      seed = as.integer(.margotrs_or(summary_rep$root_seed, NA_integer_)),
+      pkg_version = .margotrs_pkg_version()
+    )
+    paths <- list(
+      out_dir = dir_path,
+      manifest = NULL,
+      report = rpath,
+      input = if (file_test("-f", ipath)) ipath else NULL
+    )
+    return(.margotrs_assemble_survival_fit(
+      summary_rep,
+      policy_name = meta$policy,
+      reference_name = meta$reference,
+      paths = paths,
+      metadata = meta
+    ))
+  }
   if (identical(summary_rep$report_type, "positivity")) {
     run <- read_one_dir(dir_path, .margotrs_positivity_table_names)
     meta <- list(

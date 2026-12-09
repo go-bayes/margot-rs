@@ -4,6 +4,7 @@
 \alias{margotrs_contrast}
 \alias{margotrs_contrast.character}
 \alias{margotrs_contrast.margotrs_fit}
+\alias{margotrs_contrast.margotrs_lmtp_survival_fit}
 \title{Compute tidy causal contrasts across one or more outcomes}
 \usage{
 margotrs_contrast(x, ...)
@@ -24,9 +25,18 @@ margotrs_contrast(x, ...)
   ...,
   cluster = NULL
 )
+
+\method{margotrs_contrast}{margotrs_lmtp_survival_fit}(
+  x,
+  scale = c("difference", "risk_ratio", "survival_ratio", "event_free_ratio"),
+  horizon = NULL,
+  allow_degraded = FALSE,
+  ...
+)
 }
 \arguments{
-\item{x}{A \code{"margotrs_fit"} object or saved output directory.}
+\item{x}{A \code{"margotrs_fit"} or \code{"margotrs_lmtp_survival_fit"} object,
+or saved output directory.}
 
 \item{...}{Additional arguments passed to methods.}
 
@@ -35,7 +45,11 @@ margotrs_contrast(x, ...)
 \item{ref}{Optional reference \code{"margotrs_fit"} object (or directory) for
 cross-fit contrasts.}
 
-\item{scale}{\code{"difference"} (default) or \code{"ratio"}.}
+\item{scale}{\code{"difference"} (default) or \code{"ratio"} for ordinary fits;
+\code{"difference"}, \code{"risk_ratio"}, \code{"survival_ratio"}, or
+\code{"event_free_ratio"} for paired survival fits.}
+
+\item{horizon}{Optional integer horizon filter for survival fits.}
 
 \item{policy}{Optional policy name(s) in \code{x}.}
 

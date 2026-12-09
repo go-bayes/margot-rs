@@ -1049,6 +1049,289 @@ test_live_workflows <- function(root) {
     any(vapply(rec$candidates, function(cnd) length(cnd$tuning) > 0L && is.null(cnd$failure), logical(1L)))
   }, logical(1L)))
   stopifnot(saw_hal_tuning)
+
+  # Discrete-time survival and competing risks end-to-end live workflows
+  set.seed(505)
+  n_s <- 360L
+  df_s <- data.frame(
+    id = sprintf("s_%03d", seq_len(n_s)),
+    cl = sprintf("c_%02d", ((seq_len(n_s) - 1L) %/% 4L) + 1L),
+    w = stats::rnorm(n_s),
+    wt = 1.0,
+    stringsAsFactors = FALSE
+  )
+  df_s$wt <- ifelse(df_s$w > 0, 1.4, 0.8)
+  df_s$a1 <- stats::rbinom(n_s, 1L, stats::plogis(0.3 * df_s$w))
+  df_s$r2 <- stats::rbinom(n_s, 1L, stats::plogis(1.8 - 0.2 * df_s$w))
+  df_s$y1 <- ifelse(df_s$r2 == 1L, stats::rbinom(n_s, 1L, stats::plogis(-0.9 + 0.4 * df_s$w - 0.6 * df_s$a1)), NA_integer_)
+  df_s$d1 <- ifelse(df_s$r2 == 1L & df_s$y1 == 0L, stats::rbinom(n_s, 1L, stats::plogis(-1.8 + 0.3 * df_s$w)), ifelse(df_s$r2 == 1L, 0L, NA_integer_))
+  at_risk2_no_comp <- df_s$r2 == 1L & df_s$y1 == 0L
+  df_s$l2 <- ifelse(at_risk2_no_comp, 0.4 * df_s$w + 0.3 * df_s$a1 + stats::rnorm(n_s, 0, 0.5), NA_real_)
+  l2_safe <- ifelse(at_risk2_no_comp, df_s$l2, 0.0)
+  df_s$a2 <- ifelse(at_risk2_no_comp, stats::rbinom(n_s, 1L, stats::plogis(0.4 * l2_safe)), NA_integer_)
+  a2_safe <- ifelse(at_risk2_no_comp, df_s$a2, 0L)
+  df_s$r3 <- ifelse(at_risk2_no_comp, stats::rbinom(n_s, 1L, stats::plogis(1.7 - 0.2 * l2_safe)), NA_integer_)
+  df_s$y2 <- ifelse(at_risk2_no_comp & df_s$r3 == 1L,
+                    stats::rbinom(n_s, 1L, stats::plogis(-0.3 + 0.4 * l2_safe - 0.6 * a2_safe)),
+                    ifelse(df_s$r2 == 1L & df_s$y1 == 1L, 1L, NA_integer_))
+  # Competing-risk dataset: mask interval 2 after d1 == 1
+  df_cr <- df_s
+  at_risk2_cr <- df_cr$r2 == 1L & df_cr$y1 == 0L & df_cr$d1 == 0L
+  df_cr$y2 <- ifelse(at_risk2_cr & df_cr$r3 == 1L, df_cr$y2,
+                     ifelse(df_cr$r2 == 1L & df_cr$y1 == 1L, 1L,
+                            ifelse(df_cr$r2 == 1L & df_cr$d1 == 1L, 0L, NA_integer_)))
+  df_cr$d2 <- ifelse(at_risk2_cr & df_cr$r3 == 1L & df_cr$y2 == 0L,
+                     stats::rbinom(n_s, 1L, stats::plogis(-1.8 + 0.3 * l2_safe)),
+                     ifelse(at_risk2_cr & df_cr$r3 == 1L, 0L,
+                            ifelse(df_cr$r2 == 1L & df_cr$d1 == 1L, 1L,
+                                   ifelse(df_cr$r2 == 1L & df_cr$y1 == 1L, 0L, NA_integer_))))
+
+  # Discrete-time survival input validation (non-integer discrete exposure & factor columns)
+  df_bad_exp <- df_s
+  df_bad_exp$a1[1L] <- 0.9
+  expect_error(
+    margotrs_lmtp_survival_spec(
+      data = df_bad_exp, id = "id", events = c("y1", "y2"),
+      exposures = c("a1", "a2"), exposure_domain = 0:1,
+      baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+    ),
+    "integer"
+  )
+  df_bad_fac <- df_s
+  df_bad_fac$y1 <- factor(df_bad_fac$y1)
+  expect_error(
+    margotrs_lmtp_survival_spec(
+      data = df_bad_fac, id = "id", events = c("y1", "y2"),
+      exposures = c("a1", "a2"), exposure_domain = 0:1,
+      baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+    ),
+    "numeric"
+  )
+
+  spec_surv <- margotrs_lmtp_survival_spec(
+    data = df_s, id = "id", cluster = "cl", weight = "wt",
+    weight_mechanism = "known_baseline_rule", weight_dependencies = "w",
+    events = c("y1", "y2"), exposures = c("a1", "a2"), exposure_domain = 0:1,
+    baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+  )
+  surv_dir <- file.path(root, "surv_paired")
+  fit_surv <- margotrs_lmtp_survival(
+    spec = spec_surv,
+    policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn,
+    folds = 3L, inner_folds = 2L, trim = 0.99, seed = 42L, threads = 1L,
+    out_dir = surv_dir, report_detail = "eif", retain_input_json = TRUE,
+    fail_on_degraded_exposure_law = FALSE, fail_on_degraded_nuisance_law = FALSE,
+    bin = bin
+  )
+  stopifnot(file.exists(file.path(surv_dir, "input.json")), is.null(fit_surv$report))
+  # Overwriting with retain_input_json = FALSE must remove stale input.json
+  fit_surv <- margotrs_lmtp_survival(
+    spec = spec_surv,
+    policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn,
+    folds = 3L, inner_folds = 2L, trim = 0.99, seed = 42L, threads = 1L,
+    out_dir = surv_dir, report_detail = "eif", retain_input_json = FALSE, overwrite = TRUE,
+    fail_on_degraded_exposure_law = FALSE, fail_on_degraded_nuisance_law = FALSE,
+    bin = bin
+  )
+  stopifnot(!file.exists(file.path(surv_dir, "input.json")))
+  eff_s <- margotrs_effects(fit_surv, estimand = "cumulative_incidence_difference")
+  rr_s <- margotrs_contrast(fit_surv, scale = "risk_ratio")
+  sr_s <- margotrs_contrast(fit_surv, scale = "survival_ratio")
+  stopifnot(
+    nrow(eff_s) == 2L,
+    all(is.finite(eff_s$estimate)),
+    all(is.finite(eff_s$se)),
+    nrow(rr_s) == 2L, all(is.na(rr_s$se)), all(is.finite(rr_s$log_se)),
+    nrow(sr_s) == 2L, all(is.na(sr_s$se)), all(is.finite(sr_s$log_se)),
+    !is.null(fit_surv$restricted_time),
+    any(grepl("^rmst_", fit_surv$restricted_time$summary)),
+    any(grepl("^rmtl_", fit_surv$restricted_time$summary)),
+    length(margotrs_eif(fit_surv, horizon = 2L, arm = "shifted")) == length(unique(df_s$cl))
+  )
+  expect_error(margotrs_eif(fit_surv, horizon = 2L, arm = "policy"), "shifted, natural")
+  fit_surv_re <- margotrs_read(surv_dir, bin = bin)
+  stopifnot(inherits(fit_surv_re, "margotrs_lmtp_survival_fit"),
+            identical(fit_surv_re$horizons, c(1L, 2L)))
+  # Standalone report.json without manifest.json must load cleanly via margotrs_read()
+  surv_sa_dir <- file.path(root, "surv_standalone")
+  dir.create(surv_sa_dir)
+  file.copy(file.path(surv_dir, "report.json"), file.path(surv_sa_dir, "report.json"))
+  fit_surv_sa <- margotrs_read(surv_sa_dir, bin = bin)
+  stopifnot(inherits(fit_surv_sa, "margotrs_lmtp_survival_fit"),
+            identical(fit_surv_sa$horizons, c(1L, 2L)),
+            identical(fit_surv_sa$metadata$tau, 2L))
+
+  # Continuous-exposure survival with dynamic policy_fn (checking temporal isolation)
+  df_sc <- df_s
+  df_sc$a1c <- pmin(pmax(0.2 + 0.4 * stats::plogis(df_sc$w) + stats::rnorm(n_s, 0, 0.12), 0.05), 0.95)
+  df_sc$a2c <- ifelse(at_risk2_no_comp, pmin(pmax(0.2 + 0.4 * stats::plogis(l2_safe) + stats::rnorm(n_s, 0, 0.12), 0.05), 0.95), NA_real_)
+  spec_sc <- margotrs_lmtp_survival_spec(
+    data = df_sc, id = "id", events = c("y1", "y2"),
+    exposures = c("a1c", "a2c"), exposure_type = "continuous",
+    baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+  )
+  pol_surv_fn <- margotrs_lmtp_policy_fn(function(d, trt) {
+    if (identical(trt, "a1c")) stopifnot(!("l2" %in% names(d)))
+    ifelse(d[[trt]] + 0.1 <= 0.95, d[[trt]] + 0.1, d[[trt]])
+  })
+  fit_sc <- margotrs_lmtp_survival(
+    spec = spec_sc, policy = pol_surv_fn, learners = lrn_c,
+    folds = 2L, inner_folds = 2L, trim = 0.99, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_cont_fn"), report_detail = "eif",
+    bin = bin
+  )
+  stopifnot(all(is.finite(margotrs_contrast(fit_sc, scale = "difference")$estimate)))
+
+  # Competing risks must withhold RMST, retain cause-specific RMTL, and refuse survival_ratio
+  spec_cr <- margotrs_lmtp_survival_spec(
+    data = df_cr, id = "id", events = c("y1", "y2"), competing = c("d1", "d2"),
+    exposures = "a1", exposure_domain = 0:1,
+    baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+  )
+  fit_cr <- margotrs_lmtp_survival(
+    spec = spec_cr,
+    policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn,
+    folds = 3L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_cr"), report_detail = "eif",
+    bin = bin
+  )
+  stopifnot(
+    isTRUE(fit_cr$has_competing),
+    !any(grepl("^rmst", fit_cr$restricted_time$summary)),
+    any(grepl("^rmtl", fit_cr$restricted_time$summary)),
+    "event_free_ratio" %in% fit_cr$estimates$estimand,
+    nrow(margotrs_contrast(fit_cr, scale = "event_free_ratio")) == 2L
+  )
+  expect_error(margotrs_contrast(fit_cr, scale = "survival_ratio"), "event_free_ratio")
+
+  # Degraded survival fit must block accessors unless allow_degraded = TRUE
+  fit_surv_deg <- margotrs_lmtp_survival(
+    spec = spec_surv,
+    policy = margotrs_lmtp_policy_static(1L),
+    learners = deg_lrn,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_deg"), report_detail = "eif",
+    fail_on_degraded_exposure_law = FALSE, fail_on_degraded_nuisance_law = FALSE,
+    bin = bin
+  )
+  expect_error(margotrs_effects(fit_surv_deg), "allow_degraded = TRUE")
+  expect_error(margotrs_contrast(fit_surv_deg), "allow_degraded = TRUE")
+  expect_error(margotrs_eif(fit_surv_deg, horizon = 2L), "allow_degraded = TRUE")
+  stopifnot(nrow(margotrs_effects(fit_surv_deg, allow_degraded = TRUE)) > 0L)
+
+  # Round 2 contract guards: stale-fit overwrite EIF rejection, censoring-only policy refusal,
+  # empty later risk set, float horizons refusal, custom-reference standalone label, point_allowed diagnostics.
+  ow_surv_dir <- file.path(root, "surv_overwrite")
+  fit_surv_a <- margotrs_lmtp_survival(
+    spec = spec_surv, policy = margotrs_lmtp_policy_static(1L),
+    reference = margotrs_lmtp_policy_static(0L),
+    learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = ow_surv_dir, report_detail = "eif", bin = bin
+  )
+  # Standalone read of custom-reference paired survival must label reference = "reference" (not "natural")
+  custom_sa_dir <- file.path(root, "surv_custom_sa")
+  dir.create(custom_sa_dir)
+  file.copy(file.path(ow_surv_dir, "report.json"), file.path(custom_sa_dir, "report.json"))
+  fit_custom_sa <- margotrs_read(custom_sa_dir, bin = bin)
+  stopifnot(identical(fit_custom_sa$metadata$reference, "reference"))
+  # Overwrite ow_surv_dir with a different policy -> fit_surv_a EIF read must fail closed
+  fit_surv_b <- margotrs_lmtp_survival(
+    spec = spec_surv, policy = margotrs_lmtp_policy_static(0L),
+    learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = ow_surv_dir, report_detail = "eif", overwrite = TRUE, bin = bin
+  )
+  stopifnot(length(margotrs_eif(fit_surv_b, horizon = 2L)) == length(unique(df_s$cl)))
+  expect_error(margotrs_eif(fit_surv_a, horizon = 2L), "no longer matches")
+
+  # Censoring-only survival must reject non-NULL policy; float horizons must fail closed
+  spec_surv_co <- margotrs_lmtp_survival_spec(
+    data = df_s, id = "id", events = c("y1", "y2"),
+    exposures = NULL, baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+  )
+  expect_error(
+    margotrs_lmtp_survival(
+      spec = spec_surv_co, policy = margotrs_lmtp_policy_static(1L),
+      learners = fast_lrn, folds = 2L, inner_folds = 2L, seed = 42L,
+      out_dir = file.path(root, "surv_co_bad"), bin = bin
+    ),
+    "does not accept policy"
+  )
+  expect_error(
+    margotrs_lmtp_survival(
+      spec = spec_surv, policy = margotrs_lmtp_policy_static(1L), horizons = c(1.5, 2),
+      learners = fast_lrn, folds = 2L, inner_folds = 2L, seed = 42L,
+      out_dir = file.path(root, "surv_float_h"), bin = bin
+    ),
+    "integer"
+  )
+  # Empty at-risk interval 2 (everyone absorbed in interval 1) must be accepted with explicit exposure_domain
+  df_all_abs <- df_s[seq_len(20L), ]
+  df_all_abs$r2 <- 1L; df_all_abs$y1 <- 1L; df_all_abs$y2 <- 1L
+  df_all_abs$a2 <- NA_integer_; df_all_abs$r3 <- NA_integer_; df_all_abs$l2 <- NA_real_
+  spec_all_abs <- margotrs_lmtp_survival_spec(
+    data = df_all_abs, id = "id", events = c("y1", "y2"),
+    exposures = c("a1", "a2"), exposure_domain = 0:1,
+    baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+  )
+  stopifnot(inherits(spec_all_abs, "margotrs_lmtp_survival_spec"))
+
+  # Weighted point_allowed survival surfaces interval_unavailable_reasons in diagnostics and EIF error
+  spec_wt_unk <- margotrs_lmtp_survival_spec(
+    data = df_s, id = "id", weight = "wt", weight_dependencies = "w",
+    events = c("y1", "y2"), exposures = c("a1", "a2"), exposure_domain = 0:1,
+    baseline = "w", time_varying = list("l2"), censoring = c("r2", "r3")
+  )
+  fit_wt_pa <- margotrs_lmtp_survival(
+    spec = spec_wt_unk, policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0,
+    inference = "point_allowed", seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_wt_pa"), report_detail = "eif", bin = bin
+  )
+  stopifnot(
+    identical(margotrs_diagnostics(fit_wt_pa)$interval_status, "unavailable"),
+    "causal_interval_unavailable_weight_mechanism" %in% margotrs_diagnostics(fit_wt_pa)$interval_unavailable_reasons,
+    is.integer(margotrs_diagnostics(fit_wt_pa)$effective_nesting_depth)
+  )
+  expect_error(margotrs_eif(fit_wt_pa, horizon = 2L), "causal intervals are unavailable")
+
+  # Round 3 guards: failed overwrite preserves prior retained input.json, manifest/report mismatch fails closed,
+  # fractional horizon rejected in accessors, arm = "shift" alias works.
+  staged_dir <- file.path(root, "surv_staged_ow")
+  fit_staged <- margotrs_lmtp_survival(
+    spec = spec_surv, policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = staged_dir, report_detail = "eif", retain_input_json = TRUE, bin = bin
+  )
+  orig_in_md5 <- unname(tools::md5sum(file.path(staged_dir, "input.json")))
+  expect_error(
+    margotrs_lmtp_survival(
+      spec = spec_wt_unk, policy = margotrs_lmtp_policy_static(0L),
+      learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+      out_dir = staged_dir, report_detail = "eif", retain_input_json = TRUE, overwrite = TRUE, bin = bin
+    ),
+    "weight_mechanism"
+  )
+  stopifnot(identical(unname(tools::md5sum(file.path(staged_dir, "input.json"))), orig_in_md5))
+  # Out-of-band overwrite of report.json with a different policy must be caught by margotrs_read(dir),
+  # while reloading report.json directly bypasses the stale manifest as advised.
+  file.copy(file.path(ow_surv_dir, "report.json"), file.path(staged_dir, "report.json"), overwrite = TRUE)
+  expect_error(margotrs_read(staged_dir, bin = bin), "disagree")
+  fit_direct <- margotrs_read(file.path(staged_dir, "report.json"), bin = bin)
+  stopifnot(inherits(fit_direct, "margotrs_lmtp_survival_fit"))
+  # Direct report.json read on positivity preserves manifest metadata (no regression)
+  pos_direct <- margotrs_read(file.path(root, "positivity", "report.json"), bin = bin)
+  stopifnot(identical(pos_direct$metadata$seed, pos$metadata$seed))
+  # Fractional horizon rejected in accessors; arm = "shift" alias matches "shifted"
+  expect_error(margotrs_effects(fit_surv_b, horizon = 1.9), "integer")
+  expect_error(margotrs_contrast(fit_surv_b, horizon = 1.9), "integer")
+  expect_error(margotrs_eif(fit_surv_b, horizon = 1.9), "integer")
+  stopifnot(identical(
+    margotrs_eif(fit_surv_b, horizon = 2L, arm = "shift"),
+    margotrs_eif(fit_surv_b, horizon = 2L, arm = "shifted")
+  ))
 }
 
 run_all <- function() {

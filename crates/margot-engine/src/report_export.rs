@@ -30,12 +30,16 @@ enum ModeField {
     #[default]
     Absent,
     SingleArm,
+    SurvivalPaired,
+    SurvivalSingleArm,
     Invalid,
 }
 
 fn estimation_mode_field<'de, D: serde::Deserializer<'de>>(de: D) -> Result<ModeField, D::Error> {
     match Value::deserialize(de)? {
         Value::String(s) if s == "single_arm" => Ok(ModeField::SingleArm),
+        Value::String(s) if s == "survival_paired" => Ok(ModeField::SurvivalPaired),
+        Value::String(s) if s == "survival_single_arm" => Ok(ModeField::SurvivalSingleArm),
         _ => Ok(ModeField::Invalid),
     }
 }
@@ -1384,6 +1388,8 @@ enum FilterContainer {
     LearningObj,
     CandidateObj,
     EstimateObj,
+    SurvivalHorizonObj,
+    SurvivalLinearObj,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1433,6 +1439,8 @@ fn filter_field_action(container: FilterContainer, key: &str, opts: FilterOption
             "natural" | "shift" | "contrast" | "policy" => {
                 FilterAction::DescendObject(FilterContainer::EstimateObj)
             }
+            "horizon_results" => FilterAction::DescendArray(FilterContainer::SurvivalHorizonObj),
+            "rmtl" | "rmst" => FilterAction::DescendObject(FilterContainer::SurvivalLinearObj),
             _ => FilterAction::Copy,
         },
         // Keys in `outcomes` are arbitrary user outcome labels: never skip them unless filtered by --outcome.
@@ -1468,6 +1476,8 @@ fn filter_field_action(container: FilterContainer, key: &str, opts: FilterOption
             "natural" | "shift" | "contrast" | "policy" => {
                 FilterAction::DescendObject(FilterContainer::EstimateObj)
             }
+            "horizon_results" => FilterAction::DescendArray(FilterContainer::SurvivalHorizonObj),
+            "rmtl" | "rmst" => FilterAction::DescendObject(FilterContainer::SurvivalLinearObj),
             _ => FilterAction::Copy,
         },
         FilterContainer::FactorsObj => match key {
@@ -1486,6 +1496,18 @@ fn filter_field_action(container: FilterContainer, key: &str, opts: FilterOption
         FilterContainer::EstimateObj => match key {
             "augmented_outcome" => FilterAction::Skip,
             "participant_d" | "unit_d" | "unit_u" if !opts.include_eif => FilterAction::Skip,
+            _ => FilterAction::Copy,
+        },
+        FilterContainer::SurvivalHorizonObj => match key {
+            "shifted_ci" | "natural_ci" | "contrast_ci" | "policy_ci" => {
+                FilterAction::DescendObject(FilterContainer::EstimateObj)
+            }
+            _ => FilterAction::Copy,
+        },
+        FilterContainer::SurvivalLinearObj => match key {
+            "shifted" | "natural" | "contrast" | "policy" => {
+                FilterAction::DescendObject(FilterContainer::EstimateObj)
+            }
             _ => FilterAction::Copy,
         },
     }
@@ -2123,6 +2145,25 @@ pub fn summary_from_reader<R: io::Read + io::Seek>(mut reader: R) -> io::Result<
     if header.estimation_mode == ModeField::Invalid {
         return Err(io::Error::other("unsupported estimation_mode in report"));
     }
+    if matches!(
+        header.estimation_mode,
+        ModeField::SurvivalPaired | ModeField::SurvivalSingleArm
+    ) {
+        if header.schema_version != crate::SURVIVAL_SCHEMA {
+            return Err(io::Error::other(format!(
+                "unsupported survival report schema version {}",
+                header.schema_version
+            )));
+        }
+        // FilterOptions::COMPACT already stripped augmented_outcome, participant_d, unit_d,
+        // unit_u, and outer_membership while streaming. Validate schema then return compact JSON.
+        let _: crate::SurvivalRunReport = serde_json::from_slice(&filtered)?;
+        let mut obj: Value = serde_json::from_slice(&filtered)?;
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("report_type".into(), Value::String("survival".into()));
+        }
+        return Ok(Summary(obj));
+    }
     let kind = if let Some(s) = sniffed {
         s.kind
     } else if header.report_type.as_deref() == Some("positivity") {
@@ -2298,6 +2339,48 @@ pub fn write_text(out: &mut impl Write, Summary(s): &Summary) -> io::Result<()> 
     )?;
     if s["report_type"] == "positivity" {
         return write_positivity_text(out, s);
+    }
+    if s["report_type"] == "survival" {
+        writeln!(
+            out,
+            "Mode: {}  Intervals: {}  Exposures: {}  Competing: {}",
+            field(&s["estimation_mode"]),
+            s["occasions"],
+            s["exposure_waves"],
+            s["has_competing"]
+        )?;
+        writeln!(
+            out,
+            "Trim: {} ({})  Interval status: {}",
+            s["trim"],
+            field(&s["trim_scope"]),
+            field(&s["interval_status"])
+        )?;
+        if let Some(hrs) = s["horizon_results"].as_array() {
+            for hr in hrs {
+                let h = &hr["horizon"];
+                if hr["mode"] == "paired" {
+                    writeln!(
+                        out,
+                        "  h={h}: CI shift={:.4} ref={:.4} diff={:.4}  RR={}",
+                        hr["shifted_ci"]["point"].as_f64().unwrap_or(f64::NAN),
+                        hr["natural_ci"]["point"].as_f64().unwrap_or(f64::NAN),
+                        hr["contrast_ci"]["point"].as_f64().unwrap_or(f64::NAN),
+                        hr["risk_ratio_ci"]["ratio"]
+                            .as_f64()
+                            .map_or_else(|| "NA".into(), |v| format!("{v:.4}")),
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "  h={h}: CI={:.4} event_free={:.4}",
+                        hr["policy_ci"]["point"].as_f64().unwrap_or(f64::NAN),
+                        hr["policy_event_free"].as_f64().unwrap_or(f64::NAN),
+                    )?;
+                }
+            }
+        }
+        return Ok(());
     }
     if !s["trim"].is_null() {
         writeln!(

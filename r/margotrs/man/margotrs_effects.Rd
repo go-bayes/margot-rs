@@ -4,6 +4,7 @@
 \alias{margotrs_effects}
 \alias{margotrs_effects.character}
 \alias{margotrs_effects.margotrs_fit}
+\alias{margotrs_effects.margotrs_lmtp_survival_fit}
 \title{Extract tidy effect estimates}
 \usage{
 margotrs_effects(x, ...)
@@ -19,6 +20,8 @@ margotrs_effects(x, ...)
   allow_degraded = FALSE,
   ...
 )
+
+\method{margotrs_effects}{margotrs_lmtp_survival_fit}(x, estimand = NULL, horizon = NULL, allow_degraded = FALSE, ...)
 }
 \arguments{
 \item{x}{A \code{"margotrs_fit"} object or path to a saved output directory.}
@@ -38,6 +41,8 @@ directory path).}
 \item{allow_partial}{Logical scalar (default \code{FALSE}).}
 
 \item{allow_degraded}{Logical scalar (default \code{FALSE}).}
+
+\item{horizon}{Optional integer vector filter on survival horizons.}
 }
 \value{
 A 23-column tidy \code{data.frame} matching \code{\link[=margotrs_contrast]{margotrs_contrast()}}.

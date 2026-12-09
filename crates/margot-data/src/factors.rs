@@ -194,7 +194,8 @@ impl PooledCap {
         if !trim.is_trimmed() {
             return Ok(None);
         }
-        let (thresholds, counts) = fit_cap_thresholds(arm, &scope, rows, 2, trim, false)?;
+        let (thresholds, counts) =
+            fit_cap_thresholds(arm, &scope, rows, 2, trim, false, false)?;
         Ok(Some(Self {
             arm: arm.into(),
             scope,
@@ -230,7 +231,43 @@ impl MultiWaveCap {
         if !(1..=crate::MAX_OCCASIONS).contains(&waves) {
             return Err(DataError("invalid cap pool width"));
         }
-        let (thresholds, counts) = fit_cap_thresholds(arm, &scope, rows, waves, trim, false)?;
+        let (thresholds, counts) = fit_cap_thresholds(arm, &scope, rows, waves, trim, false, false)?;
+        Ok(Some(Self {
+            arm: arm.into(),
+            scope,
+            thresholds,
+            trim,
+            counts,
+        }))
+    }
+
+    /// Fit caps for discrete-time survival step factors where an observed interval
+    /// may transition to `Unreached` on the next interval via an absorbing event.
+    /// Set `allow_initial_unreached = true` when fitting a suffix window starting after
+    /// interval 0 where some rows have already exited.
+    pub fn fit_survival_with_trim(
+        arm: &str,
+        scope: CapScope,
+        rows: &[Vec<RawJointStepFactor>],
+        trim: Trim,
+        allow_initial_unreached: bool,
+    ) -> Result<Option<Self>> {
+        if !trim.is_trimmed() {
+            return Ok(None);
+        }
+        let waves = rows.first().map_or(0, Vec::len);
+        if !(1..=crate::MAX_OCCASIONS).contains(&waves) {
+            return Err(DataError("invalid cap pool width"));
+        }
+        let (thresholds, counts) = fit_cap_thresholds(
+            arm,
+            &scope,
+            rows,
+            waves,
+            trim,
+            allow_initial_unreached,
+            true,
+        )?;
         Ok(Some(Self {
             arm: arm.into(),
             scope,
@@ -255,7 +292,7 @@ impl MultiWaveCap {
             return Err(DataError("invalid cap pool width"));
         }
         let (thresholds, counts) =
-            fit_cap_thresholds(arm, &scope, rows, waves, trim, allow_initial_unreached)?;
+            fit_cap_thresholds(arm, &scope, rows, waves, trim, allow_initial_unreached, false)?;
         Ok(Some(Self {
             arm: arm.into(),
             scope,
@@ -285,6 +322,7 @@ fn fit_cap_thresholds<'a, R: AsRef<[RawJointStepFactor<'a>]>>(
     waves: usize,
     trim: Trim,
     allow_initial_unreached: bool,
+    allow_absorbing_unreached: bool,
 ) -> Result<(CapThresholds, Vec<FactorCounts>)> {
     if arm.is_empty() || rows.is_empty() {
         return Err(DataError("empty cap identity or pool"));
@@ -301,8 +339,14 @@ fn fit_cap_thresholds<'a, R: AsRef<[RawJointStepFactor<'a>]>>(
             || steps
                 .first()
                 .is_some_and(|s| s.observation != ObservationState::Unreached);
-        for step in steps {
-            if reached == (step.observation == ObservationState::Unreached) {
+        for (idx, step) in steps.iter().enumerate() {
+            let is_unreached = step.observation == ObservationState::Unreached;
+            let conflict = if allow_absorbing_unreached && idx > 0 {
+                !reached && !is_unreached
+            } else {
+                reached == is_unreached
+            };
+            if conflict {
                 return Err(DataError(
                     "cap row conflicts with cumulative observation masks",
                 ));

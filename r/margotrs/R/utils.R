@@ -244,7 +244,7 @@ NULL
 }
 
 .margotrs_pkg_version <- function() {
-  tryCatch(as.character(utils::packageVersion("margotrs")), error = function(e) "0.7.0")
+  tryCatch(as.character(utils::packageVersion("margotrs")), error = function(e) "0.8.0")
 }
 
 # deterministic 128-bit MD5 digest of participant-keyed (id, weight, cluster)

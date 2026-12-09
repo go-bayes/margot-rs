@@ -3,7 +3,7 @@ title: "Survival & Competing Risks"
 subtitle: "Discrete-time cumulative incidence, survival curves, RMTL, RMST, and competing-risks LMTPs with margotrs"
 ---
 
-Longitudinal studies often track whether an absorbing event occurs before each follow-up wave, rather than measuring a single outcome at the end of follow-up. `margotrs` (`v0.7.0`) estimates discrete-time *cumulative incidence*, *survival* (or *event-free*) curves, paired differences and ratios, optional bounded monotone projections, and *restricted mean time lost (RMTL)* across 1 to 64 intervals using the compiled `margot-rs run-survival` engine. When no competing event is declared, `margot-rs` also computes *restricted mean survival time (RMST)*.
+Longitudinal studies often track whether an absorbing event occurs before each follow-up wave, rather than measuring a single outcome at the end of follow-up. `margotrs` (`v0.8.0`) estimates discrete-time *cumulative incidence*, *survival* (or *event-free*) curves, paired differences and ratios, optional bounded monotone projections, and *restricted mean time lost (RMTL)* across 1 to 64 intervals using the compiled `margot-rs run-survival` engine. When no competing event is declared, `margot-rs` also computes *restricted mean survival time (RMST)*.
 
 The engine fits exposure and interval-censoring models once per occasion and cross-fitting partition (across both outer and nested inner folds), then reuses those fitted laws across every requested horizon instead of refitting propensity and censoring models for each wave.
 

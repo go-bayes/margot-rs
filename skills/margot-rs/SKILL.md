@@ -1,11 +1,11 @@
 ---
 name: margot-rs
-description: "Run, audit, and recover discrete, continuous-exposure, survival/competing-risks, and nested target-trial longitudinal modified treatment policy (LMTP) and schema-v2 single-arm policy average (1 to 64 occasions/intervals, including T = 1 paired and censoring-only AIPW) analyses with margot-rs (Rust CLI and margotrs v0.7.0 R package). Use when preparing outcome-free specs or survival specs, auditing positivity with final_mask and paired leverage diagnostics, running outcome-wide batches or survival curves with shared law stores and trim_scope, reading retained stage predictions, inspecting diagnostics and trimming labels, or converting estimates for lmtp."
+description: "Run, audit, and recover discrete, continuous-exposure, survival/competing-risks, nested target-trial, and baseline policy heterogeneity longitudinal modified treatment policy (LMTP) and schema-v2 single-arm policy average (1 to 64 occasions/intervals, including T = 1 paired and censoring-only AIPW) analyses with margot-rs (Rust CLI and margotrs v0.8.0 R package). Use when preparing outcome-free specs or survival specs, auditing positivity with final_mask and paired leverage diagnostics, running outcome-wide batches or survival curves with shared law stores and trim_scope, evaluating baseline subgroups, spline/hinge/linear CATE curves with simultaneous sup-t bands, or held-out Qini/TOC/BLP/MSPE targeting and policy values, reading retained stage predictions, inspecting diagnostics and trimming labels, or converting estimates for lmtp."
 ---
 
-# `margot-rs` Agent Operating Guide (`v0.7.0`)
+# `margot-rs` Agent Operating Guide (`v0.8.0`)
 
-Use this guide whenever you run or audit a longitudinal modified treatment policy (LMTP) or discrete-time survival / competing-risks study with `margot-rs` or the `margotrs` R package (`v0.7.0`, requires `margot-rs >= 0.7.0`).
+Use this guide whenever you run or audit a longitudinal modified treatment policy (LMTP), discrete-time survival / competing-risks, or baseline policy heterogeneity study with `margot-rs` or the `margotrs` R package (`v0.8.0`, requires `margot-rs >= 0.8.0`).
 
 ## Speed and memory profile (read before sizing jobs)
 
@@ -20,14 +20,14 @@ Use this guide whenever you run or audit a longitudinal modified treatment polic
 ## 2. Verify installation before running
 
 ```sh
-margot-rs --version   # expect: margot-rs 0.7.0 (schema 1)
+margot-rs --version   # expect: margot-rs 0.8.0 (schema 1)
 ```
 
 ```r
 margotrs::margotrs_version()
 ```
 
-When `margot-rs` is absent from `PATH`, download a prebuilt release binary from GitHub Releases, or build `v0.7.0` from source (Rust 1.89+, `cargo build --release --locked --bin margot-rs`) and set `MARGOT_RS_BIN=/path/to/target/release/margot-rs`. Install the pure-R client with `R CMD INSTALL r/margotrs`.
+When `margot-rs` is absent from `PATH`, download a prebuilt release binary from GitHub Releases, or build `v0.8.0` from source (Rust 1.89+, `cargo build --release --locked --bin margot-rs`) and set `MARGOT_RS_BIN=/path/to/target/release/margot-rs`. Install the pure-R client with `R CMD INSTALL r/margotrs`.
 
 ## 3. Non-negotiable operational invariants
 
@@ -45,7 +45,7 @@ Follow all eight rules before writing code, launching a run, or reporting estima
 7. **Keep checkpoints and law stores isolated per engine version.** Law store v3 (`laws/v3/`) and outcome checkpoints bind the engine build stamp and configuration digest. Start a fresh directory after upgrading `margot-rs`, or clean obsolete files with `margotrs_prune_law_store(dir, stale_builds = TRUE, dry_run = TRUE)` before pruning.
 8. **Respect directory layout rules.** In CLI `run-batch`, `--law-store-dir` may match `--checkpoint-dir` or sit in any separate non-nested directory (for example, a sibling directory). In CLI `run` / `positivity` and R `margotrs_lmtp_positivity()`, pass either one or the same path rather than two distinct directories; in R `margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`, `law_store_dir` must not nest with any per-policy `checkpoint_dir/<policy>` subdirectory (a distinct sibling directory is the clearest layout). Keep both paths under exclusive write control.
 
-## 4. Canonical R workflow (`margotrs 0.7.0`)
+## 4. Canonical R workflow (`margotrs 0.8.0`)
 
 ```r
 library(margotrs)

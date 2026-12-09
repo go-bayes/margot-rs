@@ -2,13 +2,10 @@ cff-version: 1.2.0
 title: "margot-rs: Pure-Rust Longitudinal Modified Treatment Policy (LMTP) Estimation Engine"
 message: "If you use this software, please cite it using the metadata in this file."
 type: software
-version: "0.7.0"
-date-released: "2026-12-09"
-doi: "10.5281/zenodo.24996292"
+version: "0.8.0"
+date-released: "2026-12-10"
+doi: "10.5281/zenodo.24764991"
 identifiers:
-  - type: doi
-    value: "10.5281/zenodo.24996292"
-    description: "Version DOI for margot-rs v0.7.0"
   - type: doi
     value: "10.5281/zenodo.24764991"
     description: "Concept DOI representing all versions of margot-rs"
@@ -29,7 +26,11 @@ abstract: >-
   intervals, pure-Rust weighted linear, ordinal, random-forest, histogram
   gradient boosting, XBART, and screened zero-order HAL learners, atomic
   schema-v2 law checkpointing, O(1)-memory streaming report assembly and
-  export, and an installable zero-FFI R client.
+  export, compact participant-level score retention for baseline policy
+  heterogeneity (prespecified subgroups, spline/hinge/linear CATE curves with
+  simultaneous Gaussian sup-t bands, cluster-disjoint held-out Qini/TOC/BLP/MSPE
+  targeting, policy-value gain decomposition, and base-R diagnostic plots), and
+  an installable zero-FFI R client.
 authors:
   - given-names: "Joseph A."
     family-names: "Bulbulia"
@@ -43,5 +44,6 @@ keywords:
   - sequentially-doubly-robust
   - survival-analysis
   - competing-risks
+  - heterogeneous-treatment-effects
   - rust
   - r-package

@@ -1,3 +1,12 @@
+# margotrs 0.8.0
+
+* **34 exports (6 new baseline policy heterogeneity functions + 4 base-R diagnostic `plot()` S3 methods, zero new external package dependencies):**
+  * **Participant-level score retention (`report_detail = "scores"` and `margotrs_scores()`):** Retains compact unweighted participant augmented outcomes and outer-fold membership in paired and single-arm LMTP reports (explicitly rejected on discrete-time survival fits), with engine reconciliation against marginal estimates and cluster-robust SEs.
+  * **Prespecified CATE subgroups and continuous curves (`margotrs_subgroups()`, `margotrs_curve()`):** Weighted cluster-sandwich subgroup effects/contrasts and low-dimensional baseline curve projections (`"linear"`, `"hinge"`, natural cubic spline `"ns"`, or custom basis) with joint Wald constancy tests, extrapolation flags, single-unit variance leverage diagnostics, and within-family simultaneous Gaussian sup-$t$ confidence bands (bounded above by the exact Šidák critical value via a private-state MRG32k3a generator that preserves caller RNG state and normal cache).
+  * **Cluster-disjoint splitting & held-out evaluation (`margotrs_split_clusters()`, `margotrs_policy_value()`, `margotrs_targeting()`):** Deterministic cluster-level development/evaluation splitting with disjointness verification; held-out fixed binary policy-value evaluation with exact algebraic `heterogeneity_component` + `threshold_gap_component` gain decomposition; and held-out targeting evaluation (tie-safe Qini targeting area, TOC and Qini curves with simultaneous sup-$t$ bands for fixed/development cutpoints, BLP calibration slope, and held-out MSPE reduction).
+  * **Lean base-R diagnostic plots:** Added `plot.margotrs_curve()`, `plot.margotrs_subgroups()`, `plot.margotrs_targeting()`, and `plot.margotrs_policy_value()` using only base R `graphics` and `grDevices`.
+* Requires `margot-rs >= 0.8.0`.
+
 # margotrs 0.7.0
 
 * **28 exports (2 new survival functions + full S3 method support, zero breaking changes to the `v0.6.0` contract):**

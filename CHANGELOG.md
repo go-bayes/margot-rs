@@ -4,6 +4,18 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
+## [0.8.0] - 2026-12-10
+
+### Added
+- **Participant-level score retention for baseline policy heterogeneity (`margot-sdr`, `margot-engine`, CLI `run`/`run-batch`, PR #23):**
+  - Added `--report-detail scores` (retaining compact unweighted participant augmented outcomes, exact `Contribution.d`, and `outer_membership` without full nuisance-prediction audit payloads) alongside strict fail-closed rejection on discrete-time survival runs (`run-survival`), plus cohort design-digest verification.
+- **Prespecified CATE subgroups, continuous baseline curves, and held-out targeting/policy-value evaluators (`r/margotrs`, 34 exports, PR #23 & PR #24):**
+  - Added `margotrs_scores()` (supporting paired and single-arm LMTP reports, failing closed on survival fits and refusing trimmed/degraded/partial fits unless explicitly overridden), `margotrs_subgroups()`, `margotrs_curve()` (`"linear"`, `"hinge"`, natural cubic spline `"ns"`, or custom basis with joint Wald constancy test and extrapolation flags), `margotrs_split_clusters()`, `margotrs_policy_value()` (gross/net policy values plus exact algebraic `heterogeneity_component` + `threshold_gap_component` gain decomposition and `threshold_source` provenance), and `margotrs_targeting()` (tie-safe Qini targeting area, TOC and Qini curves for descriptive evaluation-quantile or analytic fixed/development cutpoints, BLP calibration slope, and held-out MSPE reduction with degenerate constant-predictor suppression).
+  - Added within-family simultaneous Gaussian sup-$t$ confidence bands (`band_low`, `band_high`, `simultaneous_band`) to `margotrs_curve()`, `margotrs_subgroups()`, and fixed-cutpoint `margotrs_targeting()` via a scale-invariant pivoted-QR low-rank factorisation, exact Šidák upper bound and extreme-tail fallback, zero-SE suppression, and a private-state MRG32k3a Gaussian generator preserving caller `.Random.seed`, `RNGkind()`, and Box–Muller cache.
+  - Added four lean base-R diagnostic S3 `plot()` methods (`plot.margotrs_curve()`, `plot.margotrs_subgroups()`, `plot.margotrs_targeting()`, `plot.margotrs_policy_value()`) using only base R `graphics` and `grDevices` (zero new external dependencies).
+  - Updated `margotrs` `SystemRequirements` and `.margotrs_min_engine_version` to `0.8.0`.
+- **Mathematical foundations & heterogeneity tutorial (`docs/foundations/baseline-policy-heterogeneity.md`, `site/heterogeneity.qmd`, PR #23 & PR #24):** Added formal proofs for participant-score identification, fitted-nuisance error propagation, subgroup/curve projections, simultaneous sup-$t$ bands, held-out policy-value gain decomposition, and tie-safe Qini/TOC/BLP/MSPE inference, together with a live-verified applied R tutorial and base-R diagnostic figures.
+
 ## [0.7.0] - 2026-12-09
 
 ### Added

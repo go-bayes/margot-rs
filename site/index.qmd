@@ -3,7 +3,7 @@ title: "margot-rs"
 subtitle: "Pure-Rust longitudinal modified treatment policy estimation for outcome-wide causal studies"
 ---
 
-> **Current version:** [`v0.7.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.7.0) · [Release history](changelog.qmd) · [Version DOI `10.5281/zenodo.24996292`](https://doi.org/10.5281/zenodo.24996292) ([Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets and R helpers may still evolve.
+> **Current version:** [`v0.8.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.8.0) · [Release history](changelog.qmd) · [Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets and R helpers may still evolve.
 
 `margot-rs` estimates causal effects under *longitudinal modified treatment policies (LMTPs)* in pure safe Rust (`#![forbid(unsafe_code)]`, zero FFI, MSRV 1.89). The package builds directly on the methodological foundations and open-source design of Iván Díaz, Nicholas Williams and their collaborators in the [`lmtp`](https://github.com/nt-williams/lmtp) R package. For most applied studies, start with `lmtp`: it supports arbitrary custom shift functions and is well validated for standard cohort sizes.
 
@@ -30,7 +30,7 @@ Three design choices account for the speed and memory profile of `margot-rs`:
 
 ## Installation
 
-Download a prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases), or build the `v0.7.0` Rust executable from the repository root (Rust 1.89 or later), then install the pure-R `margotrs` client (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
+Download a prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases), or build the `v0.8.0` Rust executable from the repository root (Rust 1.89 or later), then install the pure-R `margotrs` client (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
 
 ```sh
 git clone https://github.com/go-bayes/margot-rs.git
@@ -44,7 +44,7 @@ Confirm that the binary and R package match:
 
 ```sh
 "$MARGOT_RS_BIN" --version
-# margot-rs 0.7.0 (schema 1)
+# margot-rs 0.8.0 (schema 1)
 ```
 
 ```r

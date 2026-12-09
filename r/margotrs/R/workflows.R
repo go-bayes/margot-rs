@@ -840,6 +840,47 @@
   kind <- if (single_arm) "lmtp_policy_mean" else "lmtp_paired"
   estimation_mode <- if (single_arm) "single_arm" else "paired"
   run_id <- .margotrs_new_run_id()
+  policy_def_json <- function(pol, compiled) {
+    # Store strictly data-free policy definitions (never participant-level shifted values)
+    # including treatment occasion count and exposure domain so cross-cohort comparisons match
+    # identical interventions and reject different waves or shift directions.
+    obj <- if (is_continuous) {
+      if (is.null(pol) || identical(compiled$kind, "natural")) {
+        list(exposure_type = "continuous", waves = as.integer(spec$waves), kind = "natural")
+      } else if (identical(pol$kind, "shift_continuous")) {
+        list(
+          exposure_type = "continuous", waves = as.integer(spec$waves),
+          kind = "shift_continuous", delta = pol$delta, min = pol$min, max = pol$max,
+          boundary = pol$boundary, active_waves = pol$waves,
+          allow_singular_shift = isTRUE(pol$allow_singular_shift)
+        )
+      } else if (identical(pol$kind, "threshold")) {
+        list(
+          exposure_type = "continuous", waves = as.integer(spec$waves),
+          kind = "threshold", lower = pol$lower, upper = pol$upper,
+          active_waves = pol$waves, allow_singular_shift = isTRUE(pol$allow_singular_shift)
+        )
+      } else if (identical(pol$kind, "policy_fn")) {
+        list(
+          exposure_type = "continuous", waves = as.integer(spec$waves),
+          kind = "policy_fn", active_waves = pol$waves,
+          allow_singular_shift = isTRUE(pol$allow_singular_shift),
+          label = pol$label, body = paste(deparse(pol$fn), collapse = "\n")
+        )
+      } else {
+        list(exposure_type = "continuous", waves = as.integer(spec$waves), kind = as.character(pol$kind))
+      }
+    } else {
+      list(
+        exposure_type = "discrete",
+        waves = as.integer(spec$waves),
+        exposure_domain = as.integer(exposure_domain),
+        compiled = compiled
+      )
+    }
+    as.character(jsonlite::toJSON(obj, auto_unbox = TRUE, digits = NA, null = "null"))
+  }
+
   metadata <- list(
     run_id = run_id,
     engine_version = ver_info$engine_version,
@@ -860,10 +901,10 @@
     policies = as.character(policy_names),
     reference = if (single_arm) NA_character_ else as.character(reference_name),
     policy_definitions = setNames(
-      lapply(compiled_policies, function(w) as.character(jsonlite::toJSON(w, auto_unbox = TRUE, digits = NA))),
+      Map(policy_def_json, policies, compiled_policies),
       policy_names
     ),
-    reference_definition = if (single_arm) NA_character_ else as.character(jsonlite::toJSON(compiled_ref, auto_unbox = TRUE, digits = NA)),
+    reference_definition = if (single_arm) NA_character_ else policy_def_json(reference_policy, compiled_ref),
     exposure_type = .margotrs_or(spec$exposure_type, "discrete"),
     exposure_domain = as.integer(exposure_domain),
     censoring_only = isTRUE(spec$censoring_only),

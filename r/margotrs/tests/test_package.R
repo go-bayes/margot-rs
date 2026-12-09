@@ -2277,15 +2277,18 @@ test_heterogeneity_stage2_offline <- function() {
   stopifnot(all(sg_dt$groups$interval_status == "approximate_degraded_laws"))
   sp_rng <- margotrs_split_clusters(atom_df, id = "id", cluster = "cl", prop = 0.5, seed = 7L)
   stopifnot(is.character(sp_rng$rng_kind), length(sp_rng$rng_kind) >= 2L)
-  # Mismatched policy_definition under identical policy name must fail
-  sc_ev_def <- sc_atom; sc_ev_def$policy_definition <- '{"kind":"shift","delta":1}'
-  sc_dev_def <- sc_dev_ok; sc_dev_def$policy_definition <- '{"kind":"shift","delta":-1}'
-  err_def <- tryCatch(
-    margotrs_targeting(sc_ev_def, atom_df, score = "s", dev_scores = sc_dev_def, dev_data = dev_ok,
-                       id = "id", weight = "w", cluster = "cl"),
-    error = function(e) conditionMessage(e)
+  # Extreme weight-scale invariance (w * 1e308) in subgroups (including na_action = "stratum") and curves
+  df_bigw <- atom_df; df_bigw$w_big <- atom_df$w * 1e308
+  df_bigw$g_na <- ifelse(seq_len(nrow(df_bigw)) <= 2L, NA_character_, as.character(df_bigw$assign))
+  sg_ref_na <- margotrs_subgroups(sc_atom, df_bigw, group = "g_na", na_action = "stratum",
+                                  id = "id", weight = "w", cluster = "cl")
+  sg_big_na <- margotrs_subgroups(sc_atom, df_bigw, group = "g_na", na_action = "stratum",
+                                  id = "id", weight = "w_big", cluster = "cl")
+  stopifnot(
+    all(is.finite(sg_big_na$groups$std_error)),
+    max(abs(sg_big_na$groups$std_error - sg_ref_na$groups$std_error)) < 1e-12,
+    abs(sg_big_na$metadata$missing_weight_share - sg_ref_na$metadata$missing_weight_share) < 1e-14
   )
-  stopifnot(grepl("policy definition", err_def, fixed = TRUE))
   # Custom curve basis aligns permuted named columns and rejects mismatched names
   df_b <- atom_df; df_b$v <- seq(-1, 1, length.out = nrow(df_b))
   bf_ref <- function(x) cbind(intercept = 1, slope = x)
@@ -2317,6 +2320,15 @@ test_heterogeneity_stage2_offline <- function() {
     identical(tg_v_id$metadata$disjointness, "verified_ids"),
     identical(tg_atom_ev$metadata$disjointness, "unverified")
   )
+  # Mismatched policy_definition under identical policy name must fail
+  sc_ev_def <- sc_atom; sc_ev_def$policy_definition <- '{"exposure_type":"discrete","waves":2,"kind":"shift","delta":1}'
+  sc_dev_def <- sc_dev_ok; sc_dev_def$policy_definition <- '{"exposure_type":"discrete","waves":2,"kind":"shift","delta":-1}'
+  err_def <- tryCatch(
+    margotrs_targeting(sc_ev_def, atom_df, score = "s", dev_scores = sc_dev_def, dev_data = dev_ok,
+                       id = "id", weight = "w", cluster = "cl"),
+    error = function(e) conditionMessage(e)
+  )
+  stopifnot(grepl("policy definition", err_def, fixed = TRUE))
   dev_bad_cl <- dev_ok; dev_bad_cl$cl[[1L]] <- "c1"; dev_bad_cl$cl[[2L]] <- "c1"
   sc_dev_bad_cl <- make_scores_fixture(dev_bad_cl$id, c(0, 0, 0, 0), c(0.2, 0.4, 1.0, 1.4),
                                        dev_bad_cl$w, cl = dev_bad_cl$cl, cohort_digest = "coh_bad")

@@ -1293,7 +1293,17 @@ mod tests {
         let vals = [1.0, 5.0];
         let full = baseline.estimate(&vals, true, true).unwrap();
         let scores_only = baseline.estimate(&vals, false, true).unwrap();
-        assert_eq!(full.estimate.contributions, scores_only.estimate.contributions);
+        assert_eq!(full.estimate.contributions.len(), scores_only.estimate.contributions.len());
+        for (a, b) in full
+            .estimate
+            .contributions
+            .iter()
+            .zip(&scores_only.estimate.contributions)
+        {
+            assert_eq!(a.participant_id, b.participant_id);
+            assert_eq!(a.phi, b.phi);
+            assert_eq!(a.d, b.d);
+        }
         assert!(scores_only.estimate.unit_totals.is_empty());
         assert!(!full.estimate.unit_totals.is_empty());
     }

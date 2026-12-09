@@ -650,6 +650,8 @@ print.margotrs_scores <- function(x, ...) {
   if (!is.matrix(B) || !is.numeric(B) || nrow(B) != length(y) || !ncol(B) || any(!is.finite(B))) {
     stop("basis matrix must be a nonempty finite numeric matrix aligned with scores", call. = FALSE)
   }
+  w_max <- max(w)
+  w <- (w / w_max) / sum(w / w_max)
   p <- ncol(B)
   sw <- sqrt(w)
   q <- qr(B * sw, tol = 1e-10)
@@ -922,7 +924,7 @@ margotrs_subgroups.default <- function(
 
   is_na_g <- is.na(raw_g)
   missing_n <- sum(is_na_g)
-  missing_w_share <- if (missing_n > 0L) sum(aligned$weight[is_na_g]) / sum(aligned$weight) else 0.0
+  missing_w_share <- if (missing_n > 0L) sum(aligned$w_share[is_na_g]) else 0.0
   if (missing_n > 0L && identical(na_action, "fail")) {
     stop("group column '", group, "' contains ", missing_n,
          " missing value(s); resolve missingness or set na_action = 'stratum'", call. = FALSE)
@@ -950,7 +952,7 @@ margotrs_subgroups.default <- function(
   cl_by_g <- rowsum(B, aligned$cluster, reorder = FALSE) > 0
   n_cl_g <- as.integer(colSums(cl_by_g))
 
-  proj <- .margotrs_cluster_project(B, sc$score, aligned$weight, aligned$cluster)
+  proj <- .margotrs_cluster_project(B, sc$score, aligned$w_share, aligned$cluster)
   z <- stats::qnorm(1 - (1 - conf_level) / 2)
   g_units <- proj$n_clusters
   base_avail <- g_units >= 2L && !identical(sc$engine_interval_status, "unavailable")
@@ -1296,13 +1298,13 @@ margotrs_curve.default <- function(
     nc <- 0L
   }
 
-  proj <- .margotrs_cluster_project(B, sc$score, aligned$weight, aligned$cluster)
+  proj <- .margotrs_cluster_project(B, sc$score, aligned$w_share, aligned$cluster)
   g_units <- proj$n_clusters
   z <- stats::qnorm(1 - (1 - conf_level) / 2)
   base_avail <- g_units >= 2L && !identical(sc$engine_interval_status, "unavailable")
 
   A_all <- cbind(diag(p), t(B_at), if (nc > 0L) cbind(t(B_ca), t(B_cb), t(B_cd)) else NULL)
-  cl_all <- .margotrs_contributing_clusters_mat(B, proj$bread, aligned$weight, aligned$cluster, A_all)
+  cl_all <- .margotrs_contributing_clusters_mat(B, proj$bread, aligned$w_share, aligned$cluster, A_all)
   coef_cl <- cl_all[seq_len(p)]
   grid_cl <- cl_all[p + seq_len(m_at)]
 

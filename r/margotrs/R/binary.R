@@ -1,6 +1,6 @@
 # binary discovery, version verification, subprocess execution and law-store pruning
 
-.margotrs_min_engine_version <- "0.6.0"
+.margotrs_min_engine_version <- "0.7.0"
 
 .margotrs_version_at_least <- function(actual, minimum) {
   no_build <- sub("\\+.*$", "", actual)

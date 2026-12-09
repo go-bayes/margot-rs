@@ -1,11 +1,11 @@
 ---
 name: margot-rs
-description: "Run, audit, and recover discrete, continuous-exposure, and nested target-trial longitudinal modified treatment policy (LMTP) and schema-v2 single-arm policy average (1 to 64 occasions, including T = 1 paired and censoring-only AIPW) analyses with margot-rs (Rust CLI and margotrs v0.6.0 R package). Use when preparing outcome-free specs, auditing positivity with final_mask and paired leverage diagnostics, running outcome-wide batches with shared law stores and trim_scope, reading retained stage predictions, inspecting diagnostics and trimming labels, or converting estimates for lmtp."
+description: "Run, audit, and recover discrete, continuous-exposure, survival/competing-risks, and nested target-trial longitudinal modified treatment policy (LMTP) and schema-v2 single-arm policy average (1 to 64 occasions/intervals, including T = 1 paired and censoring-only AIPW) analyses with margot-rs (Rust CLI and margotrs v0.7.0 R package). Use when preparing outcome-free specs or survival specs, auditing positivity with final_mask and paired leverage diagnostics, running outcome-wide batches or survival curves with shared law stores and trim_scope, reading retained stage predictions, inspecting diagnostics and trimming labels, or converting estimates for lmtp."
 ---
 
-# `margot-rs` Agent Operating Guide (`v0.6.0`)
+# `margot-rs` Agent Operating Guide (`v0.7.0`)
 
-Use this guide whenever you run or audit a longitudinal modified treatment policy (LMTP) study with `margot-rs` or the `margotrs` R package (`v0.6.0`, requires `margot-rs >= 0.6.0`).
+Use this guide whenever you run or audit a longitudinal modified treatment policy (LMTP) or discrete-time survival / competing-risks study with `margot-rs` or the `margotrs` R package (`v0.7.0`, requires `margot-rs >= 0.7.0`).
 
 ## Speed and memory profile (read before sizing jobs)
 
@@ -14,27 +14,27 @@ Use this guide whenever you run or audit a longitudinal modified treatment polic
 
 ## 1. Choose the right tool
 
-- **Use `margot-rs` (`margotrs`)** for discrete longitudinal shift regimes, static regimes, exogenous transition kernels, binary Díaz–Williams risk-ratio IPSI (`margotrs_lmtp_policy_risk_ratio_ipsi()`), deterministic continuous-exposure LMTPs (`exposure_type = "continuous"` with `margotrs_lmtp_policy_shift_continuous()`, `_threshold()`, `_fn()`, `_natural()`), and stacked/nested target-trial clustered SDR (`margotrs_lmtp_nested_spec()`), in paired mode (`margotrs_lmtp_paired()`) or schema-v2 single-arm mode (`margotrs_lmtp_policy_mean()`, including `T = 1` censoring-only AIPW via `exposures = NULL` and retained stage predictions) across 1 to 64 occasions.
+- **Use `margot-rs` (`margotrs`)** for discrete longitudinal shift regimes, static regimes, exogenous transition kernels, binary Díaz–Williams risk-ratio IPSI (`margotrs_lmtp_policy_risk_ratio_ipsi()`), deterministic continuous-exposure LMTPs (`exposure_type = "continuous"` with `margotrs_lmtp_policy_shift_continuous()`, `_threshold()`, `_fn()`, `_natural()`), discrete-time survival and competing-risks LMTP curves (`margotrs_lmtp_survival_spec()`, `margotrs_lmtp_survival()`, `run-survival`, cause-specific cumulative incidence, right-endpoint RMTL/RMST, bounded monotone PAVA projection), and stacked/nested target-trial clustered SDR (`margotrs_lmtp_nested_spec()`), in paired mode (`margotrs_lmtp_paired()`) or schema-v2 single-arm mode (`margotrs_lmtp_policy_mean()`, including `T = 1` censoring-only AIPW via `exposures = NULL` and retained stage predictions) across 1 to 64 occasions/intervals.
 - **Use R's `lmtp`** for non-deterministic continuous stochastic policies or custom SuperLearner/mlr3 learner stacks not built into `margot-rs`.
 
 ## 2. Verify installation before running
 
 ```sh
-margot-rs --version   # expect: margot-rs 0.6.0 (schema 1)
+margot-rs --version   # expect: margot-rs 0.7.0 (schema 1)
 ```
 
 ```r
 margotrs::margotrs_version()
 ```
 
-When `margot-rs` is absent from `PATH`, download a prebuilt release binary from GitHub Releases, or build `v0.6.0` from source (Rust 1.89+, `cargo build --release --locked --bin margot-rs`) and set `MARGOT_RS_BIN=/path/to/target/release/margot-rs`. Install the pure-R client with `R CMD INSTALL r/margotrs`.
+When `margot-rs` is absent from `PATH`, download a prebuilt release binary from GitHub Releases, or build `v0.7.0` from source (Rust 1.89+, `cargo build --release --locked --bin margot-rs`) and set `MARGOT_RS_BIN=/path/to/target/release/margot-rs`. Install the pure-R client with `R CMD INSTALL r/margotrs`.
 
 ## 3. Non-negotiable operational invariants
 
 Follow all eight rules before writing code, launching a run, or reporting estimates:
 
 1. **Keep outputs outside Git repositories.** Leave `allow_in_repo = FALSE` on real study data; write `out_dir`, `checkpoint_dir`, and `law_store_dir` to dedicated scratch or study output directories.
-2. **Default to `report_detail = "eif"` for estimation (`"compact"` for positivity).** For `margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`, `"eif"` produces compact reports (~0.5 MB per outcome at $N = 40{,}000$) while keeping centred unit influence functions (`unit_d`) needed by `margotrs_eif()`, cross-policy `margotrs_contrast()`, `margotrs_as_lmtp()`, and `margotrs_as_lmtp_contrast()`; use `"compact"` only when no cross-policy EIF contrasts are needed, and `"full"` only when auditing fold-level predictions or setting `retain_stage_predictions = TRUE` on `margotrs_lmtp_policy_mean()`. For `margotrs_lmtp_positivity()`, leave the default `"compact"` (positivity accepts `"compact"` or `"full"`, not `"eif"`).
+2. **Default to `report_detail = "eif"` for estimation (`"compact"` for positivity).** For `margotrs_lmtp_paired()`, `margotrs_lmtp_policy_mean()`, and `margotrs_lmtp_survival()`, `"eif"` produces compact reports (~0.5 MB per outcome at $N = 40{,}000$) while keeping centred unit influence functions (`unit_d`) needed by `margotrs_eif()`, cross-policy `margotrs_contrast()`, `margotrs_as_lmtp()`, and `margotrs_as_lmtp_contrast()`; use `"compact"` only when no cross-policy EIF contrasts are needed, and `"full"` only when auditing fold-level predictions or setting `retain_stage_predictions = TRUE` on `margotrs_lmtp_policy_mean()`. For `margotrs_lmtp_positivity()`, leave the default `"compact"` (positivity accepts `"compact"` or `"full"`, not `"eif"`).
 3. **Audit positivity before touching outcomes.** Build one outcome-free `spec <- margotrs_lmtp_spec(...)` (`censoring` strictly `R2..RT` or `NULL`), run `margotrs_lmtp_positivity()` with a shared `law_store_dir`, then pass the same `spec`, `learners`, and `law_store_dir` (plus optional separate `outcome_data`) to estimation.
 4. **Honestly declare baseline weight mechanics.** When supplying `weight` under `inference = "interval_required"`, set `weight_mechanism = "known_baseline_rule"` only for weights from a known baseline design rule, and list every baseline covariate used to form those weights in `weight_dependencies` (or `character(0)` if independent). Unknown or estimated weights cannot use `inference = "interval_required"`; set `inference = "point_allowed"` or `"point_only"`.
 5. **Inspect `interval_status` before quoting confidence intervals.** Read `interval_status` from `margotrs_effects()`, `margotrs_contrast()`, or `estimates.csv`:
@@ -45,7 +45,7 @@ Follow all eight rules before writing code, launching a run, or reporting estima
 7. **Keep checkpoints and law stores isolated per engine version.** Law store v3 (`laws/v3/`) and outcome checkpoints bind the engine build stamp and configuration digest. Start a fresh directory after upgrading `margot-rs`, or clean obsolete files with `margotrs_prune_law_store(dir, stale_builds = TRUE, dry_run = TRUE)` before pruning.
 8. **Respect directory layout rules.** In CLI `run-batch`, `--law-store-dir` may match `--checkpoint-dir` or sit in any separate non-nested directory (for example, a sibling directory). In CLI `run` / `positivity` and R `margotrs_lmtp_positivity()`, pass either one or the same path rather than two distinct directories; in R `margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`, `law_store_dir` must not nest with any per-policy `checkpoint_dir/<policy>` subdirectory (a distinct sibling directory is the clearest layout). Keep both paths under exclusive write control.
 
-## 4. Canonical R workflow (`margotrs 0.6.0`)
+## 4. Canonical R workflow (`margotrs 0.7.0`)
 
 ```r
 library(margotrs)
@@ -125,7 +125,28 @@ co_fit <- margotrs_lmtp_policy_mean(
 sp <- margotrs_stage_predictions(co_fit, outcome = "y_cont")
 # two-policy single-arm contrast: margotrs_contrast(sa_a, ref = sa_b, scale = "difference")
 
-# 6. optional lmtp / ife adapters (requires Suggests packages ife for margotrs_as_lmtp(),
+# 6. discrete-time survival & competing-risks LMTP (tau = 1..64; trim_scope defaults to "per_occasion_positive")
+surv_spec <- margotrs_lmtp_survival_spec(
+  data = surv_df, id = "pid",
+  events = c("y1", "y2", "y3", "y4"),
+  competing = c("d1", "d2", "d3", "d4"), # omit for single-event survival + RMST
+  exposures = c("a1", "a2", "a3", "a4"), exposure_domain = 0:3, # or exposures = NULL for censoring-only
+  baseline = c("w1", "w2"), time_varying = list("l2", "l3", "l4"),
+  censoring = c("r2", "r3", "r4", "r5"),
+  weight = "wt", weight_mechanism = "known_baseline_rule",
+  weight_dependencies = "w1", cluster = "cluster_id"
+)
+surv_fit <- margotrs_lmtp_survival(
+  spec = surv_spec, policy = margotrs_lmtp_policy_shift(1L),
+  horizons = 1:4, learners = learners, folds = 5L, inner_folds = 3L,
+  trim = 0.999, report_detail = "eif", seed = 2026L, threads = 10L,
+  out_dir = file.path(study_out, "survival")
+)
+margotrs_contrast(surv_fit, scale = "event_free_ratio") # use "survival_ratio" when competing = NULL
+surv_fit$restricted_time                                # RMTL (plus RMST when competing = NULL)
+surv_eif <- margotrs_eif(surv_fit, horizon = 4L, arm = "shifted")
+
+# 7. optional lmtp / ife adapters (requires Suggests packages ife for margotrs_as_lmtp(),
 #    lmtp for lmtp::lmtp_contrast())
 # lmtp_up <- margotrs_as_lmtp(fit, outcome = "y_cont", policy = "shift_up", arm = "shift")
 # ctr_obj <- margotrs_as_lmtp_contrast(fit, scale = "difference", outcome = "y_cont", policy = "shift_up")
@@ -161,6 +182,13 @@ margot-rs run-batch single_arm_batch.json \
   --law-store-dir "$WORK/law_store" \
   --out "$WORK/stage-report.json"
 margot-rs inspect "$WORK/stage-report.json" --format json --include-stage-predictions --outcome=y_cont > "$WORK/stage_y_cont.json"
+
+# run discrete-time survival and competing-risks LMTP estimation
+margot-rs run-survival survival_request.json \
+  --threads 10 \
+  --report-detail eif \
+  --out "$WORK/survival-report.json"
+margot-rs inspect "$WORK/survival-report.json" --format json
 
 # clean obsolete law-store files after an engine upgrade
 margot-rs prune-law-store "$WORK/law_store" --stale-builds --dry-run

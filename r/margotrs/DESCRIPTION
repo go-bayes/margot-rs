@@ -1,11 +1,12 @@
 Package: margotrs
 Title: Command-Line Client for the Pure-Rust 'Margot' LMTP Engine
-Version: 0.6.0
+Version: 0.7.0
 Authors@R: person("Joseph A", "Bulbulia", role = c("aut", "cre"), email = "joseph.bulbulia@gmail.com", comment = c(ORCID = "0000-0002-5861-2056"))
 Description: Prepare outcome-free specifications, learner libraries and
     modified treatment policies for longitudinal modified treatment policy
-    (LMTP) analyses, then invoke a separately installed 'margot-rs' executable
-    for positivity audits, paired and single-arm estimation, lazy influence
+    (LMTP) and discrete-time survival / competing-risks analyses, then invoke a
+    separately installed 'margot-rs' executable for positivity audits, paired
+    and single-arm estimation, survival curve estimation, lazy influence
     function extraction and tidy contrast summaries.
 License: MIT + file LICENSE
 Depends: R (>= 4.1.0)
@@ -13,7 +14,7 @@ Imports: jsonlite (>= 1.8.0), stats, tools, utils
 Suggests: ife (>= 0.2.0), lmtp (>= 1.5.0)
 URL: https://github.com/go-bayes/margot-rs
 BugReports: https://github.com/go-bayes/margot-rs/issues
-SystemRequirements: margot-rs command-line executable (version >= 0.6.0)
+SystemRequirements: margot-rs command-line executable (version >= 0.7.0)
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 RoxygenNote: 8.0.0

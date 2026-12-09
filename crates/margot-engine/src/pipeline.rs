@@ -56,6 +56,7 @@ pub enum ReportDetail {
     Full,
     Compact,
     Eif,
+    Scores,
 }
 
 impl ReportDetail {
@@ -68,10 +69,14 @@ impl ReportDetail {
     }
 
     pub(crate) fn keeps_eif(self) -> bool {
-        matches!(self, Self::Full | Self::Eif)
+        matches!(self, Self::Full | Self::Eif | Self::Scores)
     }
 
-    /// Law-store files store full or compact nuisance records; Eif shares Compact law files.
+    pub fn keeps_scores(self) -> bool {
+        matches!(self, Self::Full | Self::Scores)
+    }
+
+    /// Law-store files store full or compact nuisance records; Eif and Scores share Compact law files.
     pub(crate) fn law_detail(self) -> Self {
         if self.keeps_audit() {
             Self::Full
@@ -213,9 +218,12 @@ impl RunInput {
         if self.schema_version != RUN_SCHEMA {
             return Err(EngineError::Invalid("unsupported run input schema".into()));
         }
-        if self.config.report_detail == ReportDetail::Eif {
+        if matches!(
+            self.config.report_detail,
+            ReportDetail::Eif | ReportDetail::Scores
+        ) {
             return Err(EngineError::Invalid(
-                "report_detail = \"eif\" requires schema version 2".into(),
+                "report_detail = \"eif\" or \"scores\" requires schema version 2".into(),
             ));
         }
         if options.law_store_dir.is_some() {
@@ -299,6 +307,10 @@ pub struct Estimate {
 }
 impl Estimate {
     pub(crate) fn from_sdr(est: margot_sdr::Estimate<'_>) -> Self {
+        Self::from_sdr_detail(est, true)
+    }
+
+    pub(crate) fn from_sdr_detail(est: margot_sdr::Estimate<'_>, keep_audit: bool) -> Self {
         let se = est.standard_error;
         Self {
             point: est.point,
@@ -311,16 +323,22 @@ impl Estimate {
                 .iter()
                 .map(|c| (c.participant_id.into(), c.phi))
                 .collect(),
-            participant_d: est
-                .contributions
-                .iter()
-                .map(|c| (c.participant_id.into(), c.d))
-                .collect(),
-            unit_u: est
-                .unit_totals
-                .into_iter()
-                .map(|(id, u)| (id.into(), u))
-                .collect(),
+            participant_d: if keep_audit {
+                est.contributions
+                    .iter()
+                    .map(|c| (c.participant_id.into(), c.d))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
+            unit_u: if keep_audit {
+                est.unit_totals
+                    .into_iter()
+                    .map(|(id, u)| (id.into(), u))
+                    .collect()
+            } else {
+                BTreeMap::new()
+            },
             unit_d: est
                 .unit_d
                 .into_iter()

@@ -2,7 +2,7 @@
 % Please edit documentation in R/workflows.R
 \name{margotrs_lmtp_paired}
 \alias{margotrs_lmtp_paired}
-\title{Estimate paired two-arm LMTP effects (\code{T = 1..64})}
+\title{Estimate paired two-arm LMTP effects (\verb{T = 1..64})}
 \usage{
 margotrs_lmtp_paired(
   spec,
@@ -25,7 +25,7 @@ margotrs_lmtp_paired(
   out_dir,
   checkpoint_dir = NULL,
   law_store_dir = NULL,
-  report_detail = c("eif", "compact", "full"),
+  report_detail = c("eif", "scores", "compact", "full"),
   continue_on_outcome_error = TRUE,
   fail_on_degraded_exposure_law = TRUE,
   fail_on_degraded_nuisance_law = TRUE,
@@ -38,7 +38,7 @@ margotrs_lmtp_paired(
 )
 }
 \arguments{
-\item{spec}{A \code{\link[=margotrs_lmtp_spec]{margotrs_lmtp_spec()}} object with \code{T = 1..64} declared
+\item{spec}{A \code{\link[=margotrs_lmtp_spec]{margotrs_lmtp_spec()}} object with \verb{T = 1..64} declared
 exposures (not censoring-only).}
 
 \item{outcomes}{Character vector of unique outcome column names.}
@@ -88,7 +88,9 @@ logical vector requesting multiplicative ratios for continuous outcomes
 \item{checkpoint_dir, law_store_dir}{Optional checkpoint and shared law store
 directories (\code{law_store_dir} defaults to \code{file.path(out_dir, ".law_store")}).}
 
-\item{report_detail}{\code{"eif"} (default), \code{"compact"}, or \code{"full"}.}
+\item{report_detail}{\code{"eif"} (default), \code{"scores"} (retains compact arm
+participant scores and outer fold membership alongside EIFs for
+heterogeneity analyses), \code{"compact"}, or \code{"full"}.}
 
 \item{continue_on_outcome_error}{Logical flag (default \code{TRUE}).}
 

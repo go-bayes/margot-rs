@@ -531,7 +531,12 @@ impl<'a> Baseline<'a> {
         (weight / self.scale) / self.scaled_total
     }
 
-    fn estimate(&self, values: &[f64], retain_contributions: bool) -> Result<ScoredEstimate<'a>> {
+    fn estimate(
+        &self,
+        values: &[f64],
+        retain_audit: bool,
+        retain_scores: bool,
+    ) -> Result<ScoredEstimate<'a>> {
         // Normalise before multiplying by the outcome. Preserve constant responses exactly.
         let point = if values.iter().all(|&v| v == values[0]) {
             values[0]
@@ -550,11 +555,8 @@ impl<'a> Baseline<'a> {
             }
             finite(sum + correction)?
         };
-        let mut contributions = Vec::with_capacity(if retain_contributions {
-            values.len()
-        } else {
-            0
-        });
+        let keep_vec = retain_audit || retain_scores;
+        let mut contributions = Vec::with_capacity(if keep_vec { values.len() } else { 0 });
         let mut unit_totals = BTreeMap::new();
         let mut normalised_totals = BTreeMap::new();
         for ((row, &phi), &unit) in self.rows.iter().zip(values).zip(&self.units) {
@@ -563,7 +565,7 @@ impl<'a> Baseline<'a> {
             let weighted_residual = finite(self.weight_share(w) * residual)?;
             let normalised = normalised_totals.entry(unit).or_insert(0.0);
             *normalised = finite(*normalised + weighted_residual)?;
-            if retain_contributions {
+            if retain_audit || retain_scores {
                 contributions.push(Contribution {
                     participant_id: row.id,
                     phi,
@@ -571,6 +573,8 @@ impl<'a> Baseline<'a> {
                         (w / self.scale) * (self.rows.len() as f64 / self.scaled_total) * residual,
                     )?,
                 });
+            }
+            if retain_audit {
                 let total = unit_totals.entry(unit).or_insert(0.0);
                 *total = finite(*total + w * residual)?;
             }
@@ -597,7 +601,7 @@ impl<'a> Baseline<'a> {
         scores: Option<&[f64]>,
         emit_se: bool,
     ) {
-        if let Some(shift) = scores.and_then(|scores| self.estimate(scores, false).ok()) {
+        if let Some(shift) = scores.and_then(|scores| self.estimate(scores, false, false).ok()) {
             est.diagnostics.untrimmed_correction_shift = Some(shift.estimate.point);
             if emit_se && shift.centred_unit_totals.len() >= 2 {
                 est.diagnostics.untrimmed_correction_shift_se =
@@ -770,6 +774,7 @@ pub fn estimate_paired_with_contributions<'a>(
         outcome_scale == OutcomeScale::Binary || request_risk_ratio,
         retain_contributions,
         retain_contributions,
+        retain_contributions,
     )
 }
 
@@ -824,13 +829,15 @@ fn attach_arm_diagnostics(
     cohort.report_correction_shift(estimate, scores.correction_shift.as_deref(), emit_shift_se);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_paired<'a>(
     spec: Specification<'a>,
     cohort: Baseline<'a>,
     [shifted_scores, natural_scores]: [ArmScores; 2],
     inference: InferenceRequest,
     ratio: bool,
-    retain_contributions: bool,
+    retain_audit: bool,
+    retain_scores: bool,
     retain_unit_d: bool,
 ) -> Result<PairedSdrEstimate<'a>> {
     let shifted_phi = &shifted_scores.augmented;
@@ -840,9 +847,9 @@ fn finish_paired<'a>(
         .zip(natural_phi)
         .map(|(s, n)| finite(s - n))
         .collect::<Result<Vec<_>>>()?;
-    let mut shifted = cohort.estimate(shifted_phi, retain_contributions)?;
-    let mut natural = cohort.estimate(natural_phi, retain_contributions)?;
-    let mut contrast = cohort.estimate(&difference, retain_contributions)?;
+    let mut shifted = cohort.estimate(shifted_phi, retain_audit, retain_scores)?;
+    let mut natural = cohort.estimate(natural_phi, retain_audit, retain_scores)?;
+    let mut contrast = cohort.estimate(&difference, retain_audit, false)?;
     drop(difference);
     let independent_units = contrast.centred_unit_totals.len();
     let reasons = inference_reasons(spec.weight_mechanism, independent_units, inference)?;
@@ -915,10 +922,11 @@ fn finish_single_arm<'a>(
     cohort: Baseline<'a>,
     scores: ArmScores,
     inference: InferenceRequest,
-    retain_contributions: bool,
+    retain_audit: bool,
+    retain_scores: bool,
     retain_unit_d: bool,
 ) -> Result<SingleArmSdrEstimate<'a>> {
-    let mut policy = cohort.estimate(&scores.augmented, retain_contributions)?;
+    let mut policy = cohort.estimate(&scores.augmented, retain_audit, retain_scores)?;
     let independent_units = policy.centred_unit_totals.len();
     let reasons = inference_reasons(spec.weight_mechanism, independent_units, inference)?;
     if reasons.is_empty() {
@@ -1073,6 +1081,29 @@ pub fn evaluate_multi_wave_with_detail<'a>(
     retain_contributions: bool,
     retain_unit_d: bool,
 ) -> Result<PairedSdrEstimate<'a>> {
+    evaluate_multi_wave_with_scores(
+        spec,
+        rows,
+        inference,
+        outcome_scale,
+        request_risk_ratio,
+        retain_contributions,
+        retain_contributions,
+        retain_unit_d,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_multi_wave_with_scores<'a>(
+    spec: Specification<'a>,
+    rows: &[MultiWaveParticipant<'a>],
+    inference: InferenceRequest,
+    outcome_scale: OutcomeScale,
+    request_risk_ratio: bool,
+    retain_audit: bool,
+    retain_scores: bool,
+    retain_unit_d: bool,
+) -> Result<PairedSdrEstimate<'a>> {
     if spec.shifted_arm.is_empty()
         || spec.natural_arm.is_empty()
         || spec.shifted_arm == spec.natural_arm
@@ -1124,7 +1155,8 @@ pub fn evaluate_multi_wave_with_detail<'a>(
         scores,
         inference,
         outcome_scale == OutcomeScale::Binary || request_risk_ratio,
-        retain_contributions,
+        retain_audit,
+        retain_scores,
         retain_unit_d,
     )
 }
@@ -1152,6 +1184,26 @@ pub fn evaluate_multi_wave_single_arm_with_detail<'a>(
     inference: InferenceRequest,
     outcome_scale: OutcomeScale,
     retain_contributions: bool,
+    retain_unit_d: bool,
+) -> Result<SingleArmSdrEstimate<'a>> {
+    evaluate_multi_wave_single_arm_with_scores(
+        spec,
+        rows,
+        inference,
+        outcome_scale,
+        retain_contributions,
+        retain_contributions,
+        retain_unit_d,
+    )
+}
+
+pub fn evaluate_multi_wave_single_arm_with_scores<'a>(
+    spec: SingleArmSpecification<'a>,
+    rows: &[MultiWaveSingleArmParticipant<'a>],
+    inference: InferenceRequest,
+    outcome_scale: OutcomeScale,
+    retain_audit: bool,
+    retain_scores: bool,
     retain_unit_d: bool,
 ) -> Result<SingleArmSdrEstimate<'a>> {
     if spec.arm.is_empty() {
@@ -1193,7 +1245,8 @@ pub fn evaluate_multi_wave_single_arm_with_detail<'a>(
         Baseline::new(ids, spec.sampling_unit)?,
         scores,
         inference,
-        retain_contributions,
+        retain_audit,
+        retain_scores,
         retain_unit_d,
     )
 }
@@ -1220,5 +1273,38 @@ mod tests {
         let huge = StepFactor::Capped(cap.apply(raw(f64::MAX)).unwrap());
         assert_eq!(correction_shift(&[huge, huge], |_| Ok(0.0)).unwrap(), 0.0);
         assert!(correction_shift(&[huge, huge], |_| Ok(2.0)).is_err());
+    }
+
+    #[test]
+    fn retain_scores_without_audit_computes_exact_contribution_d() {
+        let ids = vec![
+            WeightedId {
+                id: "p1",
+                cluster: None,
+                baseline_population_weight: 1.0,
+            },
+            WeightedId {
+                id: "p2",
+                cluster: None,
+                baseline_population_weight: 3.0,
+            },
+        ];
+        let baseline = Baseline::new(ids, SamplingUnit::Participant).unwrap();
+        let vals = [1.0, 5.0];
+        let full = baseline.estimate(&vals, true, true).unwrap();
+        let scores_only = baseline.estimate(&vals, false, true).unwrap();
+        assert_eq!(full.estimate.contributions.len(), scores_only.estimate.contributions.len());
+        for (a, b) in full
+            .estimate
+            .contributions
+            .iter()
+            .zip(&scores_only.estimate.contributions)
+        {
+            assert_eq!(a.participant_id, b.participant_id);
+            assert_eq!(a.phi, b.phi);
+            assert_eq!(a.d, b.d);
+        }
+        assert!(scores_only.estimate.unit_totals.is_empty());
+        assert!(!full.estimate.unit_totals.is_empty());
     }
 }

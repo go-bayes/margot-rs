@@ -20,12 +20,12 @@ use std::{
 };
 
 const HELP: &str = "margot-rs plan REQUEST.json|- [--out FILE] [--overwrite]
-margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
-margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--continue-on-outcome-error] [--preflight-failures-json FILE] [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
+margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail full|compact|eif|scores] [--out FILE] [--overwrite]
+margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--continue-on-outcome-error] [--preflight-failures-json FILE] [--threads N] [--report-detail full|compact|eif|scores] [--out FILE] [--overwrite]
 margot-rs run-survival INPUT.json|- [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
 margot-rs positivity INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
 margot-rs prune-law-store DIR [--dry-run] [--stale-builds] [--out FILE] [--overwrite]
-margot-rs inspect REPORT.json|- [--format text|json] [--include-eif] [--include-stage-predictions] [--outcome NAME]
+margot-rs inspect REPORT.json|- [--format text|json] [--include-eif] [--include-stage-predictions] [--include-scores] [--outcome NAME]
 margot-rs export REPORT.json|- --out-dir DIR [--overwrite]
 margot-rs --version | -V";
 
@@ -40,6 +40,7 @@ struct Options {
     stale_builds: bool,
     include_eif: bool,
     include_stage_predictions: bool,
+    include_scores: bool,
     outcome: Option<String>,
     threads: Option<usize>,
     report_detail: Option<ReportDetail>,
@@ -114,7 +115,12 @@ impl Options {
                         "full" => ReportDetail::Full,
                         "compact" => ReportDetail::Compact,
                         "eif" => ReportDetail::Eif,
-                        _ => return Err(invalid("expected --report-detail full, compact or eif")),
+                        "scores" => ReportDetail::Scores,
+                        _ => {
+                            return Err(invalid(
+                                "expected --report-detail full, compact, eif or scores",
+                            ))
+                        }
                     });
                 }
                 ("inspect", "--format") if opts.format.is_none() => {
@@ -129,6 +135,9 @@ impl Options {
                 }
                 ("inspect", "--include-stage-predictions") if !opts.include_stage_predictions => {
                     opts.include_stage_predictions = true;
+                }
+                ("inspect", "--include-scores") if !opts.include_scores => {
+                    opts.include_scores = true;
                 }
                 ("inspect", "--outcome") if opts.outcome.is_none() => {
                     let raw = args
@@ -154,16 +163,18 @@ impl Options {
                 }
             }
         }
-        if (opts.include_eif || opts.include_stage_predictions)
+        if (opts.include_eif || opts.include_stage_predictions || opts.include_scores)
             && opts.format.as_deref() != Some("json")
         {
             return Err(invalid(
-                "inspect --include-eif and --include-stage-predictions require --format json",
+                "inspect --include-eif, --include-stage-predictions, and --include-scores require --format json",
             ));
         }
-        if opts.outcome.is_some() && !(opts.include_eif || opts.include_stage_predictions) {
+        if opts.outcome.is_some()
+            && !(opts.include_eif || opts.include_stage_predictions || opts.include_scores)
+        {
             return Err(invalid(
-                "inspect --outcome requires --include-eif or --include-stage-predictions",
+                "inspect --outcome requires --include-eif, --include-stage-predictions, or --include-scores",
             ));
         }
         if command == "export" && opts.out_dir.is_none() {
@@ -181,6 +192,25 @@ impl Options {
         }
         if let Some(detail) = self.report_detail {
             config.report_detail = detail;
+        }
+    }
+
+    fn emit_streaming_batch(
+        &self,
+        stream: impl FnOnce(Option<&Path>, &mut dyn Write) -> Result<bool, EngineError>,
+    ) -> Result<bool, EngineError> {
+        if let Some(out_path) = &self.out {
+            let spill_parent = match out_path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => Some(p),
+                Some(_) => Some(Path::new(".")),
+                None => None,
+            };
+            report_export::save_streaming(out_path, self.overwrite, |w| stream(spill_parent, w))
+        } else {
+            let mut out = BufWriter::new(io::stdout().lock());
+            let partial = stream(None, &mut out)?;
+            writeln!(out).and_then(|()| out.flush()).map_err(invalid)?;
+            Ok(partial)
         }
     }
 
@@ -404,34 +434,20 @@ fn execute() -> Result<ExitCode, EngineError> {
                         serde_json::from_reader(input).map_err(invalid)?;
                     drop(spool);
                     opts.configure_run(&mut input.config.fitting);
-                    if input.config.fitting.report_detail == ReportDetail::Full
+                    let partial = if input.config.fitting.report_detail.keeps_scores()
                         && input.outcomes.len() > 1
                     {
-                        let partial = if let Some(out_path) = &opts.out {
-                            let spill_parent = match out_path.parent() {
-                                Some(p) if !p.as_os_str().is_empty() => Some(p),
-                                Some(_) => Some(Path::new(".")),
-                                None => None,
-                            };
-                            report_export::save_streaming(out_path, opts.overwrite, |w| {
-                                input.run_streaming_to_writer_in(&options, spill_parent, w)
-                            })?
-                        } else {
-                            let mut out = BufWriter::new(io::stdout().lock());
-                            let partial = input.run_streaming_to_writer(&options, &mut out)?;
-                            writeln!(out).and_then(|()| out.flush()).map_err(invalid)?;
-                            partial
-                        };
-                        if partial {
-                            return Ok(ExitCode::from(3));
-                        }
+                        opts.emit_streaming_batch(|parent, mut w| {
+                            input.run_streaming_to_writer_in(&options, parent, &mut w)
+                        })?
                     } else {
                         let report = input.run_with_options(&options)?;
                         let partial = report.status == "partial";
                         opts.emit(&report)?;
-                        if partial {
-                            return Ok(ExitCode::from(3));
-                        }
+                        partial
+                    };
+                    if partial {
+                        return Ok(ExitCode::from(3));
                     }
                 }
                 ("run-batch", 2, true) => {
@@ -439,34 +455,20 @@ fn execute() -> Result<ExitCode, EngineError> {
                         serde_json::from_reader(input).map_err(invalid)?;
                     drop(spool);
                     opts.configure_run(&mut input.config.base.fitting);
-                    if input.config.base.fitting.report_detail == ReportDetail::Full
+                    let partial = if input.config.base.fitting.report_detail.keeps_scores()
                         && input.outcomes.len() > 1
                     {
-                        let partial = if let Some(out_path) = &opts.out {
-                            let spill_parent = match out_path.parent() {
-                                Some(p) if !p.as_os_str().is_empty() => Some(p),
-                                Some(_) => Some(Path::new(".")),
-                                None => None,
-                            };
-                            report_export::save_streaming(out_path, opts.overwrite, |w| {
-                                input.run_streaming_to_writer_in(&options, spill_parent, w)
-                            })?
-                        } else {
-                            let mut out = BufWriter::new(io::stdout().lock());
-                            let partial = input.run_streaming_to_writer(&options, &mut out)?;
-                            writeln!(out).and_then(|()| out.flush()).map_err(invalid)?;
-                            partial
-                        };
-                        if partial {
-                            return Ok(ExitCode::from(3));
-                        }
+                        opts.emit_streaming_batch(|parent, mut w| {
+                            input.run_streaming_to_writer_in(&options, parent, &mut w)
+                        })?
                     } else {
                         let report = input.run_with_options(&options)?;
                         let partial = report.status == "partial";
                         opts.emit(&report)?;
-                        if partial {
-                            return Ok(ExitCode::from(3));
-                        }
+                        partial
+                    };
+                    if partial {
+                        return Ok(ExitCode::from(3));
                     }
                 }
                 _ => return Err(invalid("unsupported run input schema")),
@@ -474,16 +476,25 @@ fn execute() -> Result<ExitCode, EngineError> {
         }
         _ => {
             let (spool, input) = open_run_input(&path).map_err(invalid)?;
-            if opts.include_eif || opts.include_stage_predictions {
-                let mut out = BufWriter::with_capacity(256 * 1024, io::stdout().lock());
-                report_export::write_projection_from_reader_for_outcome(
-                    input,
-                    &mut out,
-                    opts.include_eif,
-                    opts.include_stage_predictions,
-                    opts.outcome.as_deref(),
-                )
-                .map_err(invalid)?;
+            if opts.include_eif || opts.include_stage_predictions || opts.include_scores {
+                let mut proj_opts = report_export::ProjectionOptions::default();
+                proj_opts.include_eif = opts.include_eif;
+                proj_opts.include_stage_predictions = opts.include_stage_predictions;
+                proj_opts.include_scores = opts.include_scores;
+                proj_opts.only_outcome = opts.outcome.as_deref();
+                if proj_opts.only_outcome.is_some() {
+                    let mut buf = Vec::new();
+                    report_export::write_projection_with_options(input, &mut buf, proj_opts)
+                        .map_err(invalid)?;
+                    let mut out = BufWriter::with_capacity(256 * 1024, io::stdout().lock());
+                    out.write_all(&buf)
+                        .and_then(|()| out.flush())
+                        .map_err(invalid)?;
+                } else {
+                    let mut out = BufWriter::with_capacity(256 * 1024, io::stdout().lock());
+                    report_export::write_projection_with_options(input, &mut out, proj_opts)
+                        .map_err(invalid)?;
+                }
                 drop(spool);
             } else {
                 let summary = report_export::summary_from_reader(input).map_err(invalid)?;

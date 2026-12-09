@@ -589,3 +589,28 @@ fn omitted_weight_mechanism_non_unit_weights_withholds_intervals_and_inspect_wor
     let tmp = std::env::temp_dir().join("margot_rs_surv_export_reject_test");
     assert!(margot_engine::report_export::export(&tmp, true, &summary).is_err());
 }
+
+#[test]
+fn survival_rejects_report_detail_scores() {
+    let mut cfg = base_config(
+        Trim::with_scope(1.0, TrimScope::PerOccasionPositive).unwrap(),
+        false,
+    );
+    cfg.fitting.report_detail = ReportDetail::Scores;
+    let cohort = simulate_survival(60, 2, 2, false, false, false, 707);
+    let input = SurvivalRunInput {
+        schema_version: SURVIVAL_SCHEMA,
+        config: cfg,
+        cohort,
+        natural: Some(MultiWavePolicyImages::Shared(vec![0, 1])),
+        shift: Some(MultiWavePolicyImages::Shared(vec![1, 1])),
+        policy: None,
+    };
+    let err = input
+        .run()
+        .expect_err("survival run must reject report_detail = scores");
+    assert!(
+        err.to_string().contains("scores"),
+        "expected scores rejection message, got: {err}"
+    );
+}

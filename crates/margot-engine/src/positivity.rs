@@ -2086,9 +2086,9 @@ impl PositivityInput {
             )
             .into());
         }
-        if c.report_detail == ReportDetail::Eif {
+        if matches!(c.report_detail, ReportDetail::Eif | ReportDetail::Scores) {
             return Err(EngineError::Invalid(
-                "report_detail = \"eif\" is not supported for outcome-free positivity audits"
+                "report_detail = \"eif\" or \"scores\" is not supported for outcome-free positivity audits"
                     .into(),
             ));
         }

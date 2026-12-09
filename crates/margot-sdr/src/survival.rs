@@ -220,6 +220,7 @@ pub fn evaluate_survival_paired<'a>(
         inference,
         true,
         retain_contributions,
+        retain_contributions,
         retain_unit_d,
     )?;
     let event_free_ratio = cohort.risk_ratio(
@@ -293,6 +294,7 @@ pub fn evaluate_survival_single_arm<'a>(
         scores,
         inference,
         retain_contributions,
+        retain_contributions,
         retain_unit_d,
     )?;
     Ok(SurvivalSingleArmHorizon {
@@ -342,6 +344,7 @@ pub fn evaluate_linear_paired<'a>(
         inference,
         false,
         retain_contributions,
+        retain_contributions,
         retain_unit_d,
     )
 }
@@ -378,6 +381,7 @@ pub fn evaluate_linear_single_arm<'a>(
         Baseline::new(ids, spec.sampling_unit)?,
         scores,
         inference,
+        retain_contributions,
         retain_contributions,
         retain_unit_d,
     )

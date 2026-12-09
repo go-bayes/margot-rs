@@ -1346,10 +1346,20 @@ fn sniff_report_header(prefix: &[u8]) -> Option<SniffedHeader> {
     None
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ProjectionOptions<'a> {
+    pub include_eif: bool,
+    pub include_stage_predictions: bool,
+    pub include_scores: bool,
+    pub only_outcome: Option<&'a str>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FilterOptions<'a> {
     include_eif: bool,
     include_stage_predictions: bool,
+    include_scores: bool,
     header_only: bool,
     validate_root_mode: bool,
     allow_single_arm: bool,
@@ -1361,6 +1371,7 @@ impl FilterOptions<'static> {
     const COMPACT: Self = Self {
         include_eif: false,
         include_stage_predictions: false,
+        include_scores: false,
         header_only: false,
         validate_root_mode: false,
         allow_single_arm: true,
@@ -1371,6 +1382,7 @@ impl FilterOptions<'static> {
     const HEADER_ONLY: Self = Self {
         include_eif: false,
         include_stage_predictions: false,
+        include_scores: false,
         header_only: true,
         validate_root_mode: false,
         allow_single_arm: true,
@@ -1403,7 +1415,8 @@ enum FilterAction {
 
 fn filter_field_action(container: FilterContainer, key: &str, opts: FilterOptions) -> FilterAction {
     let keep_stage = opts.include_stage_predictions;
-    let is_projection = opts.include_eif || opts.include_stage_predictions;
+    let keep_outer = opts.include_stage_predictions || opts.include_scores;
+    let is_projection = opts.include_eif || opts.include_stage_predictions || opts.include_scores;
     match container {
         FilterContainer::Root if opts.header_only => match key {
             "schema_version" | "report_type" | "planner_version" | "engine_version"
@@ -1414,7 +1427,7 @@ fn filter_field_action(container: FilterContainer, key: &str, opts: FilterOption
         FilterContainer::Root => match key {
             "cross_fitted_laws" | "training_factors" => FilterAction::Skip,
             "outer_membership" => {
-                if keep_stage {
+                if keep_outer {
                     FilterAction::Copy
                 } else {
                     FilterAction::Skip
@@ -1454,7 +1467,7 @@ fn filter_field_action(container: FilterContainer, key: &str, opts: FilterOption
         FilterContainer::RunObj => match key {
             "cross_fitted_laws" | "training_factors" => FilterAction::Skip,
             "outer_membership" => {
-                if keep_stage {
+                if keep_outer {
                     FilterAction::Copy
                 } else {
                     FilterAction::Skip
@@ -1494,7 +1507,7 @@ fn filter_field_action(container: FilterContainer, key: &str, opts: FilterOption
             _ => FilterAction::Copy,
         },
         FilterContainer::EstimateObj => match key {
-            "augmented_outcome" => FilterAction::Skip,
+            "augmented_outcome" if !opts.include_scores => FilterAction::Skip,
             "participant_d" | "unit_d" | "unit_u" if !opts.include_eif => FilterAction::Skip,
             _ => FilterAction::Copy,
         },
@@ -1729,6 +1742,7 @@ fn filter_array<R: BufRead, W: Write>(
     w: &mut W,
     elem_kind: FilterContainer,
     opts: FilterOptions<'_>,
+    matched_outcome: &mut bool,
 ) -> io::Result<()> {
     expect_byte(r, b'[')?;
     w.write_all(b"[")?;
@@ -1746,7 +1760,7 @@ fn filter_array<R: BufRead, W: Write>(
         first = false;
         skip_ws(r)?;
         if peek_byte(r)? == Some(b'{') {
-            filter_object(r, w, elem_kind, opts)?;
+            filter_object(r, w, elem_kind, opts, matched_outcome)?;
         } else {
             copy_value(r, w)?;
         }
@@ -1775,6 +1789,7 @@ fn filter_object<R: BufRead, W: Write>(
     w: &mut W,
     container: FilterContainer,
     opts: FilterOptions<'_>,
+    matched_outcome: &mut bool,
 ) -> io::Result<()> {
     expect_byte(r, b'{')?;
     w.write_all(b"{")?;
@@ -1869,6 +1884,11 @@ fn filter_object<R: BufRead, W: Write>(
                     copy_value(r, w)?;
                 }
                 FilterAction::DescendObject(child) => {
+                    if container == FilterContainer::OutcomesMap
+                        && opts.only_outcome.is_some_and(|want| key.as_ref() == want)
+                    {
+                        *matched_outcome = true;
+                    }
                     if emitted_any {
                         w.write_all(b",")?;
                     }
@@ -1876,7 +1896,7 @@ fn filter_object<R: BufRead, W: Write>(
                     w.write_all(&key_buf)?;
                     w.write_all(b":")?;
                     if peek_byte(r)? == Some(b'{') {
-                        filter_object(r, w, child, opts)?;
+                        filter_object(r, w, child, opts, matched_outcome)?;
                     } else if opts.validate_root_mode && child == FilterContainer::RunObj {
                         return Err(json_invalid("expected outcome report object"));
                     } else {
@@ -1891,7 +1911,7 @@ fn filter_object<R: BufRead, W: Write>(
                     w.write_all(&key_buf)?;
                     w.write_all(b":")?;
                     if peek_byte(r)? == Some(b'[') {
-                        filter_array(r, w, elem, opts)?;
+                        filter_array(r, w, elem, opts, matched_outcome)?;
                     } else {
                         copy_value(r, w)?;
                     }
@@ -1938,10 +1958,14 @@ fn filter_report_json<R: BufRead, W: Write>(
     opts: FilterOptions<'_>,
 ) -> io::Result<()> {
     skip_ws(r)?;
-    filter_object(r, w, FilterContainer::Root, opts)?;
+    let mut matched_outcome = false;
+    filter_object(r, w, FilterContainer::Root, opts, &mut matched_outcome)?;
     skip_ws(r)?;
     if peek_byte(r)?.is_some() {
         return Err(json_invalid("trailing content after JSON report"));
+    }
+    if opts.only_outcome.is_some() && !matched_outcome {
+        return Err(json_invalid("requested --outcome not found in report"));
     }
     Ok(())
 }
@@ -2057,11 +2081,31 @@ pub fn write_projection_from_reader<R: io::Read + io::Seek, W: io::Write>(
 /// Same as [`write_projection_from_reader`], optionally restricting a batch report's `outcomes`
 /// map to a single outcome name in O(1) memory.
 pub fn write_projection_from_reader_for_outcome<R: io::Read + io::Seek, W: io::Write>(
-    mut reader: R,
+    reader: R,
     out: &mut W,
     include_eif: bool,
     include_stage_predictions: bool,
     only_outcome: Option<&str>,
+) -> io::Result<()> {
+    write_projection_with_options(
+        reader,
+        out,
+        ProjectionOptions {
+            include_eif,
+            include_stage_predictions,
+            include_scores: false,
+            only_outcome,
+        },
+    )
+}
+
+/// Stream a bounded projection of a report JSON directly to `out` in bounded memory according to
+/// `options`, retaining unit EIFs, stage predictions, and/or participant-level `augmented_outcome`
+/// scores plus `outer_membership`, while stripping heavy Full-detail nuisance-law audit payloads.
+pub fn write_projection_with_options<R: io::Read + io::Seek, W: io::Write>(
+    mut reader: R,
+    out: &mut W,
+    options: ProjectionOptions<'_>,
 ) -> io::Result<()> {
     let sniffed = read_prefix_and_sniff(&mut reader)?;
     let (allow_single_arm, require_single_arm) = if let Some(hdr) = sniffed {
@@ -2108,13 +2152,14 @@ pub fn write_projection_from_reader_for_outcome<R: io::Read + io::Seek, W: io::W
         &mut br,
         out,
         FilterOptions {
-            include_eif,
-            include_stage_predictions,
+            include_eif: options.include_eif,
+            include_stage_predictions: options.include_stage_predictions,
+            include_scores: options.include_scores,
             header_only: false,
             validate_root_mode: true,
             allow_single_arm,
             require_single_arm,
-            only_outcome,
+            only_outcome: options.only_outcome,
         },
     )?;
     out.write_all(b"\n")?;
@@ -3840,7 +3885,65 @@ mod tests {
                 .is_none());
         }
 
-        // 3. Truncated or syntactically corrupt JSON must fail loudly.
+        // 3. Score projection keeps augmented_outcome + outer_membership while stripping EIF maps
+        //    and all Full-detail audit payloads, supports --outcome filtering, and round-trips cleanly.
+        let mut score_bytes = Vec::new();
+        write_projection_with_options(
+            io::Cursor::new(&raw),
+            &mut score_bytes,
+            ProjectionOptions {
+                include_eif: false,
+                include_stage_predictions: false,
+                include_scores: true,
+                only_outcome: Some("fits"),
+            },
+        )
+        .unwrap();
+        let score_proj: Value = serde_json::from_slice(&score_bytes).unwrap();
+        let score_outcomes = score_proj["outcomes"].as_object().unwrap();
+        assert_eq!(score_outcomes.len(), 1);
+        let so = &score_outcomes["fits"];
+        assert_eq!(so["natural"]["augmented_outcome"]["p1"], 1.0);
+        assert_eq!(so["shift"]["augmented_outcome"]["p1"], 1.5);
+        assert_eq!(so["contrast"]["augmented_outcome"]["p1"], 0.5);
+        assert_eq!(so["outer_membership"]["p1"], 0);
+        assert!(so["contrast"].get("unit_d").is_none());
+        assert!(so["contrast"].get("participant_d").is_none());
+        assert!(so.get("cross_fitted_laws").is_none());
+        assert!(so["natural_factors"].get("raw_joint").is_none());
+        assert!(so["learning"][0]["candidates"][0].get("fits").is_none());
+        // Round-trip: a projected scores JSON is itself accepted by summary and projection readers.
+        let rt_sum = summary_from_reader(io::Cursor::new(&score_bytes)).unwrap();
+        assert_eq!(rt_sum.0["outcomes"].as_object().unwrap().len(), 1);
+        let mut rt_again = Vec::new();
+        write_projection_with_options(
+            io::Cursor::new(&score_bytes),
+            &mut rt_again,
+            ProjectionOptions {
+                include_scores: true,
+                only_outcome: Some("fits"),
+                ..ProjectionOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&rt_again).unwrap(),
+            score_proj
+        );
+        // Requesting an unknown --outcome must fail loudly rather than returning an empty map.
+        let mut missing_sink = Vec::new();
+        assert!(write_projection_with_options(
+            io::Cursor::new(&raw),
+            &mut missing_sink,
+            ProjectionOptions {
+                include_scores: true,
+                only_outcome: Some("does_not_exist"),
+                ..ProjectionOptions::default()
+            },
+        )
+        .is_err());
+
+        // 4. Truncated or syntactically corrupt JSON must fail loudly.
         let truncated = &raw[..raw.len() / 2];
         assert!(summary_from_reader(io::Cursor::new(truncated)).is_err());
         let mut sink = Vec::new();

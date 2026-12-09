@@ -23,7 +23,7 @@ margotrs_lmtp_policy_mean(
   out_dir,
   checkpoint_dir = NULL,
   law_store_dir = NULL,
-  report_detail = c("eif", "compact", "full"),
+  report_detail = c("eif", "scores", "compact", "full"),
   retain_stage_predictions = FALSE,
   continue_on_outcome_error = TRUE,
   fail_on_degraded_exposure_law = TRUE,
@@ -77,7 +77,9 @@ name, or uniquely named character vector of \verb{R_\{T+1\}} mask columns.}
 \item{checkpoint_dir, law_store_dir}{Optional checkpoint and shared law store
 directories (\code{law_store_dir} defaults to \code{file.path(out_dir, ".law_store")}).}
 
-\item{report_detail}{\code{"eif"} (default), \code{"compact"}, or \code{"full"}.}
+\item{report_detail}{\code{"eif"} (default), \code{"scores"} (retains compact arm
+participant scores and outer fold membership alongside EIFs for
+heterogeneity analyses), \code{"compact"}, or \code{"full"}.}
 
 \item{retain_stage_predictions}{Logical flag (default \code{FALSE}); requires
 \code{report_detail = "full"}.}

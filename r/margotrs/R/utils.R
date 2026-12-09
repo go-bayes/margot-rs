@@ -1,5 +1,6 @@
 #' @importFrom jsonlite fromJSON read_json toJSON write_json
-#' @importFrom stats pnorm qnorm setNames var
+#' @importFrom splines ns
+#' @importFrom stats pchisq pnorm qnorm setNames var
 #' @importFrom tools md5sum
 #' @importFrom utils file_test head packageVersion read.csv
 NULL
@@ -242,6 +243,27 @@ NULL
 
 .margotrs_pkg_version <- function() {
   tryCatch(as.character(utils::packageVersion("margotrs")), error = function(e) "0.7.0")
+}
+
+# deterministic 128-bit MD5 digest of participant-keyed (id, weight, cluster)
+# so downstream heterogeneity helpers verify weights and clusters per participant
+.margotrs_cohort_design_digest <- function(ids, weights = NULL, clusters = NULL) {
+  id_chr <- as.character(ids)
+  n <- length(id_chr)
+  ord <- order(id_chr, method = "radix")
+  if (is.unsorted(ord)) {
+    id_s <- id_chr[ord]
+    w_s <- if (is.null(weights)) rep(1.0, n) else as.numeric(weights)[ord]
+    c_s <- if (is.null(clusters)) id_s else as.character(clusters)[ord]
+  } else {
+    id_s <- id_chr
+    w_s <- if (is.null(weights)) rep(1.0, n) else as.numeric(weights)
+    c_s <- if (is.null(clusters)) id_s else as.character(clusters)
+  }
+  tmp <- tempfile("margotrs-design-")
+  on.exit(unlink(tmp), add = TRUE)
+  writeLines(sprintf("%s\t%.17g\t%s", id_s, w_s, c_s), tmp, sep = "\n", useBytes = TRUE)
+  unname(as.character(tools::md5sum(tmp)))
 }
 
 # deterministic compact scalar digest for fit identity without embedding EIFs

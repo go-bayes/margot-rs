@@ -2029,3 +2029,179 @@ fn cli_prune_law_store_preflight_merge_and_degraded_nuisance_gate() {
                 .is_some_and(|s| s.iter().any(|c| c == "0/mean"))
     }));
 }
+
+#[test]
+fn cli_inspect_include_scores_streams_single_outcome() {
+    let w = Work::new();
+    let (mut batch, _) = common::batch::three_wave();
+    batch.config.fitting.report_detail = margot_engine::ReportDetail::Full;
+    let out_path = w.0.join("full_batch.json");
+    let bytes = serde_json::to_vec(&batch).unwrap();
+    w.run(
+        &["run-batch", "-", "--out", out_path.to_str().unwrap()],
+        &bytes,
+        0,
+    );
+
+    // --include-scores without --format json must fail cleanly.
+    let err = json(
+        &w.run(
+            &["inspect", out_path.to_str().unwrap(), "--include-scores"],
+            &[],
+            2,
+        )
+        .stdout,
+    );
+    assert_eq!(err["status"], json!("failed"));
+
+    // Stream a single outcome with --include-scores --outcome=...
+    let first_outcome = batch.outcomes[0].name.as_str();
+    let proj = json(
+        &w.run(
+            &[
+                "inspect",
+                out_path.to_str().unwrap(),
+                "--format",
+                "json",
+                "--include-scores",
+                &format!("--outcome={first_outcome}"),
+            ],
+            &[],
+            0,
+        )
+        .stdout,
+    );
+    let outcomes = proj["outcomes"].as_object().unwrap();
+    assert_eq!(outcomes.len(), 1);
+    let out = &outcomes[first_outcome];
+    let n = batch.shared.participant_id.len();
+    assert_eq!(out["natural"]["augmented_outcome"].as_object().unwrap().len(), n);
+    assert_eq!(out["shift"]["augmented_outcome"].as_object().unwrap().len(), n);
+    assert_eq!(out["contrast"]["augmented_outcome"].as_object().unwrap().len(), n);
+    assert_eq!(out["outer_membership"].as_object().unwrap().len(), n);
+    assert!(out["contrast"].get("unit_d").is_none());
+    assert!(out.get("cross_fitted_laws").is_none());
+    assert!(out["natural_factors"].get("raw_joint").is_none());
+
+    // Unknown --outcome must fail cleanly rather than returning an empty outcome map.
+    let missing = json(
+        &w.run(
+            &[
+                "inspect",
+                out_path.to_str().unwrap(),
+                "--format",
+                "json",
+                "--include-scores",
+                "--outcome=missing_outcome",
+            ],
+            &[],
+            2,
+        )
+        .stdout,
+    );
+    assert_eq!(missing["status"], json!("failed"));
+
+    // Single-arm full run report supports --include-scores.
+    let mut single_in = serde_json::to_value(&batch).unwrap();
+    single_in["policy"] = single_in["shift"].clone();
+    single_in.as_object_mut().unwrap().remove("natural");
+    single_in.as_object_mut().unwrap().remove("shift");
+    single_in["config"]["request_risk_ratio"] = json!(false);
+    if let Some(arr) = single_in["outcomes"].as_array_mut() {
+        for o in arr.iter_mut() {
+            o["request_risk_ratio"] = json!(false);
+        }
+    }
+    let single_out = w.0.join("single_batch.json");
+    w.run(
+        &["run-batch", "-", "--out", single_out.to_str().unwrap()],
+        &serde_json::to_vec(&single_in).unwrap(),
+        0,
+    );
+    let sp = json(
+        &w.run(
+            &[
+                "inspect",
+                single_out.to_str().unwrap(),
+                "--format",
+                "json",
+                "--include-scores",
+                &format!("--outcome={first_outcome}"),
+            ],
+            &[],
+            0,
+        )
+        .stdout,
+    );
+    let sout = &sp["outcomes"][first_outcome];
+    assert_eq!(
+        sout["policy"]["augmented_outcome"]
+            .as_object()
+            .unwrap()
+            .len(),
+        n
+    );
+    assert_eq!(sout["outer_membership"].as_object().unwrap().len(), n);
+    assert!(sout["policy"].get("unit_d").is_none());
+
+    // report_detail = "scores" matches Full scores/folds/points/SEs while omitting Full audit bloat.
+    let scores_out = w.0.join("scores_batch.json");
+    w.run(
+        &[
+            "run-batch",
+            "-",
+            "--report-detail",
+            "scores",
+            "--out",
+            scores_out.to_str().unwrap(),
+        ],
+        &bytes,
+        0,
+    );
+    let scores_rep = json(&fs::read(&scores_out).unwrap());
+    let sc_o = &scores_rep["outcomes"][first_outcome];
+    assert_eq!(
+        sc_o["natural"]["augmented_outcome"],
+        out["natural"]["augmented_outcome"]
+    );
+    assert_eq!(
+        sc_o["shift"]["augmented_outcome"],
+        out["shift"]["augmented_outcome"]
+    );
+    assert_eq!(sc_o["outer_membership"], out["outer_membership"]);
+    assert_eq!(sc_o["contrast"]["point"], out["contrast"]["point"]);
+    assert_eq!(
+        sc_o["contrast"]["standard_error"],
+        out["contrast"]["standard_error"]
+    );
+    assert!(!sc_o["natural"]["unit_d"].as_object().unwrap().is_empty());
+    assert!(sc_o["contrast"].get("augmented_outcome").is_none());
+    assert!(sc_o["contrast"].get("unit_d").is_none());
+    assert!(sc_o["natural"].get("participant_d").is_none());
+    assert!(sc_o.get("cross_fitted_laws").is_none());
+    assert!(sc_o["natural_factors"].get("raw_joint").is_none());
+    assert!(scores_out.metadata().unwrap().len() < out_path.metadata().unwrap().len());
+    // Single-arm report_detail = "scores" works cleanly too.
+    let single_scores_out = w.0.join("single_scores_batch.json");
+    w.run(
+        &[
+            "run-batch",
+            "-",
+            "--report-detail",
+            "scores",
+            "--out",
+            single_scores_out.to_str().unwrap(),
+        ],
+        &serde_json::to_vec(&single_in).unwrap(),
+        0,
+    );
+    let ss_rep = json(&fs::read(&single_scores_out).unwrap());
+    let ss_o = &ss_rep["outcomes"][first_outcome];
+    assert_eq!(
+        ss_o["policy"]["augmented_outcome"],
+        sout["policy"]["augmented_outcome"]
+    );
+    assert_eq!(ss_o["outer_membership"], sout["outer_membership"]);
+    assert!(!ss_o["policy"]["unit_d"].as_object().unwrap().is_empty());
+    assert!(ss_o.get("cross_fitted_laws").is_none());
+}

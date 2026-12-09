@@ -603,7 +603,7 @@
   }
   inference <- match.arg(inference, c("interval_required", "point_allowed", "point_only"))
   combiner <- match.arg(combiner, c("simplex", "normalised_nnls"))
-  report_detail <- match.arg(report_detail, c("eif", "compact", "full"))
+  report_detail <- match.arg(report_detail, c("eif", "scores", "compact", "full"))
   .margotrs_flag(retain_stage_predictions, "retain_stage_predictions")
   .margotrs_flag(continue_on_outcome_error, "continue_on_outcome_error")
   .margotrs_flag(fail_on_degraded_exposure_law, "fail_on_degraded_exposure_law")
@@ -840,6 +840,45 @@
   kind <- if (single_arm) "lmtp_policy_mean" else "lmtp_paired"
   estimation_mode <- if (single_arm) "single_arm" else "paired"
   run_id <- .margotrs_new_run_id()
+  policy_def_json <- function(pol, compiled) {
+    # Store strictly data-free canonical policy definitions (never participant-level shifted values
+    # and never user closure source) including resolved active waves and exposure domain.
+    all_waves <- seq_len(as.integer(spec$waves))
+    if (is_continuous) {
+      if (is.null(pol) || identical(compiled$kind, "natural")) {
+        obj <- list(exposure_type = "continuous", waves = as.integer(spec$waves), kind = "natural")
+      } else if (identical(pol$kind, "shift_continuous")) {
+        act_w <- if (is.null(pol$waves)) all_waves else as.integer(pol$waves)
+        delta_vec <- if (length(pol$delta) == 1L) rep(as.numeric(pol$delta), length(act_w)) else as.numeric(pol$delta)
+        obj <- list(
+          exposure_type = "continuous", waves = as.integer(spec$waves),
+          kind = "shift_continuous", delta = delta_vec, min = pol$min, max = pol$max,
+          boundary = pol$boundary, active_waves = act_w,
+          allow_singular_shift = isTRUE(pol$allow_singular_shift)
+        )
+      } else if (identical(pol$kind, "threshold")) {
+        act_w <- if (is.null(pol$waves)) all_waves else as.integer(pol$waves)
+        obj <- list(
+          exposure_type = "continuous", waves = as.integer(spec$waves),
+          kind = "threshold", lower = pol$lower, upper = pol$upper,
+          active_waves = act_w, allow_singular_shift = isTRUE(pol$allow_singular_shift)
+        )
+      } else {
+        # Custom user closures (policy_fn) cannot be canonically compared across environments
+        # without risking closure-captured data or literal leaks into manifest.json.
+        return(NA_character_)
+      }
+    } else {
+      obj <- list(
+        exposure_type = "discrete",
+        waves = as.integer(spec$waves),
+        exposure_domain = as.integer(exposure_domain),
+        compiled = compiled
+      )
+    }
+    as.character(jsonlite::toJSON(obj, auto_unbox = TRUE, digits = NA, null = "null"))
+  }
+
   metadata <- list(
     run_id = run_id,
     engine_version = ver_info$engine_version,
@@ -850,10 +889,20 @@
     n_participants = spec$n_participants,
     independent_units = spec$independent_units,
     sampling_unit = spec$sampling_unit,
+    cohort_design_digest = .margotrs_cohort_design_digest(
+      spec$participant_ids,
+      if (!is.null(spec$weight)) spec$data[[spec$weight]] else NULL,
+      spec$cluster_ids
+    ),
     outcomes = as.character(resolved_outcomes$all_outcomes),
     outcome_kinds = as.list(resolved_outcomes$outcome_kinds),
     policies = as.character(policy_names),
     reference = if (single_arm) NA_character_ else as.character(reference_name),
+    policy_definitions = setNames(
+      Map(policy_def_json, policies, compiled_policies),
+      policy_names
+    ),
+    reference_definition = if (single_arm) NA_character_ else policy_def_json(reference_policy, compiled_ref),
     exposure_type = .margotrs_or(spec$exposure_type, "discrete"),
     exposure_domain = as.integer(exposure_domain),
     censoring_only = isTRUE(spec$censoring_only),
@@ -1247,7 +1296,9 @@ margotrs_lmtp_positivity <- function(
 #'   `allow_in_repo = TRUE`).
 #' @param checkpoint_dir,law_store_dir Optional checkpoint and shared law store
 #'   directories (`law_store_dir` defaults to `file.path(out_dir, ".law_store")`).
-#' @param report_detail `"eif"` (default), `"compact"`, or `"full"`.
+#' @param report_detail `"eif"` (default), `"scores"` (retains compact arm
+#'   participant scores and outer fold membership alongside EIFs for
+#'   heterogeneity analyses), `"compact"`, or `"full"`.
 #' @param continue_on_outcome_error Logical flag (default `TRUE`).
 #' @param fail_on_degraded_exposure_law,fail_on_degraded_nuisance_law Logical
 #'   flags (default `TRUE`).
@@ -1284,7 +1335,7 @@ margotrs_lmtp_paired <- function(
   out_dir,
   checkpoint_dir = NULL,
   law_store_dir = NULL,
-  report_detail = c("eif", "compact", "full"),
+  report_detail = c("eif", "scores", "compact", "full"),
   continue_on_outcome_error = TRUE,
   fail_on_degraded_exposure_law = TRUE,
   fail_on_degraded_nuisance_law = TRUE,
@@ -1385,7 +1436,7 @@ margotrs_lmtp_policy_mean <- function(
   out_dir,
   checkpoint_dir = NULL,
   law_store_dir = NULL,
-  report_detail = c("eif", "compact", "full"),
+  report_detail = c("eif", "scores", "compact", "full"),
   retain_stage_predictions = FALSE,
   continue_on_outcome_error = TRUE,
   fail_on_degraded_exposure_law = TRUE,

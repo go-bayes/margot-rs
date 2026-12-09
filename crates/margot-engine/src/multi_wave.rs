@@ -22,7 +22,7 @@ use margot_core::{
 use margot_data::*;
 use margot_learners::ResponseKind;
 use margot_sdr::{
-    backward_step, evaluate_multi_wave_single_arm_with_detail, evaluate_multi_wave_with_detail,
+    backward_step, evaluate_multi_wave_single_arm_with_scores, evaluate_multi_wave_with_scores,
     MultiWaveArmPredictions, MultiWaveParticipant, MultiWaveSingleArmParticipant,
     SingleArmSpecification, Specification, StepFactor,
 };
@@ -410,28 +410,40 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
             }
         };
         let estimate = |raw: Box<RawValue>| match detail {
-            ReportDetail::Full => FullEstimate::deserialize(&*raw),
-            ReportDetail::Eif => EifEstimate::deserialize(&*raw),
-            ReportDetail::Compact => Estimate::deserialize(&*raw),
+            ReportDetail::Full => FullEstimate::deserialize(&*raw).map(|e| (e, false)),
+            ReportDetail::Eif | ReportDetail::Scores => EifEstimate::deserialize(&*raw),
+            ReportDetail::Compact => Estimate::deserialize(&*raw).map(|e| (e, false)),
         };
-        let natural = estimate(wire.natural)?;
-        let shift = estimate(wire.shift)?;
-        let contrast = estimate(wire.contrast)?;
-        if detail == ReportDetail::Eif {
-            if !contrast.unit_d.is_empty() {
+        let (natural, nat_has_ao) = estimate(wire.natural)?;
+        let (shift, sh_has_ao) = estimate(wire.shift)?;
+        let (contrast, con_has_ao) = estimate(wire.contrast)?;
+        if matches!(detail, ReportDetail::Eif | ReportDetail::Scores) {
+            if !contrast.unit_d.is_empty() || con_has_ao {
                 return Err(serde::de::Error::custom(
-                    "eif report contrast must not contain unit_d",
+                    "eif/scores report contrast must not contain unit_d or augmented_outcome",
                 ));
             }
             if wire.interval_unavailable_reasons.is_empty() {
                 if natural.unit_d.is_empty() || shift.unit_d.is_empty() {
                     return Err(serde::de::Error::custom(
-                        "eif report with eligible intervals requires non-empty arm unit_d",
+                        "eif/scores report with eligible intervals requires non-empty arm unit_d",
                     ));
                 }
             } else if !natural.unit_d.is_empty() || !shift.unit_d.is_empty() {
                 return Err(serde::de::Error::custom(
-                    "eif report with unavailable intervals must not contain unit_d",
+                    "eif/scores report with unavailable intervals must not contain unit_d",
+                ));
+            }
+            if detail == ReportDetail::Eif && (nat_has_ao || sh_has_ao) {
+                return Err(serde::de::Error::custom(
+                    "eif report must not contain augmented_outcome",
+                ));
+            }
+            if detail == ReportDetail::Scores
+                && (natural.augmented_outcome.is_empty() || shift.augmented_outcome.is_empty())
+            {
+                return Err(serde::de::Error::custom(
+                    "scores report requires non-empty arm augmented_outcome",
                 ));
             }
         }
@@ -456,8 +468,16 @@ impl TryFrom<ReportWire> for MultiWaveRunReport {
             sampling_unit: wire.sampling_unit,
             independent_units: wire.independent_units,
             fold_digest: wire.fold_digest,
-            outer_membership: resolve_map(wire.outer_membership, detail, "outer_membership")?,
-            cross_fitted_laws: resolve_map(wire.cross_fitted_laws, detail, "cross_fitted_laws")?,
+            outer_membership: resolve_map(
+                wire.outer_membership,
+                detail.keeps_scores(),
+                "outer_membership",
+            )?,
+            cross_fitted_laws: resolve_map(
+                wire.cross_fitted_laws,
+                detail.keeps_audit(),
+                "cross_fitted_laws",
+            )?,
             exposure_law_digests: wire.exposure_law_digests,
             exposure_content_digest: wire.exposure_content_digest,
             shared_law_digest: wire.shared_law_digest,
@@ -526,6 +546,8 @@ struct EifEstimateWire {
     confidence_interval: Option<[f64; 2]>,
     #[serde(flatten)]
     diagnostics: margot_sdr::EstimateDiagnostics,
+    #[serde(default, deserialize_with = "present_map")]
+    augmented_outcome: Option<BTreeMap<String, f64>>,
     #[serde(default)]
     unit_d: BTreeMap<String, f64>,
 }
@@ -534,19 +556,23 @@ struct EifEstimate;
 impl EifEstimate {
     fn deserialize<'de, D: serde::Deserializer<'de>>(
         de: D,
-    ) -> std::result::Result<Estimate, D::Error> {
+    ) -> std::result::Result<(Estimate, bool), D::Error> {
         let wire = EifEstimateWire::deserialize(de)?;
-        Ok(Estimate {
-            point: wire.point,
-            variance: wire.variance,
-            standard_error: wire.standard_error,
-            confidence_interval: wire.confidence_interval,
-            diagnostics: wire.diagnostics,
-            augmented_outcome: BTreeMap::new(),
-            participant_d: BTreeMap::new(),
-            unit_u: BTreeMap::new(),
-            unit_d: wire.unit_d,
-        })
+        let has_augmented_outcome = wire.augmented_outcome.is_some();
+        Ok((
+            Estimate {
+                point: wire.point,
+                variance: wire.variance,
+                standard_error: wire.standard_error,
+                confidence_interval: wire.confidence_interval,
+                diagnostics: wire.diagnostics,
+                augmented_outcome: wire.augmented_outcome.unwrap_or_default(),
+                participant_d: BTreeMap::new(),
+                unit_u: BTreeMap::new(),
+                unit_d: wire.unit_d,
+            },
+            has_augmented_outcome,
+        ))
     }
 }
 
@@ -558,18 +584,22 @@ struct EifEstimateView<'a> {
     confidence_interval: Option<[f64; 2]>,
     #[serde(flatten)]
     diagnostics: &'a margot_sdr::EstimateDiagnostics,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    augmented_outcome: Option<&'a BTreeMap<String, f64>>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     unit_d: &'a BTreeMap<String, f64>,
 }
 
-impl<'a> From<&'a Estimate> for EifEstimateView<'a> {
-    fn from(est: &'a Estimate) -> Self {
+impl<'a> EifEstimateView<'a> {
+    fn from_detail(est: &'a Estimate, include_scores: bool) -> Self {
         Self {
             point: est.point,
             variance: est.variance,
             standard_error: est.standard_error,
             confidence_interval: est.confidence_interval,
             diagnostics: &est.diagnostics,
+            augmented_outcome: (include_scores && !est.augmented_outcome.is_empty())
+                .then_some(&est.augmented_outcome),
             unit_d: &est.unit_d,
         }
     }
@@ -584,12 +614,12 @@ fn present_map<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 
 fn resolve_map<T>(
     map: Option<BTreeMap<String, T>>,
-    detail: ReportDetail,
+    required: bool,
     name: &'static str,
 ) -> serde_json::Result<BTreeMap<String, T>> {
     match map {
         Some(map) => Ok(map),
-        None if detail.is_full() => Err(serde::de::Error::missing_field(name)),
+        None if required => Err(serde::de::Error::missing_field(name)),
         None => Ok(BTreeMap::new()),
     }
 }
@@ -672,8 +702,10 @@ impl MultiWaveRunReport {
         row.serialize_entry("sampling_unit", &self.sampling_unit)?;
         row.serialize_entry("independent_units", &self.independent_units)?;
         row.serialize_entry("fold_digest", &self.fold_digest)?;
-        if full {
+        if detail.keeps_scores() {
             row.serialize_entry("outer_membership", &self.outer_membership)?;
+        }
+        if full {
             row.serialize_entry("cross_fitted_laws", &self.cross_fitted_laws)?;
             row.serialize_entry("learning", &self.learning)?;
         } else {
@@ -749,7 +781,12 @@ impl MultiWaveRunReport {
         ] {
             match detail {
                 ReportDetail::Full => row.serialize_entry(key, est)?,
-                ReportDetail::Eif => row.serialize_entry(key, &EifEstimateView::from(est))?,
+                ReportDetail::Eif => {
+                    row.serialize_entry(key, &EifEstimateView::from_detail(est, false))?
+                }
+                ReportDetail::Scores => {
+                    row.serialize_entry(key, &EifEstimateView::from_detail(est, true))?
+                }
                 ReportDetail::Compact => row.serialize_entry(key, &CompactEstimate::from(est))?,
             }
         }
@@ -945,26 +982,44 @@ impl TryFrom<SingleArmReportWire> for MultiWaveSingleArmRunReport {
         } else {
             MultiWaveFactorReport::deserialize(&*wire.policy_factors)?
         };
-        let policy = match detail {
-            ReportDetail::Full => FullEstimate::deserialize(&*wire.policy)?,
-            ReportDetail::Eif => EifEstimate::deserialize(&*wire.policy)?,
-            ReportDetail::Compact => Estimate::deserialize(&*wire.policy)?,
+        let (policy, pol_has_ao) = match detail {
+            ReportDetail::Full => FullEstimate::deserialize(&*wire.policy).map(|e| (e, false))?,
+            ReportDetail::Eif | ReportDetail::Scores => EifEstimate::deserialize(&*wire.policy)?,
+            ReportDetail::Compact => Estimate::deserialize(&*wire.policy).map(|e| (e, false))?,
         };
-        if detail == ReportDetail::Eif {
+        if matches!(detail, ReportDetail::Eif | ReportDetail::Scores) {
             if wire.interval_unavailable_reasons.is_empty() {
                 if policy.unit_d.is_empty() {
                     return Err(serde::de::Error::custom(
-                        "eif report with eligible intervals requires non-empty policy unit_d",
+                        "eif/scores report with eligible intervals requires non-empty policy unit_d",
                     ));
                 }
             } else if !policy.unit_d.is_empty() {
                 return Err(serde::de::Error::custom(
-                    "eif report with unavailable intervals must not contain unit_d",
+                    "eif/scores report with unavailable intervals must not contain unit_d",
+                ));
+            }
+            if detail == ReportDetail::Eif && pol_has_ao {
+                return Err(serde::de::Error::custom(
+                    "eif report must not contain augmented_outcome",
+                ));
+            }
+            if detail == ReportDetail::Scores && policy.augmented_outcome.is_empty() {
+                return Err(serde::de::Error::custom(
+                    "scores report requires non-empty policy augmented_outcome",
                 ));
             }
         }
-        let outer_membership = resolve_map(wire.outer_membership, detail, "outer_membership")?;
-        let cross_fitted_laws = resolve_map(wire.cross_fitted_laws, detail, "cross_fitted_laws")?;
+        let outer_membership = resolve_map(
+            wire.outer_membership,
+            detail.keeps_scores(),
+            "outer_membership",
+        )?;
+        let cross_fitted_laws = resolve_map(
+            wire.cross_fitted_laws,
+            detail.keeps_audit(),
+            "cross_fitted_laws",
+        )?;
         let stage_predictions = if wire.config.retain_stage_predictions {
             let map = wire
                 .stage_predictions
@@ -1119,8 +1174,10 @@ impl MultiWaveSingleArmRunReport {
         row.serialize_entry("sampling_unit", &self.sampling_unit)?;
         row.serialize_entry("independent_units", &self.independent_units)?;
         row.serialize_entry("fold_digest", &self.fold_digest)?;
-        if full {
+        if detail.keeps_scores() {
             row.serialize_entry("outer_membership", &self.outer_membership)?;
+        }
+        if full {
             row.serialize_entry("cross_fitted_laws", &self.cross_fitted_laws)?;
             if !self.stage_predictions.is_empty() {
                 row.serialize_entry("stage_predictions", &self.stage_predictions)?;
@@ -1193,7 +1250,10 @@ impl MultiWaveSingleArmRunReport {
         match detail {
             ReportDetail::Full => row.serialize_entry("policy", &self.policy)?,
             ReportDetail::Eif => {
-                row.serialize_entry("policy", &EifEstimateView::from(&self.policy))?
+                row.serialize_entry("policy", &EifEstimateView::from_detail(&self.policy, false))?
+            }
+            ReportDetail::Scores => {
+                row.serialize_entry("policy", &EifEstimateView::from_detail(&self.policy, true))?
             }
             ReportDetail::Compact => {
                 row.serialize_entry("policy", &CompactEstimate::from(&self.policy))?
@@ -3682,7 +3742,7 @@ impl MultiWaveRunConfig {
         } else {
             InferenceRequest::PointAllowed
         };
-        let result = evaluate_multi_wave_with_detail(
+        let result = evaluate_multi_wave_with_scores(
             Specification {
                 natural_arm: ARMS[0],
                 shifted_arm: ARMS[1],
@@ -3695,6 +3755,7 @@ impl MultiWaveRunConfig {
             config.outcome_kind,
             config.request_risk_ratio,
             detail.keeps_audit(),
+            detail.keeps_scores(),
             detail.keeps_eif(),
         )?;
         if config.inference == InferenceRequest::IntervalRequired
@@ -3764,7 +3825,7 @@ impl MultiWaveRunConfig {
                 sampling_unit,
                 independent_units: result.independent_units,
                 fold_digest: folds.row_digest().into(),
-                outer_membership: if detail.is_full() {
+                outer_membership: if detail.keeps_scores() {
                     folds.membership().map(|(id, f)| (id.into(), f)).collect()
                 } else {
                     BTreeMap::new()
@@ -3795,9 +3856,9 @@ impl MultiWaveRunConfig {
                 max_fraction_positive_above_cap,
                 trim_binding_warning,
                 interval_status,
-                natural: Estimate::from_sdr(result.natural),
-                shift: Estimate::from_sdr(result.shifted),
-                contrast: Estimate::from_sdr(result.contrast),
+                natural: Estimate::from_sdr_detail(result.natural, detail.keeps_audit()),
+                shift: Estimate::from_sdr_detail(result.shifted, detail.keeps_audit()),
+                contrast: Estimate::from_sdr_detail(result.contrast, detail.keeps_audit()),
                 arm_covariance: result.arm_covariance,
                 risk_ratio: result.risk_ratio,
                 interval_unavailable_reasons: result.interval_unavailable_reasons,
@@ -3964,7 +4025,7 @@ impl MultiWaveSingleArmRunConfig {
         } else {
             InferenceRequest::PointAllowed
         };
-        let result = evaluate_multi_wave_single_arm_with_detail(
+        let result = evaluate_multi_wave_single_arm_with_scores(
             SingleArmSpecification {
                 arm: ARMS_SINGLE[0],
                 trim: config.trim,
@@ -3975,6 +4036,7 @@ impl MultiWaveSingleArmRunConfig {
             sdr_inference,
             config.outcome_kind,
             detail.keeps_audit(),
+            detail.keeps_scores(),
             detail.keeps_eif(),
         )?;
         if config.inference == InferenceRequest::IntervalRequired
@@ -4071,7 +4133,7 @@ impl MultiWaveSingleArmRunConfig {
                 sampling_unit,
                 independent_units: result.independent_units,
                 fold_digest: folds.row_digest().into(),
-                outer_membership: if detail.is_full() {
+                outer_membership: if detail.keeps_scores() {
                     folds.membership().map(|(id, f)| (id.into(), f)).collect()
                 } else {
                     BTreeMap::new()
@@ -4103,7 +4165,7 @@ impl MultiWaveSingleArmRunConfig {
                 trim_binding_warning,
                 interval_status,
                 estimate_out_of_range,
-                policy: Estimate::from_sdr(result.estimate),
+                policy: Estimate::from_sdr_detail(result.estimate, detail.keeps_audit()),
                 interval_unavailable_reasons: result.interval_unavailable_reasons,
                 timings,
             },
@@ -4245,5 +4307,118 @@ mod tests {
             restored.config.fitting.report_detail = ReportDetail::Full;
             assert_eq!(serde_json::to_value(restored).unwrap(), encoded, "{path}");
         }
+    }
+
+    #[test]
+    fn eif_and_scores_report_wire_contracts() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/lmtp-two-wave-synthetic.json"
+        ))
+        .unwrap();
+        let factors = json!({"support": []});
+        let arm_eif = json!({"point": 1.0, "unit_d": {"u1": 0.1}});
+        let arm_scores = json!({"point": 1.0, "augmented_outcome": {"p1": 1.0}, "unit_d": {"u1": 0.1}});
+        let arm_scores_pt = json!({"point": 1.0, "augmented_outcome": {"p1": 1.0}});
+        let contrast_ok = json!({"point": 0.0});
+
+        let mut paired_eif = json!({
+            "schema_version": 2, "status": "completed_with_interval", "engine_version": env!("CARGO_PKG_VERSION"),
+            "occasions": 2, "nesting_mode": "full", "effective_nesting_depth": 1, "recursion": "indexed_backward_sdr_v2",
+            "config": fixture["config"], "cohort_digest": "", "domain": [0, 1], "policy_images": [[0, 1], [1, 1]],
+            "regularisation_status": "untrimmed", "regularisation_note": null,
+            "sampling_unit": "participant", "independent_units": 1, "fold_digest": "", "shared_law_digest": "",
+            "natural_factors": factors, "shift_factors": factors, "training_factors": [],
+            "natural": arm_eif, "shift": arm_eif, "contrast": contrast_ok,
+            "interval_unavailable_reasons": [], "learning": []
+        });
+        paired_eif["config"]["report_detail"] = json!("eif");
+        assert!(serde_json::from_value::<MultiWaveRunReport>(paired_eif.clone()).is_ok());
+
+        // Paired Eif rejects explicit empty augmented_outcome on arms and contrast, plus unknown fields.
+        for arm in ["natural", "shift", "contrast"] {
+            let mut bad = paired_eif.clone();
+            bad[arm]["augmented_outcome"] = json!({});
+            let err = serde_json::from_value::<MultiWaveRunReport>(bad).unwrap_err();
+            assert!(err.to_string().contains("augmented_outcome"), "{arm}: {err}");
+        }
+        let mut bad_unknown = paired_eif.clone();
+        bad_unknown["natural"]["unexpected_field"] = json!(1);
+        assert!(serde_json::from_value::<MultiWaveRunReport>(bad_unknown).is_err());
+
+        // Paired Scores round-trips cleanly (with intervals and with point_only), rejects missing/empty arm scores & contrast scores.
+        let mut paired_scores = paired_eif.clone();
+        paired_scores["config"]["report_detail"] = json!("scores");
+        paired_scores["outer_membership"] = json!({"p1": 0});
+        paired_scores["natural"] = arm_scores.clone();
+        paired_scores["shift"] = arm_scores.clone();
+        let decoded = serde_json::from_value::<MultiWaveRunReport>(paired_scores.clone()).unwrap();
+        let roundtrip = serde_json::to_value(&decoded).unwrap();
+        assert!(serde_json::from_value::<MultiWaveRunReport>(roundtrip).is_ok());
+
+        for arm in ["natural", "shift"] {
+            let mut missing = paired_scores.clone();
+            missing[arm].as_object_mut().unwrap().remove("augmented_outcome");
+            assert!(serde_json::from_value::<MultiWaveRunReport>(missing).is_err(), "{arm} missing");
+            let mut empty = paired_scores.clone();
+            empty[arm]["augmented_outcome"] = json!({});
+            assert!(serde_json::from_value::<MultiWaveRunReport>(empty).is_err(), "{arm} empty");
+        }
+        let mut bad_con = paired_scores.clone();
+        bad_con["contrast"]["augmented_outcome"] = json!({});
+        assert!(serde_json::from_value::<MultiWaveRunReport>(bad_con).is_err());
+
+        let mut paired_scores_pt = paired_scores.clone();
+        paired_scores_pt["status"] = json!("completed_point_only");
+        paired_scores_pt["interval_unavailable_reasons"] = json!(["point_only_requested"]);
+        paired_scores_pt["natural"] = arm_scores_pt.clone();
+        paired_scores_pt["shift"] = arm_scores_pt.clone();
+        let decoded_pt = serde_json::from_value::<MultiWaveRunReport>(paired_scores_pt).unwrap();
+        let roundtrip_pt = serde_json::to_value(&decoded_pt).unwrap();
+        assert!(roundtrip_pt["natural"].get("unit_d").is_none());
+        assert!(serde_json::from_value::<MultiWaveRunReport>(roundtrip_pt).is_ok());
+
+        // Single-arm Eif and Scores contracts (including point_only round-trip).
+        let mut single_eif = json!({
+            "schema_version": 2, "estimation_mode": "single_arm", "status": "completed_with_interval",
+            "engine_version": env!("CARGO_PKG_VERSION"), "occasions": 2, "nesting_mode": "full",
+            "effective_nesting_depth": 1, "recursion": "indexed_backward_sdr_v2",
+            "config": fixture["config"], "cohort_digest": "", "domain": [0, 1], "policy_image": [1, 1],
+            "regularisation_status": "untrimmed", "regularisation_note": null,
+            "sampling_unit": "participant", "independent_units": 1, "fold_digest": "", "shared_law_digest": "",
+            "policy_factors": factors, "training_factors": [], "learning": [],
+            "policy": arm_eif, "interval_unavailable_reasons": [], "timings": null
+        });
+        single_eif["config"]["report_detail"] = json!("eif");
+        assert!(serde_json::from_value::<MultiWaveSingleArmRunReport>(single_eif.clone()).is_ok());
+
+        let mut single_eif_ao = single_eif.clone();
+        single_eif_ao["policy"]["augmented_outcome"] = json!({});
+        let err = serde_json::from_value::<MultiWaveSingleArmRunReport>(single_eif_ao).unwrap_err();
+        assert!(err.to_string().contains("augmented_outcome"), "{err}");
+
+        let mut single_eif_unknown = single_eif.clone();
+        single_eif_unknown["policy"]["unexpected_field"] = json!(true);
+        assert!(serde_json::from_value::<MultiWaveSingleArmRunReport>(single_eif_unknown).is_err());
+
+        let mut single_scores = single_eif.clone();
+        single_scores["config"]["report_detail"] = json!("scores");
+        single_scores["outer_membership"] = json!({"p1": 0});
+        single_scores["policy"] = arm_scores;
+        let dec_s = serde_json::from_value::<MultiWaveSingleArmRunReport>(single_scores.clone()).unwrap();
+        let rt_s = serde_json::to_value(&dec_s).unwrap();
+        assert!(serde_json::from_value::<MultiWaveSingleArmRunReport>(rt_s).is_ok());
+
+        let mut single_scores_empty = single_scores.clone();
+        single_scores_empty["policy"]["augmented_outcome"] = json!({});
+        assert!(serde_json::from_value::<MultiWaveSingleArmRunReport>(single_scores_empty).is_err());
+
+        let mut single_scores_pt = single_scores;
+        single_scores_pt["status"] = json!("completed_point_only");
+        single_scores_pt["interval_unavailable_reasons"] = json!(["point_only_requested"]);
+        single_scores_pt["policy"] = arm_scores_pt;
+        let dec_spt = serde_json::from_value::<MultiWaveSingleArmRunReport>(single_scores_pt).unwrap();
+        let rt_spt = serde_json::to_value(&dec_spt).unwrap();
+        assert!(rt_spt["policy"].get("unit_d").is_none());
+        assert!(serde_json::from_value::<MultiWaveSingleArmRunReport>(rt_spt).is_ok());
     }
 }

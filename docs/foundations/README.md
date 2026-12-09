@@ -11,6 +11,8 @@ The first profile uses two exposure occasions, a three-level ordinal exposure, a
 
 For discrete-time survival and competing-risks cumulative incidence, see [Discrete-time survival and competing risks](survival.md). The derivation covers absorbing risk sets, single-pass stage-one laws, backward SDR, RMST/RMTL influence functions and monotone curve projection.
 
+For conditional effects by baseline characteristics, see [Subgroup effects and prespecified curves](baseline-policy-heterogeneity.md). The proofs cover participant scores, fitted nuisance functions, subgroup contrasts, clustered projection inference, held-out policy-value evaluation and prioritisation curves.
+
 For the Rust components and tests that implement these specifications, see the [implementation and test catalogue](../implementation/progress-and-test-catalogue.md).
 
 ## Requirements and corresponding tests

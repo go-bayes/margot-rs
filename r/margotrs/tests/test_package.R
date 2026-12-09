@@ -1332,6 +1332,1075 @@ test_live_workflows <- function(root) {
     margotrs_eif(fit_surv_b, horizon = 2L, arm = "shift"),
     margotrs_eif(fit_surv_b, horizon = 2L, arm = "shifted")
   ))
+  # Survival fits must be rejected cleanly by margotrs_scores()
+  expect_error(margotrs_scores(fit_surv_b, outcome = "y"), "survival")
+
+  # Baseline policy heterogeneity: streaming scores, subgroups, curve projections, and guards
+  set.seed(20261208L)
+  n_cl <- 70L
+  cl_vec <- rep(seq_len(n_cl), each = 2L)
+  n_h <- length(cl_vec)
+  age <- stats::runif(n_h, -1, 1)
+  w_h <- 1 + 0.5 * age
+  a1_h <- sample(0:2, n_h, replace = TRUE)
+  mid_h <- 0.5 * a1_h + stats::rnorm(n_h)
+  a2_h <- sample(0:2, n_h, replace = TRUE)
+  u_int <- stats::rnorm(n_cl)[cl_vec]
+  u_slp <- stats::rnorm(n_cl, sd = 0.4)[cl_vec]
+  y_var <- 0.4 * age + 0.6 * a1_h + 0.4 * mid_h + u_int + (0.4 + u_slp + 0.9 * age + 1.1 * pmax(age, 0)) * a2_h + stats::rnorm(n_h, sd = 0.3)
+  y_con <- 0.4 * age + 0.6 * a1_h + 0.4 * mid_h + u_int + 0.5 * a2_h + stats::rnorm(n_h, sd = 0.3)
+  r2_h <- stats::rbinom(n_h, 1L, 0.92)
+  obs_h <- r2_h * stats::rbinom(n_h, 1L, 0.92)
+  mid_h[r2_h == 0L] <- NA_real_
+  a2_h[r2_h == 0L] <- NA_integer_
+  y_var[obs_h == 0L] <- NA_real_
+  y_con[obs_h == 0L] <- NA_real_
+  # Include numeric ID >= 100000 to verify exact %.17g formatting (not scientific "1e+05")
+  df_het <- data.frame(
+    id = 100000L + seq_len(n_h),
+    cluster = cl_vec,
+    age = age,
+    grp = factor(ifelse(age < 0, "lower", "higher"), levels = c("lower", "higher")),
+    weight = w_h,
+    a1 = a1_h, r2 = r2_h, mid = mid_h, a2 = a2_h,
+    obs = obs_h, y_var = y_var, y_con = y_con,
+    stringsAsFactors = FALSE
+  )
+  spec_het <- margotrs_lmtp_spec(
+    data = df_het[c("id", "cluster", "age", "weight", "a1", "r2", "mid", "a2")],
+    id = "id", cluster = "cluster", weight = "weight",
+    weight_dependencies = "age", weight_mechanism = "known_baseline_rule",
+    exposures = c("a1", "a2"), exposure_domain = 0:2,
+    baseline = "age", time_varying = list("mid"), censoring = "r2"
+  )
+  lrn_het <- margotrs_lmtp_learners(
+    preset = "linear",
+    exposure = list(list(algorithm = "mean")),
+    observation = list(list(algorithm = "mean"))
+  )
+  fit_het_full <- margotrs_lmtp_paired(
+    spec = spec_het, outcomes = c("y_var", "y_con"),
+    outcome_kinds = c(y_var = "continuous", y_con = "continuous"),
+    policies = list(up = margotrs_lmtp_policy_shift(1L), always2 = margotrs_lmtp_policy_static(2L)),
+    outcome_data = df_het[c("id", "y_var", "y_con", "obs")],
+    final_masks = "obs", learners = lrn_het,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "het_full"), report_detail = "full", bin = bin
+  )
+  fit_het_eif <- margotrs_lmtp_paired(
+    spec = spec_het, outcomes = "y_var",
+    outcome_kinds = c(y_var = "continuous"),
+    policies = list(up = margotrs_lmtp_policy_shift(1L)),
+    outcome_data = df_het[c("id", "y_var", "obs")],
+    final_masks = "obs", learners = lrn_het,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "het_eif"), report_detail = "eif", bin = bin
+  )
+  fit_het_trim <- margotrs_lmtp_paired(
+    spec = spec_het, outcomes = "y_var",
+    outcome_kinds = c(y_var = "continuous"),
+    policies = list(up = margotrs_lmtp_policy_shift(1L)),
+    outcome_data = df_het[c("id", "y_var", "obs")],
+    final_masks = "obs", learners = lrn_het,
+    folds = 2L, inner_folds = 2L, trim = 0.95, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "het_trim"), report_detail = "full", bin = bin
+  )
+  fit_het_single <- margotrs_lmtp_policy_mean(
+    spec = spec_het, outcomes = "y_var",
+    outcome_kinds = c(y_var = "continuous"),
+    policies = list(up = margotrs_lmtp_policy_shift(1L)),
+    outcome_data = df_het[c("id", "y_var", "obs")],
+    final_masks = "obs", learners = lrn_het,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "het_single"), report_detail = "full", bin = bin
+  )
+
+  # 1. Streaming score extraction, action_scores contract, and refusal guards
+  expect_error(margotrs_scores(fit_het_eif, outcome = "y_var", bin = bin), "absent or empty")
+  expect_error(margotrs_scores(fit_het_trim, outcome = "y_var", bin = bin), "refusing trimmed scores")
+  sc_trim <- margotrs_scores(fit_het_trim, outcome = "y_var", allow_trimmed = TRUE, bin = bin)
+  stopifnot(sc_trim$trim == 0.95)
+  sc_up <- margotrs_scores(fit_het_full, outcome = "y_var", policy = "up", bin = bin)
+  stopifnot(
+    inherits(sc_up, "margotrs_scores"),
+    length(sc_up$id) == n_h,
+    "100001" %in% sc_up$id,
+    identical(colnames(sc_up$action_scores), c("control", "treated")),
+    identical(unname(sc_up$action_labels), c("natural", "up")),
+    max(abs(sc_up$score - (sc_up$action_scores[, "treated"] - sc_up$action_scores[, "control"]))) < 1e-12,
+    length(sc_up$outer_membership) == n_h
+  )
+  # Policy-vs-policy contrast scores within the same fit
+  sc_pvp <- margotrs_scores(fit_het_full, outcome = "y_var", policy = "always2", reference = "up", bin = bin)
+  stopifnot(
+    identical(sc_pvp$marginal_source, "reconstructed_from_arms"),
+    identical(unname(sc_pvp$action_labels), c("up", "always2"))
+  )
+  # Single-arm score extraction
+  sc_sa <- margotrs_scores(fit_het_single, outcome = "y_var", policy = "up", bin = bin)
+  stopifnot(identical(sc_sa$estimand, "policy_mean"), is.null(sc_sa$action_scores))
+
+  # 2. Subgroups: row-order invariance, exact reconciliation, prototype equivalence, and guards
+  df_rev <- df_het[rev(seq_len(nrow(df_het))), ]
+  sg <- margotrs_subgroups(
+    sc_up, data = df_rev, group = "grp", id = "id", weight = "weight", cluster = "cluster"
+  )
+  stopifnot(
+    inherits(sg, "margotrs_subgroups"),
+    identical(sg$groups$group, c("lower", "higher")),
+    identical(sg$contrasts$contrast, "higher - lower"),
+    abs(sg$reconciliation$decomposition_residual) < 1e-12,
+    sg$reconciliation$point_gap < 1e-12,
+    sg$reconciliation$se_gap < 1e-12,
+    is.finite(sg$contrasts$covariance[[1L]]),
+    all(is.finite(sg$groups$effective_n)),
+    abs(sum(sg$groups$target_share) - 1) < 1e-12
+  )
+  # Compare directly against direct normal-equation cluster-sandwich projection
+  ref_project <- function(B, y, w, cl) {
+    bread <- solve(crossprod(B, w * B))
+    coef <- drop(bread %*% crossprod(B, w * y))
+    tot <- rowsum(B * (w * (y - drop(B %*% coef))), cl)
+    g <- nrow(tot)
+    list(coef = coef, vcov = bread %*% crossprod(tot) %*% bread * g / (g - 1))
+  }
+  ord_ref <- match(sc_up$id, sprintf("%.17g", df_het$id))
+  df_ord <- df_het[ord_ref, ]
+  ref_sg <- ref_project(cbind(df_ord$grp == "lower", df_ord$grp == "higher") * 1, sc_up$score, df_ord$weight, df_ord$cluster)
+  stopifnot(
+    identical(sg$reconciliation$input_verified, "design_digest"),
+    all(sg$groups$interval_status == "nominal_fitted_score"),
+    max(abs(sg$groups$estimate - ref_sg$coef)) < 1e-12,
+    max(abs(unname(sg$vcov) - unname(ref_sg$vcov))) < 1e-12,
+    abs(sg$contrasts$std_error[[1L]] - sqrt(drop(c(-1, 1) %*% ref_sg$vcov %*% c(-1, 1)))) < 1e-12
+  )
+  # Design digest rejects participant-level weight swap and within-fold cluster swap
+  df_swap_w <- df_het
+  df_swap_w$weight[c(1L, 2L)] <- df_swap_w$weight[c(2L, 1L)]
+  expect_error(margotrs_subgroups(sc_up, data = df_swap_w, group = "grp", id = "id", weight = "weight", cluster = "cluster"),
+               "weights or cluster membership")
+  df_swap_cl <- df_het
+  # Swap two participants within the same outer fold across two clusters
+  f0_ids <- sc_up$id[sc_up$outer_membership == sc_up$outer_membership[[1L]]]
+  f0_rows <- match(f0_ids, sprintf("%.17g", df_swap_cl$id))
+  c_a <- df_swap_cl$cluster[f0_rows[[1L]]]
+  other_row <- f0_rows[which(df_swap_cl$cluster[f0_rows] != c_a)[[1L]]]
+  df_swap_cl$cluster[c(f0_rows[[1L]], other_row)] <- df_swap_cl$cluster[c(other_row, f0_rows[[1L]])]
+  expect_error(margotrs_subgroups(sc_up, data = df_swap_cl, group = "grp", id = "id", weight = "weight", cluster = "cluster"),
+               "weights or cluster membership")
+  # Wrong weights / missing cluster / unused ... arguments fail loudly
+  expect_error(margotrs_subgroups(sc_up, data = df_rev, group = "grp", id = "id", cluster = "cluster"), "weights or cluster")
+  expect_error(margotrs_subgroups(sc_up, data = df_rev, group = "grp", id = "id", weight = "weight"), "cluster column is required")
+  expect_error(margotrs_subgroups(sc_up, data = df_rev, group = "grp", id = "id", weight = "weight", cluster = "cluster", bogus = 1),
+               "unexpected unused argument")
+  # arm = "natural" forwarded cleanly through margotrs_subgroups and margotrs_curve
+  sg_nat <- margotrs_subgroups(fit_het_full, data = df_het, group = "grp", id = "id", weight = "weight", cluster = "cluster",
+                               outcome = "y_var", policy = "up", arm = "natural", bin = bin)
+  stopifnot(all(sg_nat$groups$estimand == "policy_mean"), identical(sg_nat$metadata$policy, "natural"))
+  # Custom subgroup contrast list, matrix, and "none"
+  sg_list <- margotrs_subgroups(sc_up, data = df_het, group = "grp", id = "id", weight = "weight", cluster = "cluster",
+                                contrasts = list(hi_lo = c("higher", "lower")))
+  stopifnot(identical(sg_list$contrasts$contrast, "hi_lo"), abs(sg_list$contrasts$estimate - sg$contrasts$estimate) < 1e-12)
+  cm <- matrix(c(-1, 1), nrow = 1L, dimnames = list("m_hi_lo", c("lower", "higher")))
+  sg_mat <- margotrs_subgroups(sc_up, data = df_het, group = "grp", id = "id", weight = "weight", cluster = "cluster", contrasts = cm)
+  stopifnot(identical(sg_mat$contrasts$contrast, "m_hi_lo"), abs(sg_mat$contrasts$estimate - sg$contrasts$estimate) < 1e-12)
+  sg_none <- margotrs_subgroups(sc_up, data = df_het, group = "grp", id = "id", weight = "weight", cluster = "cluster", contrasts = "none")
+  stopifnot(nrow(sg_none$contrasts) == 0L)
+  # Sparse group (only 1 cluster) marks that group & its contrasts unavailable while keeping others valid
+  df_sparse <- df_het
+  df_sparse$grp3 <- as.character(df_sparse$grp)
+  df_sparse$grp3[df_sparse$cluster == 1L] <- "singleton"
+  sg_sparse <- margotrs_subgroups(sc_up, data = df_sparse, group = "grp3", id = "id", weight = "weight", cluster = "cluster")
+  row_sing <- sg_sparse$groups[sg_sparse$groups$group == "singleton", ]
+  row_hi <- sg_sparse$groups[sg_sparse$groups$group == "higher", ]
+  stopifnot(
+    is.finite(row_sing$estimate),
+    is.na(row_sing$std_error),
+    identical(row_sing$interval_status, "unavailable"),
+    grepl("too_few_units", row_sing$unavailable_reasons, fixed = TRUE),
+    is.finite(row_hi$std_error)
+  )
+  # Missing group labels refused by default, retained as "(missing)" stratum on opt-in
+  df_na <- df_het
+  df_na$grp[1:4] <- NA
+  expect_error(margotrs_subgroups(sc_up, data = df_na, group = "grp", id = "id", weight = "weight", cluster = "cluster"), "missing value")
+  sg_na <- margotrs_subgroups(sc_up, data = df_na, group = "grp", id = "id", weight = "weight", cluster = "cluster", na_action = "stratum")
+  stopifnot(
+    "(missing)" %in% sg_na$groups$group,
+    abs(sg_na$reconciliation$decomposition_residual) < 1e-12,
+    sg_na$reconciliation$missing_group_n == 4L
+  )
+  # Trimmed scores never report nominal
+  sg_trim <- margotrs_subgroups(sc_trim, data = df_het, group = "grp", id = "id", weight = "weight", cluster = "cluster", allow_trimmed = TRUE)
+  stopifnot(all(!grepl("^nominal", sg_trim$groups$interval_status)), all(!grepl("^nominal", sg_trim$contrasts$interval_status)))
+  # Single-arm subgroup policy means (p_value NA on means, finite on contrast)
+  sg_sa <- margotrs_subgroups(sc_sa, data = df_het, group = "grp", id = "id", weight = "weight", cluster = "cluster")
+  stopifnot(
+    all(sg_sa$groups$estimand == "policy_mean"),
+    all(is.na(sg_sa$groups$p_value)),
+    is.finite(sg_sa$contrasts$p_value[[1L]]),
+    abs(sg_sa$reconciliation$decomposition_residual) < 1e-12
+  )
+  # Policy-vs-policy subgroups reconcile both arms cleanly
+  sg_pvp <- margotrs_subgroups(sc_pvp, data = df_het, group = "grp", id = "id", weight = "weight", cluster = "cluster")
+  stopifnot(abs(sg_pvp$reconciliation$decomposition_residual) < 1e-12, sg_pvp$reconciliation$point_gap < 1e-10)
+  # Cross-fit ref = contrast (valid + incompatible fold/seed rejection + point_only no-warning check)
+  fit_het_single2 <- margotrs_lmtp_policy_mean(
+    spec = spec_het, outcomes = "y_var", outcome_kinds = c(y_var = "continuous"),
+    policies = list(always2 = margotrs_lmtp_policy_static(2L)),
+    outcome_data = df_het[c("id", "y_var", "obs")], final_masks = "obs", learners = lrn_het,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "het_single2"), report_detail = "full", bin = bin
+  )
+  sc_xfit <- margotrs_scores(fit_het_single2, ref = fit_het_single, outcome = "y_var",
+                             policy = "always2", reference = "up", bin = bin)
+  sg_xfit <- margotrs_subgroups(sc_xfit, data = df_het, group = "grp", id = "id", weight = "weight", cluster = "cluster")
+  stopifnot(abs(sg_xfit$reconciliation$decomposition_residual) < 1e-12, sg_xfit$reconciliation$point_gap < 1e-10)
+  fit_het_badseed <- margotrs_lmtp_policy_mean(
+    spec = spec_het, outcomes = "y_var", outcome_kinds = c(y_var = "continuous"),
+    policies = list(always2 = margotrs_lmtp_policy_static(2L)),
+    outcome_data = df_het[c("id", "y_var", "obs")], final_masks = "obs", learners = lrn_het,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 99L, threads = 1L,
+    out_dir = file.path(root, "het_badseed"), report_detail = "full", bin = bin
+  )
+  expect_error(
+    margotrs_scores(fit_het_badseed, ref = fit_het_single, outcome = "y_var", policy = "always2", reference = "up", bin = bin),
+    "different cohorts, folds"
+  )
+  # point_only unavailable intervals must suppress SEs cleanly without max() warnings
+  fit_het_pt1 <- margotrs_lmtp_policy_mean(
+    spec = spec_het, outcomes = "y_var", outcome_kinds = c(y_var = "continuous"),
+    policies = list(up = margotrs_lmtp_policy_shift(1L)),
+    outcome_data = df_het[c("id", "y_var", "obs")], final_masks = "obs", learners = lrn_het,
+    folds = 2L, inner_folds = 2L, trim = 1.0, inference = "point_only", seed = 42L, threads = 1L,
+    out_dir = file.path(root, "het_pt1"), report_detail = "full", bin = bin
+  )
+  fit_het_pt2 <- margotrs_lmtp_policy_mean(
+    spec = spec_het, outcomes = "y_var", outcome_kinds = c(y_var = "continuous"),
+    policies = list(always2 = margotrs_lmtp_policy_static(2L)),
+    outcome_data = df_het[c("id", "y_var", "obs")], final_masks = "obs", learners = lrn_het,
+    folds = 2L, inner_folds = 2L, trim = 1.0, inference = "point_only", seed = 42L, threads = 1L,
+    out_dir = file.path(root, "het_pt2"), report_detail = "full", bin = bin
+  )
+  sc_pt <- margotrs_scores(fit_het_pt2, ref = fit_het_pt1, outcome = "y_var", policy = "always2", reference = "up", bin = bin)
+  sg_pt <- withCallingHandlers(
+    margotrs_subgroups(sc_pt, data = df_het, group = "grp", id = "id", weight = "weight", cluster = "cluster"),
+    warning = function(w) stop("unexpected warning on point_only contrast: ", conditionMessage(w))
+  )
+  stopifnot(all(sg_pt$groups$interval_status == "unavailable"), all(is.na(sg_pt$groups$std_error)))
+  # Participant-level (unclustered) sampling + rejecting grouping cluster column
+  spec_uncl <- margotrs_lmtp_spec(
+    data = df_het[c("id", "age", "weight", "a1", "r2", "mid", "a2")],
+    id = "id", weight = "weight",
+    weight_dependencies = "age", weight_mechanism = "known_baseline_rule",
+    exposures = c("a1", "a2"), exposure_domain = 0:2,
+    baseline = "age", time_varying = list("mid"), censoring = "r2"
+  )
+  fit_uncl <- margotrs_lmtp_paired(
+    spec = spec_uncl, outcomes = "y_var", outcome_kinds = c(y_var = "continuous"),
+    policies = list(up = margotrs_lmtp_policy_shift(1L)),
+    outcome_data = df_het[c("id", "y_var", "obs")], final_masks = "obs", learners = lrn_het,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "het_uncl"), report_detail = "full", bin = bin
+  )
+  sg_uncl <- margotrs_subgroups(fit_uncl$paths$out_dir, data = df_het, group = "grp", id = "id",
+                                weight = "weight", outcome = "y_var", policy = "up", bin = bin)
+  stopifnot(identical(sg_uncl$reconciliation$sampling_unit, "participant"), sg_uncl$reconciliation$point_gap < 1e-12)
+  expect_error(
+    margotrs_subgroups(fit_uncl, data = df_het, group = "grp", id = "id", weight = "weight",
+                       cluster = "cluster", outcome = "y_var", policy = "up", bin = bin),
+    "participant-level sampling"
+  )
+
+  # 3. Curve projections: linear default, hinge equivalence, ns boundary check, extrapolation,
+  #    1-cluster curve support, custom basis invariance, rank/span guards, and print methods
+  grid_at <- c(-0.75, 0, 0.75)
+  cv_lin <- margotrs_curve(sc_up, data = df_rev, modifier = "age", at = grid_at,
+                           id = "id", weight = "weight", cluster = "cluster")
+  stopifnot(identical(cv_lin$metadata$basis, "linear"), all(cv_lin$grid$interval_status == "nominal_fitted_score"))
+  cv_hinge <- margotrs_curve(
+    sc_up, data = df_rev, modifier = "age", at = grid_at, basis = "hinge", knots = 0,
+    contrasts = list(high_vs_low = c(0.75, -0.75)),
+    id = "id", weight = "weight", cluster = "cluster"
+  )
+  B_ref <- cbind(1, df_ord$age, pmax(df_ord$age, 0))
+  ref_cv <- ref_project(B_ref, sc_up$score, df_ord$weight, df_ord$cluster)
+  B_at_ref <- cbind(1, grid_at, pmax(grid_at, 0))
+  ref_wald <- drop(crossprod(ref_cv$coef[2:3], solve(ref_cv$vcov[2:3, 2:3], ref_cv$coef[2:3])))
+  stopifnot(
+    inherits(cv_hinge, "margotrs_curve"),
+    max(abs(cv_hinge$grid$estimate - drop(B_at_ref %*% ref_cv$coef))) < 1e-12,
+    max(abs(cv_hinge$grid$std_error - sqrt(diag(B_at_ref %*% ref_cv$vcov %*% t(B_at_ref))))) < 1e-12,
+    abs(cv_hinge$constancy_test$statistic - ref_wald) < 1e-10,
+    cv_hinge$constancy_test$df == 2L,
+    nrow(cv_hinge$contrasts) == 1L,
+    abs(cv_hinge$contrasts$estimate[[1L]] - (cv_hinge$grid$estimate[[3L]] - cv_hinge$grid$estimate[[1L]])) < 1e-12
+  )
+  # Extrapolation outside observed range is flagged
+  cv_ext <- margotrs_curve(sc_up, data = df_het, modifier = "age", at = c(0, 2.5), basis = "linear",
+                           contrasts = list(out = c(2.5, 0)), id = "id", weight = "weight", cluster = "cluster")
+  stopifnot(isFALSE(cv_ext$grid$extrapolated[[1L]]), isTRUE(cv_ext$grid$extrapolated[[2L]]),
+            identical(cv_ext$grid$interval_status[[2L]], "approximate_extrapolation"),
+            isTRUE(cv_ext$contrasts$extrapolated[[1L]]),
+            identical(cv_ext$contrasts$interval_status[[1L]], "approximate_extrapolation"))
+  # Curve point supported by 1 cluster is marked unavailable (matching subgroup sparse-cluster guard)
+  df_c1 <- df_het
+  df_c1$ind <- ifelse(df_c1$cluster == 1L, 1.0, 0.0)
+  cv_1cl <- margotrs_curve(sc_up, data = df_c1, modifier = "ind", at = c(0, 1),
+                           basis = function(v) cbind(other = as.numeric(v == 0), one = as.numeric(v == 1)),
+                           id = "id", weight = "weight", cluster = "cluster")
+  stopifnot(
+    cv_1cl$grid$contributing_clusters[[2L]] == 1L,
+    identical(cv_1cl$grid$interval_status[[2L]], "unavailable"),
+    is.na(cv_1cl$grid$std_error[[2L]]),
+    is.finite(cv_1cl$grid$std_error[[1L]])
+  )
+  # Natural spline requires explicit boundary_knots
+  expect_error(
+    margotrs_curve(sc_up, data = df_het, modifier = "age", at = grid_at, basis = "ns", knots = 0,
+                   id = "id", weight = "weight", cluster = "cluster"),
+    "boundary_knots"
+  )
+  cv_ns <- margotrs_curve(
+    sc_up, data = df_het, modifier = "age", at = grid_at, basis = "ns", knots = 0,
+    boundary_knots = c(-1, 1), id = "id", weight = "weight", cluster = "cluster"
+  )
+  stopifnot(all(is.finite(cv_ns$grid$estimate)), all(is.finite(cv_ns$grid$std_error)), is.finite(cv_ns$constancy_test$p_value))
+  # Reparametrisation invariance of constancy Wald test (implicit-intercept custom basis)
+  custom_implicit <- function(v) cbind(a = 1 - pmax(v, 0), b = pmax(v, 0), c = v)
+  cv_imp <- margotrs_curve(
+    sc_up, data = df_het, modifier = "age", at = grid_at, basis = custom_implicit,
+    id = "id", weight = "weight", cluster = "cluster"
+  )
+  stopifnot(
+    max(abs(cv_imp$grid$estimate - cv_hinge$grid$estimate)) < 1e-11,
+    abs(cv_imp$constancy_test$statistic - cv_hinge$constancy_test$statistic) < 1e-9
+  )
+  # Custom basis without constant in span marks constancy_test unavailable; rank-deficient basis errors
+  cv_nospan <- margotrs_curve(sc_up, data = df_het, modifier = "age", at = grid_at,
+                              basis = function(v) cbind(lin = v, sq = v * v),
+                              id = "id", weight = "weight", cluster = "cluster")
+  stopifnot(identical(cv_nospan$constancy_test$status, "unavailable"),
+            identical(cv_nospan$constancy_test$unavailable_reasons, "constant_not_in_basis_span"))
+  expect_error(
+    margotrs_curve(sc_up, data = df_het, modifier = "age", at = grid_at,
+                   basis = function(v) cbind(a = 1, b = v, c = 2 * v),
+                   id = "id", weight = "weight", cluster = "cluster"),
+    "rank-deficient"
+  )
+  # Print methods and character-path dispatch run cleanly
+  stopifnot(
+    length(utils::capture.output(print(sc_up))) >= 3L,
+    length(utils::capture.output(print(sg))) >= 3L,
+    length(utils::capture.output(print(cv_hinge))) >= 3L
+  )
+  cv_path <- margotrs_curve(fit_het_full$paths$out_dir, data = df_het, modifier = "age", at = grid_at,
+                            outcome = "y_var", policy = "up", id = "id", weight = "weight", cluster = "cluster", bin = bin)
+  stopifnot(max(abs(cv_path$grid$estimate - cv_lin$grid$estimate)) < 1e-12)
+
+  # 4. report_detail = "scores": exact parity with "full" on scores, subgroups, curves, and EIF
+  fit_het_scores <- margotrs_lmtp_paired(
+    spec = spec_het, outcomes = c("y_var", "y_con"),
+    outcome_kinds = c(y_var = "continuous", y_con = "continuous"),
+    policies = list(up = margotrs_lmtp_policy_shift(1L)),
+    outcome_data = df_het[c("id", "y_var", "y_con", "obs")],
+    final_masks = "obs", learners = lrn_het,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "het_scores"), report_detail = "scores", bin = bin
+  )
+  sc_from_scores <- margotrs_scores(fit_het_scores, outcome = "y_var", policy = "up", bin = bin)
+  sg_from_scores <- margotrs_subgroups(sc_from_scores, data = df_het, group = "grp", id = "id", weight = "weight", cluster = "cluster")
+  cv_from_scores <- margotrs_curve(sc_from_scores, data = df_het, modifier = "age", at = grid_at,
+                                   basis = "hinge", knots = 0, id = "id", weight = "weight", cluster = "cluster")
+  eif_from_scores <- margotrs_eif(fit_het_scores, outcome = "y_var", policy = "up", arm = "shift", bin = bin)
+  stopifnot(
+    identical(sc_from_scores$id, sc_up$id),
+    identical(sc_from_scores$outer_membership, sc_up$outer_membership),
+    max(abs(sc_from_scores$score - sc_up$score)) < 1e-15,
+    max(abs(sg_from_scores$groups$estimate - sg$groups$estimate)) < 1e-15,
+    max(abs(sg_from_scores$groups$std_error - sg$groups$std_error)) < 1e-15,
+    max(abs(cv_from_scores$grid$estimate - cv_hinge$grid$estimate)) < 1e-15,
+    max(abs(cv_from_scores$grid$std_error - cv_hinge$grid$std_error)) < 1e-15,
+    length(eif_from_scores$eif) == n_cl,
+    file.info(fit_het_scores$paths$policies$up$report)$size < file.info(fit_het_full$paths$policies$up$report)$size
+  )
+  fit_het_single_scores <- margotrs_lmtp_policy_mean(
+    spec = spec_het, outcomes = "y_var", outcome_kinds = c(y_var = "continuous"),
+    policies = list(up = margotrs_lmtp_policy_shift(1L)),
+    outcome_data = df_het[c("id", "y_var", "obs")], final_masks = "obs", learners = lrn_het,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "het_single_scores"), report_detail = "scores", bin = bin
+  )
+  sc_sa_scores <- margotrs_scores(fit_het_single_scores, outcome = "y_var", policy = "up", bin = bin)
+  stopifnot(max(abs(sc_sa_scores$score - sc_sa$score)) < 1e-15, identical(sc_sa_scores$outer_membership, sc_sa$outer_membership))
+  # Multi-block curve support (>16 columns) matches block_size = 1 exactly
+  cv_20 <- margotrs_curve(sc_from_scores, data = df_het, modifier = "age", at = seq(-1, 1, length.out = 20L),
+                          basis = "ns", knots = 0, boundary_knots = c(-1, 1),
+                          id = "id", weight = "weight", cluster = "cluster")
+  stopifnot(nrow(cv_20$grid) == 20L, all(cv_20$grid$contributing_clusters == n_cl), all(is.finite(cv_20$grid$std_error)))
+
+  # Stage 2 live end-to-end: cluster-disjoint split -> two independent fits -> policy_value & targeting
+  sp_cl <- margotrs_split_clusters(df_het, id = "id", cluster = "cluster", prop = 0.5, seed = 42L)
+  stopifnot(
+    length(intersect(sp_cl$development_ids, sp_cl$evaluation_ids)) == 0L,
+    length(intersect(sp_cl$development_clusters, sp_cl$evaluation_clusters)) == 0L
+  )
+  df_dev <- df_het[sp_cl$development_rows, , drop = FALSE]
+  df_ev <- df_het[sp_cl$evaluation_rows, , drop = FALSE]
+  spec_dev <- margotrs_lmtp_spec(
+    data = df_dev[c("id", "cluster", "age", "weight", "a1", "r2", "mid", "a2")],
+    id = "id", cluster = "cluster", weight = "weight",
+    weight_dependencies = "age", weight_mechanism = "known_baseline_rule",
+    exposures = c("a1", "a2"), exposure_domain = 0:2,
+    baseline = "age", time_varying = list("mid"), censoring = "r2"
+  )
+  spec_ev <- margotrs_lmtp_spec(
+    data = df_ev[c("id", "cluster", "age", "weight", "a1", "r2", "mid", "a2")],
+    id = "id", cluster = "cluster", weight = "weight",
+    weight_dependencies = "age", weight_mechanism = "known_baseline_rule",
+    exposures = c("a1", "a2"), exposure_domain = 0:2,
+    baseline = "age", time_varying = list("mid"), censoring = "r2"
+  )
+  fit_dev <- margotrs_lmtp_paired(
+    spec = spec_dev, outcomes = "y_var", outcome_kinds = c(y_var = "continuous"),
+    policies = list(up = margotrs_lmtp_policy_shift(1L)),
+    outcome_data = df_dev[c("id", "y_var", "obs")], final_masks = "obs",
+    learners = lrn_het, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 301L,
+    threads = 1L, out_dir = file.path(root, "het_stage2_dev"),
+    report_detail = "scores", bin = bin
+  )
+  fit_ev <- margotrs_lmtp_paired(
+    spec = spec_ev, outcomes = "y_var", outcome_kinds = c(y_var = "continuous"),
+    policies = list(up = margotrs_lmtp_policy_shift(1L)),
+    outcome_data = df_ev[c("id", "y_var", "obs")], final_masks = "obs",
+    learners = lrn_het, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 302L,
+    threads = 1L, out_dir = file.path(root, "het_stage2_eval"),
+    report_detail = "scores", bin = bin
+  )
+  sc_dev <- margotrs_scores(fit_dev, outcome = "y_var", policy = "up", bin = bin)
+  sc_ev <- margotrs_scores(fit_ev, outcome = "y_var", policy = "up", bin = bin)
+
+  # Learn a simple linear CATE predictor and ATE-threshold rule strictly on development scores
+  cv_dev <- margotrs_curve(sc_dev, data = df_dev, modifier = "age", at = c(-0.5, 0.5),
+                           basis = "linear", id = "id", weight = "weight", cluster = "cluster")
+  b0_dev <- cv_dev$coefficients$estimate[[1L]]
+  b1_dev <- cv_dev$coefficients$estimate[[2L]]
+  df_dev$cate_hat <- b0_dev + b1_dev * df_dev$age
+  df_ev$cate_hat <- b0_dev + b1_dev * df_ev$age
+  thr_dev <- sc_dev$marginal_point
+  df_ev$rule_assign <- as.integer(df_ev$cate_hat >= thr_dev)
+
+  pv_ev <- margotrs_policy_value(
+    sc_ev, data = df_ev, assign = "rule_assign", threshold = thr_dev,
+    id = "id", weight = "weight", cluster = "cluster",
+    dev_scores = sc_dev, dev_data = df_dev
+  )
+  stopifnot(
+    inherits(pv_ev, "margotrs_policy_value"),
+    identical(pv_ev$metadata$disjointness, "verified_ids_clusters"),
+    pv_ev$reconciliation$point_gap < 1e-12,
+    pv_ev$reconciliation$se_gap < 1e-12,
+    pv_ev$reconciliation$policy_point_gap < 1e-12,
+    pv_ev$reconciliation$reference_point_gap < 1e-12,
+    abs(pv_ev$reconciliation$delta_ctrl_minus_delta_trt_gap) < 1e-12
+  )
+
+  tg_ev <- margotrs_targeting(
+    sc_ev, data = df_ev, score = "cate_hat", q = c(0.25, 0.5, 0.75, 1.0),
+    score_scale = "outcome", cutpoints = "development",
+    id = "id", weight = "weight", cluster = "cluster",
+    dev_scores = sc_dev, dev_data = df_dev
+  )
+  stopifnot(
+    inherits(tg_ev, "margotrs_targeting"),
+    identical(tg_ev$metadata$disjointness, "verified_ids_clusters"),
+    identical(tg_ev$metadata$cutpoint_source, "development_quantile"),
+    identical(tg_ev$metadata$reference_source, "development_ate"),
+    tg_ev$reconciliation$point_gap < 1e-12,
+    tg_ev$reconciliation$se_gap < 1e-12,
+    is.finite(tg_ev$qini$estimate), is.finite(tg_ev$qini$std_error),
+    is.finite(tg_ev$calibration$slope), is.finite(tg_ev$mspe_reduction$estimate),
+    identical(tg_ev$toc$interval_status[[4L]], "unavailable"),
+    identical(tg_ev$toc$unavailable_reasons[[4L]], "full_cohort_tier")
+  )
+  # Row-permutation invariance on live evaluation data
+  perm_ev <- rev(seq_len(nrow(df_ev)))
+  pv_perm <- margotrs_policy_value(
+    sc_ev, data = df_ev[perm_ev, , drop = FALSE], assign = "rule_assign", threshold = thr_dev,
+    id = "id", weight = "weight", cluster = "cluster",
+    dev_scores = sc_dev, dev_data = df_dev[rev(seq_len(nrow(df_dev))), , drop = FALSE]
+  )
+  tg_perm <- margotrs_targeting(
+    sc_ev, data = df_ev[perm_ev, , drop = FALSE], score = "cate_hat", q = c(0.25, 0.5, 0.75, 1.0),
+    score_scale = "outcome", cutpoints = "development",
+    id = "id", weight = "weight", cluster = "cluster",
+    dev_scores = sc_dev, dev_data = df_dev[rev(seq_len(nrow(df_dev))), , drop = FALSE]
+  )
+  stopifnot(
+    max(abs(pv_ev$values$net_value - pv_perm$values$net_value)) < 1e-15,
+    max(abs(pv_ev$comparisons$std_error - pv_perm$comparisons$std_error), na.rm = TRUE) < 1e-15,
+    abs(tg_ev$qini$estimate - tg_perm$qini$estimate) < 1e-15,
+    abs(tg_ev$qini$std_error - tg_perm$qini$std_error) < 1e-15,
+    abs(tg_ev$mspe_reduction$estimate - tg_perm$mspe_reduction$estimate) < 1e-15
+  )
+}
+
+test_heterogeneity_helpers <- function() {
+  # 1. Locale-independent radix ordering in cohort design digest and named-vector extraction
+  ids <- c("a1", "B2", "id_2", "id-10", "Z9", "m0")
+  wts <- c(1.5, 0.8, 2.0, 1.0, 1.25, 0.75)
+  cls <- c("c1", "c2", "c1", "c3", "c2", "c3")
+  d0 <- margotrs:::.margotrs_cohort_design_digest(ids, wts, cls)
+  ord_radix <- order(ids, method = "radix")
+  ord_rev <- rev(seq_along(ids))
+  ord_shuf <- c(4L, 1L, 6L, 2L, 5L, 3L)
+  stopifnot(
+    identical(margotrs:::.margotrs_cohort_design_digest(ids[ord_radix], wts[ord_radix], cls[ord_radix]), d0),
+    identical(margotrs:::.margotrs_cohort_design_digest(ids[ord_rev], wts[ord_rev], cls[ord_rev]), d0),
+    identical(margotrs:::.margotrs_cohort_design_digest(ids[ord_shuf], wts[ord_shuf], cls[ord_shuf]), d0)
+  )
+  # Pin against canonical byte-ordered C-locale digest
+  tf <- tempfile("margotrs-digest-pin-")
+  on.exit(unlink(tf), add = TRUE)
+  writeLines(sprintf("%s\t%.17g\t%s", ids[ord_radix], wts[ord_radix], cls[ord_radix]), tf, useBytes = TRUE)
+  stopifnot(identical(d0, unname(as.character(tools::md5sum(tf)))))
+
+  named_vec <- stats::setNames(as.list(seq_along(ids)), ids)
+  ex_orig <- margotrs:::.margotrs_extract_named_num(named_vec, "test")
+  ex_shuf <- margotrs:::.margotrs_extract_named_num(named_vec[ord_shuf], "test")
+  stopifnot(
+    identical(ex_orig$id, c("B2", "Z9", "a1", "id-10", "id_2", "m0")),
+    identical(ex_orig$value, c(2, 5, 1, 4, 3, 6)),
+    identical(ex_shuf$id, ex_orig$id),
+    identical(ex_shuf$value, ex_orig$value)
+  )
+  # Discriminating dictionary-collation test: c("a1", "B2", "m0", "Z9") is sorted
+  # under en_US.UTF-8 collation but unsorted in C/byte order c("B2", "Z9", "a1", "m0")
+  old_loc <- Sys.getlocale("LC_COLLATE")
+  on.exit(if (nzchar(old_loc)) suppressWarnings(Sys.setlocale("LC_COLLATE", old_loc)), add = TRUE)
+  suppressWarnings(Sys.setlocale("LC_COLLATE", "en_US.UTF-8"))
+  ids_loc <- c("a1", "B2", "m0", "Z9")
+  w_loc <- c(1.1, 2.2, 3.3, 4.4)
+  c_loc <- c("ca", "cb", "cc", "cd")
+  idx_byte <- c(2L, 4L, 1L, 3L)
+  d_loc_in <- margotrs:::.margotrs_cohort_design_digest(ids_loc, w_loc, c_loc)
+  d_byte_in <- margotrs:::.margotrs_cohort_design_digest(ids_loc[idx_byte], w_loc[idx_byte], c_loc[idx_byte])
+  ex_loc <- margotrs:::.margotrs_extract_named_num(stats::setNames(as.list(1:4), ids_loc), "test")
+  stopifnot(
+    identical(d_loc_in, d_byte_in),
+    identical(ex_loc$id, c("B2", "Z9", "a1", "m0")),
+    identical(ex_loc$value, c(2, 4, 1, 3))
+  )
+  if (nzchar(old_loc)) suppressWarnings(Sys.setlocale("LC_COLLATE", old_loc))
+
+  # 2. Chunked curve cluster-support parity across block sizes with varying support counts
+  cl_sizes <- c(1L, 5L, 12L, 20L)
+  cl_group <- rep(seq_along(cl_sizes), times = cl_sizes)
+  n_cl_u <- length(cl_group)
+  cl_obs <- rep(seq_len(n_cl_u), each = 2L)
+  grp_obs <- rep(cl_group, each = 2L)
+  n_obs <- length(cl_obs)
+  B <- sapply(seq_along(cl_sizes), function(k) as.numeric(grp_obs == k))
+  w <- 0.5 + ((seq_len(n_obs) %% 5L) * 0.25)
+  bread <- solve(crossprod(B, B * w))
+  # 25 columns spanning multiple blocks: individual groups, pairs, full blend, zero column
+  A_mat <- cbind(
+    diag(4L),
+    matrix(c(
+      1, 1, 0, 0,
+      0, 1, 1, 0,
+      0, 0, 1, 1,
+      1, 0, 1, 0,
+      1, 1, 1, 1,
+      0, 0, 0, 0
+    ), nrow = 4L),
+    matrix(rep(c(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1), length.out = 4L * 15L), nrow = 4L)
+  )
+  c1 <- margotrs:::.margotrs_contributing_clusters_mat(B, bread, w, cl_obs, A_mat, block_size = 1L)
+  c8 <- margotrs:::.margotrs_contributing_clusters_mat(B, bread, w, cl_obs, A_mat, block_size = 8L)
+  c16 <- margotrs:::.margotrs_contributing_clusters_mat(B, bread, w, cl_obs, A_mat, block_size = 16L)
+  stopifnot(
+    identical(c1, c8),
+    identical(c1, c16),
+    identical(c1[1:4], cl_sizes),
+    identical(c1[[10L]], 0L),
+    identical(c1[[9L]], sum(cl_sizes))
+  )
+  # Unclustered path (cl == seq_len(n_obs))
+  u1 <- margotrs:::.margotrs_contributing_clusters_mat(B, bread, w, seq_len(n_obs), A_mat, block_size = 1L)
+  u8 <- margotrs:::.margotrs_contributing_clusters_mat(B, bread, w, seq_len(n_obs), A_mat, block_size = 8L)
+  u16 <- margotrs:::.margotrs_contributing_clusters_mat(B, bread, w, seq_len(n_obs), A_mat, block_size = 16L)
+  stopifnot(
+    identical(u1, u8),
+    identical(u1, u16),
+    identical(u1[1:4], 2L * cl_sizes),
+    identical(u1[[10L]], 0L)
+  )
+
+  # 3. Partial-sort leverage parity against full sort (ties, k1 = 1, k1 = n_rows, extreme scales)
+  set.seed(77)
+  n_u <- 150L
+  u_ord <- rnorm(n_u)
+  u_ties <- c(rep(3.0, 5L), rep(1.0, n_u - 5L))
+  u_big <- u_ord * 1e160
+  u_tiny <- u_ord * 1e-160
+  u_zero <- numeric(n_u)
+  U_test <- cbind(u_ord, u_ties, u_ord, u_big, u_tiny, u_zero, u_ord)
+  na_vec <- c(150L, 150L, 50L, 150L, 150L, 150L, 1L)
+  lev <- margotrs:::.margotrs_leverage_mat(U_test, na_vec)
+  for (j in 1:5) {
+    u <- U_test[, j]
+    p <- (u / max(abs(u)))^2
+    p <- p / sum(p)
+    k1 <- max(1L, min(n_u, as.integer(ceiling(0.01 * na_vec[[j]]))))
+    ref_top1 <- sum(sort(p, decreasing = TRUE)[seq_len(k1)])
+    stopifnot(
+      abs(lev$top_1pct_variance_share[[j]] - ref_top1) < 1e-14,
+      abs(lev$max_unit_variance_share[[j]] - max(p)) < 1e-14,
+      abs(lev$variance_n_eff[[j]] - 1 / sum(p * p)) < 1e-12
+    )
+  }
+  stopifnot(is.na(lev$top_1pct_variance_share[[6L]]), is.na(lev$top_1pct_variance_share[[7L]]))
+  # k1 capped at n_rows (2 rows, n_active = 200 -> k1 = 2 -> top1 == 1)
+  lev_cap <- margotrs:::.margotrs_leverage_mat(matrix(c(3, 4), nrow = 2L), 200L)
+  stopifnot(abs(lev_cap$top_1pct_variance_share[[1L]] - 1.0) < 1e-14)
+}
+
+test_heterogeneity_stage2_offline <- function() {
+  # Helper constructing a valid paired margotrs_scores fixture without invoking Rust
+  make_scores_fixture <- function(ids, phi_ctrl, phi_trt, w, cl = NULL,
+                                  sampling_unit = if (is.null(cl)) "participant" else "cluster",
+                                  outcome = "y", policy = "shift", reference = "natural",
+                                  trim = 1.0, cohort_digest = "coh_a") {
+    ord <- order(ids, method = "radix")
+    ids <- as.character(ids[ord])
+    phi_ctrl <- as.numeric(phi_ctrl[ord])
+    phi_trt <- as.numeric(phi_trt[ord])
+    w <- as.numeric(w[ord])
+    cl_use <- if (is.null(cl)) ids else as.character(cl[ord])
+    w_share <- (w / max(w)) / sum(w / max(w))
+    u_cl <- unique(cl_use)
+    cl_int <- match(cl_use, u_cl)
+    g <- length(u_cl)
+    calc_ms <- function(y) {
+      pt <- sum(w_share * y)
+      tc <- if (g == length(y)) w_share * (y - pt) else drop(rowsum(w_share * (y - pt), cl_int, reorder = FALSE))
+      se <- if (g >= 2L) sqrt((g / (g - 1)) * sum(tc * tc)) else NA_real_
+      list(pt = pt, se = se)
+    }
+    diff_s <- phi_trt - phi_ctrl
+    mc <- calc_ms(diff_s); mp <- calc_ms(phi_trt); mr <- calc_ms(phi_ctrl)
+    act <- cbind(control = phi_ctrl, treated = phi_trt)
+    rownames(act) <- ids
+    dd <- margotrs:::.margotrs_cohort_design_digest(
+      ids, w, if (identical(sampling_unit, "cluster")) cl_use else NULL
+    )
+    imeta <- list(
+      trim = trim, trim_scope = if (trim < 1) "pooled_all" else "none",
+      trim_binding_warning = FALSE, regularisation_status = "untrimmed",
+      engine_interval_status = "nominal", interval_unavailable_reasons = character(0),
+      degraded_exposure_laws = 0L, degraded_nuisance_laws = 0L
+    )
+    margotrs:::.margotrs_new_scores(
+      outcome, "continuous", "difference", policy, reference, NA_character_,
+      ids, diff_s, act, c(control = reference, treated = policy), NULL,
+      sampling_unit, as.integer(g),
+      mc$pt, mc$se, "engine", mp$pt, mp$se, mr$pt, mr$se,
+      imeta, FALSE, cohort_digest, "fold_a", dd,
+      NA_character_, NA_character_, "sig_a"
+    )
+  }
+
+  # 1. margotrs_split_clusters: deterministic, permutation- & locale-invariant, restores RNG
+  df_sp <- data.frame(
+    id = c("a1", "B2", "m0", "Z9", "p1", "q2", "r3", "s4"),
+    cl = c("c_a", "c_a", "c_B", "c_B", "c_m", "c_m", "c_Z", "c_Z"),
+    stringsAsFactors = FALSE
+  )
+  set.seed(999L)
+  seed_before <- get(".Random.seed", envir = .GlobalEnv)
+  sp1 <- margotrs_split_clusters(df_sp, id = "id", cluster = "cl", prop = 0.5, seed = 7L)
+  seed_after <- get(".Random.seed", envir = .GlobalEnv)
+  stopifnot(
+    identical(seed_before, seed_after),
+    sp1$n_development_clusters == 2L,
+    sp1$n_evaluation_clusters == 2L,
+    length(intersect(sp1$development_clusters, sp1$evaluation_clusters)) == 0L,
+    length(intersect(sp1$development_ids, sp1$evaluation_ids)) == 0L
+  )
+  sp_perm <- margotrs_split_clusters(df_sp[rev(seq_len(nrow(df_sp))), , drop = FALSE],
+                                     id = "id", cluster = "cl", prop = 0.5, seed = 7L)
+  stopifnot(
+    identical(sp1$development_clusters, sp_perm$development_clusters),
+    identical(sp1$evaluation_clusters, sp_perm$evaluation_clusters)
+  )
+  old_loc <- Sys.getlocale("LC_COLLATE")
+  on.exit(if (nzchar(old_loc)) suppressWarnings(Sys.setlocale("LC_COLLATE", old_loc)), add = TRUE)
+  suppressWarnings(Sys.setlocale("LC_COLLATE", "en_US.UTF-8"))
+  sp_loc <- margotrs_split_clusters(df_sp, id = "id", cluster = "cl", prop = 0.5, seed = 7L)
+  if (nzchar(old_loc)) suppressWarnings(Sys.setlocale("LC_COLLATE", old_loc))
+  stopifnot(identical(sp1$development_clusters, sp_loc$development_clusters))
+
+  # 2. Exact finite-atom cluster Gateaux derivative check (unequal cluster sizes 1, 2, 3, 2;
+  #    unequal within-cluster weights; tied priorities spanning clusters)
+  atom_df <- data.frame(
+    id = paste0("p", 1:8),
+    cl = c("c1", "c2", "c2", "c3", "c3", "c3", "c4", "c4"),
+    w = c(1.5, 0.7, 2.3, 1.1, 0.9, 1.8, 1.2, 0.5),
+    s = c(2.0, 1.0, 2.0, 0.5, 1.0, 3.0, 0.5, 2.0),
+    assign = c(1L, 0L, 1L, 0L, 0L, 1L, 0L, 1L),
+    stringsAsFactors = FALSE
+  )
+  phi0 <- c(0.4, -0.2, 0.9, 0.1, 0.5, -0.3, 0.7, 0.2)
+  phi1 <- phi0 + c(1.8, 0.3, 1.4, -0.4, 0.6, 2.5, 0.1, 1.1)
+  thr <- 0.35
+  c0_fixed <- 0.65
+  cuts_fixed <- c(2.0, 1.0, -Inf)
+
+  eval_at_weights <- function(w_vec) {
+    sc_w <- make_scores_fixture(atom_df$id, phi0, phi1, w_vec, cl = atom_df$cl)
+    df_w <- atom_df; df_w$w <- w_vec
+    pv <- margotrs_policy_value(sc_w, df_w, assign = "assign", threshold = thr,
+                                id = "id", weight = "w", cluster = "cl")
+    tg_fix <- margotrs_targeting(sc_w, df_w, score = "s", q = c(0.3, 0.7, 1.0),
+                                 score_scale = "outcome", cutpoints = cuts_fixed,
+                                 reference_constant = c0_fixed,
+                                 id = "id", weight = "w", cluster = "cl")
+    tg_ev <- margotrs_targeting(sc_w, df_w, score = "s", q = c(0.3, 0.7, 1.0),
+                                score_scale = "outcome",
+                                id = "id", weight = "w", cluster = "cl")
+    c(
+      rule_net = pv$values$net_value[[1L]],
+      ctrl_net = pv$values$net_value[[2L]],
+      trt_net = pv$values$net_value[[3L]],
+      d_ctrl = pv$comparisons$estimate[[1L]],
+      d_trt = pv$comparisons$estimate[[2L]],
+      qini = tg_fix$qini$estimate[[1L]],
+      toc1 = tg_fix$toc$toc[[1L]],
+      qord1 = tg_fix$toc$qini_ordinate[[1L]],
+      toc2 = tg_fix$toc$toc[[2L]],
+      qord2 = tg_fix$toc$qini_ordinate[[2L]],
+      slope = tg_fix$calibration$slope[[1L]],
+      mpe = tg_fix$calibration$mean_prediction_error[[1L]],
+      mspe_fixed = tg_fix$mspe_reduction$estimate[[1L]],
+      mspe_eval = tg_ev$mspe_reduction$estimate[[1L]]
+    )
+  }
+
+  sc_atom <- make_scores_fixture(atom_df$id, phi0, phi1, atom_df$w, cl = atom_df$cl)
+  pv_atom <- margotrs_policy_value(sc_atom, atom_df, assign = "assign", threshold = thr,
+                                   id = "id", weight = "w", cluster = "cl")
+  tg_atom_fix <- margotrs_targeting(sc_atom, atom_df, score = "s", q = c(0.3, 0.7, 1.0),
+                                    score_scale = "outcome", cutpoints = cuts_fixed,
+                                    reference_constant = c0_fixed,
+                                    id = "id", weight = "w", cluster = "cl")
+  tg_atom_ev <- margotrs_targeting(sc_atom, atom_df, score = "s", q = c(0.3, 0.7, 1.0),
+                                   score_scale = "outcome",
+                                   id = "id", weight = "w", cluster = "cl")
+
+  u_cl_atom <- unique(atom_df$cl)
+  C_atom <- length(u_cl_atom)
+  eps <- 1e-6
+  deriv_mat <- matrix(0.0, nrow = C_atom, ncol = 14L)
+  for (cc in seq_len(C_atom)) {
+    in_c <- atom_df$cl == u_cl_atom[[cc]]
+    w_plus <- atom_df$w * ifelse(in_c, 1.0 - eps + C_atom * eps, 1.0 - eps)
+    w_minus <- atom_df$w * ifelse(in_c, 1.0 + eps - C_atom * eps, 1.0 + eps)
+    deriv_mat[cc, ] <- (eval_at_weights(w_plus) - eval_at_weights(w_minus)) / (2.0 * eps)
+  }
+  se_gateaux <- sqrt(colSums(deriv_mat^2) / (C_atom * (C_atom - 1)))
+  se_reported <- c(
+    pv_atom$values$std_error[[1L]],
+    pv_atom$values$std_error[[2L]],
+    pv_atom$values$std_error[[3L]],
+    pv_atom$comparisons$std_error[[1L]],
+    pv_atom$comparisons$std_error[[2L]],
+    tg_atom_fix$qini$std_error[[1L]],
+    tg_atom_fix$toc$toc_std_error[[1L]],
+    tg_atom_fix$toc$qini_std_error[[1L]],
+    tg_atom_fix$toc$toc_std_error[[2L]],
+    tg_atom_fix$toc$qini_std_error[[2L]],
+    tg_atom_fix$calibration$slope_std_error[[1L]],
+    tg_atom_fix$calibration$mpe_std_error[[1L]],
+    tg_atom_fix$mspe_reduction$std_error[[1L]],
+    tg_atom_ev$mspe_reduction$std_error[[1L]]
+  )
+  stopifnot(
+    max(abs(se_reported - se_gateaux)) < 1e-7,
+    max(abs(colMeans(deriv_mat))) < 1e-7
+  )
+
+  # 3. Exact machine-precision algebraic identities on atom fixture
+  # 3a. Brute-force O(N^2) Qini pair sum & exact fractional-tie trapezoidal curve integral
+  w_sh <- atom_df$w / sum(atom_df$w)
+  S_atom <- phi1 - phi0
+  psi_brute <- 0.0
+  for (i in seq_len(nrow(atom_df))) {
+    for (j in seq_len(nrow(atom_df))) {
+      hij <- (if (atom_df$s[[j]] < atom_df$s[[i]]) 1.0 else if (atom_df$s[[j]] == atom_df$s[[i]]) 0.5 else 0.0) - 0.5
+      psi_brute <- psi_brute + w_sh[[i]] * w_sh[[j]] * hij * S_atom[[i]]
+    }
+  }
+  stopifnot(abs(tg_atom_ev$qini$estimate - psi_brute) < 1e-14)
+  # Exact area under piecewise-linear fractional-tie Q(q) curve over tie-block breakpoints
+  u_s_desc <- sort(unique(atom_df$s), decreasing = TRUE)
+  q_breaks <- cumsum(vapply(u_s_desc, function(sv) sum(w_sh[atom_df$s == sv]), numeric(1L)))
+  tg_breaks <- margotrs_targeting(sc_atom, atom_df, score = "s", q = q_breaks,
+                                  id = "id", weight = "w", cluster = "cl")
+  qx <- c(0.0, q_breaks)
+  qy <- c(0.0, tg_breaks$toc$qini_ordinate)
+  area_trap <- sum(0.5 * (qy[-1L] + qy[-length(qy)]) * diff(qx))
+  stopifnot(abs(tg_atom_ev$qini$estimate - area_trap) < 1e-14)
+
+  # 3b. Invariance of Qini to S + a, lambda * w, and monotone transform exp(s / 5)
+  sc_shift <- make_scores_fixture(atom_df$id, phi0, phi1 + 7.5, atom_df$w * 3.0, cl = atom_df$cl)
+  df_trans <- atom_df; df_trans$w <- atom_df$w * 3.0; df_trans$s <- exp(atom_df$s / 5.0)
+  tg_trans <- margotrs_targeting(sc_shift, df_trans, score = "s", score_scale = "rank",
+                                 id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    abs(tg_trans$qini$estimate - tg_atom_ev$qini$estimate) < 1e-14,
+    abs(tg_trans$qini$std_error - tg_atom_ev$qini$std_error) < 1e-14,
+    is.null(tg_trans$mspe_reduction),
+    is.na(tg_trans$calibration$p_value_one),
+    is.na(tg_trans$calibration$mean_prediction_error)
+  )
+
+  # 3c. Delta_ctrl - Delta_trt == marginal_estimate - threshold
+  stopifnot(abs(pv_atom$reconciliation$delta_ctrl_minus_delta_trt_gap) < 1e-14)
+
+  # 3d. MSPE reduction exact variance-slope identity: Var_w(s)*(2*slope - 1) - (s_mean - theta)^2
+  cal_ev <- tg_atom_ev$calibration
+  rhs_mspe <- cal_ev$score_variance * (2.0 * cal_ev$slope - 1.0) - (cal_ev$score_mean - cal_ev$marginal_ate)^2
+  stopifnot(abs(tg_atom_ev$mspe_reduction$estimate - rhs_mspe) < 1e-13)
+
+  # 3e. BLP slope matches margotrs_curve(basis = "linear")
+  cv_lin <- margotrs_curve(sc_atom, atom_df, modifier = "s", at = c(1.0, 2.0), basis = "linear",
+                           id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    abs(cal_ev$slope - cv_lin$coefficients$estimate[[2L]]) < 1e-13,
+    abs(cal_ev$slope_std_error - cv_lin$coefficients$std_error[[2L]]) < 1e-13
+  )
+
+  # 3f. Fixed-cutpoint tier TOC matches margotrs_subgroups() group effect minus marginal ATE
+  atom_df$tier1 <- ifelse(atom_df$s >= 2.0, "top", "rest")
+  sg_tier <- margotrs_subgroups(sc_atom, atom_df, group = "tier1", id = "id", weight = "w", cluster = "cl")
+  top_row <- sg_tier$groups[sg_tier$groups$group == "top", , drop = FALSE]
+  stopifnot(abs(tg_atom_fix$toc$toc[[1L]] - (top_row$estimate - cal_ev$marginal_ate)) < 1e-13)
+
+  # 3g. Singleton-cluster SE equals margot_policy_tree_evaluate() formula exactly
+  sc_single <- make_scores_fixture(atom_df$id, phi0, phi1, atom_df$w, cl = NULL, sampling_unit = "participant")
+  pv_single <- margotrs_policy_value(sc_single, atom_df, assign = "assign", threshold = thr,
+                                     id = "id", weight = "w")
+  n_s <- nrow(atom_df)
+  D_ctrl_s <- atom_df$assign * (S_atom - thr)
+  est_s <- sum(w_sh * D_ctrl_s)
+  se_margot <- sqrt((n_s / (n_s - 1)) * sum((w_sh * (D_ctrl_s - est_s))^2))
+  stopifnot(abs(pv_single$comparisons$std_error[[1L]] - se_margot) < 1e-14)
+
+  # 3h. Exact-predictor identity (S == s): BLP slope == 1 with SE == 0 while marginal_ate_std_error > 0
+  sc_eq <- make_scores_fixture(atom_df$id, rep(0.0, n_s), atom_df$s, atom_df$w, cl = atom_df$cl)
+  tg_eq <- margotrs_targeting(sc_eq, atom_df, score = "s", id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    abs(tg_eq$calibration$slope - 1.0) < 1e-13,
+    tg_eq$calibration$slope_std_error < 1e-13,
+    is.finite(tg_eq$calibration$marginal_ate_std_error),
+    tg_eq$calibration$marginal_ate_std_error > 0.1
+  )
+
+  # 3i. Shift invariance of BLP slope even with huge additive offset (1e13), adjacent -Inf cutpoints,
+  #     and unavailable engine_interval_status masking calibration$marginal_ate_std_error
+  df_big_shift <- atom_df; df_big_shift$s <- atom_df$s + 1e13
+  tg_big_shift <- margotrs_targeting(sc_atom, df_big_shift, score = "s",
+                                     q = c(0.3, 0.7, 1.0), cutpoints = c(1e13 + 1.0, -Inf, -Inf),
+                                     id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    is.finite(tg_big_shift$calibration$slope),
+    abs(tg_big_shift$calibration$slope - cal_ev$slope) < 1e-2,
+    identical(tg_big_shift$toc$unavailable_reasons[[2L]], "full_cohort_tier"),
+    identical(tg_big_shift$toc$unavailable_reasons[[3L]], "full_cohort_tier")
+  )
+  sc_unavail <- sc_atom; sc_unavail$engine_interval_status <- "unavailable"
+  tg_unavail <- margotrs_targeting(sc_unavail, atom_df, score = "s", id = "id", weight = "w", cluster = "cl")
+  stopifnot(is.na(tg_unavail$calibration$marginal_ate_std_error),
+            is.na(tg_unavail$qini$std_error),
+            is.na(tg_unavail$calibration$slope_std_error))
+
+  # 4. Guardrails: constant assignment, gain decomposition, constant priority, disjointness & overlap rejection
+  df_const <- atom_df; df_const$a0 <- 0L; df_const$a1 <- 1L; df_const$s0 <- 0.5
+  pv_a0 <- margotrs_policy_value(sc_atom, df_const, assign = "a0", threshold = thr,
+                                 threshold_source = "development_ate",
+                                 id = "id", weight = "w", cluster = "cl")
+  pv_a1 <- margotrs_policy_value(sc_atom, df_const, assign = "a1", threshold = thr,
+                                 id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    pv_a0$comparisons$estimate[[1L]] == 0,
+    identical(pv_a0$comparisons$unavailable_reasons[[1L]], "no_observed_assignment_disagreement"),
+    identical(pv_a0$metadata$threshold_source, "development_ate"),
+    identical(pv_a1$metadata$threshold_source, "fixed"),
+    is.finite(pv_a0$comparisons$std_error[[2L]]),
+    pv_a1$comparisons$estimate[[2L]] == 0,
+    identical(pv_a1$comparisons$unavailable_reasons[[2L]], "no_observed_assignment_disagreement"),
+    is.finite(pv_a1$comparisons$std_error[[1L]]),
+    pv_atom$reconciliation$decomposition_max_gap < 1e-14,
+    max(abs((pv_atom$comparisons$heterogeneity_component + pv_atom$comparisons$threshold_gap_component) -
+            pv_atom$comparisons$estimate)) < 1e-14,
+    is.finite(pv_atom$reconciliation$assigned_contrast)
+  )
+  tg_s0 <- margotrs_targeting(sc_atom, df_const, score = "s0", reference_constant = 0.5,
+                              id = "id", weight = "w", cluster = "cl")
+  tg_s0_ev <- margotrs_targeting(sc_atom, df_const, score = "s0",
+                                 id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    tg_s0$qini$estimate == 0,
+    identical(tg_s0$qini$unavailable_reasons, "constant_priority_score"),
+    is.na(tg_s0$calibration$slope),
+    identical(tg_s0$calibration$unavailable_reasons, "constant_priority_score"),
+    tg_s0$mspe_reduction$estimate == 0,
+    identical(tg_s0$mspe_reduction$unavailable_reasons, "predictor_identical_to_reference"),
+    identical(tg_s0_ev$mspe_reduction$reference_source, "evaluation_ate"),
+    abs(tg_s0_ev$mspe_reduction$estimate - (-(sc_atom$marginal_point - 0.5)^2)) < 1e-14,
+    identical(tg_s0_ev$mspe_reduction$interval_status, "unavailable"),
+    is.na(tg_s0_ev$mspe_reduction$std_error),
+    identical(tg_s0_ev$mspe_reduction$unavailable_reasons, "degenerate_constant_predictor_estimated_ate")
+  )
+  # Subgroup max_normalised_weight, degraded-over-trimmed status priority, and split rng_kind provenance
+  sg_atom <- margotrs_subgroups(sc_atom, atom_df, group = "assign", id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    "max_normalised_weight" %in% names(sg_atom$groups),
+    all(sg_atom$groups$max_normalised_weight > 0 & sg_atom$groups$max_normalised_weight <= 1)
+  )
+  sc_deg_trim <- sc_atom; sc_deg_trim$trim <- 0.99; sc_deg_trim$degraded_exposure_laws <- 1L
+  sg_dt <- margotrs_subgroups(
+    sc_deg_trim, atom_df, group = "assign", id = "id", weight = "w", cluster = "cl",
+    allow_trimmed = TRUE, allow_degraded = TRUE
+  )
+  stopifnot(all(sg_dt$groups$interval_status == "approximate_degraded_laws"))
+  sp_rng <- margotrs_split_clusters(atom_df, id = "id", cluster = "cl", prop = 0.5, seed = 7L)
+  stopifnot(is.character(sp_rng$rng_kind), length(sp_rng$rng_kind) >= 2L)
+  # Extreme weight-scale invariance (w / max(w) * 1e308 -> finite entries, overflowing raw sum)
+  df_bigw <- atom_df; df_bigw$w_big <- (atom_df$w / max(atom_df$w)) * 1e308
+  df_bigw$g_na <- ifelse(seq_len(nrow(df_bigw)) <= 2L, NA_character_, as.character(df_bigw$assign))
+  sc_bigw <- make_scores_fixture(
+    df_bigw$id,
+    sc_atom$action_scores[df_bigw$id, "control"],
+    sc_atom$action_scores[df_bigw$id, "treated"],
+    df_bigw$w_big,
+    cl = df_bigw$cl
+  )
+  sg_ref_na <- margotrs_subgroups(sc_atom, df_bigw, group = "g_na", na_action = "stratum",
+                                  id = "id", weight = "w", cluster = "cl")
+  sg_big_na <- margotrs_subgroups(sc_bigw, df_bigw, group = "g_na", na_action = "stratum",
+                                  id = "id", weight = "w_big", cluster = "cl")
+  stopifnot(
+    all(is.finite(sg_big_na$groups$std_error)),
+    max(abs(sg_big_na$groups$std_error - sg_ref_na$groups$std_error)) < 1e-12,
+    abs(sg_big_na$metadata$missing_weight_share - sg_ref_na$metadata$missing_weight_share) < 1e-14
+  )
+  # Custom curve basis aligns permuted named columns and rejects mismatched names
+  df_b <- atom_df; df_b$v <- seq(-1, 1, length.out = nrow(df_b))
+  bf_ref <- function(x) cbind(intercept = 1, slope = x)
+  bf_swap <- function(x) if (length(x) == nrow(df_b)) cbind(intercept = 1, slope = x) else cbind(slope = x, intercept = 1)
+  bf_bad <- function(x) if (length(x) == nrow(df_b)) cbind(intercept = 1, slope = x) else cbind(intercept = 1, bogus = x)
+  cv_ref <- margotrs_curve(sc_atom, df_b, modifier = "v", basis = bf_ref, at = c(-0.5, 0.5),
+                           id = "id", weight = "w", cluster = "cl")
+  cv_swap <- margotrs_curve(sc_atom, df_b, modifier = "v", basis = bf_swap, at = c(-0.5, 0.5),
+                            id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    length(cv_ref$grid$estimate) == 2L,
+    all(is.finite(cv_ref$grid$estimate)),
+    max(abs(cv_ref$grid$estimate - cv_swap$grid$estimate)) < 1e-14
+  )
+  err_bnm <- tryCatch(
+    margotrs_curve(sc_atom, df_b, modifier = "v", basis = bf_bad, at = c(-0.5, 0.5),
+                   id = "id", weight = "w", cluster = "cl"),
+    error = function(e) conditionMessage(e)
+  )
+  stopifnot(grepl("inconsistent column names", err_bnm, fixed = TRUE))
+
+  # Disjointness checks: shared cluster with disjoint IDs must fail
+  dev_ok <- data.frame(id = paste0("d", 1:4), cl = c("d1", "d1", "d2", "d2"),
+                       w = c(1, 1, 1, 1), s = c(0.1, 0.5, 1.5, 2.5), stringsAsFactors = FALSE)
+  sc_dev_ok <- make_scores_fixture(dev_ok$id, c(0, 0, 0, 0), c(0.2, 0.4, 1.0, 1.4),
+                                   dev_ok$w, cl = dev_ok$cl, cohort_digest = "coh_dev")
+  tg_v_cl <- margotrs_targeting(sc_atom, atom_df, score = "s", dev_scores = sc_dev_ok, dev_data = dev_ok,
+                                id = "id", weight = "w", cluster = "cl")
+  tg_v_id <- margotrs_targeting(sc_atom, atom_df, score = "s", dev_scores = sc_dev_ok,
+                                id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    identical(tg_v_cl$metadata$disjointness, "verified_ids_clusters"),
+    identical(tg_v_id$metadata$disjointness, "verified_ids"),
+    identical(tg_atom_ev$metadata$disjointness, "unverified")
+  )
+  # Mismatched policy_definition under identical policy name must fail
+  sc_ev_def <- sc_atom; sc_ev_def$policy_definition <- '{"exposure_type":"discrete","waves":2,"kind":"shift","delta":1}'
+  sc_dev_def <- sc_dev_ok; sc_dev_def$policy_definition <- '{"exposure_type":"discrete","waves":2,"kind":"shift","delta":-1}'
+  err_def <- tryCatch(
+    margotrs_targeting(sc_ev_def, atom_df, score = "s", dev_scores = sc_dev_def, dev_data = dev_ok,
+                       id = "id", weight = "w", cluster = "cl"),
+    error = function(e) conditionMessage(e)
+  )
+  stopifnot(grepl("policy definition", err_def, fixed = TRUE))
+  dev_bad_cl <- dev_ok; dev_bad_cl$cl[[1L]] <- "c1"; dev_bad_cl$cl[[2L]] <- "c1"
+  sc_dev_bad_cl <- make_scores_fixture(dev_bad_cl$id, c(0, 0, 0, 0), c(0.2, 0.4, 1.0, 1.4),
+                                       dev_bad_cl$w, cl = dev_bad_cl$cl, cohort_digest = "coh_bad")
+  err_cl <- tryCatch(
+    margotrs_policy_value(sc_atom, atom_df, assign = "assign", dev_scores = sc_dev_bad_cl, dev_data = dev_bad_cl,
+                          id = "id", weight = "w", cluster = "cl"),
+    error = function(e) conditionMessage(e)
+  )
+  stopifnot(is.character(err_cl), grepl("clusters overlap", err_cl, fixed = TRUE))
+
+  # Participant-level dev_scores with dev_cluster = NULL must not falsely certify cluster separation
+  sc_dev_part <- make_scores_fixture(dev_ok$id, c(0, 0, 0, 0), c(0.2, 0.4, 1.0, 1.4),
+                                     dev_ok$w, cl = NULL, sampling_unit = "participant", cohort_digest = "coh_dp")
+  err_dev_cl_null <- tryCatch(
+    margotrs_targeting(sc_atom, atom_df, score = "s", dev_scores = sc_dev_part, dev_data = dev_ok,
+                       id = "id", weight = "w", cluster = "cl", dev_cluster = NULL),
+    error = function(e) conditionMessage(e)
+  )
+  stopifnot(grepl("dev_cluster column is required", err_dev_cl_null, fixed = TRUE))
+
+  # Mixed-design household check: participant-level eval with household column + clustered dev_scores
+  # must return "verified_ids" (not "verified_ids_clusters") without dev_data, and reject overlap with dev_data
+  ev_hh <- data.frame(id = paste0("e", 1:4), hh = c("H1", "H2", "H3", "H4"),
+                      w = rep(1, 4), s = c(0.1, 0.4, 0.7, 1.2), assign = c(0L, 0L, 1L, 1L),
+                      stringsAsFactors = FALSE)
+  dev_hh <- data.frame(id = paste0("d", 1:4), hh = c("H1", "H1", "H5", "H5"),
+                       w = rep(1, 4), s = c(0.2, 0.3, 0.8, 1.1), stringsAsFactors = FALSE)
+  sc_ev_hh <- make_scores_fixture(ev_hh$id, rep(0, 4), c(0.2, 0.5, 0.9, 1.4), ev_hh$w,
+                                  cl = NULL, sampling_unit = "participant", cohort_digest = "coh_evhh")
+  sc_dev_hh <- make_scores_fixture(dev_hh$id, rep(0, 4), c(0.1, 0.3, 0.7, 1.0), dev_hh$w,
+                                   cl = dev_hh$hh, sampling_unit = "cluster", cohort_digest = "coh_devhh")
+  pv_mix <- margotrs_policy_value(sc_ev_hh, ev_hh, assign = "assign", id = "id", weight = "w",
+                                  cluster = "hh", dev_scores = sc_dev_hh)
+  tg_mix <- margotrs_targeting(sc_ev_hh, ev_hh, score = "s", id = "id", weight = "w",
+                               cluster = "hh", dev_scores = sc_dev_hh)
+  stopifnot(
+    identical(pv_mix$metadata$disjointness, "verified_ids"),
+    identical(tg_mix$metadata$disjointness, "verified_ids")
+  )
+  err_mix_ov <- tryCatch(
+    margotrs_policy_value(sc_ev_hh, ev_hh, assign = "assign", id = "id", weight = "w",
+                          cluster = "hh", dev_scores = sc_dev_hh, dev_data = dev_hh),
+    error = function(e) conditionMessage(e)
+  )
+  stopifnot(grepl("clusters overlap", err_mix_ov, fixed = TRUE))
+
+  err_rank_ref <- tryCatch(
+    margotrs_targeting(sc_atom, atom_df, score = "s", score_scale = "rank", reference_constant = 0.0,
+                       id = "id", weight = "w", cluster = "cl"),
+    error = function(e) conditionMessage(e)
+  )
+  stopifnot(is.character(err_rank_ref), grepl("score_scale = 'outcome'", err_rank_ref, fixed = TRUE))
+
+  # Single-arm score must be rejected by both Stage 2 evaluators
+  sc_sa_fix <- sc_atom; sc_sa_fix$estimand <- "policy_mean"; sc_sa_fix$action_scores <- NULL
+  err_sa1 <- tryCatch(margotrs_policy_value(sc_sa_fix, atom_df, assign = "assign", id = "id", weight = "w", cluster = "cl"),
+                      error = function(e) conditionMessage(e))
+  err_sa2 <- tryCatch(margotrs_targeting(sc_sa_fix, atom_df, score = "s", id = "id", weight = "w", cluster = "cl"),
+                      error = function(e) conditionMessage(e))
+  stopifnot(grepl("paired contrast scores", err_sa1, fixed = TRUE),
+            grepl("paired contrast scores", err_sa2, fixed = TRUE))
 }
 
 run_all <- function() {
@@ -1342,6 +2411,8 @@ run_all <- function() {
   test_policies()
   test_spec_and_streaming(root)
   test_external_dir_and_lock_recovery(root)
+  test_heterogeneity_helpers()
+  test_heterogeneity_stage2_offline()
   test_live_workflows(root)
   cat("All margotrs package tests passed.\n")
 }

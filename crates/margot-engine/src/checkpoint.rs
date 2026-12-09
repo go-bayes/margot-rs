@@ -438,7 +438,9 @@ impl Checkpoints {
         }
         // Compact checkpoints omit the validation audit. Rebuild just the components
         // missing that detail when a later run requests a full report.
-        if self.report_detail.is_full() && !component.report_detail.is_full() {
+        if (self.report_detail.is_full() && !component.report_detail.is_full())
+            || (self.report_detail.keeps_scores() && !component.report_detail.keeps_scores())
+        {
             return Ok(None);
         }
         let _restore = RestoreDetail(READ_DETAIL.replace(self.report_detail));

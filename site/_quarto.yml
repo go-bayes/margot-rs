@@ -17,6 +17,8 @@ website:
         href: r-workflow.qmd
       - text: "Survival"
         href: survival.qmd
+      - text: "Heterogeneity"
+        href: heterogeneity.qmd
       - text: "CLI & Checkpoints"
         href: cli-and-checkpoints.qmd
       - text: "Methods & Diagnostics"

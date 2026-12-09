@@ -29,7 +29,9 @@ margotrs_subgroups(x, ...)
   allow_degraded = FALSE,
   allow_trimmed = FALSE,
   bin = NULL,
-  ...
+  ...,
+  band_draws = NULL,
+  band_seed = 1L
 )
 }
 \arguments{
@@ -72,10 +74,19 @@ intact.}
 
 \item{allow_partial, allow_degraded, allow_trimmed}{Logical flags (all default
 \code{FALSE}).}
+
+\item{band_draws}{Number of Gaussian multiplier draws for simultaneous sup-t
+bands across subgroup estimates and contrasts (\code{NULL}, the default, uses
+at least \code{10000L} draws and scales automatically with \code{conf_level}). Must
+be named.}
+
+\item{band_seed}{Deterministic 32-bit integer seed for simultaneous sup-t
+bands (default \code{1L}); caller RNG state and normal cache are untouched.
+Must be named.}
 }
 \value{
 An object of class \code{"margotrs_subgroups"} containing \code{groups},
-\code{contrasts}, \code{vcov}, \code{reconciliation}, and \code{metadata}.
+\code{contrasts}, \code{vcov}, \code{simultaneous_band}, \code{reconciliation}, and \code{metadata}.
 }
 \description{
 Computes weighted subgroup policy effects (or single-arm policy means) and

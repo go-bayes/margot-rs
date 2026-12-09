@@ -77,6 +77,12 @@ Batch exports prepend an `outcome` column sorted by name, and `timings.csv` adds
 | Accessors | `margotrs_diagnostics()` | Structured list of diagnostic tables (`summary`, `support`, `learners`, `degraded_exposure`, `degraded_nuisance`, `failed_outcomes`, `timings`; survival fits include per-occasion risk-set/absorption support and interval diagnostics). |
 | Accessors | `margotrs_eif()` | Lazily load one outcome's (via `inspect --include-eif`) or survival horizon's (on demand from `report.json`) centred influence function (`unit_d`) into an atomic numeric vector with integrity and fingerprint verification. |
 | Accessors | `margotrs_stage_predictions()` | Lazily stream retained held-out `stage_predictions` and `outer_membership` from a `full` single-arm report. |
+| Heterogeneity | `margotrs_scores()` | Extract participant-level augmented outcomes (`report_detail = "scores"` or `"full"`) with reconciliation metadata for paired or single-arm LMTP fits. |
+| Heterogeneity | `margotrs_subgroups()` | Weighted prespecified discrete baseline subgroup effects and contrasts with cluster-sandwich SEs, simultaneous sup-$t$ bands, leverage diagnostics, and base-R `plot()`. |
+| Heterogeneity | `margotrs_curve()` | Weighted least-squares projection onto a prespecified continuous baseline basis (`"linear"`, `"hinge"`, `"ns"`, or custom) with pointwise intervals, simultaneous sup-$t$ bands, constancy Wald test, and base-R `plot()`. |
+| Heterogeneity | `margotrs_split_clusters()` | Deterministic cluster-disjoint development/evaluation splitter with preserved caller RNG state. |
+| Heterogeneity | `margotrs_policy_value()` | Held-out fixed binary policy-value evaluation with exact `heterogeneity_component` + `threshold_gap_component` gain decomposition, disjointness verification, and base-R `plot()`. |
+| Heterogeneity | `margotrs_targeting()` | Held-out prioritisation evaluation: tie-safe Qini targeting area, TOC and Qini curves (with simultaneous sup-$t$ bands for fixed/development cutpoints), BLP calibration, MSPE reduction, and base-R `plot()`. |
 | Adapters | `margotrs_as_lmtp()` | Convert one outcome and arm to an `"lmtp"` / `ife` object reproducing `margot-rs` SEs to machine precision (`< 3e-17`). |
 | Adapters | `margotrs_as_lmtp_contrast()` | Convert one single-outcome contrast to an `"lmtp_contrast"` S3 object. |
 | Ops | `margotrs_version()` | Locate `margot-rs`, run `--version`, and return package, engine, and schema version metadata. |

@@ -32,7 +32,9 @@ margotrs_curve(x, ...)
   allow_degraded = FALSE,
   allow_trimmed = FALSE,
   bin = NULL,
-  ...
+  ...,
+  band_draws = NULL,
+  band_seed = 1L
 )
 }
 \arguments{
@@ -82,11 +84,20 @@ in \code{data} (required when the fitted report uses cluster sampling).}
 
 \item{allow_partial, allow_degraded, allow_trimmed}{Logical flags (all default
 \code{FALSE}).}
+
+\item{band_draws}{Number of Gaussian multiplier draws for the simultaneous
+sup-t band across \code{at} and optional \code{contrasts} (\code{NULL}, the default, uses
+at least \code{10000L} draws and scales automatically with \code{conf_level}). Must
+be named.}
+
+\item{band_seed}{Deterministic 32-bit integer seed for the simultaneous
+sup-t band (default \code{1L}); caller RNG state and normal cache are untouched.
+Must be named.}
 }
 \value{
 An object of class \code{"margotrs_curve"} containing \code{grid}, \code{grid_vcov},
-\code{contrasts}, \code{coefficients}, \code{vcov}, \code{constancy_test}, \code{condition_number},
-\code{reconciliation}, and \code{metadata}.
+\code{contrasts}, \code{coefficients}, \code{vcov}, \code{constancy_test}, \code{simultaneous_band},
+\code{condition_number}, \code{reconciliation}, and \code{metadata}.
 }
 \description{
 Estimates the weighted least-squares projection of participant-level
@@ -101,8 +112,10 @@ Knots and boundary knots must be prespecified explicitly rather than
 inferred from the data. Grid points outside the observed modifier range (or
 outside \code{boundary_knots} for \code{basis = "ns"}) are flagged with
 \code{extrapolated = TRUE} and \code{interval_status = "approximate_extrapolation"}.
-Pointwise intervals cover the weighted projection \verb{b(v)' beta} under the
-stated regularity conditions (not simultaneous bands and not nonparametric
-conditional effects without controlling approximation bias and first-order
-fitted-nuisance error in each basis direction).
+Pointwise intervals (\code{ci_low}, \code{ci_high}) and simultaneous Gaussian sup-t
+confidence bands (\code{band_low}, \code{band_high}, calibrated over the active
+evaluation grid \code{at} using cluster-sandwich correlation structure) cover the
+weighted projection \verb{b(v)' beta} under the stated regularity conditions (not
+nonparametric conditional effects without controlling approximation bias and
+first-order fitted-nuisance error in each basis direction).
 }

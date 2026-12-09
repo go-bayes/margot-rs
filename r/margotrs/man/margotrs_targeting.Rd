@@ -35,7 +35,9 @@ margotrs_targeting(x, ...)
   allow_degraded = FALSE,
   allow_trimmed = FALSE,
   bin = NULL,
-  ...
+  ...,
+  band_draws = NULL,
+  band_seed = 1L
 )
 }
 \arguments{
@@ -97,11 +99,20 @@ is a \code{"margotrs_fit"} or path).}
 
 \item{allow_partial, allow_degraded, allow_trimmed}{Logical override flags
 (all default \code{FALSE}).}
+
+\item{band_draws}{Number of Gaussian multiplier draws for simultaneous sup-t
+bands across fixed-cutpoint TOC and Qini tiers (\code{NULL}, the default, uses
+at least \code{10000L} draws and scales automatically with \code{conf_level}). Must
+be named.}
+
+\item{band_seed}{Deterministic 32-bit integer seed for simultaneous sup-t
+bands (default \code{1L}); caller RNG state and normal cache are untouched.
+Must be named.}
 }
 \value{
 An object of class \code{"margotrs_targeting"} containing \code{qini}, \code{toc},
-\code{calibration}, \code{mspe_reduction}, \code{marginal_leverage}, \code{reconciliation},
-and \code{metadata}.
+\code{simultaneous_band}, \code{calibration}, \code{mspe_reduction}, \code{marginal_leverage},
+\code{reconciliation}, and \code{metadata}.
 }
 \description{
 Evaluates a frozen real-valued baseline priority score or outcome-scale

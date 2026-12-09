@@ -743,7 +743,22 @@ print.margotrs_scores <- function(x, ...) {
 }
 
 .margotrs_wald_vec <- function(est, U_mat, g_units, z, avail, omit_p_value = FALSE) {
-  se <- ifelse(avail, sqrt((g_units / (g_units - 1)) * colSums(U_mat * U_mat)), NA_real_)
+  m <- ncol(U_mat)
+  se <- rep(NA_real_, m)
+  if (any(avail) && g_units >= 2L) {
+    scale_g <- sqrt(g_units / (g_units - 1))
+    for (j in which(avail)) {
+      u <- U_mat[, j]
+      mx <- max(abs(u))
+      if (!is.finite(mx)) {
+        se[[j]] <- NA_real_
+      } else if (mx == 0) {
+        se[[j]] <- 0.0
+      } else {
+        se[[j]] <- mx * scale_g * sqrt(sum((u / mx)^2))
+      }
+    }
+  }
   ci_low <- ifelse(avail, est - z * se, NA_real_)
   ci_high <- ifelse(avail, est + z * se, NA_real_)
   if (isTRUE(omit_p_value)) {
@@ -752,6 +767,259 @@ print.margotrs_scores <- function(x, ...) {
     pval <- ifelse(!avail, NA_real_, ifelse(se == 0, ifelse(est == 0, 1.0, 0.0), 2 * stats::pnorm(abs(est) / se, lower.tail = FALSE)))
   }
   list(se = unname(se), ci_low = unname(ci_low), ci_high = unname(ci_high), p_value = unname(pval))
+}
+
+.margotrs_fmt_pct <- function(conf_level) {
+  paste0(format(100 * conf_level, trim = TRUE, digits = 6L, drop0trailing = TRUE), "%")
+}
+
+.margotrs_check_band_args <- function(band_draws, band_seed, conf_level = 0.95, check_tail = TRUE) {
+  if (!is.numeric(band_seed) || length(band_seed) != 1L || !is.null(dim(band_seed)) ||
+      !is.finite(band_seed) || abs(band_seed) > .Machine$integer.max ||
+      band_seed != floor(band_seed)) {
+    stop("band_seed must be a single finite 32-bit integer", call. = FALSE)
+  }
+  tail_p <- min(1.0 - conf_level, conf_level)
+  if (is.null(band_draws)) {
+    needed <- ceiling(50.0 / tail_p)
+    if (!is.finite(needed) || needed > 1000000.0) {
+      return(list(draws = 1000000L, seed = as.integer(band_seed), tail_fallback = TRUE))
+    }
+    return(list(draws = as.integer(max(10000.0, needed)), seed = as.integer(band_seed), tail_fallback = FALSE))
+  }
+  if (!is.numeric(band_draws) || length(band_draws) != 1L || !is.null(dim(band_draws)) ||
+      !is.finite(band_draws) || band_draws < 100 || band_draws > 1000000 ||
+      band_draws != floor(band_draws)) {
+    stop("band_draws must be NULL or a single integer between 100 and 1000000", call. = FALSE)
+  }
+  if (isTRUE(check_tail) && band_draws * tail_p < 20.0 - 1e-12) {
+    if (20.0 / tail_p > 1000000.0) {
+      return(list(draws = as.integer(band_draws), seed = as.integer(band_seed), tail_fallback = TRUE))
+    }
+    stop("band_draws = ", as.integer(band_draws),
+         " is too small to resolve the ", format(conf_level, digits = 6L),
+         " simultaneous quantile (require band_draws * min(conf_level, 1 - conf_level) >= 20, i.e. at least ",
+         as.integer(ceiling(20.0 / tail_p)), " draws)", call. = FALSE)
+  }
+  list(draws = as.integer(band_draws), seed = as.integer(band_seed), tail_fallback = FALSE)
+}
+
+# Private-state vectorized MRG32k3a Gaussian generator (exact 53-bit double arithmetic).
+# Never reads or mutates .Random.seed, RNGkind(), or the C-level Box-Muller cache.
+.margotrs_private_normal_rng <- function(seed_int, lanes = 1024L) {
+  m1 <- 4294967087.0
+  m2 <- 4294944443.0
+  inv_m1 <- 1.0 / (m1 + 1.0)
+  mix31 <- function(v) {
+    m31 <- 2147483648.0
+    vi <- as.integer(floor(v %% m31))
+    vi <- bitwXor(vi, bitwShiftR(vi, 15L))
+    vi <- as.integer((as.numeric(vi) * 668265.0) %% m31)
+    vi <- bitwXor(vi, bitwShiftR(vi, 13L))
+    vi <- as.integer((as.numeric(vi) * 747797.0) %% m31)
+    vi <- bitwXor(vi, bitwShiftR(vi, 16L))
+    as.numeric(vi)
+  }
+  lanes <- max(1L, as.integer(lanes))
+  s_mag <- abs(as.numeric(seed_int))
+  s_sign <- if (seed_int < 0L) 1073741827.0 else 0.0
+  s_hash1 <- mix31(s_mag + s_sign + 1234567.0)
+  s_hash2 <- mix31(s_hash1 * 265443.0 + s_mag + 9876543.0)
+  idx <- as.numeric(seq_len(lanes))
+  x1 <- (mix31(s_hash1 + mix31(idx * 104729.0 + s_hash2)) %% (m1 - 1.0)) + 1.0
+  x2 <- (mix31(s_hash1 + mix31((idx + lanes) * 1299709.0 + s_hash2)) %% (m1 - 1.0)) + 1.0
+  x3 <- (mix31(s_hash1 + mix31((idx + 2.0 * lanes) * 15485863.0 + s_hash2)) %% (m1 - 1.0)) + 1.0
+  y1 <- (mix31(s_hash2 + mix31((idx + 3.0 * lanes) * 104729.0 + s_hash1)) %% (m2 - 1.0)) + 1.0
+  y2 <- (mix31(s_hash2 + mix31((idx + 4.0 * lanes) * 1299709.0 + s_hash1)) %% (m2 - 1.0)) + 1.0
+  y3 <- (mix31(s_hash2 + mix31((idx + 5.0 * lanes) * 15485863.0 + s_hash1)) %% (m2 - 1.0)) + 1.0
+  for (w in 1:8) {
+    nx <- (1403580.0 * x2 - 810728.0 * x3) %% m1
+    x3 <- x2; x2 <- x1; x1 <- nx
+    ny <- (527612.0 * y1 - 1370589.0 * y3) %% m2
+    y3 <- y2; y2 <- y1; y1 <- ny
+  }
+  function(n) {
+    steps <- as.integer(ceiling(n / lanes))
+    out <- numeric(steps * lanes)
+    pos <- 1L
+    for (s in seq_len(steps)) {
+      nx <- (1403580.0 * x2 - 810728.0 * x3) %% m1
+      x3 <<- x2; x2 <<- x1; x1 <<- nx
+      ny <- (527612.0 * y1 - 1370589.0 * y3) %% m2
+      y3 <<- y2; y2 <<- y1; y1 <<- ny
+      z <- (x1 - y1) %% m1
+      out[pos:(pos + lanes - 1L)] <- ifelse(z > 0.0, z * inv_m1, m1 * inv_m1)
+      pos <- pos + lanes
+    }
+    stats::qnorm(out[seq_len(n)])
+  }
+}
+
+.margotrs_row_norms <- function(M) {
+  nr <- nrow(M)
+  out <- numeric(nr)
+  for (i in seq_len(nr)) {
+    v <- M[i, ]
+    mx <- max(abs(v))
+    if (!is.finite(mx)) {
+      out[[i]] <- NA_real_
+    } else if (mx == 0) {
+      out[[i]] <- 0.0
+    } else {
+      out[[i]] <- mx * sqrt(sum((v / mx)^2))
+    }
+  }
+  out
+}
+
+.margotrs_worst_status <- function(statuses) {
+  if (!length(statuses)) return("unavailable")
+  rank_map <- c(
+    unavailable = 1L,
+    approximate_degraded_laws = 2L,
+    approximate_binding_trim = 3L,
+    approximate_trimmed_scores = 4L,
+    approximate_extrapolation = 5L,
+    approximate_small_clusters = 6L,
+    nominal_fitted_score = 7L
+  )
+  r <- rank_map[statuses]
+  r[is.na(r)] <- 1L
+  statuses[[which.min(r)]]
+}
+
+# Gaussian sup-t simultaneous confidence band over active reported coordinates
+# (Montiel Olea & Plagborg-Moller 2019), bounded above by the exact Sidak
+# critical value and below by the pointwise normal quantile. Factors base
+# cluster influences via pivoted QR before row standardisation (zero M x M
+# allocation for low-rank maps) and never mutates caller RNG state.
+.margotrs_sup_t_band <- function(
+  est, se, avail, statuses, conf_level, band_draws = NULL, band_seed = 1L,
+  U_mat = NULL, U_base = NULL, A_mat = NULL, reasons = NULL
+) {
+  bargs_basic <- .margotrs_check_band_args(band_draws, band_seed, conf_level, check_tail = FALSE)
+  m_all <- length(est)
+  alpha <- 1.0 - conf_level
+  z <- stats::qnorm(alpha / 2.0, lower.tail = FALSE)
+  band_low <- rep(NA_real_, m_all)
+  band_high <- rep(NA_real_, m_all)
+
+  # Never emit a false singleton [est, est] band for zero estimated SE
+  zero_se <- avail & is.finite(se) & se == 0
+  pos <- which(avail & is.finite(se) & se > 0)
+  m <- length(pos)
+
+  if (m == 0L) {
+    unav_reason <- if (any(zero_se)) {
+      "zero_standard_error"
+    } else if (!is.null(reasons) && any(!is.na(reasons) & nzchar(reasons))) {
+      paste(unique(reasons[!is.na(reasons) & nzchar(reasons)]), collapse = "; ")
+    } else {
+      "no_active_intervals"
+    }
+    return(list(
+      band_low = band_low, band_high = band_high, crit_value = NA_real_,
+      method = "sup_t_gaussian", draws = bargs_basic$draws, seed = bargs_basic$seed,
+      conf_level = conf_level, n_active = 0L, rank = 0L,
+      status = "unavailable", unavailable_reasons = unav_reason
+    ))
+  }
+
+  band_st <- .margotrs_worst_status(statuses[pos])
+  method_used <- "sup_t_gaussian"
+  draws_used <- bargs_basic$draws
+
+  if (m == 1L) {
+    crit <- z
+    rank_eff <- 1L
+  } else {
+    if (!is.null(U_base) && !is.null(A_mat)) {
+      u_mx <- max(abs(U_base))
+      U_sc <- if (is.finite(u_mx) && u_mx > 0) U_base / u_mx else U_base
+      q_u <- qr(U_sc, LAPACK = TRUE)
+      R_piv <- qr.R(q_u)
+      R_u <- R_piv[, order(q_u$pivot), drop = FALSE]
+      F_raw <- A_mat[pos, , drop = FALSE] %*% t(R_u)
+    } else {
+      U_pos <- U_mat[, pos, drop = FALSE]
+      u_mx <- max(abs(U_pos))
+      U_sc <- if (is.finite(u_mx) && u_mx > 0) U_pos / u_mx else U_pos
+      q_u <- qr(U_sc, LAPACK = TRUE)
+      R_piv <- qr.R(q_u)
+      R_u <- R_piv[, order(q_u$pivot), drop = FALSE]
+      F_raw <- t(R_u)
+    }
+    rn <- .margotrs_row_norms(F_raw)
+    F_std <- F_raw / rn
+
+    q_f <- qr(t(F_std), LAPACK = TRUE)
+    R_f <- qr.R(q_f)
+    d_len <- min(nrow(R_f), ncol(R_f))
+    diag_f <- R_f[cbind(seq_len(d_len), seq_len(d_len))]
+    max_d <- max(abs(diag_f))
+    keep <- which(abs(diag_f) > 1e-6 * max_d)
+    if (!length(keep)) keep <- 1L
+    sgn <- ifelse(diag_f[keep] < 0, -1.0, 1.0)
+    R_k <- R_f[keep, , drop = FALSE] * sgn
+    F_mat <- t(R_k[, order(q_f$pivot), drop = FALSE])
+    rn2 <- .margotrs_row_norms(F_mat)
+    F_mat <- F_mat / rn2
+
+    r <- ncol(F_mat)
+    if (r == 1L) {
+      crit <- z
+      rank_eff <- 1L
+    } else {
+      # Exact Sidak upper bound for any m-variate unit-variance Gaussian maximum
+      sidak_tail <- -expm1(log1p(-alpha) / m) / 2.0
+      sidak_crit <- stats::qnorm(sidak_tail, lower.tail = FALSE)
+      bargs <- .margotrs_check_band_args(band_draws, band_seed, conf_level, check_tail = TRUE)
+      draws_used <- bargs$draws
+      rank_eff <- as.integer(r)
+
+      if (isTRUE(bargs$tail_fallback)) {
+        crit <- sidak_crit
+        method_used <- "sidak_tail_fallback"
+      } else {
+        n_draws <- bargs$draws
+        col_chunk <- 2000L
+        row_chunk <- 256L
+        draw_norm <- .margotrs_private_normal_rng(bargs$seed, lanes = min(r * col_chunk, 1024L))
+        max_abs <- numeric(n_draws)
+        done <- 0L
+        while (done < n_draws) {
+          b_cur <- min(col_chunk, n_draws - done)
+          Xi <- matrix(draw_norm(r * b_cur), nrow = r, ncol = b_cur)
+          cur_max <- numeric(b_cur)
+          r_start <- 1L
+          while (r_start <= m) {
+            r_end <- min(r_start + row_chunk - 1L, m)
+            Z_blk <- abs(F_mat[r_start:r_end, , drop = FALSE] %*% Xi)
+            for (j in seq_len(nrow(Z_blk))) {
+              zj <- Z_blk[j, ]
+              gt <- zj > cur_max
+              cur_max[gt] <- zj[gt]
+            }
+            r_start <- r_end + 1L
+          }
+          max_abs[(done + 1L):(done + b_cur)] <- cur_max
+          done <- done + b_cur
+        }
+        q_hat <- unname(stats::quantile(max_abs, probs = conf_level, names = FALSE, type = 8L))
+        crit <- min(sidak_crit, max(z, q_hat))
+      }
+    }
+  }
+
+  band_low[pos] <- est[pos] - crit * se[pos]
+  band_high[pos] <- est[pos] + crit * se[pos]
+
+  list(
+    band_low = band_low, band_high = band_high, crit_value = crit,
+    method = method_used, draws = draws_used, seed = bargs_basic$seed,
+    conf_level = conf_level, n_active = as.integer(m), rank = as.integer(rank_eff),
+    status = band_st, unavailable_reasons = NA_character_
+  )
 }
 
 # Chunked cluster support count across columns of A_mat (p x m), bounding peak RAM
@@ -885,8 +1153,15 @@ print.margotrs_scores <- function(x, ...) {
 #'   `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable.
 #' @param ... Reserved for S3 dispatch; unexpected arguments raise an error.
+#' @param band_draws Number of Gaussian multiplier draws for simultaneous sup-t
+#'   bands across subgroup estimates and contrasts (`NULL`, the default, uses
+#'   at least `10000L` draws and scales automatically with `conf_level`). Must
+#'   be named.
+#' @param band_seed Deterministic 32-bit integer seed for simultaneous sup-t
+#'   bands (default `1L`); caller RNG state and normal cache are untouched.
+#'   Must be named.
 #' @return An object of class `"margotrs_subgroups"` containing `groups`,
-#'   `contrasts`, `vcov`, `reconciliation`, and `metadata`.
+#'   `contrasts`, `vcov`, `simultaneous_band`, `reconciliation`, and `metadata`.
 #' @export
 margotrs_subgroups <- function(x, ...) UseMethod("margotrs_subgroups")
 
@@ -903,7 +1178,8 @@ margotrs_subgroups.default <- function(
   contrasts = "pairwise", na_action = c("fail", "stratum"),
   outcome = NULL, policy = NULL, reference = NULL, ref = NULL, arm = NULL,
   conf_level = 0.95, allow_partial = FALSE, allow_degraded = FALSE,
-  allow_trimmed = FALSE, bin = NULL, ...
+  allow_trimmed = FALSE, bin = NULL, ...,
+  band_draws = NULL, band_seed = 1L
 ) {
   .margotrs_reject_dots(...)
   na_action <- match.arg(na_action)
@@ -911,6 +1187,7 @@ margotrs_subgroups.default <- function(
   .margotrs_flag(allow_degraded, "allow_degraded")
   .margotrs_flag(allow_trimmed, "allow_trimmed")
   .margotrs_check_conf_level(conf_level)
+  .margotrs_check_band_args(band_draws, band_seed, conf_level, check_tail = FALSE)
 
   sc <- .margotrs_resolve_scores_arg(
     x, outcome = outcome, policy = policy, reference = reference, ref = ref, arm = arm,
@@ -953,7 +1230,7 @@ margotrs_subgroups.default <- function(
   n_cl_g <- as.integer(colSums(cl_by_g))
 
   proj <- .margotrs_cluster_project(B, sc$score, aligned$w_share, aligned$cluster)
-  z <- stats::qnorm(1 - (1 - conf_level) / 2)
+  z <- stats::qnorm((1 - conf_level) / 2, lower.tail = FALSE)
   g_units <- proj$n_clusters
   base_avail <- g_units >= 2L && !identical(sc$engine_interval_status, "unavailable")
 
@@ -961,12 +1238,19 @@ margotrs_subgroups.default <- function(
   lev_g <- .margotrs_leverage_mat(proj$U_scaled, n_cl_g)
   w_g <- .margotrs_wald_vec(unname(proj$coef), proj$U_scaled, g_units, z, st_g$available,
                             omit_p_value = identical(sc$estimand, "policy_mean"))
+  band_g <- .margotrs_sup_t_band(
+    unname(proj$coef), w_g$se, st_g$available, st_g$status, conf_level,
+    band_draws = band_draws, band_seed = band_seed, U_mat = proj$U_scaled,
+    reasons = st_g$reasons
+  )
   groups_df <- data.frame(
     group = obs_levels, estimand = rep(sc$estimand, k),
     n = as.integer(n_g), n_clusters = n_cl_g, effective_n = eff_n_g,
     max_normalised_weight = max_w_g, target_share = shares,
     estimate = unname(proj$coef), std_error = w_g$se, conf_level = rep(conf_level, k),
-    ci_low = w_g$ci_low, ci_high = w_g$ci_high, p_value = w_g$p_value,
+    ci_low = w_g$ci_low, ci_high = w_g$ci_high,
+    band_low = band_g$band_low, band_high = band_g$band_high,
+    p_value = w_g$p_value,
     interval_type = rep("pointwise_subgroup", k), interval_status = st_g$status,
     engine_interval_status = rep(sc$engine_interval_status, k), unavailable_reasons = st_g$reasons,
     max_unit_variance_share = lev_g$max_unit_variance_share,
@@ -979,6 +1263,7 @@ margotrs_subgroups.default <- function(
   con_spec <- .margotrs_resolve_subgroup_contrasts(contrasts, obs_levels)
   L <- con_spec$mat
   nr <- nrow(L)
+  band_c <- NULL
   if (nr > 0L) {
     U_con <- proj$U_scaled %*% t(L)
     est_con <- drop(L %*% proj$coef)
@@ -991,6 +1276,12 @@ margotrs_subgroups.default <- function(
     st_c <- .margotrs_het_status_vec(sc, min_cl_c, base_available = base_avail)
     lev_c <- .margotrs_leverage_mat(U_con, ifelse(min_cl_c >= 2L, n_act_c, 0L))
     w_c <- .margotrs_wald_vec(est_con, U_con, g_units, z, st_c$available, omit_p_value = FALSE)
+    band_c <- .margotrs_sup_t_band(
+      unname(est_con), w_c$se, st_c$available, st_c$status, conf_level,
+      band_draws = band_draws, band_seed = band_seed,
+      U_base = proj$U_scaled, A_mat = L,
+      reasons = st_c$reasons
+    )
     for (r in seq_len(nr)) {
       if (!is.na(con_spec$pair_a[[r]]) && !is.na(con_spec$pair_b[[r]]) && st_c$available[[r]]) {
         cov_ab[[r]] <- proj$vcov[con_spec$pair_a[[r]], con_spec$pair_b[[r]]]
@@ -999,7 +1290,8 @@ margotrs_subgroups.default <- function(
     contrasts_df <- data.frame(
       contrast = rownames(L), group_a = con_spec$pair_a, group_b = con_spec$pair_b,
       estimate = unname(est_con), std_error = w_c$se, covariance = cov_ab,
-      conf_level = rep(conf_level, nr), ci_low = w_c$ci_low, ci_high = w_c$ci_high, p_value = w_c$p_value,
+      conf_level = rep(conf_level, nr), ci_low = w_c$ci_low, ci_high = w_c$ci_high,
+      band_low = band_c$band_low, band_high = band_c$band_high, p_value = w_c$p_value,
       min_clusters = min_cl_c, interval_type = rep("pointwise_contrast", nr),
       interval_status = st_c$status, engine_interval_status = rep(sc$engine_interval_status, nr),
       unavailable_reasons = st_c$reasons,
@@ -1013,7 +1305,8 @@ margotrs_subgroups.default <- function(
     contrasts_df <- data.frame(
       contrast = character(0), group_a = character(0), group_b = character(0),
       estimate = numeric(0), std_error = numeric(0), covariance = numeric(0),
-      conf_level = numeric(0), ci_low = numeric(0), ci_high = numeric(0), p_value = numeric(0),
+      conf_level = numeric(0), ci_low = numeric(0), ci_high = numeric(0),
+      band_low = numeric(0), band_high = numeric(0), p_value = numeric(0),
       min_clusters = integer(0), interval_type = character(0), interval_status = character(0),
       engine_interval_status = character(0), unavailable_reasons = character(0),
       max_unit_variance_share = numeric(0), top_1pct_variance_share = numeric(0),
@@ -1026,9 +1319,28 @@ margotrs_subgroups.default <- function(
   vcov_out <- proj$vcov
   if (!base_avail) vcov_out[, ] <- NA_real_ else if (any(n_cl_g < 2L)) { bad <- which(n_cl_g < 2L); vcov_out[bad, ] <- NA_real_; vcov_out[, bad] <- NA_real_ }
 
+  sim_band <- list(
+    method = band_g$method,
+    conf_level = conf_level,
+    draws = band_g$draws,
+    seed = band_g$seed,
+    groups_crit_value = band_g$crit_value,
+    groups_n_active = band_g$n_active,
+    groups_rank = band_g$rank,
+    groups_status = band_g$status,
+    groups_unavailable_reasons = band_g$unavailable_reasons,
+    contrasts_method = if (!is.null(band_c)) band_c$method else NA_character_,
+    contrasts_crit_value = if (!is.null(band_c)) band_c$crit_value else NA_real_,
+    contrasts_n_active = if (!is.null(band_c)) band_c$n_active else 0L,
+    contrasts_rank = if (!is.null(band_c)) band_c$rank else 0L,
+    contrasts_status = if (!is.null(band_c)) band_c$status else "unavailable",
+    contrasts_unavailable_reasons = if (!is.null(band_c)) band_c$unavailable_reasons else "no_contrasts"
+  )
+
   structure(
     list(
       groups = groups_df, contrasts = contrasts_df, vcov = vcov_out,
+      simultaneous_band = sim_band,
       reconciliation = c(aligned$reconciliation, list(
         weighted_group_mean = weighted_mean,
         decomposition_residual = weighted_mean - aligned$reconciliation$marginal_estimate,
@@ -1058,11 +1370,18 @@ print.margotrs_subgroups <- function(x, ...) {
   cat("  n = ", x$reconciliation$n_participants, "  units = ", x$reconciliation$independent_units,
       " (", x$reconciliation$sampling_unit, ")  trim = ", m$trim,
       "  verified = ", x$reconciliation$input_verified, "\n", sep = "")
-  print(x$groups[, c("group", "n", "n_clusters", "target_share", "estimate", "std_error", "ci_low", "ci_high", "interval_status"), drop = FALSE],
+  sb <- x$simultaneous_band
+  if (!is.null(sb) && is.finite(sb$groups_crit_value)) {
+    cat("  simultaneous band (", sb$method, ", ", .margotrs_fmt_pct(sb$conf_level),
+        "): groups crit = ", format(sb$groups_crit_value, digits = 4L),
+        if (is.finite(sb$contrasts_crit_value)) paste0(", contrasts crit = ", format(sb$contrasts_crit_value, digits = 4L)) else "",
+        " [", sb$groups_status, "]\n", sep = "")
+  }
+  print(x$groups[, c("group", "n", "n_clusters", "target_share", "estimate", "std_error", "ci_low", "ci_high", "band_low", "band_high", "interval_status"), drop = FALSE],
         row.names = FALSE)
   if (nrow(x$contrasts) > 0L) {
     cat("\nContrasts:\n")
-    print(x$contrasts[, c("contrast", "estimate", "std_error", "ci_low", "ci_high", "p_value", "interval_status"), drop = FALSE],
+    print(x$contrasts[, c("contrast", "estimate", "std_error", "ci_low", "ci_high", "band_low", "band_high", "p_value", "interval_status"), drop = FALSE],
           row.names = FALSE)
   }
   invisible(x)
@@ -1172,10 +1491,12 @@ print.margotrs_subgroups <- function(x, ...) {
 #' inferred from the data. Grid points outside the observed modifier range (or
 #' outside `boundary_knots` for `basis = "ns"`) are flagged with
 #' `extrapolated = TRUE` and `interval_status = "approximate_extrapolation"`.
-#' Pointwise intervals cover the weighted projection `b(v)' beta` under the
-#' stated regularity conditions (not simultaneous bands and not nonparametric
-#' conditional effects without controlling approximation bias and first-order
-#' fitted-nuisance error in each basis direction).
+#' Pointwise intervals (`ci_low`, `ci_high`) and simultaneous Gaussian sup-t
+#' confidence bands (`band_low`, `band_high`, calibrated over the active
+#' evaluation grid `at` using cluster-sandwich correlation structure) cover the
+#' weighted projection `b(v)' beta` under the stated regularity conditions (not
+#' nonparametric conditional effects without controlling approximation bias and
+#' first-order fitted-nuisance error in each basis direction).
 #'
 #' @param x A `"margotrs_scores"` object, `"margotrs_fit"` object, or saved
 #'   output directory.
@@ -1208,9 +1529,16 @@ print.margotrs_subgroups <- function(x, ...) {
 #'   `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable.
 #' @param ... Reserved for S3 dispatch; unexpected arguments raise an error.
+#' @param band_draws Number of Gaussian multiplier draws for the simultaneous
+#'   sup-t band across `at` and optional `contrasts` (`NULL`, the default, uses
+#'   at least `10000L` draws and scales automatically with `conf_level`). Must
+#'   be named.
+#' @param band_seed Deterministic 32-bit integer seed for the simultaneous
+#'   sup-t band (default `1L`); caller RNG state and normal cache are untouched.
+#'   Must be named.
 #' @return An object of class `"margotrs_curve"` containing `grid`, `grid_vcov`,
-#'   `contrasts`, `coefficients`, `vcov`, `constancy_test`, `condition_number`,
-#'   `reconciliation`, and `metadata`.
+#'   `contrasts`, `coefficients`, `vcov`, `constancy_test`, `simultaneous_band`,
+#'   `condition_number`, `reconciliation`, and `metadata`.
 #' @export
 margotrs_curve <- function(x, ...) UseMethod("margotrs_curve")
 
@@ -1228,13 +1556,15 @@ margotrs_curve.default <- function(
   id = "id", weight = NULL, cluster = NULL,
   outcome = NULL, policy = NULL, reference = NULL, ref = NULL, arm = NULL,
   conf_level = 0.95, allow_partial = FALSE, allow_degraded = FALSE,
-  allow_trimmed = FALSE, bin = NULL, ...
+  allow_trimmed = FALSE, bin = NULL, ...,
+  band_draws = NULL, band_seed = 1L
 ) {
   .margotrs_reject_dots(...)
   .margotrs_flag(allow_partial, "allow_partial")
   .margotrs_flag(allow_degraded, "allow_degraded")
   .margotrs_flag(allow_trimmed, "allow_trimmed")
   .margotrs_check_conf_level(conf_level)
+  .margotrs_check_band_args(band_draws, band_seed, conf_level, check_tail = FALSE)
   if (missing(at) || !is.numeric(at) || !is.null(dim(at)) || !length(at) || any(!is.finite(at))) {
     stop("at must be a nonempty finite numeric vector of evaluation points", call. = FALSE)
   }
@@ -1300,7 +1630,7 @@ margotrs_curve.default <- function(
 
   proj <- .margotrs_cluster_project(B, sc$score, aligned$w_share, aligned$cluster)
   g_units <- proj$n_clusters
-  z <- stats::qnorm(1 - (1 - conf_level) / 2)
+  z <- stats::qnorm((1 - conf_level) / 2, lower.tail = FALSE)
   base_avail <- g_units >= 2L && !identical(sc$engine_interval_status, "unavailable")
 
   A_all <- cbind(diag(p), t(B_at), if (nc > 0L) cbind(t(B_ca), t(B_cb), t(B_cd)) else NULL)
@@ -1330,10 +1660,17 @@ margotrs_curve.default <- function(
   lev_grid <- .margotrs_leverage_mat(grid_U, grid_cl)
   w_grid <- .margotrs_wald_vec(grid_est, grid_U, g_units, z, st_grid$available,
                                omit_p_value = identical(sc$estimand, "policy_mean"))
+  band_grid <- .margotrs_sup_t_band(
+    unname(grid_est), w_grid$se, st_grid$available, st_grid$status, conf_level,
+    band_draws = band_draws, band_seed = band_seed,
+    U_base = proj$U_scaled, A_mat = B_at, reasons = st_grid$reasons
+  )
   grid_df <- data.frame(
     at = at, estimand = rep(sc$estimand, m_at), estimate = unname(grid_est),
     std_error = w_grid$se, conf_level = rep(conf_level, m_at),
-    ci_low = w_grid$ci_low, ci_high = w_grid$ci_high, p_value = w_grid$p_value,
+    ci_low = w_grid$ci_low, ci_high = w_grid$ci_high,
+    band_low = band_grid$band_low, band_high = band_grid$band_high,
+    p_value = w_grid$p_value,
     contributing_clusters = grid_cl, extrapolated = ext_grid,
     interval_type = rep("pointwise_projection", m_at), interval_status = st_grid$status,
     engine_interval_status = rep(sc$engine_interval_status, m_at), unavailable_reasons = st_grid$reasons,
@@ -1354,6 +1691,7 @@ margotrs_curve.default <- function(
   }
   dimnames(grid_vcov) <- list(at_labels, at_labels)
 
+  band_con <- NULL
   if (nc > 0L) {
     off <- p + m_at
     cl_ca <- cl_all[off + seq_len(nc)]
@@ -1366,10 +1704,16 @@ margotrs_curve.default <- function(
     st_c <- .margotrs_het_status_vec(sc, min_cl_c, base_available = base_avail, extrapolated = ext_c)
     lev_c <- .margotrs_leverage_mat(U_c, ifelse(min_cl_c >= 2L, cl_cd, 0L))
     w_c <- .margotrs_wald_vec(est_c, U_c, g_units, z, st_c$available, omit_p_value = FALSE)
+    band_con <- .margotrs_sup_t_band(
+      unname(est_c), w_c$se, st_c$available, st_c$status, conf_level,
+      band_draws = band_draws, band_seed = band_seed,
+      U_base = proj$U_scaled, A_mat = B_cd, reasons = st_c$reasons
+    )
     contrasts_df <- data.frame(
       contrast = c_nms, at_a = at_a, at_b = at_b, estimate = unname(est_c),
       std_error = w_c$se, conf_level = rep(conf_level, nc), ci_low = w_c$ci_low,
-      ci_high = w_c$ci_high, p_value = w_c$p_value,
+      ci_high = w_c$ci_high, band_low = band_con$band_low, band_high = band_con$band_high,
+      p_value = w_c$p_value,
       contributing_clusters = as.integer(min_cl_c), extrapolated = ext_c,
       interval_type = rep("pointwise_projection_contrast", nc), interval_status = st_c$status,
       engine_interval_status = rep(sc$engine_interval_status, nc), unavailable_reasons = st_c$reasons,
@@ -1383,7 +1727,8 @@ margotrs_curve.default <- function(
     contrasts_df <- data.frame(
       contrast = character(0), at_a = numeric(0), at_b = numeric(0), estimate = numeric(0),
       std_error = numeric(0), conf_level = numeric(0), ci_low = numeric(0), ci_high = numeric(0),
-      p_value = numeric(0), contributing_clusters = integer(0), extrapolated = logical(0),
+      band_low = numeric(0), band_high = numeric(0), p_value = numeric(0),
+      contributing_clusters = integer(0), extrapolated = logical(0),
       interval_type = character(0), interval_status = character(0),
       engine_interval_status = character(0), unavailable_reasons = character(0),
       max_unit_variance_share = numeric(0), top_1pct_variance_share = numeric(0),
@@ -1396,10 +1741,29 @@ margotrs_curve.default <- function(
   vcov_out <- proj$vcov
   if (!base_avail) vcov_out[, ] <- NA_real_ else if (any(coef_cl < 2L)) { bad_c <- which(coef_cl < 2L); vcov_out[bad_c, ] <- NA_real_; vcov_out[, bad_c] <- NA_real_ }
 
+  sim_band <- list(
+    method = band_grid$method,
+    conf_level = conf_level,
+    draws = band_grid$draws,
+    seed = band_grid$seed,
+    crit_value = band_grid$crit_value,
+    n_active = band_grid$n_active,
+    rank = band_grid$rank,
+    status = band_grid$status,
+    unavailable_reasons = band_grid$unavailable_reasons,
+    contrasts_method = if (!is.null(band_con)) band_con$method else NA_character_,
+    contrasts_crit_value = if (!is.null(band_con)) band_con$crit_value else NA_real_,
+    contrasts_n_active = if (!is.null(band_con)) band_con$n_active else 0L,
+    contrasts_rank = if (!is.null(band_con)) band_con$rank else 0L,
+    contrasts_status = if (!is.null(band_con)) band_con$status else "unavailable",
+    contrasts_unavailable_reasons = if (!is.null(band_con)) band_con$unavailable_reasons else "no_contrasts"
+  )
+
   structure(
     list(
       grid = grid_df, grid_vcov = grid_vcov, contrasts = contrasts_df,
       coefficients = coef_df, vcov = vcov_out, constancy_test = constancy,
+      simultaneous_band = sim_band,
       condition_number = proj$condition_number,
       reconciliation = c(aligned$reconciliation, list(
         n_participants = as.integer(length(v)), independent_units = aligned$n_clusters,
@@ -1437,7 +1801,13 @@ print.margotrs_curve <- function(x, ...) {
   } else {
     cat("  constancy test: unavailable (", ct$unavailable_reasons, ")\n", sep = "")
   }
-  print(x$grid[, c("at", "estimate", "std_error", "ci_low", "ci_high", "interval_status"), drop = FALSE],
+  sb <- x$simultaneous_band
+  if (!is.null(sb) && is.finite(sb$crit_value)) {
+    cat("  simultaneous band (", sb$method, ", ", .margotrs_fmt_pct(sb$conf_level),
+        "): crit = ", format(sb$crit_value, digits = 4L),
+        " across ", sb$n_active, " active points [", sb$status, "]\n", sep = "")
+  }
+  print(x$grid[, c("at", "estimate", "std_error", "ci_low", "ci_high", "band_low", "band_high", "interval_status"), drop = FALSE],
         row.names = FALSE)
   invisible(x)
 }

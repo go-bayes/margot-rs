@@ -403,7 +403,7 @@ margotrs_policy_value.default <- function(
   w_share <- aligned$w_share
   cl_int <- aligned$cluster
   g_units <- aligned$n_clusters
-  z <- stats::qnorm(1 - (1 - conf_level) / 2)
+  z <- stats::qnorm((1 - conf_level) / 2, lower.tail = FALSE)
   base_avail <- g_units >= 2L && !identical(sc$engine_interval_status, "unavailable")
 
   phi_ctrl <- sc$action_scores[, "control"]
@@ -683,9 +683,16 @@ print.margotrs_policy_value <- function(x, ...) {
 #'   (all default `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable.
 #' @param ... Reserved for S3 dispatch; unexpected arguments raise an error.
+#' @param band_draws Number of Gaussian multiplier draws for simultaneous sup-t
+#'   bands across fixed-cutpoint TOC and Qini tiers (`NULL`, the default, uses
+#'   at least `10000L` draws and scales automatically with `conf_level`). Must
+#'   be named.
+#' @param band_seed Deterministic 32-bit integer seed for simultaneous sup-t
+#'   bands (default `1L`); caller RNG state and normal cache are untouched.
+#'   Must be named.
 #' @return An object of class `"margotrs_targeting"` containing `qini`, `toc`,
-#'   `calibration`, `mspe_reduction`, `marginal_leverage`, `reconciliation`,
-#'   and `metadata`.
+#'   `simultaneous_band`, `calibration`, `mspe_reduction`, `marginal_leverage`,
+#'   `reconciliation`, and `metadata`.
 #' @export
 margotrs_targeting <- function(x, ...) UseMethod("margotrs_targeting")
 
@@ -706,7 +713,8 @@ margotrs_targeting.default <- function(
   dev_id = id, dev_weight = weight, dev_cluster = cluster,
   outcome = NULL, policy = NULL, reference = NULL, ref = NULL,
   conf_level = 0.95, allow_partial = FALSE, allow_degraded = FALSE,
-  allow_trimmed = FALSE, bin = NULL, ...
+  allow_trimmed = FALSE, bin = NULL, ...,
+  band_draws = NULL, band_seed = 1L
 ) {
   .margotrs_reject_dots(...)
   score_scale <- match.arg(score_scale)
@@ -714,6 +722,7 @@ margotrs_targeting.default <- function(
   .margotrs_flag(allow_degraded, "allow_degraded")
   .margotrs_flag(allow_trimmed, "allow_trimmed")
   .margotrs_check_conf_level(conf_level)
+  bargs_chk <- .margotrs_check_band_args(band_draws, band_seed, conf_level, check_tail = FALSE)
 
   if (!is.numeric(q) || !is.null(dim(q)) || !length(q) || any(!is.finite(q)) ||
       any(q <= 0 | q > 1) || (length(q) > 1L && any(diff(q) <= 0))) {
@@ -787,7 +796,7 @@ margotrs_targeting.default <- function(
   w_share <- aligned$w_share
   cl_int <- aligned$cluster
   g_units <- aligned$n_clusters
-  z <- stats::qnorm(1 - (1 - conf_level) / 2)
+  z <- stats::qnorm((1 - conf_level) / 2, lower.tail = FALSE)
   base_avail <- g_units >= 2L && !identical(sc$engine_interval_status, "unavailable")
   theta_hat <- aligned$reconciliation$marginal_estimate
   y <- S - theta_hat
@@ -905,8 +914,10 @@ margotrs_targeting.default <- function(
       treated_share = share_out, n_treated = n_trt_out, n_treated_clusters = n_cl_out,
       toc = toc_out, toc_std_error = rep(NA_real_, m_q),
       toc_ci_low = rep(NA_real_, m_q), toc_ci_high = rep(NA_real_, m_q),
+      toc_band_low = rep(NA_real_, m_q), toc_band_high = rep(NA_real_, m_q),
       qini_ordinate = qini_ord_out, qini_std_error = rep(NA_real_, m_q),
       qini_ci_low = rep(NA_real_, m_q), qini_ci_high = rep(NA_real_, m_q),
+      qini_band_low = rep(NA_real_, m_q), qini_band_high = rep(NA_real_, m_q),
       interval_type = rep("descriptive_evaluation_quantile", m_q),
       interval_status = rep("unavailable", m_q),
       engine_interval_status = rep(sc$engine_interval_status, m_q),
@@ -916,6 +927,14 @@ margotrs_targeting.default <- function(
       variance_n_eff = rep(NA_real_, m_q),
       trim = rep(sc$trim, m_q), trim_scope = rep(sc$trim_scope, m_q),
       stringsAsFactors = FALSE
+    )
+    sim_band <- list(
+      method = "sup_t_gaussian", conf_level = conf_level,
+      draws = bargs_chk$draws, seed = bargs_chk$seed,
+      toc_method = "sup_t_gaussian", toc_crit_value = NA_real_, toc_n_active = 0L, toc_rank = 0L,
+      toc_status = "unavailable", toc_unavailable_reasons = "evaluation_quantile_cutpoints",
+      qini_method = "sup_t_gaussian", qini_crit_value = NA_real_, qini_n_active = 0L, qini_rank = 0L,
+      qini_status = "unavailable", qini_unavailable_reasons = "evaluation_quantile_cutpoints"
     )
   } else {
     # Fixed-cutpoint tiers: analytic cluster-robust TOC and Qini ordinate intervals (Prop 6(2))
@@ -993,14 +1012,26 @@ margotrs_targeting.default <- function(
     w_toc <- .margotrs_wald_vec(toc_out, U_toc_mat, g_units, z, st_t$available, omit_p_value = TRUE)
     w_qo <- .margotrs_wald_vec(qini_ord_out, U_qini_mat, g_units, z, st_t$available, omit_p_value = TRUE)
     lev_qo <- .margotrs_leverage_mat(U_qini_mat, ifelse(st_t$available, g_units, 0L))
+    band_toc <- .margotrs_sup_t_band(
+      toc_out, w_toc$se, st_t$available, st_t$status, conf_level,
+      band_draws = band_draws, band_seed = band_seed, U_mat = U_toc_mat,
+      reasons = st_t$reasons
+    )
+    band_qo <- .margotrs_sup_t_band(
+      qini_ord_out, w_qo$se, st_t$available, st_t$status, conf_level,
+      band_draws = band_draws, band_seed = band_seed, U_mat = U_qini_mat,
+      reasons = st_t$reasons
+    )
 
     toc_df <- data.frame(
       q = q, cutpoint = fixed_cuts, cutpoint_source = rep(cut_source, m_q),
       treated_share = share_out, n_treated = n_trt_out, n_treated_clusters = n_cl_out,
       toc = toc_out, toc_std_error = w_toc$se,
       toc_ci_low = w_toc$ci_low, toc_ci_high = w_toc$ci_high,
+      toc_band_low = band_toc$band_low, toc_band_high = band_toc$band_high,
       qini_ordinate = qini_ord_out, qini_std_error = w_qo$se,
       qini_ci_low = w_qo$ci_low, qini_ci_high = w_qo$ci_high,
+      qini_band_low = band_qo$band_low, qini_band_high = band_qo$band_high,
       interval_type = rep("pointwise_fixed_tier", m_q),
       interval_status = st_t$status,
       engine_interval_status = rep(sc$engine_interval_status, m_q),
@@ -1010,6 +1041,16 @@ margotrs_targeting.default <- function(
       variance_n_eff = lev_qo$variance_n_eff,
       trim = rep(sc$trim, m_q), trim_scope = rep(sc$trim_scope, m_q),
       stringsAsFactors = FALSE
+    )
+    sim_band <- list(
+      method = band_toc$method, conf_level = conf_level,
+      draws = band_toc$draws, seed = band_toc$seed,
+      toc_method = band_toc$method, toc_crit_value = band_toc$crit_value,
+      toc_n_active = band_toc$n_active, toc_rank = band_toc$rank,
+      toc_status = band_toc$status, toc_unavailable_reasons = band_toc$unavailable_reasons,
+      qini_method = band_qo$method, qini_crit_value = band_qo$crit_value,
+      qini_n_active = band_qo$n_active, qini_rank = band_qo$rank,
+      qini_status = band_qo$status, qini_unavailable_reasons = band_qo$unavailable_reasons
     )
   }
 
@@ -1158,6 +1199,7 @@ margotrs_targeting.default <- function(
     list(
       qini = qini_df,
       toc = toc_df,
+      simultaneous_band = sim_band,
       calibration = calibration_df,
       mspe_reduction = mspe_df,
       marginal_leverage = marg_lev,

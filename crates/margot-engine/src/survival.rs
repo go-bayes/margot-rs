@@ -37,8 +37,7 @@ type CapResult = (Option<PooledCap<Vec<FactorCounts>>>, Vec<Vec<f64>>);
 type ArmTargets<const A: usize> = [BTreeMap<String, f64>; A];
 type PredMap<const A: usize> = BTreeMap<String, Vec<[Option<[f64; 2]>; A]>>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
 pub struct SurvivalRunConfig {
     /// 1-based requested horizons in `1..=tau`. Defaults to `1..=tau` when omitted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -55,8 +54,36 @@ pub struct SurvivalRunConfig {
     pub fitting: PipelineConfig,
 }
 
-fn default_true() -> bool {
-    true
+impl<'de> Deserialize<'de> for SurvivalRunConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::Value;
+
+        let Value::Object(mut config) = margot_core::encoding::deserialize_unique_json(de)? else {
+            return Err(D::Error::custom("expected a survival configuration object"));
+        };
+        let horizons = serde_json::from_value(config.remove("horizons").unwrap_or(Value::Null))
+            .map_err(D::Error::custom)?;
+        let interval_widths =
+            serde_json::from_value(config.remove("interval_widths").unwrap_or(Value::Null))
+                .map_err(D::Error::custom)?;
+        let monotone_projection = match config.remove("monotone_projection") {
+            None | Some(Value::Null) => true,
+            Some(v) => serde_json::from_value(v).map_err(D::Error::custom)?,
+        };
+        let nesting_depth_limit =
+            serde_json::from_value(config.remove("nesting_depth_limit").unwrap_or(Value::Null))
+                .map_err(D::Error::custom)?;
+        let fitting =
+            PipelineConfig::deserialize(Value::Object(config)).map_err(D::Error::custom)?;
+        Ok(Self {
+            horizons,
+            interval_widths,
+            monotone_projection,
+            nesting_depth_limit,
+            fitting,
+        })
+    }
 }
 
 #[derive(Deserialize)]

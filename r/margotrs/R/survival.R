@@ -365,7 +365,7 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
   tau <- spec$tau
   t_a <- spec$exposure_waves
 
-  # Build covariates and history_map.
+  # Build covariates and history_map (wrap every JSON sequence in I() to block auto_unbox).
   covariates <- list()
   history_map <- vector("list", tau)
   running <- character(0)
@@ -377,40 +377,41 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
     for (nm in cov_t) {
       covariates[[nm]] <- list(
         available_occasion = as.integer(t),
-        values = as.numeric(data[[nm]])
+        values = I(as.numeric(data[[nm]]))
       )
     }
     running <- c(running, cov_t)
-    history_map[[t]] <- running
+    history_map[[t]] <- I(running)
   }
+  if (!length(covariates)) covariates <- structure(list(), names = character(0))
 
   weights <- if (is.null(spec$weight)) rep(1.0, n) else as.numeric(data[[spec$weight]])
   cohort <- list(
-    participant_id = .margotrs_format_ids(data[[spec$id]], spec$id),
-    cluster_id = if (is.null(spec$cluster)) NULL else .margotrs_format_ids(data[[spec$cluster]], spec$cluster),
-    baseline_population_weight = weights,
-    exposure_domain = if (t_a > 0L && identical(spec$exposure_type, "discrete")) as.integer(spec$exposure_domain) else integer(0),
+    participant_id = I(.margotrs_format_ids(data[[spec$id]], spec$id)),
+    cluster_id = if (is.null(spec$cluster)) NULL else I(.margotrs_format_ids(data[[spec$cluster]], spec$cluster)),
+    baseline_population_weight = I(weights),
+    exposure_domain = if (t_a > 0L && identical(spec$exposure_type, "discrete")) I(as.integer(spec$exposure_domain)) else I(integer(0)),
     exposure = if (t_a > 0L && identical(spec$exposure_type, "discrete")) {
-      lapply(spec$exposures, function(col) as.integer(data[[col]]))
+      lapply(spec$exposures, function(col) I(as.integer(data[[col]])))
     } else {
       list()
     },
     covariates = covariates,
     history_map = history_map,
-    weight_dependencies = as.list(spec$weight_dependencies),
-    events = lapply(spec$events, function(col) as.integer(data[[col]]))
+    weight_dependencies = I(spec$weight_dependencies),
+    events = lapply(spec$events, function(col) I(as.integer(data[[col]])))
   )
   if (t_a > 0L && identical(spec$exposure_type, "continuous")) {
-    cohort$exposure_continuous <- lapply(spec$exposures, function(col) as.numeric(data[[col]]))
+    cohort$exposure_continuous <- lapply(spec$exposures, function(col) I(as.numeric(data[[col]])))
   }
   if (!is.null(spec$censoring)) {
     cohort$censoring_masks <- lapply(spec$censoring, function(col) {
       raw <- data[[col]]
-      if (is.logical(raw)) raw else ifelse(is.na(raw), NA, raw == 1)
+      I(if (is.logical(raw)) raw else ifelse(is.na(raw), NA, raw == 1))
     })
   }
   if (!is.null(spec$competing)) {
-    cohort$competing <- lapply(spec$competing, function(col) as.integer(data[[col]]))
+    cohort$competing <- lapply(spec$competing, function(col) I(as.integer(data[[col]])))
   }
 
   payload <- list(
@@ -799,11 +800,14 @@ margotrs_lmtp_survival <- function(
   stdout_path <- tempfile("margotrs-surv-out-")
   on.exit(unlink(stdout_path), add = TRUE)
 
+  exp_lib <- if (identical(spec$exposure_type, "continuous")) {
+    .margotrs_or(learners$density_ratio, learners$observation)
+  } else {
+    learners$exposure
+  }
+  s1_lib <- .margotrs_or(learners$stage_one, learners$continuous_outcome)
   config <- list(
-    horizons = if (is.null(horizons)) NULL else as.list(as.integer(horizons)),
-    interval_widths = if (is.null(interval_widths)) NULL else as.list(as.numeric(interval_widths)),
     monotone_projection = monotone_projection,
-    nesting_depth_limit = if (is.null(nesting_depth_limit)) NULL else as.integer(nesting_depth_limit),
     outer_folds = as.integer(folds),
     inner_folds = as.integer(inner_folds),
     root_seed = as.integer(seed),
@@ -813,18 +817,33 @@ margotrs_lmtp_survival <- function(
     skip_identity_exposure_laws = TRUE,
     fail_on_degraded_exposure_law = fail_on_degraded_exposure_law,
     fail_on_degraded_nuisance_law = fail_on_degraded_nuisance_law,
-    exposure = learners$exposure,
+    exposure = exp_lib,
     observation = learners$observation,
-    terminal = learners$terminal_binary,
-    stage_one = learners$stage_one,
+    terminal = learners$binary_outcome,
+    stage_one = s1_lib,
     outcome_kind = "binary",
     combiner = combiner,
-    trim_probability = as.numeric(trim),
-    trim_scope = trim_scope,
+    trim = as.numeric(trim),
     inference = inference,
-    weight_mechanism = spec$weight_mechanism,
     record_timings = record_timings
   )
+  if (!is.null(spec$weight_mechanism)) {
+    config$weight_mechanism <- spec$weight_mechanism
+  } else if (is.null(spec$weight)) {
+    config$weight_mechanism <- "known_baseline_rule"
+  }
+  if (!identical(trim_scope, "pooled_all")) {
+    config$trim_scope <- trim_scope
+  }
+  if (!is.null(horizons)) {
+    config$horizons <- I(as.integer(horizons))
+  }
+  if (!is.null(interval_widths)) {
+    config$interval_widths <- I(as.numeric(interval_widths))
+  }
+  if (!is.null(nesting_depth_limit)) {
+    config$nesting_depth_limit <- as.integer(nesting_depth_limit)
+  }
 
   .margotrs_write_survival_input(in_path, spec, natural_wire, shift_wire, policy_wire, config)
   args <- c("run-survival", in_path, "--out", rep_path, "--report-detail", report_detail)

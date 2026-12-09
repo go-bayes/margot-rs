@@ -264,7 +264,14 @@ fn execute() -> Result<ExitCode, EngineError> {
     }
     if !matches!(
         command.as_str(),
-        "plan" | "run" | "run-batch" | "positivity" | "prune-law-store" | "inspect" | "export"
+        "plan"
+            | "run"
+            | "run-batch"
+            | "run-survival"
+            | "positivity"
+            | "prune-law-store"
+            | "inspect"
+            | "export"
     ) {
         return Err(invalid(HELP));
     }

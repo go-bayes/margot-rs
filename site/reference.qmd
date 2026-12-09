@@ -1,9 +1,9 @@
 ---
 title: "CLI, Schema v2 & R Reference"
-subtitle: "Concise lookup tables for margot-rs v0.7.0 commands, exit codes, report tiers, and R functions"
+subtitle: "Concise lookup tables for margot-rs v0.8.0 commands, exit codes, report tiers, and R functions"
 ---
 
-Use this page as a compact reference for `margot-rs v0.7.0` commands, options, exported tables and all 28 exported `margotrs_*` R functions. In R, run `?margotrs_lmtp_spec`, `?margotrs_lmtp_survival_spec`, `?margotrs_lmtp_nested_spec`, `?margotrs_lmtp_paired`, `?margotrs_lmtp_survival`, `?margotrs_lmtp_policy_mean`, `?margotrs_contrast` or `?margotrs_library` for full argument documentation.
+Use this page as a compact reference for `margot-rs v0.8.0` commands, options, exported tables and all 34 exported `margotrs_*` R functions. In R, run `?margotrs_lmtp_spec`, `?margotrs_lmtp_survival_spec`, `?margotrs_lmtp_nested_spec`, `?margotrs_lmtp_paired`, `?margotrs_lmtp_survival`, `?margotrs_lmtp_policy_mean`, `?margotrs_contrast`, `?margotrs_subgroups`, `?margotrs_curve`, `?margotrs_targeting`, or `?margotrs_policy_value` for full argument documentation.
 
 ## 1. CLI subcommands
 
@@ -49,7 +49,7 @@ Use `-` for commands that read JSON input (`prune-law-store` takes a directory; 
 
 Batch exports prepend an `outcome` column sorted by name, and `timings.csv` adds `__batch__` summary rows.
 
-## 4. Exported R functions (`margotrs 0.7.0`, 28 exports)
+## 4. Exported R functions (`margotrs 0.8.0`, 34 exports)
 
 | Group | Function | Role |
 |---|---|---|

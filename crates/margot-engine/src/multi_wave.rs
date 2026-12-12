@@ -2040,14 +2040,17 @@ impl TargetPlan {
 /// Bound target-chain invocations, including distinct tuning folds during
 /// candidate scoring and the final refit. Different penalties share each split.
 fn planned_chain_count(config: &PipelineConfig, depth: usize) -> usize {
-    let inner = usize::from(config.inner_folds);
-    let mut penalty_folds: std::collections::BTreeSet<usize> = config
-        .stage_one
+    target_chain_count(config.inner_folds, &config.stage_one, depth)
+}
+
+pub(crate) fn target_chain_count(inner_folds: u16, library: &[Candidate], depth: usize) -> usize {
+    let inner = usize::from(inner_folds);
+    let mut penalty_folds: std::collections::BTreeSet<usize> = library
         .iter()
         .filter_map(|c| c.penalty_grid.as_ref())
         .map(|g| usize::from(g.folds))
         .collect();
-    if config.stage_one.iter().any(Candidate::uses_auto_hal_path) {
+    if library.iter().any(Candidate::uses_auto_hal_path) {
         penalty_folds.insert(inner);
     }
     let penalty: usize = penalty_folds.into_iter().sum();

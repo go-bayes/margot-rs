@@ -4,7 +4,7 @@
 //! with strict outer/nested isolation.
 use crate::ensemble::{
     degraded_exposure_laws, degraded_nuisance_laws, fit_with, map_ordered_budgeted,
-    DegradedExposureLaw, Ensemble, FitOptions, LearningRecord, ThreadBudget, Views,
+    DegradedExposureLaw, Ensemble, FitOptions, LearningRecord, Prepare, ThreadBudget, Views,
 };
 use crate::pipeline::{
     ensemble_spec, predict, predict_continuous_shift, thread_budget, PipelineConfig,
@@ -35,6 +35,7 @@ const ARMS_SINGLE: [&str; 1] = ["policy"];
 const SIDES: [Side; 2] = [Side::Training, Side::Validation];
 type CapResult = (Option<PooledCap<Vec<FactorCounts>>>, Vec<Vec<f64>>);
 type ArmTargets<const A: usize> = [BTreeMap<String, f64>; A];
+type HorizonTargets<const A: usize> = Vec<[ArmTargets<A>; 2]>;
 type PredMap<const A: usize> = BTreeMap<String, Vec<[Option<[f64; 2]>; A]>>;
 
 #[derive(Clone, Debug)]
@@ -453,7 +454,7 @@ fn build_nested_tree<'a, const A: usize>(
                 max_h,
                 depth - 1,
                 false,
-                min_t + 1,
+                min_t + usize::from(outer),
                 &child_path,
                 config,
                 options,
@@ -757,15 +758,18 @@ fn apply_step_caps<'a>(
     Ok((cap, numeric))
 }
 
-fn fit_outcome_interval(
-    part: &SurvivalPartition<'_>,
+#[allow(clippy::too_many_arguments)]
+fn fit_outcome_interval<'a>(
+    part: &SurvivalPartition<'a>,
     t: usize,
-    horizon_terminal: bool,
     targets: Option<&BTreeMap<String, f64>>,
+    path: &str,
     task: &str,
     config: &PipelineConfig,
     options: &FitOptions,
+    nested: Option<&mut Prepare<'_, 'a, SurvivalCohort>>,
 ) -> Result<(OutcomeModel, Option<LearningRecord>)> {
+    let horizon_terminal = targets.is_none();
     let train_view =
         part.training_view(Side::Training, Role::Outcome(t), targets, horizon_terminal)?;
     let resp = train_view.response();
@@ -787,25 +791,28 @@ fn fit_outcome_interval(
         &config.terminal
     };
     let spec = ensemble_spec(config, &kind, lib);
-    let (model, rec) = if horizon_terminal {
-        fit_with(part, spec, task, task, options.clone(), &mut |p, _, score| {
-            Ok(Views {
-                train: p.training_view(Side::Training, Role::Outcome(t), None, true)?,
-                score: score
-                    .then(|| p.scoring_view(Role::Outcome(t), None, true))
-                    .transpose()?,
-            })
-        })?
+    let (model, rec) = if let Some(prepare) = nested {
+        // share the split and random stream across arms, retaining distinct audit labels
+        let stream = task.rsplit_once('/').expect("arm-specific outcome task").0;
+        let (model, mut rec) = fit_with(part, spec, path, stream, options.clone(), prepare)?;
+        rec.task = task.to_owned();
+        (model, rec)
     } else {
-        let tgt = targets.expect("stage-one targets");
-        fit_with(part, spec, task, task, options.clone(), &mut |p, _, score| {
-            Ok(Views {
-                train: p.training_view(Side::Training, Role::Outcome(t), Some(tgt), false)?,
-                score: score
-                    .then(|| p.scoring_view(Role::Outcome(t), Some(tgt), false))
-                    .transpose()?,
-            })
-        })?
+        fit_with(
+            part,
+            spec,
+            task,
+            task,
+            options.clone(),
+            &mut |p, _, score| {
+                Ok(Views {
+                    train: p.training_view(Side::Training, Role::Outcome(t), None, true)?,
+                    score: score
+                        .then(|| p.scoring_view(Role::Outcome(t), None, true))
+                        .transpose()?,
+                })
+            },
+        )?
     };
     Ok((OutcomeModel::Fitted(model), Some(rec)))
 }
@@ -819,9 +826,9 @@ struct HorizonFoldPreds<const A: usize> {
 /// nested stage-one tree. Inner child calls (`!outer`) start at `min_t = 1` (skipping unused
 /// `t = 0` regressions because parents only consume downstream `t >= 1` targets).
 #[allow(clippy::too_many_arguments)]
-fn run_horizon_chain<const A: usize>(
-    part: &SurvivalPartition<'_>,
-    cohort: &SurvivalCohort,
+fn run_horizon_chain<'a, const A: usize>(
+    part: &SurvivalPartition<'a>,
+    cohort: &'a SurvivalCohort,
     policies: &[SurvivalPolicy; A],
     arms: [&str; A],
     horizon: usize,
@@ -832,14 +839,18 @@ fn run_horizon_chain<const A: usize>(
     tree: &SharedNestedTree<'_>,
     config: &PipelineConfig,
     options: &FitOptions,
-) -> Result<(HorizonFoldPreds<A>, Vec<ArmTargets<A>>)> {
+) -> Result<(HorizonFoldPreds<A>, HorizonTargets<A>)> {
     let t_a = cohort.exposure_waves();
     let rows = SIDES.map(|s| part.baseline_rows(s).collect::<Vec<_>>());
     let need_train = depth == 0 && (!outer || horizon > 1);
 
     let train_scope = CapScope::Training(format!("{path}/h{horizon}"));
     let independent_occ_caps = !config.trim.is_trimmed() || config.trim.scope().is_per_occasion();
-    let cap_start_t = if !outer && independent_occ_caps { min_t } else { 0 };
+    let cap_start_t = if !outer && independent_occ_caps {
+        min_t
+    } else {
+        0
+    };
     let mut step_nums: [[Vec<Vec<f64>>; A]; 2] =
         std::array::from_fn(|_| std::array::from_fn(|_| Vec::new()));
     if (need_train || !outer) && cap_start_t < horizon {
@@ -879,8 +890,13 @@ fn run_horizon_chain<const A: usize>(
     }
 
     let mut learning = Vec::new();
-    let mut child_valid_targets: Vec<ArmTargets<A>> =
-        (0..horizon).map(|_| std::array::from_fn(|_| BTreeMap::new())).collect();
+    // each candidate needs targets from its own split. only the final refit
+    // uses the pooled out-of-fold targets from every child.
+    let child_start = min_t + usize::from(outer);
+    let mut children = BTreeMap::new();
+    let mut child_valid_targets: Vec<ArmTargets<A>> = (0..horizon)
+        .map(|_| std::array::from_fn(|_| BTreeMap::new()))
+        .collect();
     if depth > 0 && horizon > 1 {
         let (splits, child_trees) = tree
             .children
@@ -897,24 +913,25 @@ fn run_horizon_chain<const A: usize>(
                 horizon,
                 depth - 1,
                 false,
-                min_t + 1,
+                child_start,
                 &child_path,
                 child_tree,
                 config,
                 options,
             )?;
             learning.extend(child_preds.learning);
-            for t in (min_t + 1)..horizon {
+            for t in child_start..horizon {
                 for a in 0..A {
-                    for (id, val) in &child_targets[t][a] {
+                    for (id, val) in &child_targets[t][1][a] {
                         child_valid_targets[t][a].insert(id.clone(), *val);
                     }
                 }
             }
+            children.insert(child_path, child_targets);
         }
     }
 
-    let mut targets: Vec<[ArmTargets<A>; 2]> = (0..horizon)
+    let mut targets: HorizonTargets<A> = (0..horizon)
         .map(|_| std::array::from_fn(|_| std::array::from_fn(|_| BTreeMap::new())))
         .collect();
     let mut predictions: PredMap<A> = if outer {
@@ -943,11 +960,12 @@ fn run_horizon_chain<const A: usize>(
             continue;
         }
 
-        let include_train_pred = need_train && t > min_t;
+        let include_train_pred = need_train && (!outer || t > min_t);
         let mut arm_models: Vec<OutcomeModel> = Vec::with_capacity(if terminal { 1 } else { A });
         if terminal {
             let task = format!("{path}/h{horizon}/m{}", t + 1);
-            let (model, rec) = fit_outcome_interval(part, t, true, None, &task, config, options)?;
+            let (model, rec) =
+                fit_outcome_interval(part, t, None, path, &task, config, options, None)?;
             if let Some(r) = rec {
                 learning.push(r);
             }
@@ -979,8 +997,80 @@ fn run_horizon_chain<const A: usize>(
                     psi_train.insert(row.id.to_owned(), val);
                 }
                 let task = format!("{path}/h{horizon}/m{}/{}", t + 1, arms[a]);
-                let (model, rec) =
-                    fit_outcome_interval(part, t, false, Some(&psi_train), &task, config, options)?;
+                let mut prepare = |p: &SurvivalPartition<'a>, key: &str, score: bool| {
+                    let (train, valid) = if !score || depth == 0 {
+                        (&psi_train, &psi_train)
+                    } else {
+                        if !children.contains_key(key) {
+                            let (owner, _) = key
+                                .rsplit_once("/penalty/")
+                                .ok_or(DataError("unknown survival target split"))?;
+                            let remaining = if owner == path {
+                                depth - 1
+                            } else if children.contains_key(owner) {
+                                depth.saturating_sub(2)
+                            } else {
+                                return Err(DataError("missing survival candidate split").into());
+                            };
+                            // tuning folds also exclude their own validation rows
+                            let sub_tree = build_nested_tree(
+                                p,
+                                cohort,
+                                policies,
+                                horizon,
+                                remaining,
+                                false,
+                                child_start,
+                                key,
+                                config,
+                                options,
+                            )?;
+                            collect_tree_learning(&sub_tree, &mut learning);
+                            let (out, suffix) = run_horizon_chain(
+                                p,
+                                cohort,
+                                policies,
+                                arms,
+                                horizon,
+                                remaining,
+                                false,
+                                child_start,
+                                key,
+                                &sub_tree,
+                                config,
+                                options,
+                            )?;
+                            learning.extend(out.learning);
+                            children.insert(key.to_owned(), suffix);
+                        }
+                        let pair = &children[key][t + 1];
+                        (&pair[0][a], &pair[1][a])
+                    };
+                    Ok(Views {
+                        train: p.training_view(
+                            Side::Training,
+                            Role::Outcome(t),
+                            Some(train),
+                            false,
+                        )?,
+                        score: score
+                            .then(|| p.scoring_view(Role::Outcome(t), Some(valid), false))
+                            .transpose()?,
+                    })
+                };
+                let (model, rec) = fit_outcome_interval(
+                    part,
+                    t,
+                    Some(&psi_train),
+                    path,
+                    &task,
+                    config,
+                    &FitOptions {
+                        recursive_targets: depth > 0,
+                        ..options.clone()
+                    },
+                    Some(&mut prepare),
+                )?;
                 if let Some(r) = rec {
                     learning.push(r);
                 }
@@ -998,7 +1088,11 @@ fn run_horizon_chain<const A: usize>(
                 continue;
             }
             for a in 0..A {
-                let model = if terminal { &arm_models[0] } else { &arm_models[a] };
+                let model = if terminal {
+                    &arm_models[0]
+                } else {
+                    &arm_models[a]
+                };
                 let (nat_vec, shift_vec) = model.predict_pair(&view, &policies[a], t, t_a)?;
                 let mut pos = 0usize;
                 for (i, row) in rows[s].iter().enumerate() {
@@ -1035,13 +1129,30 @@ fn run_horizon_chain<const A: usize>(
         }
     }
 
-    let valid_targets: Vec<ArmTargets<A>> = targets.into_iter().map(|[_, valid]| valid).collect();
+    if !outer {
+        for t in min_t..horizon {
+            if depth > 0 {
+                std::mem::swap(&mut targets[t][0], &mut child_valid_targets[t]);
+            }
+            // a completed event in the preceding interval fixes its response
+            // even though the person is no longer at risk at this interval
+            for (side, group) in rows.iter().enumerate() {
+                for row in group {
+                    if row.event[t - 1] == 1 || row.competing[t - 1] == 1 {
+                        for arm in &mut targets[t][side] {
+                            arm.insert(row.id.to_owned(), f64::from(row.event[t - 1]));
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok((
         HorizonFoldPreds {
             predictions,
             learning,
         },
-        valid_targets,
+        targets,
     ))
 }
 
@@ -1288,9 +1399,18 @@ impl SurvivalRunInput {
             Some(d) => d.min(max_h.saturating_sub(1)),
             None => if max_h <= 3 { max_h.saturating_sub(1) } else { 1 },
         };
-        let planned_nodes = usize::from(cfg.inner_folds)
-            .checked_pow(effective_depth as u32)
-            .unwrap_or(usize::MAX);
+        let library = if cfg.stage_one.is_empty() {
+            &cfg.terminal
+        } else {
+            &cfg.stage_one
+        };
+        let planned_nodes = if library.iter().any(|c| c.uses_penalty_cv() || c.uses_auto_hal_path()) {
+            crate::multi_wave::target_chain_count(cfg.inner_folds, library, effective_depth)
+        } else {
+            usize::from(cfg.inner_folds)
+                .checked_pow(effective_depth as u32)
+                .unwrap_or(usize::MAX)
+        };
         if planned_nodes > 4096 {
             return Err(EngineError::Invalid(format!(
                 "requested survival nesting depth {effective_depth} with inner_folds = {} exceeds maximum nested tree budget (4096 partitions per outer fold); lower nesting_depth_limit",
@@ -1938,3 +2058,6 @@ fn run_survival_core<const A: usize>(
         timings,
     })
 }
+
+#[cfg(test)]
+mod survival_split_check;

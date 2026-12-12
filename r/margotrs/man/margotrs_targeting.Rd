@@ -112,7 +112,10 @@ Must be named.}
 \value{
 An object of class \code{"margotrs_targeting"} containing \code{qini}, \code{toc},
 \code{simultaneous_band}, \code{calibration}, \code{mspe_reduction}, \code{marginal_leverage},
-\code{reconciliation}, and \code{metadata}.
+\code{reconciliation}, and \code{metadata}. In \code{toc}, the columns
+\code{toc_max_unit_variance_share}, \code{toc_top_1pct_variance_share} and
+\code{toc_variance_n_eff} describe the targeting operator characteristic.
+The corresponding columns without the \code{toc_} prefix describe the Qini ordinate.
 }
 \description{
 Evaluates a frozen real-valued baseline priority score or outcome-scale

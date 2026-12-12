@@ -2011,6 +2011,18 @@ test_heterogeneity_stage2_offline <- function() {
     )
   }
 
+  # the two ordinates have different influence contributions at the same fixed cut
+  tier <- data.frame(id = sprintf("unit%02d", 1:20), priority = rep(1:0, each = 10L))
+  score_tier <- make_scores_fixture(tier$id, rep(0, 20), c(rep(1, 10), rep(0, 8), -0.1, 0.1), rep(1, 20))
+  ord_tier <- margotrs_targeting(score_tier, tier, score = "priority", q = 0.5, cutpoints = 0.5)
+  stopifnot(
+    abs(ord_tier$toc$toc_max_unit_variance_share - 0.36 / 5.02) < 1e-12,
+    abs(ord_tier$toc$max_unit_variance_share - 0.5) < 1e-12,
+    abs(ord_tier$toc$toc_top_1pct_variance_share - 0.36 / 5.02) < 1e-12,
+    abs(ord_tier$toc$variance_n_eff - 2) < 1e-12,
+    abs(ord_tier$toc$toc_variance_n_eff - 5.02^2 / (18 * 0.5^4 + 0.4^4 + 0.6^4)) < 1e-12
+  )
+
   # 1. margotrs_split_clusters: deterministic, permutation- & locale-invariant, restores RNG
   df_sp <- data.frame(
     id = c("a1", "B2", "m0", "Z9", "p1", "q2", "r3", "s4"),

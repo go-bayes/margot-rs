@@ -29,7 +29,7 @@ use margot_sdr::{
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -2633,6 +2633,51 @@ impl<const A: usize> Runner<'_, A> {
         Ok(fit)
     }
 
+    // a model can predict at a reached exposure even when nobody at that level
+    // has a response for the regression. check each split that evaluates a policy.
+    fn check_outcome_support(
+        &self,
+        rows: &[Vec<MultiWaveRow<'_>>; 2],
+        path: &str,
+        t: usize,
+        include_training: bool,
+    ) -> Result<()> {
+        if self.is_continuous || self.policies.iter().all(|p| p.is_identity_at(t)) {
+            return Ok(());
+        }
+        let mut observed = BTreeSet::new();
+        for row in &rows[0] {
+            if row.observed[t + 1] {
+                observed.insert(row.exposure[t].expect("observed response requires exposure"));
+                if observed.len() == self.domain.len() {
+                    return Ok(());
+                }
+            }
+        }
+        let sources: BTreeSet<_> = rows[usize::from(!include_training)..]
+            .iter()
+            .flatten()
+            .filter_map(|row| row.exposure[t])
+            .collect();
+        for (arm, policy) in self.arms.iter().zip(self.policies) {
+            let kernel = &policy.as_discrete().expect("discrete policy")[t];
+            if kernel.is_identity() {
+                continue;
+            }
+            for &source in &sources {
+                for (level, _) in kernel.destinations(source)? {
+                    if level != source && !observed.contains(&level) {
+                        return Err(EngineError::Invalid(format!(
+                            "{path}/{arm}: policy-demanded level unseen in outcome training fold at occasion {} (level {level})",
+                            t + 1
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn chain(
         &mut self,
         part: &MultiWavePartition<'_>,
@@ -2715,6 +2760,7 @@ impl<const A: usize> Runner<'_, A> {
             let mut saved_earlier: [Option<Arc<[LawPredictions; 2]>>; A] =
                 std::array::from_fn(|_| None);
             let include_training = train_predictions && (!outer || t != start);
+            self.check_outcome_support(&rows, path, t, include_training)?;
             if terminal {
                 let kind = match config.outcome_kind {
                     OutcomeKind::Continuous => ResponseKind::Real,
@@ -3595,6 +3641,21 @@ fn merge_folds<const A: usize>(
     })
 }
 
+// an exposure can be observed even when everyone on its policy path lacks the endpoint
+fn require_terminal_support(raw: &MultiWaveArmFactors<'_>, arm: &str) -> Result<()> {
+    if raw
+        .support
+        .last()
+        .and_then(|s| s.effective_sample_size)
+        .is_none()
+    {
+        return Err(EngineError::Invalid(format!(
+            "{arm}: empty cumulative positive policy support through terminal observation"
+        )));
+    }
+    Ok(())
+}
+
 fn factor_report(
     raw: MultiWaveArmFactors<'_>,
     baseline: &[MultiWaveRow<'_>],
@@ -3700,6 +3761,9 @@ impl MultiWaveRunConfig {
             )
         };
         let raw = [factors(0)?, factors(1)?];
+        for (factors, arm) in raw.iter().zip(ARMS) {
+            require_terminal_support(factors, arm)?;
+        }
         let sampling_unit = if baseline[0].cluster.is_some() {
             SamplingUnit::Cluster
         } else {
@@ -3987,6 +4051,7 @@ impl MultiWaveSingleArmRunConfig {
             &scope,
             FactorWindow::WholeTrim(config.trim),
         )?;
+        require_terminal_support(&raw, ARMS_SINGLE[0])?;
         let sampling_unit = if baseline[0].cluster.is_some() {
             SamplingUnit::Cluster
         } else {

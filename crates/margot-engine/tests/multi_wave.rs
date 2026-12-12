@@ -1448,3 +1448,112 @@ fn t1_paired_estimation_matches_single_arm_and_allows_empty_stage_one() {
     let summary_json = serde_json::to_value(&summary).unwrap();
     assert_eq!(summary_json["waves"], 1);
 }
+
+#[test]
+fn a_reached_policy_destination_needs_observed_terminal_support() {
+    for observed_clusters in [0, 1] {
+        let mut x = input(1, false, 8);
+        x.config.fitting.trim = margot_core::Trim::UNTRIMMED;
+        let c = &mut x.cohort;
+        for i in 0..c.outcome.len() {
+            let observed = c.exposure[0][i] == Some(0) || i / 4 < observed_clusters;
+            c.observation_masks[1][i] = observed;
+            c.observation_reason[0][i] = if observed {
+                ObservationReason::Observed
+            } else {
+                ObservationReason::Lost
+            };
+            c.outcome[i] = observed.then_some((i % 2) as f64);
+            c.original_missingness.get_mut("Y").unwrap()[i] = if observed {
+                Missingness::Recorded
+            } else {
+                Missingness::AfterDropout
+            };
+        }
+        let single = margot_engine::MultiWaveSingleArmRunInput {
+            schema_version: 2,
+            cohort: x.cohort.clone(),
+            policy: x.shift.clone(),
+            config: margot_engine::MultiWaveSingleArmRunConfig {
+                retain_stage_predictions: false,
+                base: x.config.clone(),
+            },
+        };
+        let expected = "policy-demanded level unseen in outcome training fold";
+        assert!(matches!(x.run(), Err(err) if err.to_string().contains(expected)));
+        assert!(matches!(single.run(), Err(err) if err.to_string().contains(expected)));
+    }
+}
+
+fn remove_endpoint(c: &mut MultiWaveCohortColumns, i: usize) {
+    let waves = c.exposure.len();
+    c.observation_masks[waves][i] = false;
+    c.observation_reason[waves - 1][i] = ObservationReason::Lost;
+    c.outcome[i] = None;
+    c.original_missingness.get_mut("Y").unwrap()[i] = Missingness::AfterDropout;
+}
+
+#[test]
+fn terminal_levels_can_be_observed_without_any_complete_policy_path() {
+    let mut x = input(2, false, 8);
+    x.config.fitting.trim = margot_core::Trim::UNTRIMMED;
+    let c = &mut x.cohort;
+    for i in 0..c.outcome.len() {
+        if c.outcome[i].is_some() && c.exposure[0][i] == Some(1) && c.exposure[1][i] == Some(1) {
+            remove_endpoint(c, i);
+        }
+    }
+    assert!(
+        matches!(x.run(), Err(margot_engine::EngineError::Invalid(msg))
+            if msg.contains("empty cumulative positive policy support through terminal observation"))
+    );
+}
+
+#[test]
+fn one_observed_destination_per_outer_fold_suffices() {
+    let mut x = input(1, false, 8);
+    x.config.fitting.trim = margot_core::Trim::UNTRIMMED;
+    let membership = run(payload(&x)).outer_membership;
+    let mut seen = std::collections::BTreeSet::new();
+    let c = &mut x.cohort;
+    for i in 0..c.outcome.len() {
+        if c.exposure[0][i] == Some(1) && c.outcome[i].is_some() {
+            if seen.insert(membership[&c.participant_id[i]]) {
+                continue;
+            }
+            remove_endpoint(c, i);
+        }
+    }
+    assert_eq!(seen.len(), 2);
+    let supported = run(payload(&x));
+    assert_eq!(supported.outer_membership, membership);
+    assert_eq!(supported.shift_factors.support[0].positive, 2);
+    x.shift = x.natural.clone();
+    close(x.run().unwrap().contrast.point, 0.0);
+}
+
+#[test]
+fn downstream_targets_require_support_within_their_own_split() {
+    let mut x = input(2, false, 16);
+    x.config.fitting.trim = margot_core::Trim::UNTRIMMED;
+    x.config.nesting_depth_limit = Some(0);
+    let membership = run(payload(&x)).outer_membership;
+    let mut seen = std::collections::BTreeSet::new();
+    let c = &mut x.cohort;
+    for i in 0..c.outcome.len() {
+        if c.exposure[1][i] == Some(1) && c.outcome[i].is_some() {
+            if c.exposure[0][i] == Some(1) && seen.insert(membership[&c.participant_id[i]]) {
+                continue;
+            }
+            remove_endpoint(c, i);
+        }
+    }
+    assert_eq!(seen.len(), 2);
+    // the two outer fits each have one responder at the destination.
+    assert_eq!(run(payload(&x)).shift_factors.support[1].positive, 2);
+    x.config.nesting_depth_limit = Some(1);
+    assert!(
+        matches!(x.run(), Err(margot_engine::EngineError::Invalid(msg))
+        if msg.contains("/inner/") && msg.contains("policy-demanded level unseen"))
+    );
+}

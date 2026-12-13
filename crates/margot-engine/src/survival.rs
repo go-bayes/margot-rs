@@ -1658,16 +1658,28 @@ fn run_survival_core<const A: usize>(
     let mut caps_full: Vec<Option<PooledCap<Vec<FactorCounts>>>> = Vec::with_capacity(A);
     let mut trim_binding_warning = false;
     for a in 0..A {
-        // a positive path to the last horizon covers every earlier horizon.
-        // absorption completes a path, whereas censoring zeros its last at-risk step.
-        if !raw_full[a].iter().zip(&baseline_rows).any(|(steps, row)| {
-            steps
-                .iter()
-                .zip(&row.at_risk)
-                .all(|(step, &active)| !active || step.value() > 0.0)
-        }) {
+        // an early event completes that path. any survivors still following
+        // the policy need at least one observed path at the next interval.
+        let mut required = 0;
+        let mut supported = 0;
+        for (steps, row) in raw_full[a].iter().zip(&baseline_rows) {
+            for (t, step) in steps.iter().enumerate() {
+                if !row.at_risk[t] {
+                    break;
+                }
+                required = required.max(t + 1);
+                if step.value() <= 0.0 {
+                    break;
+                }
+                supported = supported.max(t + 1);
+            }
+            if supported == max_h {
+                break;
+            }
+        }
+        if supported < required {
             return Err(EngineError::Invalid(format!(
-                "{}: empty cumulative positive policy support through survival horizon {max_h}",
+                "{}: empty cumulative positive policy support through survival horizon {required}",
                 arms[a]
             )));
         }

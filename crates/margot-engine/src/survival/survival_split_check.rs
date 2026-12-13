@@ -298,3 +298,11 @@ fn survival_paths_can_end_in_absorption_but_not_censoring() {
         assert!((h.policy_ci.point - f64::from(event)).abs() < 1e-12);
     }
 }
+
+#[test]
+fn early_event_cannot_mask_loss_of_every_remaining_survivor() {
+    let mut run = support_case();
+    run.cohort.events[0][1] = Some(1);
+    let expected = "empty cumulative positive policy support through survival horizon 2";
+    assert!(matches!(run.run(), Err(e) if e.to_string().contains(expected)));
+}

@@ -367,6 +367,11 @@ fn binary_tables_copy_estimates_and_quote_multiline_failures() {
 #[test]
 fn malformed_inputs_versions_and_options_return_structured_errors() {
     let w = Work::new();
+    let digest = w.run(&["--source-digest"], &[], 0);
+    assert_eq!(
+        String::from_utf8(digest.stdout).unwrap().trim(),
+        env!("MARGOT_SOURCE_DIGEST")
+    );
     for flag in ["--version", "-V"] {
         let version = w.run(&[flag], &[], 0);
         assert_eq!(

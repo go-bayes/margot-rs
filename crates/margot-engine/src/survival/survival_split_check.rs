@@ -74,7 +74,12 @@ fn fixture() -> SurvivalCohortColumns {
     }
 }
 
-fn trace(c: SurvivalCohortColumns, tune: bool) -> LearningRecord {
+fn trace_chain(
+    c: SurvivalCohortColumns,
+    tune: bool,
+    horizon: usize,
+    depth: usize,
+) -> Vec<LearningRecord> {
     let cohort = SurvivalCohort::new(c).unwrap();
     let mut cfg = base_config().fitting;
     cfg.report_detail = ReportDetail::Full;
@@ -106,7 +111,7 @@ fn trace(c: SurvivalCohortColumns, tune: bool) -> LearningRecord {
                 .unwrap(),
         ];
     let tree = build_nested_tree(
-        &part, &cohort, &policies, 2, 1, true, 0, "outer/0", &cfg, &opts,
+        &part, &cohort, &policies, horizon, depth, true, 0, "outer/0", &cfg, &opts,
     )
     .unwrap();
     let (preds, _) = run_horizon_chain(
@@ -114,8 +119,8 @@ fn trace(c: SurvivalCohortColumns, tune: bool) -> LearningRecord {
         &cohort,
         &policies,
         ARMS_SINGLE,
-        2,
-        1,
+        horizon,
+        depth,
         true,
         0,
         "outer/0",
@@ -124,8 +129,11 @@ fn trace(c: SurvivalCohortColumns, tune: bool) -> LearningRecord {
         &opts,
     )
     .unwrap();
-    preds
-        .learning
+    preds.learning
+}
+
+fn trace(c: SurvivalCohortColumns, tune: bool) -> LearningRecord {
+    trace_chain(c, tune, 2, 1)
         .into_iter()
         .find(|r| r.task == "outer/0/h2/m1/policy")
         .unwrap()
@@ -178,6 +186,30 @@ fn tuning_splits_have_their_own_targets() {
         lasso.fits[0].training_digest,
         candidate.fits[0].training_digest
     );
+}
+
+#[test]
+fn inner_penalty_splits_fit_only_consumed_targets() {
+    let mut c = fixture();
+    let n = c.participant_id.len();
+    c.events.insert(1, vec![Some(0); n]);
+    c.censoring_masks
+        .as_mut()
+        .unwrap()
+        .insert(1, vec![Some(true); n]);
+    c.exposure.push(c.exposure[0].clone());
+    c.history_map
+        .push(vec!["W".into(), "A1".into(), "A2".into()]);
+    let learning = trace_chain(c, true, 3, 2);
+    let tasks: Vec<_> = learning
+        .iter()
+        .filter_map(|r| {
+            let (parent, _) = r.task.split_once("/penalty/")?;
+            (parent.matches("/inner/").count() == 2).then_some(r.task.as_str())
+        })
+        .collect();
+    assert!(tasks.iter().any(|s| s.contains("/h3/m3")), "{tasks:?}");
+    assert!(!tasks.iter().any(|s| s.contains("/h3/m2/")), "{tasks:?}");
 }
 
 #[test]

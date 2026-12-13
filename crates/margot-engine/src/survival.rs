@@ -1031,7 +1031,7 @@ fn run_horizon_chain<'a, const A: usize>(
                             } else {
                                 return Err(DataError("missing survival candidate split").into());
                             };
-                            // tuning folds also exclude their own validation rows
+                            // a penalty split supplies only downstream targets, even in inner folds
                             let sub_tree = build_nested_tree(
                                 p,
                                 cohort,
@@ -1039,7 +1039,7 @@ fn run_horizon_chain<'a, const A: usize>(
                                 horizon,
                                 remaining,
                                 false,
-                                child_start,
+                                min_t + 1,
                                 key,
                                 config,
                                 options,
@@ -1053,7 +1053,7 @@ fn run_horizon_chain<'a, const A: usize>(
                                 horizon,
                                 remaining,
                                 false,
-                                child_start,
+                                min_t + 1,
                                 key,
                                 &sub_tree,
                                 config,

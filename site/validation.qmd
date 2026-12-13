@@ -31,6 +31,21 @@ For each degree of loss to follow-up, we counted how many of the 100 intervals i
 
 Why do so many intervals miss the true difference? With milder loss to follow-up, the true difference in average scores is 0.208 standard deviations. Across studies the average estimate is 0.241 with an average standard error of 0.015. The bias exceeds twice the average standard error. Coverage remains at 40 of 100 studies after we trim weights at the 99th percentile across participants and waves. Even if the software labels an untrimmed interval `nominal`, bias can put the population difference outside the interval.
 
+### Do both intervals include their targets in the same study?
+
+We repeated the two-wave simulation on the same participants using `five_fam_xbart` and ten outer folds. We kept five inner folds and seed 42, used ten threads and fitted nonlinear models for exposure and continued observation. We changed both the learners and the number of folds. The comparison therefore estimates their combined effect on coverage.
+
+For each study, we used the Bonferroni method to construct a 97.5% confidence interval for each of two differences, aiming for 95% coverage of both differences together. For example, with heavier loss to follow-up, the untrimmed intervals include the true difference in average scores in 89 studies and the true risk difference in 94. Both intervals include their targets in only 84 of the same 100 studies.
+
+| Loss to follow-up | Weights | Average scores | Risks | Both differences |
+|:--|:--|--:|--:|--:|
+| Milder | Untrimmed | 97 | 94 | 91 |
+| Milder | Trimmed | 97 | 94 | 91 |
+| Heavier | Untrimmed | 89 | 94 | 84 |
+| Heavier | Trimmed | 88 | 95 | 84 |
+
+We trimmed at the 99th percentile across participants and waves, including zeros. The software labelled the trimmed intervals approximate in all 200 studies. The Monte Carlo standard errors for joint coverage are about three percentage points with milder loss and four with heavier loss. Bonferroni adjustment allows for the number of outcomes. Bias in the individual estimates can still reduce coverage. We evaluated a fixed intervention in a simulated population. Coverage in a particular study will depend on its design and how well the models fit.
+
 ### Earlier simulations with version 0.3.0
 
 We evaluated bias, variance and the coverage of 95% confidence intervals in 1,000 simulations per scenario (333 for `five_fam_xbart`). We used the `v0.3.0` defaults (`glm_penalty = 1e-4`, `glm_standardize = TRUE`, `trim = 0.999` unless varied). Later versions use different defaults for estimating exposure probabilities. Every cell below completed with **zero errors, zero degraded laws, zero failed candidates and zero combiner fallbacks**.

@@ -3,7 +3,7 @@ title: "margot-rs"
 subtitle: "Pure-Rust longitudinal modified treatment policy estimation for outcome-wide causal studies"
 ---
 
-> **Current version:** [`v0.8.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.8.0) · [Release history](changelog.qmd) · [Version DOI `10.5281/zenodo.25011211`](https://doi.org/10.5281/zenodo.25011211) ([Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets and R helpers may still evolve.
+> **Current version:** [`v0.9.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.9.0) · [Release history](changelog.qmd) · [Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets and R helpers may still evolve.
 
 `margot-rs` estimates causal effects under *longitudinal modified treatment policies (LMTPs)* in pure safe Rust (`#![forbid(unsafe_code)]`, zero FFI, MSRV 1.89). The package builds directly on the methodological foundations and open-source design of Iván Díaz, Nicholas Williams and their collaborators in the [`lmtp`](https://github.com/nt-williams/lmtp) R package. For most applied studies, start with `lmtp`: it supports arbitrary custom shift functions and is well validated for standard cohort sizes.
 
@@ -16,7 +16,7 @@ With `margot-rs`, large outcome-wide longitudinal studies run on a standard lapt
 - **12 paired 3-wave fits ($N = 19{,}758$, 6 outcomes × 2 shifts, 10 threads):** 33.9 seconds with `trees_4fam` (~530 MB peak RAM) or 47.6 seconds with `five_fam_xbart` (~534 MB peak RAM).
 - **Bounded R-to-Rust streaming transport ($N = 47{,}224 \times 512$ covariates):** `margotrs_lmtp_spec()` runs in 0.06 s (+0.3 MB R heap), column-by-column streaming writes the shared cohort once in ~12 s (+73 MiB peak Vcells), and splicing four policies adds ~0.4 s total.
 - **Large audit reports (4.09 GB `full` JSON):** stream-exported in 3.7 seconds at 15.4 MB Rust RAM; `margotrs_fit` objects remain under 5 MB via disk-backed `inspect --format json` summaries and lazy per-outcome atomic EIF loading.
-- **Parity and calibration:** reproduces `lmtp::lmtp_contrast()` standard errors to `< 3e-17` and achieves nominal 94.5% to 95.9% empirical coverage across 1,000-replicate Monte Carlo simulations.
+- **How often do the intervals include the population difference?** In the original simulations with version 0.3.0, the 95% intervals include the true value in 94.5% to 95.9% of studies. In a [two-wave simulation with nonlinear confounding](validation.qmd#coverage-090) using version 0.9.0, the untrimmed interval for a continuous outcome includes the true difference in only 40 of 100 studies with milder loss to follow-up.
 - **Head-to-head vs R `lmtp 1.5.4` (`v0.5.0`, $p = 51$, 5 outer / 5 inner folds):** at $N = 40{,}000$ ($M = 1$), `margotrs` completes in 57–69 s at ~0.8 GiB at matched 5 threads (**63×–77× faster**, **51×–53× less RAM**) and 36–49 s at ~1.1 GiB at 14 threads (**88×–122× faster**, **38×–40× less RAM**) vs 72 min at 42.5 GiB for R `lmtp` (5 outer-fold workers); across $M = 10$ outcomes at $N = 5{,}000$, shared law storage delivers **58×–112× speedup** at 5 threads and **127×–228× speedup** at 14 threads (`15–27 s` at `0.4 GiB` vs `58 min` at `15.5 GiB`). On a nonlinear $N = 2{,}000$ stress benchmark (where all engines undercover below 95% due to finite-sample bias), `five_fam_xbart` cuts continuous-outcome policy RMSE by 28.9% vs R `lmtp` while matching R `lmtp` within Monte Carlo error on binary outcomes (full tables, code, and plots in the [Technical Appendix](validation.qmd#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0)).
 :::
 
@@ -30,7 +30,7 @@ Three design choices account for the speed and memory profile of `margot-rs`:
 
 ## Installation
 
-Download a prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases), or build the `v0.8.0` Rust executable from the repository root (Rust 1.89 or later), then install the pure-R `margotrs` client (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
+Download a prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases), or build the `v0.9.0` Rust executable from the repository root (Rust 1.89 or later), then install the pure-R `margotrs` client (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
 
 ```sh
 git clone https://github.com/go-bayes/margot-rs.git
@@ -44,7 +44,7 @@ Confirm that the binary and R package match:
 
 ```sh
 "$MARGOT_RS_BIN" --version
-# margot-rs 0.8.0 (schema 1)
+# margot-rs 0.9.0 (schema 1)
 ```
 
 ```r

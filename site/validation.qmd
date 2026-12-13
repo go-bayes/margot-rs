@@ -16,9 +16,24 @@ To verify the sequentially doubly robust (SDR) recursion and finite-cluster vari
 | `lmtp::lmtp_contrast()` via `margotrs_as_lmtp()` (measured on `v0.3.0` `margot_rs_as_lmtp()`) | 120 fits ($N = 40{,}024$, 40 outcomes × 3 shifts) | $0.00 \times 10^{0}$ | $1.91 \times 10^{-17}$ |
 | Disk-backed 4.09 GB R API vs Rust (`margotrs_contrast()`, measured on `v0.3.0`) | $N = 40{,}024$, 2,000 clusters | $0.00 \times 10^{0}$ | $0.00 \times 10^{0}$ (`lmtp` SE $1.04 \times 10^{-17}$) |
 
-## 2. Monte Carlo calibration (1,000 replicates)
+## 2. Monte Carlo calibration
 
-We evaluated finite-sample bias, variance calibration and 95% confidence-interval coverage across 1,000 synthetic replicates per scenario using the shipped `v0.3.0` defaults (`glm_penalty = 1e-4`, `glm_standardize = TRUE`, `trim = 0.999` unless varied). These Monte Carlo calibration tables have not yet been rerun under the `v0.4.1`/`v0.5.0` propensity-ladder defaults. Every cell below completed with **zero errors, zero degraded laws, zero failed candidates and zero combiner fallbacks**.
+### How often do the intervals include the true difference? {#coverage-090}
+
+We used version 0.9.0 to estimate a known population difference. We compared two scenarios. Under the intervention, we increased each participant’s exposure by one level at each of two waves, up to level seven. Under the comparison condition, we left exposure unchanged. Exposure and outcomes depended on combinations of earlier characteristics. We used `trees_4fam` with five outer and five inner folds and kept the full weights. We used eight threads and seed 42 for each fit. The seeds for the simulated studies ran from 50100001 to 50100100 for milder loss and from 50200001 to 50200100 for heavier loss.
+
+For each degree of loss to follow-up, we counted how many of the 100 intervals included the true difference. Each study included 2,000 participants.
+
+| Loss to follow-up | Difference in average scores | Difference in risks |
+|:--|--:|--:|
+| Milder | 40 of 100 | 83 of 100 |
+| Heavier | 52 of 100 | 91 of 100 |
+
+Why do so many intervals miss the true difference? With milder loss to follow-up, the true difference in average scores is 0.208 standard deviations. Across studies the average estimate is 0.241 with an average standard error of 0.015. The bias exceeds twice the average standard error. Coverage remains at 40 of 100 studies after we trim weights at the 99th percentile across participants and waves. Even if the software labels an untrimmed interval `nominal`, bias can put the population difference outside the interval.
+
+### Earlier simulations with version 0.3.0
+
+We evaluated bias, variance and the coverage of 95% confidence intervals in 1,000 simulations per scenario (333 for `five_fam_xbart`). We used the `v0.3.0` defaults (`glm_penalty = 1e-4`, `glm_standardize = TRUE`, `trim = 0.999` unless varied). Later versions use different defaults for estimating exposure probabilities. Every cell below completed with **zero errors, zero degraded laws, zero failed candidates and zero combiner fallbacks**.
 
 | Scenario | Replicates | Mean \|Bias\| / SD | SE / SD | 95% coverage (±MC SE) | `interval_status` |
 |---|---:|---:|---:|---:|---|
@@ -44,7 +59,7 @@ To test interval honesty under severe positivity stress, we evaluated a high-wei
 | `trim = 0.99` | 4.39% | 90.7% | `approximate_binding_trim` (1,000 / 1,000) |
 | `trim = 0.95` (`trees_4fam` / well-specified linear) | 16.93% | 83.3% / 83.6% | `approximate_binding_trim` (1,000 / 1,000) |
 
-These results motivate the `v0.3.0` warning policy: default `trim = 0.999` preserves nominal coverage when at most 1% of positive weights hit the cap, whereas binding trimming (`> 1%` capped) visibly undercovers and is stamped `approximate_binding_trim` across every CSV, CLI summary and R contrast.
+In the trimming simulation, coverage falls as we trim more positive weights. The label `approximate_binding_trim` warns readers when trimming affects more than 1% of positive weights. As in the [two-wave example](#coverage-090), other sources of bias can also reduce coverage.
 
 ## 3. Numerical invariance and outlier resistance
 

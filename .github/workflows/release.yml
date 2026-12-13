@@ -113,7 +113,13 @@ jobs:
 
       - name: Build release binary
         shell: bash
-        run: cargo build --release --locked --target "${{ matrix.target }}" --bin margot-rs
+        run: |
+          # keep local build paths out of diagnostics embedded in the binary
+          export RUSTFLAGS="-C strip=debuginfo --remap-path-prefix=$HOME=~ --remap-path-prefix=$GITHUB_WORKSPACE=."
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$USERPROFILE=~"
+          fi
+          cargo build --release --locked --target "${{ matrix.target }}" --bin margot-rs
 
       - name: Smoke-test native release binary
         if: ${{ matrix.run_smoke }}
@@ -146,7 +152,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/"
           cp LICENSE README.md "$stage/"
           chmod +x "$stage/${{ matrix.bin_name }}"
-          tar -C "$RUNNER_TEMP" -czf "dist/${stem}.tar.gz" "${stem}"
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP" -czf "dist/${stem}.tar.gz" "${stem}"
           ls -lh "dist/${stem}.tar.gz"
 
       - name: Package release archive (Windows)
@@ -184,6 +190,31 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: dist
+
+      - name: Check archive members before publication
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import pathlib, re, tarfile, zipfile
+          archives = list(pathlib.Path("dist").glob("margot-rs-*"))
+          if len(archives) != 4:
+              raise SystemExit("Expected four release archives")
+          for path in archives:
+              windows = path.suffix == ".zip"
+              stem = path.name.removesuffix(".zip" if windows else ".tar.gz")
+              binary = "margot-rs.exe" if windows else "margot-rs"
+              expected = {f"{stem}/{f}" for f in ("README.md", "LICENSE", binary)}
+              with (zipfile.ZipFile(path) if windows else tarfile.open(path)) as archive:
+                  if windows:
+                      files = [(f.filename, archive.read(f)) for f in archive.infolist() if not f.is_dir()]
+                  else:
+                      files = [(f.name, archive.extractfile(f).read()) for f in archive if f.isfile()]
+                  if len(files) != 3 or {name for name, data in files} != expected:
+                      raise SystemExit(f"Unexpected members in {path}")
+                  for name, data in files:
+                      if re.search(rb"(?i)(?:/users/|/home/|[a-z]:\\users\\|-----BEGIN [A-Z ]*PRIVATE KEY-----)", data):
+                          raise SystemExit(f"Unexpected private content in {name}")
+          PYTHON
 
       - name: Generate and verify SHA256SUMS.txt
         shell: bash

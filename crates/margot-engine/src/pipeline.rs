@@ -1305,6 +1305,45 @@ impl Runner<'_> {
         Ok(laws)
     }
 
+    fn check_outcome_support(
+        &self,
+        part: &Partition<'_>,
+        context: &str,
+        nested: bool,
+    ) -> Result<()> {
+        // outer fits evaluate both regressions on validation rows. nested
+        // fits evaluate only the terminal regression, on both sides.
+        let start = usize::from(nested);
+        if self.policies[1][start..].iter().all(|k| k.is_identity()) {
+            return Ok(());
+        }
+        let rows = [Side::Training, Side::Validation].map(|side| {
+            part.baseline_rows(side)
+                .map(|r| (r.exposure, r.observed))
+                .collect::<Vec<_>>()
+        });
+        for (t, &kernel) in self.policies[1].iter().enumerate().skip(start) {
+            if let Some(level) = crate::multi_wave::unsupported_destination(
+                &rows,
+                kernel,
+                nested,
+                |(exposure, _)| exposure[t],
+                |(_, observed)| observed[t + 1],
+            )? {
+                let reason = if rows[0].iter().any(|(a, _)| a[t] == Some(level)) {
+                    "policy-demanded level unseen in outcome training fold"
+                } else {
+                    "policy-demanded exposure absent from training (zero fitted mass in active-class models)"
+                };
+                return Err(EngineError::Invalid(format!(
+                    "{context}/shift: {reason} at occasion {} (level {level})",
+                    t + 1
+                )));
+            }
+        }
+        Ok(())
+    }
+
     fn terminal_model(
         &self,
         part: &Partition<'_>,
@@ -1325,6 +1364,7 @@ impl Runner<'_> {
     }
 
     fn downstream<'a>(&mut self, part: &Partition<'a>, context: &str) -> Result<Downstream<'a>> {
+        self.check_outcome_support(part, context, true)?;
         let start = Instant::now();
         let (terminal, record) = self.terminal_model(part, context)?;
         let role = Role::Outcome(Stage::Second);
@@ -1879,6 +1919,7 @@ fn fit_outer_fold(
     store: Option<&Checkpoints>,
 ) -> Result<OuterFits> {
     let context = format!("outer/{fold}/m1");
+    runner.check_outcome_support(&part, &context, false)?;
     let name = format!("shared_fold_{fold}.json");
     let shared = match load_phase::<SharedPhase>(store, &name, &mut runner.times)? {
         Some(shared) => {
@@ -2342,6 +2383,13 @@ pub(crate) fn run_on_folds(
     ];
     let natural_factors = factor_report(&baseline, &raw[0], caps[0].as_ref(), &digests, detail);
     let shift_factors = factor_report(&baseline, &raw[1], caps[1].as_ref(), &digests, detail);
+    for (arm, factors) in ARMS.into_iter().zip([&natural_factors, &shift_factors]) {
+        if factors.support[1].effective_sample_size.is_none() {
+            return Err(EngineError::Invalid(format!(
+                "{arm}: empty cumulative positive policy support through terminal observation"
+            )));
+        }
+    }
     let mut participants = Vec::with_capacity(baseline.len());
     for (i, row) in baseline.iter().enumerate() {
         let pred = &held_out[row.id];

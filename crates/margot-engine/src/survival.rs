@@ -961,6 +961,25 @@ fn run_horizon_chain<'a, const A: usize>(
         }
 
         let include_train_pred = need_train && (!outer || t > min_t);
+        if t < t_a {
+            for (arm, policy) in arms.iter().zip(policies) {
+                let SurvivalPolicy::Discrete(kernels) = policy else {
+                    continue;
+                };
+                if let Some(level) = crate::multi_wave::unsupported_destination(
+                    &rows,
+                    &kernels[t],
+                    include_train_pred,
+                    |row| row.exposure[t],
+                    |row| row.completed[t],
+                )? {
+                    return Err(EngineError::Invalid(format!(
+                        "{path}/h{horizon}/{arm}: policy-demanded level unseen in outcome training fold at interval {} (level {level})",
+                        t + 1
+                    )));
+                }
+            }
+        }
         let mut arm_models: Vec<OutcomeModel> = Vec::with_capacity(if terminal { 1 } else { A });
         if terminal {
             let task = format!("{path}/h{horizon}/m{}", t + 1);
@@ -1639,6 +1658,19 @@ fn run_survival_core<const A: usize>(
     let mut caps_full: Vec<Option<PooledCap<Vec<FactorCounts>>>> = Vec::with_capacity(A);
     let mut trim_binding_warning = false;
     for a in 0..A {
+        // a positive path to the last horizon covers every earlier horizon.
+        // absorption completes a path, whereas censoring zeros its last at-risk step.
+        if !raw_full[a].iter().zip(&baseline_rows).any(|(steps, row)| {
+            steps
+                .iter()
+                .zip(&row.at_risk)
+                .all(|(step, &active)| !active || step.value() > 0.0)
+        }) {
+            return Err(EngineError::Invalid(format!(
+                "{}: empty cumulative positive policy support through survival horizon {max_h}",
+                arms[a]
+            )));
+        }
         let cap_full = if cfg.trim.is_trimmed() {
             PooledCap::fit_survival_with_trim(
                 arms[a],

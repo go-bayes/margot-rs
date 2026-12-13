@@ -270,11 +270,19 @@ fn changing_a_terminal_mask_and_reordering_endpoints_preserve_other_reports() {
 #[test]
 fn a_new_stage_one_penalty_grid_adds_only_its_nested_shared_fits() {
     use margot_engine::ensemble::Candidate;
-    let (mut batch, mut singles) = fixture::inputs();
+    // the extra binary dropout leaves a penalty split without any
+    // outcomes at the assigned level. check that case separately.
+    let (mut batch, mut singles) = fixture::inputs_with_binary_dropout(false);
     let tuned: Vec<Candidate> = serde_json::from_value(json!([
         {"algorithm":"ridge", "penalty_grid":{"folds":2, "penalties":[1.0, 0.1]}}
     ]))
     .unwrap();
+    let mut unsupported = fixture::inputs().1.remove(1);
+    unsupported.config.trim = Trim::UNTRIMMED;
+    unsupported.config.stage_one = tuned.clone();
+    let err = format!("{:?}", unsupported.run().unwrap_err());
+    assert!(err.contains("policy-demanded level unseen in outcome training fold"));
+
     batch.config.trim = Trim::UNTRIMMED;
     batch.config.record_timings = true;
     for spec in &mut batch.outcomes[1..] {

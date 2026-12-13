@@ -204,3 +204,65 @@ fn equal_policy_forest() {
     };
     assert_eq!(h.contrast_ci.point, 0.0);
 }
+
+fn support_case() -> SurvivalRunInput {
+    let mut cohort = fixture();
+    let n = cohort.participant_id.len();
+    cohort.cluster_id = Some((0..n).map(|i| (i / 4).to_string()).collect());
+    cohort.exposure.truncate(1);
+    // every cluster has both levels, but only level 0 completes interval 2.
+    for (i, &a) in cohort.exposure[0].iter().enumerate() {
+        let observed = a == Some(0);
+        cohort.censoring_masks.as_mut().unwrap()[1][i] = Some(observed);
+        cohort.events[1][i] = observed.then_some(0);
+    }
+    let mut config = base_config();
+    config.fitting.trim = Trim::with_scope(0.99, TrimScope::PerOccasionPositive).unwrap();
+    config.fitting.exposure = vec![cand(Algorithm::Mean)];
+    config.fitting.observation = vec![cand(Algorithm::Mean)];
+    config.fitting.terminal = vec![cand(Algorithm::Mean)];
+    config.fitting.stage_one = vec![cand(Algorithm::Mean)];
+    SurvivalRunInput {
+        schema_version: SURVIVAL_SCHEMA,
+        cohort,
+        natural: Some(MultiWavePolicyImages::Shared(vec![0, 1])),
+        shift: Some(MultiWavePolicyImages::Shared(vec![1, 1])),
+        policy: None,
+        config,
+    }
+}
+
+#[test]
+fn survival_needs_completed_rows_at_shifted_levels_even_for_constant_outcomes() {
+    let mut run = support_case();
+    run.cohort.history_map.truncate(1);
+    run.cohort.censoring_masks.as_mut().unwrap().remove(0);
+    run.cohort.events.remove(0);
+    let expected = "policy-demanded level unseen in outcome training fold at interval 1";
+    assert!(matches!(run.run(), Err(e) if e.to_string().contains(expected)));
+}
+
+#[test]
+fn survival_paths_can_end_in_absorption_but_not_censoring() {
+    let expected = "empty cumulative positive policy support through survival horizon 2";
+    assert!(matches!(support_case().run(), Err(e) if e.to_string().contains(expected)));
+    for event in [0, 1] {
+        let mut run = support_case();
+        run.policy = run.shift.take();
+        run.natural = None;
+        let c = &mut run.cohort;
+        let mut competing = c.events.clone();
+        for (i, &a) in c.exposure[0].iter().enumerate() {
+            if a == Some(1) {
+                c.events[0][i] = Some(event);
+                competing[0][i] = Some(1 - event);
+            }
+        }
+        c.competing = Some(competing);
+        let report = run.run().unwrap();
+        let SurvivalHorizonReport::SingleArm(h) = &report.horizon_results[1] else {
+            unreachable!()
+        };
+        assert!((h.policy_ci.point - f64::from(event)).abs() < 1e-12);
+    }
+}

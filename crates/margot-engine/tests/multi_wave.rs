@@ -1494,6 +1494,31 @@ fn remove_endpoint(c: &mut MultiWaveCohortColumns, i: usize) {
 }
 
 #[test]
+fn held_out_rows_already_at_the_destination_need_training_support() {
+    let mut x = input(1, false, 8);
+    x.config.fitting.trim = margot_core::Trim::UNTRIMMED;
+    let membership = run(payload(&x)).outer_membership;
+    let c = &mut x.cohort;
+    for i in 0..c.outcome.len() {
+        if membership[&c.participant_id[i]] == 0 {
+            c.exposure[0][i] = Some(1);
+        } else if c.exposure[0][i] == Some(1) && c.outcome[i].is_some() {
+            remove_endpoint(c, i);
+        }
+    }
+    // fold 0 needs predictions at 1. only level 0 has training outcomes.
+    let unsupported: MultiWaveRunInput = serde_json::from_value(payload(&x)).unwrap();
+    let expected = "policy-demanded level unseen in outcome training fold";
+    assert!(matches!(unsupported.run(), Err(e) if e.to_string().contains(expected)));
+
+    // changing only an unreached origin must leave the natural estimate intact.
+    x.cohort.exposure_domain.push(2);
+    x.natural = MultiWavePolicyImages::Shared(vec![0, 1, 2]);
+    x.shift = MultiWavePolicyImages::Shared(vec![0, 1, 1]);
+    close(x.run().unwrap().contrast.point, 0.0);
+}
+
+#[test]
 fn terminal_levels_can_be_observed_without_any_complete_policy_path() {
     let mut x = input(2, false, 8);
     x.config.fitting.trim = margot_core::Trim::UNTRIMMED;

@@ -5,6 +5,10 @@ const FIXTURE: &str = include_str!("../../../../fixtures/lmtp-two-wave-synthetic
 
 /// Start from standalone requests, then transpose their shared and endpoint fields into a batch.
 pub fn inputs() -> (BatchRunInput, Vec<RunInput>) {
+    inputs_with_binary_dropout(true)
+}
+
+pub fn inputs_with_binary_dropout(drop_binary: bool) -> (BatchRunInput, Vec<RunInput>) {
     let mut base: Value = serde_json::from_str(FIXTURE).unwrap();
     // Sixteen independent units leave enough training units for nested penalty selection.
     let c = &mut base["cohort"];
@@ -79,7 +83,9 @@ pub fn inputs() -> (BatchRunInput, Vec<RunInput>) {
             let Some(value) = original.as_f64() else {
                 continue;
             };
-            if (binary && i % 16 == 3) || (name == "zscore_extra_dropout" && i % 16 == 2) {
+            if (binary && drop_binary && i % 16 == 3)
+                || (name == "zscore_extra_dropout" && i % 16 == 2)
+            {
                 c["observation_masks"][2][i] = json!(false);
                 c["outcome"][i] = Value::Null;
                 c["observation_reason"][1][i] = json!("item_missing");

@@ -2040,14 +2040,17 @@ impl TargetPlan {
 /// Bound target-chain invocations, including distinct tuning folds during
 /// candidate scoring and the final refit. Different penalties share each split.
 fn planned_chain_count(config: &PipelineConfig, depth: usize) -> usize {
-    let inner = usize::from(config.inner_folds);
-    let mut penalty_folds: std::collections::BTreeSet<usize> = config
-        .stage_one
+    target_chain_count(config.inner_folds, &config.stage_one, depth)
+}
+
+pub(crate) fn target_chain_count(inner_folds: u16, library: &[Candidate], depth: usize) -> usize {
+    let inner = usize::from(inner_folds);
+    let mut penalty_folds: std::collections::BTreeSet<usize> = library
         .iter()
         .filter_map(|c| c.penalty_grid.as_ref())
         .map(|g| usize::from(g.folds))
         .collect();
-    if config.stage_one.iter().any(Candidate::uses_auto_hal_path) {
+    if library.iter().any(Candidate::uses_auto_hal_path) {
         penalty_folds.insert(inner);
     }
     let penalty: usize = penalty_folds.into_iter().sum();
@@ -2117,6 +2120,50 @@ fn join_targets<const A: usize>(
         }
     }
     Ok(joined)
+}
+
+// only reached exposures enter the split. a response must exist in training
+// for each shifted destination at which the fitted regression is evaluated.
+pub(crate) fn unsupported_destination<R>(
+    rows: &[Vec<R>; 2],
+    kernel: &TransitionKernel,
+    include_training: bool,
+    exposure: impl Fn(&R) -> Option<i32>,
+    completed: impl Fn(&R) -> bool,
+) -> Result<Option<i32>> {
+    if kernel.is_identity() {
+        return Ok(None);
+    }
+    let mut observed = BTreeSet::new();
+    for row in &rows[0] {
+        if completed(row) {
+            observed.insert(exposure(row).expect("observed response requires exposure"));
+            if observed.len() == kernel.domain().len() {
+                return Ok(None);
+            }
+        }
+    }
+    let sources = rows
+        .each_ref()
+        .map(|side| side.iter().filter_map(&exposure).collect::<BTreeSet<_>>());
+    // a held-out row may already be at a destination to which the
+    // policy moves another reached level in the training split.
+    let mut shifted = BTreeSet::new();
+    for &source in sources[0].union(&sources[1]) {
+        for (level, _) in kernel.destinations(source)? {
+            if level != source && !observed.contains(&level) {
+                shifted.insert(level);
+            }
+        }
+    }
+    for &source in sources[usize::from(!include_training)..].iter().flatten() {
+        for (level, _) in kernel.destinations(source)? {
+            if shifted.contains(&level) {
+                return Ok(Some(level));
+            }
+        }
+    }
+    Ok(None)
 }
 
 impl<const A: usize> Runner<'_, A> {
@@ -2642,37 +2689,22 @@ impl<const A: usize> Runner<'_, A> {
         t: usize,
         include_training: bool,
     ) -> Result<()> {
-        if self.is_continuous || self.policies.iter().all(|p| p.is_identity_at(t)) {
+        if self.is_continuous {
             return Ok(());
         }
-        let mut observed = BTreeSet::new();
-        for row in &rows[0] {
-            if row.observed[t + 1] {
-                observed.insert(row.exposure[t].expect("observed response requires exposure"));
-                if observed.len() == self.domain.len() {
-                    return Ok(());
-                }
-            }
-        }
-        let sources: BTreeSet<_> = rows[usize::from(!include_training)..]
-            .iter()
-            .flatten()
-            .filter_map(|row| row.exposure[t])
-            .collect();
         for (arm, policy) in self.arms.iter().zip(self.policies) {
             let kernel = &policy.as_discrete().expect("discrete policy")[t];
-            if kernel.is_identity() {
-                continue;
-            }
-            for &source in &sources {
-                for (level, _) in kernel.destinations(source)? {
-                    if level != source && !observed.contains(&level) {
-                        return Err(EngineError::Invalid(format!(
-                            "{path}/{arm}: policy-demanded level unseen in outcome training fold at occasion {} (level {level})",
-                            t + 1
-                        )));
-                    }
-                }
+            if let Some(level) = unsupported_destination(
+                rows,
+                kernel,
+                include_training,
+                |row| row.exposure[t],
+                |row| row.observed[t + 1],
+            )? {
+                return Err(EngineError::Invalid(format!(
+                    "{path}/{arm}: policy-demanded level unseen in outcome training fold at occasion {} (level {level})",
+                    t + 1
+                )));
             }
         }
         Ok(())

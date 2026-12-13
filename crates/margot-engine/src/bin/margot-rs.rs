@@ -27,6 +27,7 @@ margot-rs positivity INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [
 margot-rs prune-law-store DIR [--dry-run] [--stale-builds] [--out FILE] [--overwrite]
 margot-rs inspect REPORT.json|- [--format text|json] [--include-eif] [--include-stage-predictions] [--include-scores] [--outcome NAME]
 margot-rs export REPORT.json|- --out-dir DIR [--overwrite]
+margot-rs --source-digest
 margot-rs --version | -V";
 
 #[derive(Default)]
@@ -280,6 +281,10 @@ fn open_run_input(path: &str) -> io::Result<(Option<StdinSpool>, BufReader<File>
 fn execute() -> Result<ExitCode, EngineError> {
     let mut args = env::args().skip(1);
     let command = args.next().ok_or_else(|| invalid(HELP))?;
+    if command == "--source-digest" {
+        println!("{}", env!("MARGOT_SOURCE_DIGEST"));
+        return Ok(ExitCode::SUCCESS);
+    }
     if matches!(command.as_str(), "--version" | "-V") {
         println!(
             "margot-rs {} (schema {})",

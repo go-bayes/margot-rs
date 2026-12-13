@@ -154,6 +154,85 @@ fn factorial_population(
     ];
     input
 }
+
+fn support_input(observed: fn(usize) -> (bool, bool)) -> RunInput {
+    let mut x = factorial_population(false, 8, 1, observed);
+    x.config.outer_folds = 2;
+    x.config.trim = Trim::UNTRIMMED;
+    x.config.inference = InferenceRequest::PointAllowed;
+    x.config.exposure = vec![candidate(Algorithm::Mean)];
+    x.config.terminal = vec![candidate(Algorithm::Mean)];
+    x.config.stage_one = vec![candidate(Algorithm::Mean)];
+    x
+}
+
+#[test]
+fn shifted_destinations_need_observed_responses_at_both_occasions() {
+    let first = support_input(|i| (i % 16 < 8, i % 16 < 8));
+    let second = || support_input(|i| (true, i % 8 < 4));
+    for (occasion, input) in [(1, first), (2, second())] {
+        let err = input.run().unwrap_err().to_string();
+        assert!(
+            err.contains("policy-demanded level unseen in outcome training fold")
+                && err.contains(&format!("occasion {occasion} (level 1)")),
+            "{err}"
+        );
+    }
+    let mut identity = second();
+    identity.shift = identity.natural.clone();
+    assert_eq!(identity.run().unwrap().contrast.point, 0.0);
+}
+
+#[test]
+fn nested_terminal_support_is_checked_before_sharing_targets() {
+    for threads in [1, 4] {
+        let mut x = support_input(|i| (true, i % 8 < 4));
+        x.config.max_threads = threads;
+        let cohort = PreparedCohort::new(x.cohort.clone()).unwrap();
+        let folds = assign_folds(&cohort, 2, x.config.root_seed).unwrap();
+        // each outer training set has one response at level 1. one
+        // inner split holds out that response and loses support.
+        for fold in 0..2 {
+            let id = folds
+                .partition(fold)
+                .unwrap()
+                .baseline_rows(margot_data::Side::Validation)
+                .find(|r| r.observed[2])
+                .unwrap()
+                .id;
+            let i = x
+                .cohort
+                .participant_id
+                .iter()
+                .position(|s| s == id)
+                .unwrap();
+            x.cohort.exposure[1][i] = Some(1);
+        }
+        let err = x.run().unwrap_err().to_string();
+        assert!(
+            err.contains("/inner/") && err.contains("policy-demanded level unseen"),
+            "{err}"
+        );
+    }
+}
+
+#[test]
+fn terminal_policy_path_must_have_an_outcome_even_after_resume() {
+    let dir = common::Directory::create();
+    for _ in 0..2 {
+        // both exposures have responses at level 1, but never together.
+        let x = support_input(|i| (true, i % 16 < 12));
+        let err = x.run_with_options(&dir.options()).unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "shift: empty cumulative positive policy support through terminal observation"
+            ),
+            "{err}"
+        );
+        assert!(dir.0.join("stage_one_shift_fold_0.json").is_file());
+    }
+}
+
 #[test]
 fn exact_paired_effects_and_reproducible_reports_for_both_outcomes() {
     for binary in [true, false] {

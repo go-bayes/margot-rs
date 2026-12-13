@@ -20,7 +20,7 @@ To verify the sequentially doubly robust (SDR) recursion and finite-cluster vari
 
 ### How often do the intervals include the true difference? {#coverage-090}
 
-We used version 0.9.0 to estimate a known population difference. We compared two scenarios. Under the intervention, we increased each participant’s exposure by one level at each of two waves, up to level seven. Under the comparison condition, we left exposure unchanged. Exposure and outcomes depended on combinations of earlier characteristics. We used `trees_4fam` with five outer and five inner folds and kept the full weights.
+We used version 0.9.0 to estimate a known population difference. We compared two scenarios. Under the intervention, we increased each participant’s exposure by one level at each of two waves, up to level seven. Under the comparison condition, we left exposure unchanged. Exposure and outcomes depended on combinations of earlier characteristics. We used `trees_4fam` with five outer and five inner folds and kept the full weights. We used eight threads and seed 42 for each fit. The seeds for the simulated studies ran from 50100001 to 50100100 for milder loss and from 50200001 to 50200100 for heavier loss.
 
 For each degree of loss to follow-up, we counted how many of the 100 intervals included the true difference. Each study included 2,000 participants.
 

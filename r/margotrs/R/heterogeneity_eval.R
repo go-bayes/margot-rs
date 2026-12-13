@@ -692,7 +692,10 @@ print.margotrs_policy_value <- function(x, ...) {
 #'   Must be named.
 #' @return An object of class `"margotrs_targeting"` containing `qini`, `toc`,
 #'   `simultaneous_band`, `calibration`, `mspe_reduction`, `marginal_leverage`,
-#'   `reconciliation`, and `metadata`.
+#'   `reconciliation`, and `metadata`. In `toc`, the columns
+#'   `toc_max_unit_variance_share`, `toc_top_1pct_variance_share` and
+#'   `toc_variance_n_eff` describe the targeting operator characteristic.
+#'   The corresponding columns without the `toc_` prefix describe the Qini ordinate.
 #' @export
 margotrs_targeting <- function(x, ...) UseMethod("margotrs_targeting")
 
@@ -922,8 +925,11 @@ margotrs_targeting.default <- function(
       interval_status = rep("unavailable", m_q),
       engine_interval_status = rep(sc$engine_interval_status, m_q),
       unavailable_reasons = rep("evaluation_quantile_cutpoints", m_q),
+      toc_max_unit_variance_share = rep(NA_real_, m_q),
       max_unit_variance_share = rep(NA_real_, m_q),
+      toc_top_1pct_variance_share = rep(NA_real_, m_q),
       top_1pct_variance_share = rep(NA_real_, m_q),
+      toc_variance_n_eff = rep(NA_real_, m_q),
       variance_n_eff = rep(NA_real_, m_q),
       trim = rep(sc$trim, m_q), trim_scope = rep(sc$trim_scope, m_q),
       stringsAsFactors = FALSE
@@ -1011,6 +1017,7 @@ margotrs_targeting.default <- function(
     }
     w_toc <- .margotrs_wald_vec(toc_out, U_toc_mat, g_units, z, st_t$available, omit_p_value = TRUE)
     w_qo <- .margotrs_wald_vec(qini_ord_out, U_qini_mat, g_units, z, st_t$available, omit_p_value = TRUE)
+    lev_toc <- .margotrs_leverage_mat(U_toc_mat, ifelse(st_t$available, g_units, 0L))
     lev_qo <- .margotrs_leverage_mat(U_qini_mat, ifelse(st_t$available, g_units, 0L))
     band_toc <- .margotrs_sup_t_band(
       toc_out, w_toc$se, st_t$available, st_t$status, conf_level,
@@ -1036,8 +1043,12 @@ margotrs_targeting.default <- function(
       interval_status = st_t$status,
       engine_interval_status = rep(sc$engine_interval_status, m_q),
       unavailable_reasons = st_t$reasons,
+      # unprefixed shares retain their historical Qini meaning
+      toc_max_unit_variance_share = lev_toc$max_unit_variance_share,
       max_unit_variance_share = lev_qo$max_unit_variance_share,
+      toc_top_1pct_variance_share = lev_toc$top_1pct_variance_share,
       top_1pct_variance_share = lev_qo$top_1pct_variance_share,
+      toc_variance_n_eff = lev_toc$variance_n_eff,
       variance_n_eff = lev_qo$variance_n_eff,
       trim = rep(sc$trim, m_q), trim_scope = rep(sc$trim_scope, m_q),
       stringsAsFactors = FALSE

@@ -368,6 +368,35 @@ margotrs_diagnostics.margotrs_positivity <- function(x, ...) {
   )
 }
 
+# recover the original design weights without storing them in the report
+.margotrs_baseline_mass <- function(spec, digest, ids, sampling_unit, representation) {
+  if (!inherits(spec, "margotrs_lmtp_spec") || !identical(spec$sampling_unit, sampling_unit)) {
+    stop("supply the original cohort specification with matching sampling units", call. = FALSE)
+  }
+  pid <- .margotrs_format_ids(spec$data[[spec$id]], spec$id)
+  cl <- if (!is.null(spec$cluster)) .margotrs_format_ids(spec$data[[spec$cluster]], spec$cluster)
+  w <- if (is.null(spec$weight)) rep(1, length(pid)) else spec$data[[spec$weight]]
+  if (!is.numeric(w) || length(w) != length(pid) || any(!is.finite(w)) || any(w <= 0) ||
+      anyDuplicated(pid) || !identical(!is.null(cl), sampling_unit == "cluster") ||
+      !identical(digest, .margotrs_cohort_design_digest(pid, w, cl))) {
+    stop("the cohort identifiers, weights or clusters do not match the fitted design", call. = FALSE)
+  }
+  # preserve ordinary-scale rounding and avoid overflow before cluster aggregation
+  if (!is.finite(sum(w))) w <- w / max(w)
+  if (!is.null(cl)) {
+    if (!identical(representation, "unit_d")) {
+      stop("cluster baseline mass requires an independent-unit report", call. = FALSE)
+    }
+    totals <- rowsum(as.numeric(w), cl, reorder = FALSE)
+    pid <- rownames(totals)
+    w <- totals[, 1L]
+  }
+  if (anyDuplicated(ids) || !setequal(ids, pid) || !is.finite(sum(w))) {
+    stop("cannot align baseline mass to independent units", call. = FALSE)
+  }
+  as.numeric(w[match(ids, pid)]) / sum(w)
+}
+
 #' Lazily load one outcome's atomic influence function from disk
 #'
 #' Streams only the requested outcome from `report.json` via
@@ -386,8 +415,12 @@ margotrs_diagnostics.margotrs_positivity <- function(x, ...) {
 #' @param allow_degraded Logical scalar (default `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable.
 #' @param ... Additional arguments passed to methods.
+#' @param spec Optional original cohort specification for ordinary LMTP fits.
+#'   The fitted design digest must match. Clustered fits require unit-level influence values.
 #' @return A `"margotrs_eif"` list containing atomic `eif`, `id`, `weights`,
 #'   `point`, `std_error`, compatibility digests, and scalar `fit_signature`.
+#'   With `spec`, `baseline_mass` gives each independent unit's share of the
+#'   baseline weight in `id` order. The inference `weights` remain unchanged.
 #' @export
 margotrs_eif <- function(x, ...) UseMethod("margotrs_eif")
 
@@ -454,7 +487,7 @@ margotrs_eif.character <- function(x, ..., bin = NULL) {
 #' @export
 margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
                                       cluster = NULL, allow_degraded = FALSE,
-                                      bin = NULL, ...) {
+                                      bin = NULL, ..., spec = NULL) {
   .margotrs_flag(allow_degraded, "allow_degraded")
   if (missing(outcome) || !is.character(outcome) || length(outcome) != 1L || is.na(outcome) || !nzchar(outcome)) {
     stop("supply a single outcome name", call. = FALSE)
@@ -586,7 +619,7 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
        fit$max_fraction_positive_above_cap > 0.01)
   int_st <- as.character(.margotrs_or(fit$interval_status, if (trim_bind) "approximate_binding_trim" else "nominal"))
 
-  structure(
+  result <- structure(
     list(
       outcome = outcome,
       policy = if (identical(arm, "natural")) as.character(ref_label) else policy,
@@ -618,6 +651,12 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
     ),
     class = "margotrs_eif"
   )
+  if (!is.null(spec)) {
+    result$baseline_mass <- .margotrs_baseline_mass(
+      spec, x$metadata$cohort_design_digest, id_vec, result$sampling_unit, rep_kind
+    )
+  }
+  result
 }
 
 #' @export

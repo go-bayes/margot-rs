@@ -4,15 +4,18 @@
 \alias{margotrs_version}
 \title{Report package and engine versions}
 \usage{
-margotrs_version(bin = NULL)
+margotrs_version(bin = NULL, include_source_digest = FALSE)
 }
 \arguments{
 \item{bin}{Optional path to the \code{margot-rs} executable. Defaults to
 \code{Sys.getenv("MARGOT_RS_BIN")}, then \code{PATH}, then \verb{target/\{release,debug\}}.}
+
+\item{include_source_digest}{If true, request the SHA-256 source digest from
+the engine. Older binaries without this capability raise an error.}
 }
 \value{
 A named list with elements \code{package_version}, \code{engine_version},
-\code{schema_version}, and \code{bin}.
+\code{schema_version}, \code{bin} and, when requested, \code{source_digest}.
 }
 \description{
 Locates the \code{margot-rs} executable, runs \code{margot-rs --version}, verifies

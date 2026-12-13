@@ -19,7 +19,8 @@ margotrs_eif(x, ...)
   cluster = NULL,
   allow_degraded = FALSE,
   bin = NULL,
-  ...
+  ...,
+  spec = NULL
 )
 
 \method{margotrs_eif}{margotrs_lmtp_survival_fit}(
@@ -49,11 +50,16 @@ margotrs_eif(x, ...)
 
 \item{allow_degraded}{Logical scalar (default \code{FALSE}).}
 
+\item{spec}{Optional original cohort specification for ordinary LMTP fits.
+The fitted design digest must match. Clustered fits require unit-level influence values.}
+
 \item{horizon}{Optional single integer horizon for survival fits (defaults to maximum horizon).}
 }
 \value{
 A \code{"margotrs_eif"} list containing atomic \code{eif}, \code{id}, \code{weights},
 \code{point}, \code{std_error}, compatibility digests, and scalar \code{fit_signature}.
+With \code{spec}, \code{baseline_mass} gives each independent unit's share of the
+baseline weight in \code{id} order. The inference \code{weights} remain unchanged.
 }
 \description{
 Streams only the requested outcome from \code{report.json} via

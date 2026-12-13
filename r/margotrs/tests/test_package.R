@@ -318,6 +318,14 @@ test_live_workflows <- function(root) {
   }
 
   ver <- margotrs_version(bin = bin)
+  stopifnot(is.null(ver$source_digest))
+  digest_line <- suppressWarnings(system2(bin, "--source-digest", stdout = TRUE, stderr = TRUE))
+  if (is.null(attr(digest_line, "status"))) {
+    pinned <- margotrs_version(bin = bin, include_source_digest = TRUE)
+    stopifnot(identical(pinned$source_digest, digest_line), grepl("^[a-f0-9]{64}$", digest_line))
+  } else {
+    expect_error(margotrs_version(bin = bin, include_source_digest = TRUE), "valid source digest")
+  }
   stopifnot(nzchar(ver$engine_version), ver$schema_version >= 1L)
 
   d <- make_synthetic_cohort(80L, seed = 202L)
@@ -423,6 +431,19 @@ test_live_workflows <- function(root) {
             is.numeric(e1$eif), !is.list(e1$eif),
             length(e1$eif) == 20L,
             is.character(e1$fit_signature), length(e1$fit_signature) == 1L)
+
+  # the saved design is keyed by participant, while inference uses clusters
+  reordered <- spec
+  reordered$data <- spec$data[rev(seq_len(nrow(spec$data))), ]
+  weighted <- margotrs_eif(reloaded, outcome = "y_cont", policy = "static_1",
+                           arm = "shift", bin = bin, spec = reordered)
+  totals <- tapply(spec$data$w, spec$cluster_ids, sum)
+  stopifnot(is.null(e1$baseline_mass), identical(weighted$weights, e1$weights),
+            identical(weighted$eif, e1$eif),
+            isTRUE(all.equal(weighted$baseline_mass, as.numeric(totals[e1$id]) / sum(totals))))
+  reordered$data$w[1L] <- reordered$data$w[1L] + 1
+  expect_error(margotrs_eif(reloaded, outcome = "y_cont", policy = "static_1",
+                             spec = reordered, bin = bin), "do not match the fitted design")
 
   # diagnostics
   diag <- margotrs_diagnostics(reloaded)
@@ -1859,6 +1880,25 @@ test_heterogeneity_helpers <- function() {
     identical(margotrs:::.margotrs_cohort_design_digest(ids[ord_rev], wts[ord_rev], cls[ord_rev]), d0),
     identical(margotrs:::.margotrs_cohort_design_digest(ids[ord_shuf], wts[ord_shuf], cls[ord_shuf]), d0)
   )
+  # independent participants use the original weights in report order
+  design <- data.frame(id = ids, w = wts, a = rep(0:1, 3L), b = seq_along(ids))
+  spec <- margotrs_lmtp_spec(design, id = "id", exposures = "a", exposure_domain = 0:1,
+                             baseline = "b", weight = "w", weight_dependencies = "b",
+                             weight_mechanism = "known_baseline_rule")
+  key <- margotrs:::.margotrs_cohort_design_digest(ids, wts)
+  mass <- margotrs:::.margotrs_baseline_mass
+  stopifnot(identical(mass(spec, key, ids[ord_rev], "participant", "unit_d"), rev(wts) / sum(wts)))
+  expect_error(mass(spec, key, ids[-1L], "participant", "unit_d"), "cannot align")
+  expect_error(mass(spec, NULL, ids, "participant", "unit_d"), "do not match")
+  heavy <- spec
+  heavy$data$w <- rep(1e308, length(ids))
+  key_big <- margotrs:::.margotrs_cohort_design_digest(ids, heavy$data$w)
+  stopifnot(all(mass(heavy, key_big, ids, "participant", "unit_d") == 1 / length(ids)))
+  heavy$data$group <- rep(c("a", "b"), each = 3L)
+  heavy$cluster <- "group"
+  heavy$sampling_unit <- "cluster"
+  cluster_key <- margotrs:::.margotrs_cohort_design_digest(ids, heavy$data$w, heavy$data$group)
+  stopifnot(all(mass(heavy, cluster_key, c("b", "a"), "cluster", "unit_d") == 0.5))
   # Pin against canonical byte-ordered C-locale digest
   tf <- tempfile("margotrs-digest-pin-")
   on.exit(unlink(tf), add = TRUE)
@@ -2010,6 +2050,18 @@ test_heterogeneity_stage2_offline <- function() {
       NA_character_, NA_character_, "sig_a"
     )
   }
+
+  # the two ordinates have different influence contributions at the same fixed cut
+  tier <- data.frame(id = sprintf("unit%02d", 1:20), priority = rep(1:0, each = 10L))
+  score_tier <- make_scores_fixture(tier$id, rep(0, 20), c(rep(1, 10), rep(0, 8), -0.1, 0.1), rep(1, 20))
+  ord_tier <- margotrs_targeting(score_tier, tier, score = "priority", q = 0.5, cutpoints = 0.5)
+  stopifnot(
+    abs(ord_tier$toc$toc_max_unit_variance_share - 0.36 / 5.02) < 1e-12,
+    abs(ord_tier$toc$max_unit_variance_share - 0.5) < 1e-12,
+    abs(ord_tier$toc$toc_top_1pct_variance_share - 0.36 / 5.02) < 1e-12,
+    abs(ord_tier$toc$variance_n_eff - 2) < 1e-12,
+    abs(ord_tier$toc$toc_variance_n_eff - 5.02^2 / (18 * 0.5^4 + 0.4^4 + 0.6^4)) < 1e-12
+  )
 
   # 1. margotrs_split_clusters: deterministic, permutation- & locale-invariant, restores RNG
   df_sp <- data.frame(

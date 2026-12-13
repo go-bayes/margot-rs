@@ -318,6 +318,14 @@ test_live_workflows <- function(root) {
   }
 
   ver <- margotrs_version(bin = bin)
+  stopifnot(is.null(ver$source_digest))
+  digest_line <- suppressWarnings(system2(bin, "--source-digest", stdout = TRUE, stderr = TRUE))
+  if (is.null(attr(digest_line, "status"))) {
+    pinned <- margotrs_version(bin = bin, include_source_digest = TRUE)
+    stopifnot(identical(pinned$source_digest, digest_line), grepl("^[a-f0-9]{64}$", digest_line))
+  } else {
+    expect_error(margotrs_version(bin = bin, include_source_digest = TRUE), "valid source digest")
+  }
   stopifnot(nzchar(ver$engine_version), ver$schema_version >= 1L)
 
   d <- make_synthetic_cohort(80L, seed = 202L)
@@ -1882,6 +1890,15 @@ test_heterogeneity_helpers <- function() {
   stopifnot(identical(mass(spec, key, ids[ord_rev], "participant", "unit_d"), rev(wts) / sum(wts)))
   expect_error(mass(spec, key, ids[-1L], "participant", "unit_d"), "cannot align")
   expect_error(mass(spec, NULL, ids, "participant", "unit_d"), "do not match")
+  heavy <- spec
+  heavy$data$w <- rep(1e308, length(ids))
+  key_big <- margotrs:::.margotrs_cohort_design_digest(ids, heavy$data$w)
+  stopifnot(all(mass(heavy, key_big, ids, "participant", "unit_d") == 1 / length(ids)))
+  heavy$data$group <- rep(c("a", "b"), each = 3L)
+  heavy$cluster <- "group"
+  heavy$sampling_unit <- "cluster"
+  cluster_key <- margotrs:::.margotrs_cohort_design_digest(ids, heavy$data$w, heavy$data$group)
+  stopifnot(all(mass(heavy, cluster_key, c("b", "a"), "cluster", "unit_d") == 0.5))
   # Pin against canonical byte-ordered C-locale digest
   tf <- tempfile("margotrs-digest-pin-")
   on.exit(unlink(tf), add = TRUE)

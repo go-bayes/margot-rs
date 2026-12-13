@@ -77,18 +77,29 @@
 #'
 #' @param bin Optional path to the `margot-rs` executable. Defaults to
 #'   `Sys.getenv("MARGOT_RS_BIN")`, then `PATH`, then `target/{release,debug}`.
+#' @param include_source_digest If true, request the SHA-256 source digest from
+#'   the engine. Older binaries without this capability raise an error.
 #' @return A named list with elements `package_version`, `engine_version`,
-#'   `schema_version`, and `bin`.
+#'   `schema_version`, `bin` and, when requested, `source_digest`.
 #' @export
-margotrs_version <- function(bin = NULL) {
+margotrs_version <- function(bin = NULL, include_source_digest = FALSE) {
   bin_path <- .margotrs_locate_bin(bin = bin, check_version = FALSE)
   info <- .margotrs_query_version(bin_path)
-  list(
+  result <- list(
     package_version = .margotrs_pkg_version(),
     engine_version = info$engine_version,
     schema_version = info$schema_version,
     bin = bin_path
   )
+  if (isTRUE(include_source_digest)) {
+    source_id <- suppressWarnings(system2(bin_path, "--source-digest", stdout = TRUE, stderr = TRUE))
+    if (length(source_id) != 1L || !is.null(attr(source_id, "status")) ||
+        !grepl("^[a-f0-9]{64}$", source_id)) {
+      stop("This engine did not supply a valid source digest.", call. = FALSE)
+    }
+    result$source_digest <- source_id
+  }
+  result
 }
 
 .margotrs_format_degraded_records <- function(records) {

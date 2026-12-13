@@ -381,6 +381,8 @@ margotrs_diagnostics.margotrs_positivity <- function(x, ...) {
       !identical(digest, .margotrs_cohort_design_digest(pid, w, cl))) {
     stop("the cohort identifiers, weights or clusters do not match the fitted design", call. = FALSE)
   }
+  # preserve ordinary-scale rounding and avoid overflow before cluster aggregation
+  if (!is.finite(sum(w))) w <- w / max(w)
   if (!is.null(cl)) {
     if (!identical(representation, "unit_d")) {
       stop("cluster baseline mass requires an independent-unit report", call. = FALSE)

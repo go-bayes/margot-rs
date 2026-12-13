@@ -115,7 +115,7 @@ jobs:
         shell: bash
         run: |
           # keep local build paths out of diagnostics embedded in the binary
-          export RUSTFLAGS="--remap-path-prefix=$HOME=~ --remap-path-prefix=$GITHUB_WORKSPACE=."
+          export RUSTFLAGS="-C strip=debuginfo --remap-path-prefix=$HOME=~ --remap-path-prefix=$GITHUB_WORKSPACE=."
           if [[ "$RUNNER_OS" == Windows ]]; then
             export RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$USERPROFILE=~"
           fi
@@ -152,7 +152,7 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/"
           cp LICENSE README.md "$stage/"
           chmod +x "$stage/${{ matrix.bin_name }}"
-          tar -C "$RUNNER_TEMP" -czf "dist/${stem}.tar.gz" "${stem}"
+          COPYFILE_DISABLE=1 tar -C "$RUNNER_TEMP" -czf "dist/${stem}.tar.gz" "${stem}"
           ls -lh "dist/${stem}.tar.gz"
 
       - name: Package release archive (Windows)

@@ -796,9 +796,23 @@ fn law_store_dir_reuses_laws_across_distinct_shifts_and_guards_lock_paths() {
     assert_eq!(cold_recovery.recovered_terminal_observation_laws, 0);
     assert_eq!(cold_recovery.recovered_terminal_outcome_laws, 0);
 
-    // Second shift (all zeros) with Eif detail must reuse Compact laws from the shared law_store_dir.
+    // the binary endpoint is missing on every all-zero path, even with cached laws.
+    let mut unsupported = batch_a.clone();
+    unsupported.shift = margot_engine::MultiWavePolicyImages::Shared(vec![0, 0]);
+    let cached = margot_engine::PipelineOptions {
+        law_store_dir: Some(law_dir.0.clone()),
+        ..Default::default()
+    };
+    assert!(matches!(
+        unsupported.run_with_options(&cached),
+        Err(EngineError::BatchOutcome { name, cause }) if name == "binary_rr"
+            && cause.to_string().contains("empty cumulative positive policy support")
+    ));
+
+    // use a supported second policy to verify reuse across report details.
     let mut batch_b = batch_a.clone();
-    batch_b.shift = margot_engine::MultiWavePolicyImages::Shared(vec![0, 0]);
+    batch_b.shift =
+        margot_engine::MultiWavePolicyImages::ByOccasion(vec![vec![0, 0], vec![1, 1], vec![1, 1]]);
     batch_b.config.fitting.report_detail = margot_engine::ReportDetail::Eif;
     let opts_b = margot_engine::PipelineOptions {
         checkpoint_dir: Some(cp_b.0.clone()),
@@ -1471,5 +1485,37 @@ fn degraded_nuisance_diagnostics_shared_obs_escalation_checkpoint_toggle_and_omi
             omit_rep.outcomes[name].contrast.standard_error,
             exp_rep.outcomes[name].contrast.standard_error
         );
+    }
+}
+
+#[test]
+fn each_outcome_needs_its_own_observed_policy_destinations() {
+    let (mut batch, _) = fixture::three_wave();
+    batch.config.fitting.trim = Trim::UNTRIMMED;
+    let endpoint = &mut batch.outcomes[1];
+    for (i, &level) in batch.shared.exposure[2].iter().enumerate() {
+        if level == Some(1) && endpoint.final_mask[i] {
+            endpoint.final_mask[i] = false;
+            endpoint.final_observation_reason[i] = ObservationReason::ItemMissing;
+            endpoint.outcome[i] = None;
+            endpoint.outcome_original_missingness[i] = Missingness::ItemMissing;
+        }
+    }
+    let mut supported = batch.clone();
+    supported.outcomes.remove(1);
+    assert_eq!(supported.run().unwrap().outcomes.len(), 2);
+    let options = margot_engine::PipelineOptions {
+        continue_on_outcome_error: true,
+        ..Default::default()
+    };
+    for _ in 0..2 {
+        let partial = batch.clone().run_with_options(&options).unwrap();
+        assert_eq!(partial.outcomes.len(), 2);
+        assert_eq!(partial.failed_outcomes.len(), 1);
+        assert!(partial.failed_outcomes.contains_key("binary_rr"));
+        assert!(
+            matches!(batch.clone().run(), Err(e) if e.to_string().contains("policy-demanded level unseen"))
+        );
+        batch.outcomes.reverse();
     }
 }

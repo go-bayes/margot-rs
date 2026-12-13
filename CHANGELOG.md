@@ -4,6 +4,13 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
+## [0.9.0] - 2026-12-13
+
+* The engine now stops when no observed outcome supports an assigned exposure path. For discrete exposures it also checks that training folds contain responses at the required exposure levels. A passing check cannot establish support for every history.
+* Survival models now construct training responses within each split. Early events and competing events complete individual paths. If every remaining participant following the policy drops out, the engine stops. Estimates and intervals can change. Refit affected models in a new output directory before comparing results.
+* The R client reports separate variance contributions for targeting statistics. Supply the original specification to `margotrs_eif()` to recover baseline weights in participant or cluster order.
+* Use `margot-rs --source-digest` or `margotrs_version(include_source_digest = TRUE)` to identify the engine source. The 0.9.0 client requires engine version 0.9.0 or later.
+
 ## [0.8.0] - 2026-12-10
 
 ### Added

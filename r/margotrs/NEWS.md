@@ -1,3 +1,10 @@
+# margotrs 0.9.0
+
+* The engine now stops when no observed outcome supports an assigned exposure path. For discrete exposures it also checks that training folds contain responses at the required exposure levels. A passing check cannot establish support for every history.
+* Survival models now construct training responses within each split. Early events and competing events complete individual paths. If every remaining participant following the policy drops out, the engine stops. Estimates and intervals can change. Refit affected models in a new output directory before comparing results.
+* The R client reports separate variance contributions for targeting statistics. Supply the original specification to `margotrs_eif()` to recover baseline weights in participant or cluster order.
+* Use `margot-rs --source-digest` or `margotrs_version(include_source_digest = TRUE)` to identify the engine source. The 0.9.0 client requires engine version 0.9.0 or later.
+
 # margotrs 0.8.0
 
 * **34 exports (6 new baseline policy heterogeneity functions + 4 base-R diagnostic `plot()` S3 methods, zero new external package dependencies):**

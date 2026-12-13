@@ -424,6 +424,19 @@ test_live_workflows <- function(root) {
             length(e1$eif) == 20L,
             is.character(e1$fit_signature), length(e1$fit_signature) == 1L)
 
+  # the saved design is keyed by participant, while inference uses clusters
+  reordered <- spec
+  reordered$data <- spec$data[rev(seq_len(nrow(spec$data))), ]
+  weighted <- margotrs_eif(reloaded, outcome = "y_cont", policy = "static_1",
+                           arm = "shift", bin = bin, spec = reordered)
+  totals <- tapply(spec$data$w, spec$cluster_ids, sum)
+  stopifnot(is.null(e1$baseline_mass), identical(weighted$weights, e1$weights),
+            identical(weighted$eif, e1$eif),
+            isTRUE(all.equal(weighted$baseline_mass, as.numeric(totals[e1$id]) / sum(totals))))
+  reordered$data$w[1L] <- reordered$data$w[1L] + 1
+  expect_error(margotrs_eif(reloaded, outcome = "y_cont", policy = "static_1",
+                             spec = reordered, bin = bin), "do not match the fitted design")
+
   # diagnostics
   diag <- margotrs_diagnostics(reloaded)
   stopifnot(all(c("summary", "support", "learners", "degraded_exposure", "degraded_nuisance", "failed_outcomes", "timings") %in% names(diag)),
@@ -1859,6 +1872,16 @@ test_heterogeneity_helpers <- function() {
     identical(margotrs:::.margotrs_cohort_design_digest(ids[ord_rev], wts[ord_rev], cls[ord_rev]), d0),
     identical(margotrs:::.margotrs_cohort_design_digest(ids[ord_shuf], wts[ord_shuf], cls[ord_shuf]), d0)
   )
+  # independent participants use the original weights in report order
+  design <- data.frame(id = ids, w = wts, a = rep(0:1, 3L), b = seq_along(ids))
+  spec <- margotrs_lmtp_spec(design, id = "id", exposures = "a", exposure_domain = 0:1,
+                             baseline = "b", weight = "w", weight_dependencies = "b",
+                             weight_mechanism = "known_baseline_rule")
+  key <- margotrs:::.margotrs_cohort_design_digest(ids, wts)
+  mass <- margotrs:::.margotrs_baseline_mass
+  stopifnot(identical(mass(spec, key, ids[ord_rev], "participant", "unit_d"), rev(wts) / sum(wts)))
+  expect_error(mass(spec, key, ids[-1L], "participant", "unit_d"), "cannot align")
+  expect_error(mass(spec, NULL, ids, "participant", "unit_d"), "do not match")
   # Pin against canonical byte-ordered C-locale digest
   tf <- tempfile("margotrs-digest-pin-")
   on.exit(unlink(tf), add = TRUE)

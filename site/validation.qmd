@@ -1,9 +1,11 @@
 ---
 title: "Technical Appendix: Validation, Performance & Development"
-subtitle: "Independent parity checks, Monte Carlo calibration, streaming memory profiles, head-to-head R lmtp 1.5.4 benchmarks, and development disclosure (v0.3.0–v0.5.0)"
+subtitle: "Interval coverage with v0.9.0 and earlier comparisons with R"
 ---
 
-This appendix documents the empirical checks conducted for `margot-rs` (`v0.3.0` through `v0.5.0`). All throughput and memory figures were measured on Apple Silicon (`arm64` macOS, Rust `1.94`–`1.96`, R `4.6.2`, `lmtp >= 1.5.0`, `ife >= 0.2.0`) using 16-core and 10-core workstations. The same pure safe Rust codebase (`#![forbid(unsafe_code)]`, 21 locked `crates.io` dependencies) compiles portably on x86-64 Linux; native x86-64 throughput qualification remains future work.
+How often do confidence intervals include the true effect? With `margot-rs` 0.9.0, we examined [coverage for each outcome](#coverage-090) and [coverage for both outcomes together](#do-both-intervals-include-their-targets-in-the-same-study). We also report [earlier simulations with 0.3.0](#earlier-simulations-with-version-0.3.0). The simulations used different designs and learners. We therefore cannot attribute changes in coverage to the software version alone.
+
+We used `margot-rs` 0.5.0 for the [comparison with R `lmtp` 1.5.4](#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0). We measured speed and memory use on 10-core and 16-core Apple Silicon workstations (`arm64` macOS, Rust `1.94`–`1.96`, R `4.6.2`, `lmtp >= 1.5.0`, `ife >= 0.2.0`). We have yet to measure throughput on x86-64 Linux.
 
 ## 1. Independent estimator parity
 
@@ -22,7 +24,7 @@ To verify the sequentially doubly robust (SDR) recursion and finite-cluster vari
 
 We used version 0.9.0 to estimate a known population difference. We compared two scenarios. Under the intervention, we increased each participant’s exposure by one level at each of two waves, up to level seven. Under the comparison condition, we left exposure unchanged. Exposure and outcomes depended on combinations of earlier characteristics. We used `trees_4fam` with five outer and five inner folds and kept the full weights. We used eight threads and seed 42 for each fit. The seeds for the simulated studies ran from 50100001 to 50100100 for milder loss and from 50200001 to 50200100 for heavier loss.
 
-For each degree of loss to follow-up, we counted how many of the 100 intervals included the true difference. Each study included 2,000 participants.
+For each outcome and degree of loss to follow-up, we counted how many of the 100 studies produced a 95% confidence interval that included the true difference. Each study included 2,000 participants.
 
 | Loss to follow-up | Difference in average scores | Difference in risks |
 |:--|--:|--:|

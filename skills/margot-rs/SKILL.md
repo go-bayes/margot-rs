@@ -21,11 +21,14 @@ Use this guide whenever you run or audit a longitudinal modified treatment polic
 
 ```sh
 margot-rs --version   # expect: margot-rs 0.9.0 (schema 1)
+margot-rs --source-digest
 ```
 
 ```r
-margotrs::margotrs_version()
+margotrs::margotrs_version(include_source_digest = TRUE)
 ```
+
+Record both versions and the digest of the engine source. If you set `MARGOT_RS_BIN`, use `"$MARGOT_RS_BIN" --source-digest` to verify the engine that R uses. Compare a downloaded archive with its entry in `SHA256SUMS.txt`.
 
 When `margot-rs` is absent from `PATH`, download a prebuilt release binary from GitHub Releases, or build `v0.9.0` from source (Rust 1.89+, `cargo build --release --locked --bin margot-rs`) and set `MARGOT_RS_BIN=/path/to/target/release/margot-rs`. Install the pure-R client with `R CMD INSTALL r/margotrs`.
 

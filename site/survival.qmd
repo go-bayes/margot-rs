@@ -7,6 +7,8 @@ Longitudinal studies often track whether an absorbing event occurs before each f
 
 The engine fits exposure and interval-censoring models once per occasion and cross-fitting partition (across both outer and nested inner folds), then reuses those fitted laws across every requested horizon instead of refitting propensity and censoring models for each wave.
 
+**Comparing results across versions.** In version 0.9.0 the engine constructs the training responses within each split. An early event or a competing event completes the participant’s path. If all remaining participants who follow the policy drop out, estimation stops. To compare results from an earlier version, refit the model in a new output directory. Estimates and intervals can change.
+
 ## Wide-table layout and temporal ordering
 
 Each row in the input data frame represents one baseline participant followed across $\tau$ discrete intervals ($1 \le \tau \le 64$). Within every interval $t = 1, \dots, \tau$, variables follow the chronological order $L_t \to A_t \to R_{t+1} \to (Y_t, D_t)$, where:

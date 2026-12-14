@@ -63,7 +63,11 @@ All penalised GLM learners default to `glm_standardize = TRUE`. Outcome presets 
 
 ## Positivity auditing (`final_mask`), `trim_scope`, and paired estimation (`T = 1..64`)
 
-Audit support before touching outcomes, then pass the exact same `spec`, `learners`, and `law_store_dir` into `margotrs_lmtp_paired()` (now supporting `T = 1..64` occasions) so fitted exposure and observation laws are reused directly. Passing an outcome-free terminal wave-retention mask `final_mask` (`R_{T+1}`) to `margotrs_lmtp_positivity()` also fits and caches `q_T` in `law_store_dir` and reports pre-outcome paired contrast-weight leverage (`paired_d2_sum`, `paired_sqrt_d2_sum`, `paired_top_1pct_d2_share`, `paired_max_unit_d2_share`, `paired_n_var`, plus `capped_paired_*`). Use `trim_scope = "per_occasion_positive"` (or `"pooled_positive"`) when you want `trim` quantiles computed over strictly positive step factors rather than including structural post-censoring zeros (`"pooled_all"`, the `v0.5.0` default):
+Assess support before examining the outcomes. For example, `r4` in the code below indicates whether we observed each participant at the final wave. Pass the name of that column to `margotrs_lmtp_positivity()` as `final_mask` so the engine can fit and save the model for continued observation through the final wave (`q_T`). Use the same `spec`, `learners` and `law_store_dir` in `margotrs_lmtp_paired()` to reuse the fitted exposure and observation models.
+
+The paired diagnostics show how much the comparison depends on a few participants (`paired_d2_sum`, `paired_sqrt_d2_sum`, `paired_top_1pct_d2_share`, `paired_max_unit_d2_share` and `paired_n_var`). When you specify a trimming quantile, the `capped_paired_*` fields describe the comparison after trimming.
+
+By default, `trim_scope = "pooled_all"` pools the step factors across occasions and includes zeros after censoring. Use `"pooled_positive"` to pool only positive factors. In the example below, `"per_occasion_positive"` sets a separate threshold at each occasion using positive factors at that occasion.
 
 ```r
 library(margotrs)

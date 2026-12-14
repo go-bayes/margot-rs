@@ -41,6 +41,8 @@ Checking empirical positivity *before* inspecting outcomes protects study design
 - effective sample size (`exposure_only.ess`, `pre_outcome_retention_adjusted.ess`, and `capped_ess`), extreme ratio fractions (`upper_tail_gt_10_fraction`, `lower_tail_lt_0_1_fraction`) and preview retained factor mass (`retained_factor_mass_fraction`) under the chosen `trim` and `trim_scope`;
 - **pre-outcome paired contrast-weight leverage:** normalised contrast weights $d_i = p_i^{\text{shift}} - p_i^{\text{nc}}$ summarising paired precision and tail dominance (`paired_d2_sum`, `paired_sqrt_d2_sum`, `paired_top_1pct_d2_share`, `paired_max_unit_d2_share`, `paired_n_var`, plus `capped_paired_*` when preview trimming is active).
 
+In version 0.9.0 the engine stops estimation if nobody with an observed outcome follows an assigned exposure path. For discrete exposures, it also checks whether the training folds contain responses at the required exposure levels. Passing these checks leaves open whether every relevant exposure history has adequate support.
+
 When `positivity` writes to `--law-store-dir` (including `final_mask`), subsequent estimation runs automatically reuse those verified exposure and observation fits.
 
 ## Trimming (`trim_scope`) and honest interval labels (`interval_status`)

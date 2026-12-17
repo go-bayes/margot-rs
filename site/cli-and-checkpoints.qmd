@@ -92,7 +92,7 @@ The saved `input.json` follows the strict schema-v2 `MultiWaveBatchRunInput` lay
 - `shared`: column-oriented cohort payload (`participant_id`, `cluster_id`, `baseline_population_weight`, `weight_dependencies`, `exposure`, `exposure_domain`, `observation_masks`, `covariates`, and `history_map`);
 - `outcomes`: array of outcome entries, each carrying `name`, `outcome_kind`, `final_mask`, and `outcome`.
 
-Pass that file straight to `"$MARGOT_RS_BIN" run-batch "$input_path" --threads 10 --out "$work/report.json"`.
+Pass the path printed by `input_path` straight to `"$MARGOT_RS_BIN" run-batch /path/to/input.json --threads 10 --out "$work/report.json"`.
 
 ## Sharing fitted laws across shifts and outcomes (`--law-store-dir`)
 

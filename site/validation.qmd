@@ -35,9 +35,9 @@ Why do so many intervals miss the true difference? With milder loss to follow-up
 
 ### Do both intervals include their targets in the same study?
 
-We repeated the two-wave simulation on the same participants using `five_fam_xbart` and ten outer folds. We kept five inner folds and seed 42, used ten threads and fitted nonlinear models for exposure and continued observation. We changed both the learners and the number of folds. The comparison therefore estimates their combined effect on coverage.
+We repeated the two-wave simulation on the same participants using `five_fam_xbart` and ten outer folds, and switched from 95% individual intervals to 97.5% Bonferroni intervals targeting 95% joint coverage across both outcomes. We kept five inner folds and seed 42, used ten threads, and fitted nonlinear models for exposure and continued observation. Because the learner library, fold count, and individual nominal level all changed together, the comparison reflects their combined effect rather than any single setting alone.
 
-For each study, we used the Bonferroni method to construct a 97.5% confidence interval for each of two differences, aiming for 95% coverage of both differences together. For example, with heavier loss to follow-up, the untrimmed intervals include the true difference in average scores in 89 studies and the true risk difference in 94. Both intervals include their targets in only 84 of the same 100 studies.
+For each study, we used the Bonferroni method to construct a 97.5% confidence interval for each of two differences, aiming for 95% coverage of both differences together. For example, with heavier loss to follow-up, the untrimmed 97.5% intervals include the true difference in average scores in 89 studies and the true risk difference in 94. Both intervals include their targets in 84 of the same 100 studies.
 
 | Loss to follow-up | Weights | Average scores | Risks | Both differences |
 |:--|:--|--:|--:|--:|
@@ -46,7 +46,9 @@ For each study, we used the Bonferroni method to construct a 97.5% confidence in
 | Heavier | Untrimmed | 89 | 94 | 84 |
 | Heavier | Trimmed | 88 | 95 | 84 |
 
-We trimmed at the 99th percentile across participants and waves, including zeros. The software labelled the trimmed intervals approximate in all 200 studies. The Monte Carlo standard errors for joint coverage are about three percentage points with milder loss and four with heavier loss. Bonferroni adjustment allows for the number of outcomes. Bias in the individual estimates can still reduce coverage. We evaluated a fixed intervention in a simulated population. Coverage in a particular study will depend on its design and how well the models fit.
+We trimmed at the 99th percentile across participants and waves, including zeros. The software labelled the trimmed intervals approximate in all 200 studies. The Monte Carlo standard errors for joint coverage are about three percentage points with milder loss and four with heavier loss. Bonferroni adjustment allows for the number of outcomes, though bias in individual estimates can still reduce coverage. We evaluated a fixed intervention in a simulated population; coverage in an applied study depends on its design and how well the nuisance models fit.
+
+![Version 0.9.0 interval coverage under two-wave nonlinear confounding across milder and heavier loss to follow-up (100 studies, N = 2,000, untrimmed), comparing trees_4fam at 95% individual level against five_fam_xbart at 97.5% Bonferroni / 95% joint level with 95% Wilson Monte Carlo intervals.](assets/fig_v090_coverage.png)
 
 ### Earlier simulations with version 0.3.0
 
@@ -151,4 +153,4 @@ Two structural differences explain the gap. First, parallel `multisession` worke
 
 `margot-rs` was conceived and directed by Joseph Bulbulia to make outcome-wide longitudinal causal inference practical on local research workstations without compromising Robins–Hernán identification rules or `lmtp` interoperability.
 
-The Rust engine, R client and test suites were developed and refined through an iterative multi-model engineering workflow combining frontier models from Google (Gemini), Anthropic (Claude) and OpenAI (GPT / Codex families). Across multiple structured review iterations, independent model reviewers audited source code, numerical stability, concurrency, crash recovery and benchmark evidence, and proposed targeted simplifications to remove unnecessary complexity before tagging `v0.3.0`. Every methodological, numerical and performance claim reported in this documentation rests on executable Rust and R regression suites, independent reference implementations and Monte Carlo simulations.
+The Rust engine, R client, and test suites were developed and refined from `v0.1.0` through `v0.9.0` through an iterative multi-model engineering workflow combining frontier models from Google (Gemini), Anthropic (Claude), and OpenAI (GPT / Codex families). Across structured review iterations, independent reviewers audited source code, numerical stability, concurrency, crash recovery, and benchmark evidence, and proposed targeted simplifications to remove unnecessary complexity. Every methodological, numerical, and performance claim reported in this documentation rests on executable Rust and R regression suites, independent reference implementations, and Monte Carlo simulations.

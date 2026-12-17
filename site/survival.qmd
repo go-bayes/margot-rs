@@ -162,7 +162,7 @@ margotrs_diagnostics(fit)$support
 eif_h4 <- margotrs_eif(fit, horizon = 4L, arm = "shifted")
 ```
 
-With `margot-rs 0.9.0`, `margotrs_contrast(fit, scale = "difference")` and `fit$restricted_time` report a clear drop in cumulative incidence across horizons (`-1.2 pp` at $h = 1$, `-3.7 pp` at $h = 2$, `-11.2 pp` at $h = 3$, and `-16.1 pp` at $h = 4$) and a 4-interval RMTL reduction of `-0.322` intervals (95% CI `[-0.563, -0.080]`, with matching RMST gain `+0.322`, 95% CI `[+0.080, +0.563]`):
+With `margot-rs 0.9.0`, `margotrs_contrast(fit, scale = "difference")` and `fit$restricted_time` report lower point estimates for cumulative incidence at every horizon (`-1.2 pp` at $h = 1$, `-3.7 pp` at $h = 2$, `-11.2 pp` at $h = 3$, and `-16.1 pp` at $h = 4$). The 95% pointwise intervals exclude zero at horizon 3 (`[-17.6, -4.9 pp]`) and for the 4-interval restricted-time summaries (`rmtl_difference = -0.322`, 95% CI `[-0.563, -0.080]`; `rmst_difference = +0.322`, 95% CI `[+0.080, +0.563]`), while the pointwise intervals at horizons 1, 2, and 4 include zero:
 
 ```text
   summary         convention              estimate     se  ci_low ci_high

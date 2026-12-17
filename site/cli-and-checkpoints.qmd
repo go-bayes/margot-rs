@@ -64,7 +64,7 @@ Both `run` and `run-batch` dispatch automatically between paired inputs (`natura
 
 ### Generating a CLI request from R
 
-You rarely need to hand-author wide JSON files. To inspect or replay the exact schema-v2 payload that `margotrs` sends to the engine (for example, to submit a batch directly on an HPC scheduler), run a quick small-sample dry run in R with `retain_input_json = TRUE`:
+You rarely need to hand-author wide JSON files. To inspect or replay the exact schema-v2 payload that `margotrs` sends to the engine (for example, to submit a batch directly on an HPC scheduler), run a small dry run in R with `retain_input_json = TRUE` and inspect the saved `input.json`:
 
 ```r
 fit <- margotrs_lmtp_paired(
@@ -76,43 +76,23 @@ fit <- margotrs_lmtp_paired(
   learners = margotrs_lmtp_learners(preset = "five_fam_xbart"),
   folds = 5L,
   inner_folds = 3L,
+  seed = 2026L,
+  threads = 8L,
   retain_input_json = TRUE,
   out_dir = tempfile("margot-inspect-json-")
 )
-fit$paths$policies$shift_up$input_json
+input_path <- fit$paths$policies$shift_up$input
 ```
 
-A minimal schema-v2 paired `batch_request.json` has four top-level blocks:
+The saved `input.json` follows the strict schema-v2 `MultiWaveBatchRunInput` layout (`#[serde(deny_unknown_fields)]`) with six top-level keys:
 
-```json
-{
-  "schema_version": 2,
-  "cohort": {
-    "ids": ["p0001", "p0002"],
-    "baseline": { "names": ["w1", "w2"], "columns": [[0.4, -0.8], [1.0, 0.0]] },
-    "time_varying": [{ "names": ["l2"], "columns": [[0.2, -0.5]] }],
-    "exposures": [[1, 2], [2, 1]],
-    "exposure_domain": [0, 1, 2, 3],
-    "censoring": [[1, 1]],
-    "weights": [1.0, 1.0],
-    "clusters": ["c001", "c002"]
-  },
-  "natural": { "kind": "identity" },
-  "shift": { "kind": "shift", "delta": 1 },
-  "outcomes": [
-    { "name": "y_cont", "kind": "continuous", "values": [1.2, 0.4], "observed": [1, 1] },
-    { "name": "y_bin", "kind": "binary", "values": [1.0, 0.0], "observed": [1, 1] }
-  ],
-  "config": {
-    "folds": 5,
-    "inner_folds": 3,
-    "trim": 0.999,
-    "trim_scope": "per_occasion_positive",
-    "seed": 2026,
-    "report_detail": "eif"
-  }
-}
-```
+- `schema_version`: `2`;
+- `natural` and `shift`: policy descriptors (for discrete maps, `{"kind": "deterministic_map", "images": [...]}` or integer image arrays);
+- `config`: fitting settings (`outer_folds`, `inner_folds`, `root_seed`, `trim`, `trim_scope`, `report_detail`, `combiner`, `inference`, and per-role learner libraries);
+- `shared`: column-oriented cohort payload (`participant_id`, `cluster_id`, `baseline_population_weight`, `weight_dependencies`, `exposure`, `exposure_domain`, `observation_masks`, `covariates`, and `history_map`);
+- `outcomes`: array of outcome entries, each carrying `name`, `outcome_kind`, `final_mask`, and `outcome`.
+
+Pass that file straight to `"$MARGOT_RS_BIN" run-batch "$input_path" --threads 10 --out "$work/report.json"`.
 
 ## Sharing fitted laws across shifts and outcomes (`--law-store-dir`)
 
@@ -130,7 +110,7 @@ For example, suppose you run an outcome-free `positivity` audit first, then run 
 
 Single-arm runs pointing at the same `--law-store-dir` reuse fitted laws across policies whenever the inputs to those fits match (terminal fits also depend on the outcome or its observation mask), while natural-arm stage-one caches stay isolated to paired two-arm runs. Use separate checkpoint directories for paired and single-arm batches because an incompatible manifest is rejected.
 
-In CLI `run-batch`, keep `--law-store-dir` either equal to `--checkpoint-dir` or in a separate sibling directory (`margot-rs` rejects nested checkpoint and law-store paths to prevent accidental pruning or lock collisions). In R `margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`, keep `law_store_dir` as a sibling beside `out_dir` and `checkpoint_dir`. Keep both directories under exclusive user write control because any process with write permission could overwrite stored files and their checksums.
+In CLI `run-batch`, keep `--law-store-dir` either equal to `--checkpoint-dir` or in a separate sibling directory (`margot-rs` rejects nested checkpoint and law-store paths to prevent accidental pruning or lock collisions). In CLI `run` / `positivity` and R `margotrs_lmtp_positivity()`, pass either `--checkpoint-dir` or `--law-store-dir` (or the same path), not two distinct directories. In R `margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`, keep `law_store_dir` as a distinct sibling beside `out_dir` and any per-policy `checkpoint_dir/<policy>` subdirectories. Keep both directories under exclusive user write control because any process with write permission could overwrite stored files and their checksums.
 
 ## Checkpoints, thread-invariant resume, and partial batches
 

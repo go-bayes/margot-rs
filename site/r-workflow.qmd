@@ -132,8 +132,8 @@ Printing `pos$policies` immediately exposes the difference between the two candi
 
 ```text
   policy_name capped_ess paired_sqrt_d2_sum paired_top_1pct_d2_share paired_n_var
-1    shift_up       97.2          0.1020795                0.5437797     6.647712
-2   shift_up2       11.1          0.3379345                0.8835587     2.837085
+1    shift_up   97.06148          0.1020795                0.5437797     6.647712
+2   shift_up2   10.63772          0.3379345                0.8835587     2.837085
 ```
 
 ![Outcome-free positivity audit comparing shift(+1) against shift(+2) across three waves: marginal observed versus policy-implied prevalence (Panel A) and preview capped arm ESS, paired contrast effective sample size, and top 1% contrast weight share (Panel B).](assets/fig_positivity_audit.png)
@@ -233,8 +233,10 @@ margotrs_contrast(cont_fit, scale = "difference")
 For emulated nested target trials where the same individual (`person`) contributes multiple eligible trial starts (`trial`), use `margotrs_lmtp_nested_spec()`. It enforces unique `(person, trial)` rows, automatically clusters cross-fitting and finite-cluster EIF inference by `person`, encodes `trial` as a baseline covariate (one-hot encoding factor/character trial labels automatically), and supports `"supplied"` (default, nominal clustered Hajek intervals for fixed baseline/trial weights) or `"equal_per_trial"` mixture weighting:
 
 ```r
-# stack two trial starts per person from a synthetic cohort
-trial_a <- cohort_df[1:600, c("pid", "w1", "w2", "a1", "r2", "l2", "a2", "r3", "y_cont")]
+# stack two 2-wave trial starts per person from a synthetic cohort
+# trial 1 uses l3 (observed iff r3 == 1) as its end-of-trial outcome; trial 2 uses y_cont (observed iff r4 == 1)
+trial_a <- cohort_df[1:600, c("pid", "w1", "w2", "a1", "r2", "l2", "a2", "r3", "l3")]
+names(trial_a)[9] <- "y_cont"
 trial_a$trial_wave <- "trial_1"
 trial_b <- cohort_df[1:600, c("pid", "w1", "w2", "a2", "r3", "l3", "a3", "r4", "y_cont")]
 names(trial_b) <- c("pid", "w1", "w2", "a1", "r2", "l2", "a2", "r3", "y_cont")

@@ -1,0 +1,269 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 470" width="1120" height="470" role="img" aria-labelledby="title desc">
+  <title id="title">Wide-table wave ordering and censoring alignment in margotrs</title>
+  <desc id="desc">Two aligned tracks comparing column order and censoring arguments in end-of-follow-up LMTP (Track A: T=3, censoring has length T-1 plus final_masks) against discrete-time survival and competing risks (Track B: tau=4, censoring has length tau and event indicators follow each interval).</desc>
+  <defs>
+    <style>
+      .bg { fill: #ffffff; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 18px; font-weight: 700; fill: #1a202c; }
+      .subtitle { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 12.5px; fill: #4a5568; }
+      .track-label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 14px; font-weight: 700; fill: #1a202c; }
+      .track-sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11.5px; fill: #4a5568; }
+      .wave-band { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.2; rx: 8; }
+      .wave-hdr { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 700; fill: #475569; text-transform: uppercase; letter-spacing: 0.4px; }
+      .tile-cov { fill: #edf2f7; stroke: #94a3b8; stroke-width: 1.3; rx: 5; }
+      .tile-exp { fill: #e0f2fe; stroke: #0072B2; stroke-width: 1.6; rx: 5; }
+      .tile-cens { fill: #fff7ed; stroke: #D55E00; stroke-width: 1.8; rx: 5; }
+      .tile-fmask { fill: #fef2f2; stroke: #D55E00; stroke-width: 2; stroke-dasharray: 4 2; rx: 5; }
+      .tile-out { fill: #ecfdf5; stroke: #009E73; stroke-width: 1.7; rx: 5; }
+      .tile-comp { fill: #fefce8; stroke: #E69F00; stroke-width: 1.6; rx: 5; }
+      .col-name { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 12px; font-weight: 700; fill: #0f172a; text-anchor: middle; }
+      .col-sym { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 10px; fill: #475569; text-anchor: middle; }
+      .arg-label { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; fill: #334155; text-anchor: middle; }
+      .arg-warn { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 700; fill: #b45309; text-anchor: middle; }
+      .callout-box { fill: #fff7ed; stroke: #D55E00; stroke-width: 1.2; rx: 6; }
+      .callout-txt { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11.5px; fill: #7c2d12; }
+      .legend-txt { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 11.5px; fill: #334155; }
+      .arrow { stroke: #94a3b8; stroke-width: 1.5; fill: none; marker-end: url(#arrowhead); }
+    </style>
+    <marker id="arrowhead" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto">
+      <polygon points="0 0, 7 3.5, 0 7" fill="#94a3b8" />
+    </marker>
+  </defs>
+
+  <rect class="bg" width="1120" height="470" />
+
+  <!-- Header -->
+  <text x="24" y="32" class="title">Wide-table chronological ordering and censoring alignment</text>
+  <text x="24" y="51" class="subtitle">Place each observation indicator R at the right edge of its wave. Notice how censoring length differs between LMTP (T − 1 plus final_masks) and survival (τ).</text>
+
+  <!-- TRACK A: End-of-follow-up LMTP -->
+  <text x="24" y="84" class="track-label">A. End-of-follow-up LMTP (T = 3 waves): margotrs_lmtp_spec() + margotrs_lmtp_paired()</text>
+  <text x="24" y="100" class="track-sub">Pre-terminal censoring masks r2, r3 go in spec(censoring = c("r2", "r3")); terminal mask r4 goes in final_masks at estimation time.</text>
+
+  <!-- Wave bands Track A -->
+  <rect x="24" y="112" width="330" height="104" class="wave-band" />
+  <text x="36" y="129" class="wave-hdr">Wave 1 (Baseline)</text>
+
+  <rect x="374" y="112" width="240" height="104" class="wave-band" />
+  <text x="386" y="129" class="wave-hdr">Wave 2</text>
+
+  <rect x="634" y="112" width="246" height="104" class="wave-band" />
+  <text x="646" y="129" class="wave-hdr">Wave 3 (Final exposure)</text>
+
+  <rect x="900" y="112" width="196" height="104" class="wave-band" />
+  <text x="912" y="129" class="wave-hdr">Outcome Wave</text>
+
+  <!-- Track A Arrows between waves -->
+  <line x1="354" y1="162" x2="372" y2="162" class="arrow" />
+  <line x1="614" y1="162" x2="632" y2="162" class="arrow" />
+  <line x1="880" y1="162" x2="898" y2="162" class="arrow" />
+
+  <!-- Track A Wave 1 tiles -->
+  <rect x="36" y="138" width="110" height="46" class="tile-cov" />
+  <text x="91" y="158" class="col-name">pid, wt, cl</text>
+  <text x="91" y="175" class="col-sym">ID · weight · cluster</text>
+
+  <rect x="154" y="138" width="70" height="46" class="tile-cov" />
+  <text x="189" y="158" class="col-name">w1, w2</text>
+  <text x="189" y="175" class="col-sym">W (baseline)</text>
+
+  <rect x="232" y="138" width="52" height="46" class="tile-exp" />
+  <text x="258" y="158" class="col-name">a1</text>
+  <text x="258" y="175" class="col-sym">A₁</text>
+
+  <rect x="292" y="138" width="52" height="46" class="tile-cens" />
+  <text x="318" y="158" class="col-name">r2</text>
+  <text x="318" y="175" class="col-sym">R₂</text>
+
+  <text x="189" y="204" class="arg-label">baseline</text>
+  <text x="258" y="204" class="arg-label">exp[1]</text>
+  <text x="318" y="204" class="arg-warn">cens[1]</text>
+
+  <!-- Track A Wave 2 tiles -->
+  <rect x="386" y="138" width="66" height="46" class="tile-cov" />
+  <text x="419" y="158" class="col-name">l2</text>
+  <text x="419" y="175" class="col-sym">L₂</text>
+
+  <rect x="462" y="138" width="66" height="46" class="tile-exp" />
+  <text x="495" y="158" class="col-name">a2</text>
+  <text x="495" y="175" class="col-sym">A₂</text>
+
+  <rect x="538" y="138" width="64" height="46" class="tile-cens" />
+  <text x="570" y="158" class="col-name">r3</text>
+  <text x="570" y="175" class="col-sym">R₃</text>
+
+  <text x="419" y="204" class="arg-label">tv[[1]]</text>
+  <text x="495" y="204" class="arg-label">exp[2]</text>
+  <text x="570" y="204" class="arg-warn">cens[2]</text>
+
+  <!-- Track A Wave 3 tiles -->
+  <rect x="646" y="138" width="66" height="46" class="tile-cov" />
+  <text x="679" y="158" class="col-name">l3</text>
+  <text x="679" y="175" class="col-sym">L₃</text>
+
+  <rect x="722" y="138" width="66" height="46" class="tile-exp" />
+  <text x="755" y="158" class="col-name">a3</text>
+  <text x="755" y="175" class="col-sym">A₃</text>
+
+  <rect x="798" y="138" width="70" height="46" class="tile-fmask" />
+  <text x="833" y="158" class="col-name">r4</text>
+  <text x="833" y="175" class="col-sym">R₄ (terminal)</text>
+
+  <text x="679" y="204" class="arg-label">tv[[2]]</text>
+  <text x="755" y="204" class="arg-label">exp[3]</text>
+  <text x="833" y="204" class="arg-warn">final_masks</text>
+
+  <!-- Track A Outcome tiles -->
+  <rect x="914" y="138" width="168" height="46" class="tile-out" />
+  <text x="998" y="158" class="col-name">y_cont, y_bin</text>
+  <text x="998" y="175" class="col-sym">Y (in data or outcome_data)</text>
+  <text x="998" y="204" class="arg-label">outcomes (outcome-blinded)</text>
+
+  <!-- TRACK B: Discrete-time Survival & Competing Risks -->
+  <text x="24" y="252" class="track-label">B. Discrete-time survival &amp; competing risks (τ = 4 intervals): margotrs_lmtp_survival_spec()</text>
+  <text x="24" y="268" class="track-sub">Every interval ends with R_{t+1} → (Y_t, optional D_t). All τ censoring masks r2..r5 go inside spec(censoring = c("r2","r3","r4","r5")).</text>
+
+  <!-- Interval bands Track B -->
+  <rect x="24" y="280" width="290" height="104" class="wave-band" />
+  <text x="36" y="297" class="wave-hdr">Interval 1</text>
+
+  <rect x="330" y="280" width="246" height="104" class="wave-band" />
+  <text x="342" y="297" class="wave-hdr">Interval 2</text>
+
+  <rect x="592" y="280" width="246" height="104" class="wave-band" />
+  <text x="604" y="297" class="wave-hdr">Interval 3</text>
+
+  <rect x="854" y="280" width="242" height="104" class="wave-band" />
+  <text x="866" y="297" class="wave-hdr">Interval 4</text>
+
+  <!-- Track B Arrows -->
+  <line x1="314" y1="330" x2="328" y2="330" class="arrow" />
+  <line x1="576" y1="330" x2="590" y2="330" class="arrow" />
+  <line x1="838" y1="330" x2="852" y2="330" class="arrow" />
+
+  <!-- Interval 1 tiles -->
+  <rect x="34" y="306" width="60" height="46" class="tile-cov" />
+  <text x="64" y="326" class="col-name">w1, w2</text>
+  <text x="64" y="343" class="col-sym">W</text>
+  <text x="64" y="372" class="arg-label">baseline</text>
+
+  <rect x="100" y="306" width="46" height="46" class="tile-exp" />
+  <text x="123" y="326" class="col-name">a1</text>
+  <text x="123" y="343" class="col-sym">A₁</text>
+  <text x="123" y="372" class="arg-label">exp[1]</text>
+
+  <rect x="152" y="306" width="46" height="46" class="tile-cens" />
+  <text x="175" y="326" class="col-name">r2</text>
+  <text x="175" y="343" class="col-sym">R₂</text>
+  <text x="175" y="372" class="arg-warn">cens[1]</text>
+
+  <rect x="204" y="306" width="48" height="46" class="tile-out" />
+  <text x="228" y="326" class="col-name">y1</text>
+  <text x="228" y="343" class="col-sym">Y₁</text>
+  <text x="228" y="372" class="arg-label">ev[1]</text>
+
+  <rect x="258" y="306" width="46" height="46" class="tile-comp" />
+  <text x="281" y="326" class="col-name">(d1)</text>
+  <text x="281" y="343" class="col-sym">D₁</text>
+  <text x="281" y="372" class="arg-label">comp[1]</text>
+
+  <!-- Interval 2 tiles -->
+  <rect x="340" y="306" width="40" height="46" class="tile-cov" />
+  <text x="360" y="326" class="col-name">l2</text>
+  <text x="360" y="343" class="col-sym">L₂</text>
+  <text x="360" y="372" class="arg-label">tv[[1]]</text>
+
+  <rect x="386" y="306" width="40" height="46" class="tile-exp" />
+  <text x="406" y="326" class="col-name">a2</text>
+  <text x="406" y="343" class="col-sym">A₂</text>
+  <text x="406" y="372" class="arg-label">exp[2]</text>
+
+  <rect x="432" y="306" width="42" height="46" class="tile-cens" />
+  <text x="453" y="326" class="col-name">r3</text>
+  <text x="453" y="343" class="col-sym">R₃</text>
+  <text x="453" y="372" class="arg-warn">cens[2]</text>
+
+  <rect x="480" y="306" width="42" height="46" class="tile-out" />
+  <text x="501" y="326" class="col-name">y2</text>
+  <text x="501" y="343" class="col-sym">Y₂</text>
+  <text x="501" y="372" class="arg-label">ev[2]</text>
+
+  <rect x="528" y="306" width="40" height="46" class="tile-comp" />
+  <text x="548" y="326" class="col-name">(d2)</text>
+  <text x="548" y="343" class="col-sym">D₂</text>
+  <text x="548" y="372" class="arg-label">comp[2]</text>
+
+  <!-- Interval 3 tiles -->
+  <rect x="602" y="306" width="40" height="46" class="tile-cov" />
+  <text x="622" y="326" class="col-name">l3</text>
+  <text x="622" y="343" class="col-sym">L₃</text>
+  <text x="622" y="372" class="arg-label">tv[[2]]</text>
+
+  <rect x="648" y="306" width="40" height="46" class="tile-exp" />
+  <text x="668" y="326" class="col-name">a3</text>
+  <text x="668" y="343" class="col-sym">A₃</text>
+  <text x="668" y="372" class="arg-label">exp[3]</text>
+
+  <rect x="694" y="306" width="42" height="46" class="tile-cens" />
+  <text x="715" y="326" class="col-name">r4</text>
+  <text x="715" y="343" class="col-sym">R₄</text>
+  <text x="715" y="372" class="arg-warn">cens[3]</text>
+
+  <rect x="742" y="306" width="42" height="46" class="tile-out" />
+  <text x="763" y="326" class="col-name">y3</text>
+  <text x="763" y="343" class="col-sym">Y₃</text>
+  <text x="763" y="372" class="arg-label">ev[3]</text>
+
+  <rect x="790" y="306" width="40" height="46" class="tile-comp" />
+  <text x="810" y="326" class="col-name">(d3)</text>
+  <text x="810" y="343" class="col-sym">D₃</text>
+  <text x="810" y="372" class="arg-label">comp[3]</text>
+
+  <!-- Interval 4 tiles -->
+  <rect x="864" y="306" width="38" height="46" class="tile-cov" />
+  <text x="883" y="326" class="col-name">l4</text>
+  <text x="883" y="343" class="col-sym">L₄</text>
+  <text x="883" y="372" class="arg-label">tv[[3]]</text>
+
+  <rect x="908" y="306" width="38" height="46" class="tile-exp" />
+  <text x="927" y="326" class="col-name">a4</text>
+  <text x="927" y="343" class="col-sym">A₄</text>
+  <text x="927" y="372" class="arg-label">exp[4]</text>
+
+  <rect x="952" y="306" width="42" height="46" class="tile-cens" />
+  <text x="973" y="326" class="col-name">r5</text>
+  <text x="973" y="343" class="col-sym">R₅</text>
+  <text x="973" y="372" class="arg-warn">cens[4]</text>
+
+  <rect x="1000" y="306" width="42" height="46" class="tile-out" />
+  <text x="1021" y="326" class="col-name">y4</text>
+  <text x="1021" y="343" class="col-sym">Y₄</text>
+  <text x="1021" y="372" class="arg-label">ev[4]</text>
+
+  <rect x="1048" y="306" width="40" height="46" class="tile-comp" />
+  <text x="1068" y="326" class="col-name">(d4)</text>
+  <text x="1068" y="343" class="col-sym">D₄</text>
+  <text x="1068" y="372" class="arg-label">comp[4]</text>
+
+  <!-- Bottom Legend & Key Rule Callout -->
+  <rect x="24" y="402" width="16" height="14" class="tile-cov" />
+  <text x="46" y="413" class="legend-txt">Covariates (W, L)</text>
+
+  <rect x="166" y="402" width="16" height="14" class="tile-exp" />
+  <text x="188" y="413" class="legend-txt">Exposure (A)</text>
+
+  <rect x="284" y="402" width="16" height="14" class="tile-cens" />
+  <text x="306" y="413" class="legend-txt">Censoring mask (R = 1 observed, 0 censored)</text>
+
+  <rect x="572" y="402" width="16" height="14" class="tile-fmask" />
+  <text x="594" y="413" class="legend-txt">Terminal mask (final_masks in LMTP)</text>
+
+  <rect x="814" y="402" width="16" height="14" class="tile-out" />
+  <text x="836" y="413" class="legend-txt">Outcome / event (Y)</text>
+
+  <rect x="968" y="402" width="16" height="14" class="tile-comp" />
+  <text x="990" y="413" class="legend-txt">Competing (D)</text>
+
+  <rect x="24" y="428" width="1072" height="30" class="callout-box" />
+  <text x="38" y="447" class="callout-txt"><tspan font-weight="700">Monotone censoring rule:</tspan> Once R_t = 0 before an event, all subsequent R indicators must be 0 (not NA). In survival, after Y_t = 1 or D_t = 1, later L, A, and R may be NA.</text>
+</svg>

@@ -7,16 +7,16 @@ Use this page as a compact reference for `margot-rs v0.9.0` commands, options, e
 
 ## 1. CLI subcommands
 
-Use `-` for commands that read JSON input (`prune-law-store` takes a directory; `inspect` prints text by default, and `export` writes CSVs to `--out-dir`). Commands that emit JSON print to standard output unless `--out FILE` is supplied.
+Use `-` as the input path to read JSON from standard input (`prune-law-store` takes a directory; `inspect` prints text by default, and `export` writes CSVs to `--out-dir`). Commands that emit JSON write to standard output unless `--out FILE` is supplied.
 
 | Subcommand | Purpose | Main options |
 |---|---|---|
 | `plan` | Validate two-occasion paired planning metadata (schema v1 or v2), nested fit counts and memory bounds | `--out FILE`, `--overwrite` |
 | `positivity` | Audit discrete or continuous exposure support across 1 to 64 occasions without outcomes (optional `final_mask` fits and caches terminal $q_T$ and emits paired contrast-weight leverage; supports `trim_scope` and `fail_on_degraded_*_law` gates) | `--threads N`, `--law-store-dir DIR`, `--checkpoint-dir DIR`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
-| `run` | Fit a single outcome (paired v1 at 2 occasions, paired v2 across 1–64 occasions, or single-arm v2 across 1–64 occasions; discrete or continuous exposures) | `--threads N`, `--report-detail full\|compact\|eif` (`eif` v2 only), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--out FILE`, `--overwrite` |
-| `run-batch` | Fit multiple outcomes on a shared cohort (paired v1 at 2 occasions, paired v2 across 1–64 occasions, or single-arm v2 across 1–64 occasions; discrete or continuous exposures) | `--threads N`, `--report-detail full\|compact\|eif` (`eif` v2 only), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--continue-on-outcome-error` (v2 only), `--preflight-failures-json FILE` (v2 only), `--out FILE`, `--overwrite` |
-| `run-survival` | Fit paired or single-arm discrete-time survival and competing-risks LMTP curves across 1–64 intervals (discrete, continuous, prefix, or censoring-only exposures, PAVA monotone projections, right-endpoint RMTL/RMST) | `--threads N`, `--report-detail full\|compact\|eif`, `--out FILE`, `--overwrite` |
-| `inspect` | Stream-summarise any plan, positivity, run, batch, or survival report in constant memory | `--format text\|json`, `--include-eif`, `--include-stage-predictions` (both projections require `--format json`; stage predictions require a full single-arm report with `retain_stage_predictions = true`), `--outcome=NAME` (filters a batch projection) |
+| `run` | Fit a single outcome (paired v1 at 2 occasions, paired v2 across 1–64 occasions, or single-arm v2 across 1–64 occasions; discrete or continuous exposures) | `--threads N`, `--report-detail full\|compact\|eif\|scores` (`eif` and `scores` require v2), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--out FILE`, `--overwrite` |
+| `run-batch` | Fit multiple outcomes on a shared cohort (paired v1 at 2 occasions, paired v2 across 1–64 occasions, or single-arm v2 across 1–64 occasions; discrete or continuous exposures) | `--threads N`, `--report-detail full\|compact\|eif\|scores` (`eif` and `scores` require v2), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--continue-on-outcome-error` (v2 only), `--preflight-failures-json FILE` (v2 only), `--out FILE`, `--overwrite` |
+| `run-survival` | Fit paired or single-arm discrete-time survival and competing-risks LMTP curves across 1–64 intervals (discrete, continuous, prefix, or censoring-only exposures, PAVA monotone projections, right-endpoint RMTL/RMST; rejects `scores`) | `--threads N`, `--report-detail full\|compact\|eif`, `--out FILE`, `--overwrite` |
+| `inspect` | Stream-summarise any plan, positivity, run, batch, or survival report in constant memory | `--format text\|json`, `--include-eif`, `--include-stage-predictions`, `--include-scores` (all three projections require `--format json`; stage predictions require a full single-arm report with `retain_stage_predictions = true`), `--outcome=NAME` (filters a batch projection) |
 | `export` | Stream-write aggregate CSV tables omitting individual identifiers | `--out-dir DIR` (required), `--overwrite` |
 | `prune-law-store` | Remove legacy pre-v3 or stale-build `laws/v3/` files while keeping corrupt frames | `DIR`, `--dry-run`, `--stale-builds`, `--out FILE`, `--overwrite` |
 
@@ -32,11 +32,12 @@ Use `-` for commands that read JSON input (`prune-law-store` takes a directory; 
 
 `margotrs_lmtp_paired()`, `margotrs_lmtp_policy_mean()`, and `margotrs_lmtp_survival()` default to `report_detail = "eif"`, while `margotrs_lmtp_positivity()` defaults to `"compact"`. Low-level CLI `run`, `run-batch`, and `run-survival` default to `"full"` when the input omits `report_detail`.
 
-| Tier | Contains unit influence functions (`unit_d`)? | Contains fold-level predictions? | Typical size ($N = 40{,}000$, 40 outcomes) | Best use |
-|---|---|---|---|---|
-| `"eif"` | Yes | No | ~20 MB | Recommended default for applied R studies, contrasts and `lmtp`/`ife` handoff |
-| `"compact"` | No | No | ~10 MB | Lightweight CSV export when cross-policy EIF contrasts are not needed |
-| `"full"` | Yes | Yes | Multi-GB, streamed in O(1) RAM | Deep fold-level audit, debugging and `retain_stage_predictions = TRUE` |
+| Tier | Contains `unit_d` (EIF)? | Contains participant scores? | Contains fold-level predictions? | Typical size ($N = 40{,}000$, 40 outcomes) | Best use |
+|---|---|---|---|---|---|
+| `"eif"` | Yes | No | No | ~20 MB | Recommended default for applied R studies, contrasts and `lmtp`/`ife` handoff |
+| `"scores"` | Yes | Yes | No | ~35 MB | Baseline policy heterogeneity (`margotrs_scores()`, subgroups, curves, targeting); rejected by `run-survival` |
+| `"compact"` | No | No | No | ~10 MB | Lightweight CSV export when cross-policy EIF contrasts are not needed |
+| `"full"` | Yes | Yes | Yes | Multi-GB, streamed in O(1) RAM | Deep fold-level audit, debugging and `retain_stage_predictions = TRUE` |
 
 ## 3. Exported CSV tables (`margot-rs export`)
 

@@ -3,32 +3,41 @@ title: "margot-rs"
 subtitle: "Pure-Rust longitudinal modified treatment policy estimation for outcome-wide causal studies"
 ---
 
-> **Current version:** [`v0.9.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.9.0) · [Release history](changelog.qmd) · [Version DOI `10.5281/zenodo.25141181`](https://doi.org/10.5281/zenodo.25141181) ([Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets and R helpers may still evolve.
+> **Current version:** [`v0.9.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.9.0) · [Release history](changelog.qmd) · [Version DOI `10.5281/zenodo.25141181`](https://doi.org/10.5281/zenodo.25141181) ([Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets, and R helpers may still evolve.
 
-`margot-rs` estimates causal effects under *longitudinal modified treatment policies (LMTPs)* in pure safe Rust (`#![forbid(unsafe_code)]`, zero FFI, MSRV 1.89). The package builds directly on the methodological foundations and open-source design of Iván Díaz, Nicholas Williams and their collaborators in the [`lmtp`](https://github.com/nt-williams/lmtp) R package. For most applied studies, start with `lmtp`: it supports arbitrary custom shift functions and is well validated for standard cohort sizes.
+`margot-rs` estimates causal effects under *longitudinal modified treatment policies (LMTPs)* in pure safe Rust (`#![forbid(unsafe_code)]`, zero FFI, MSRV 1.89). A modified treatment policy asks what the population outcome would be if each participant's natural exposure were shifted inside observed support at one or more waves—and loss to follow-up were prevented—compared with the natural course under prevented loss to follow-up.
 
-Reach for `margot-rs` when longitudinal or outcome-wide studies exhaust memory or take days to run in R. `margot-rs` compiles Díaz and Williams’s *sequentially doubly robust (SDR)* estimator together with weighted parametric and tree learners, cross-policy nuisance-law sharing and constant-memory streaming I/O into a pure-Rust executable. For example, on a 16-core Apple Silicon workstation, `margot-rs v0.3.0` completes 120 full 10-fold multi-wave fits (40,000 participants across 40 outcomes and 3 shifts) in roughly 34 minutes at 2.5 GB peak RAM, while reproducing `lmtp::lmtp_contrast()` standard errors to machine precision (`< 3e-17`) and achieving nominal 94%–96% coverage across 1,000-replicate Monte Carlo simulations.
+The package builds directly on the methodological foundations and open-source design of Iván Díaz, Nicholas Williams, and their collaborators in the [`lmtp`](https://github.com/nt-williams/lmtp) R package. For most applied studies, start with `lmtp`: it supports arbitrary custom shift functions and is well validated for standard cohort sizes. Reach for `margot-rs` when longitudinal or outcome-wide studies exhaust memory or take days to run in R. `margot-rs` compiles Díaz and Williams’s *sequentially doubly robust (SDR)* estimator together with weighted parametric and tree learners, shared nuisance-law storage across policies, and constant-memory streaming I/O into a single compiled executable.
 
-::: {.callout-note title="Workstation footprint at a glance"}
-With `margot-rs`, large outcome-wide longitudinal studies run on a standard laptop in minutes at a few gigabytes of RAM:
+![Observed versus shifted exposure distributions for discrete shift(+1) clamped at the top level (Panel A) and continuous shift(+0.5) with guarded boundary = "keep" (Panel B).](assets/fig_policy_shifts.png)
 
-- **120 full 10-fold fits ($N = 40{,}024$, 40 outcomes × 3 shifts, `trees_4fam`):** ~34 minutes total at ~2.5 GB peak RAM on a 16-core Apple Silicon workstation, with warm shifts averaging 11 to 12 seconds per outcome.
+::: {.callout-tip title="Choose your starting point"}
+- **First longitudinal fit:** run the self-contained three-wave example below, then read [Applied R Workflow](r-workflow.qmd) for outcome-free positivity audits, continuous exposures, and nested target trials.
+- **Time-to-event outcomes or competing risks:** go straight to [Survival & Competing Risks](survival.qmd).
+- **Subgroup effects, CATE curves, and targeting:** fit with `report_detail = "scores"` (and `trim = 1.0` by default) and follow [Baseline Policy Heterogeneity](heterogeneity.qmd).
+- **Calibration and learner choice:** read [version 0.9.0 interval coverage](validation.qmd#coverage-090) before selecting `trees_4fam` versus `five_fam_xbart`.
+:::
+
+::: {.callout-note title="Workstation footprint and calibration at a glance"}
+Measured on 10-core and 16-core Apple Silicon workstations (`arm64` macOS, up to 128 GiB RAM):
+
+- **120 full 10-fold fits ($N = 40{,}024$, 40 outcomes × 3 shifts, `trees_4fam`):** ~34 minutes total at ~2.5 GB peak RAM on a 16-core workstation, with warm shifts averaging 11 to 12 seconds per outcome.
 - **12 paired 3-wave fits ($N = 19{,}758$, 6 outcomes × 2 shifts, 10 threads):** 33.9 seconds with `trees_4fam` (~530 MB peak RAM) or 47.6 seconds with `five_fam_xbart` (~534 MB peak RAM).
 - **Bounded R-to-Rust streaming transport ($N = 47{,}224 \times 512$ covariates):** `margotrs_lmtp_spec()` runs in 0.06 s (+0.3 MB R heap), column-by-column streaming writes the shared cohort once in ~12 s (+73 MiB peak Vcells), and splicing four policies adds ~0.4 s total.
 - **Large audit reports (4.09 GB `full` JSON):** stream-exported in 3.7 seconds at 15.4 MB Rust RAM; `margotrs_fit` objects remain under 5 MB via disk-backed `inspect --format json` summaries and lazy per-outcome atomic EIF loading.
-- **How often do the intervals include the population difference?** In the original simulations with version 0.3.0, the 95% intervals include the true value in 94.5% to 95.9% of studies. In a [two-wave simulation with nonlinear confounding](validation.qmd#coverage-090) using version 0.9.0, `trees_4fam` and five outer folds, the untrimmed interval for a continuous outcome includes the true difference in only 40 of 100 studies with milder loss to follow-up. With `five_fam_xbart`, ten outer folds and Bonferroni adjustment, [both untrimmed intervals include their targets](validation.qmd#do-both-intervals-include-their-targets-in-the-same-study) in 91 of 100 studies with milder loss and 84 of 100 with heavier loss.
-- **Head-to-head vs R `lmtp 1.5.4` (`v0.5.0`, $p = 51$, 5 outer / 5 inner folds):** at $N = 40{,}000$ ($M = 1$), `margotrs` completes in 57–69 s at ~0.8 GiB at matched 5 threads (**63×–77× faster**, **51×–53× less RAM**) and 36–49 s at ~1.1 GiB at 14 threads (**88×–122× faster**, **38×–40× less RAM**) vs 72 min at 42.5 GiB for R `lmtp` (5 outer-fold workers); across $M = 10$ outcomes at $N = 5{,}000$, shared law storage delivers **58×–112× speedup** at 5 threads and **127×–228× speedup** at 14 threads (`15–27 s` at `0.4 GiB` vs `58 min` at `15.5 GiB`). On a nonlinear $N = 2{,}000$ stress benchmark (where all engines undercover below 95% due to finite-sample bias), `five_fam_xbart` cuts continuous-outcome policy RMSE by 28.9% vs R `lmtp` while matching R `lmtp` within Monte Carlo error on binary outcomes (full tables, code, and plots in the [Technical Appendix](validation.qmd#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0)).
+- **Interval coverage and learner choice (version 0.9.0):** In a [two-wave simulation with nonlinear confounding](validation.qmd#coverage-090) using version 0.9.0, `trees_4fam` with five outer folds covered the true continuous difference in only 40 of 100 studies at the 95% level because nuisance bias exceeded twice the standard error. Switching to `five_fam_xbart` with ten outer folds and 97.5% Bonferroni intervals (targeting 95% joint coverage across continuous and binary outcomes) covered [both differences together](validation.qmd#do-both-intervals-include-their-targets-in-the-same-study) in 91 of 100 studies with milder loss to follow-up and 84 of 100 with heavier loss. We therefore recommend `five_fam_xbart` as the default learner preset for applied studies.
+- **Head-to-head vs R `lmtp 1.5.4` (`v0.5.0`, $p = 51$, 5 outer / 5 inner folds):** at $N = 40{,}000$ ($M = 1$), `margotrs` completes in 57–69 s at ~0.8 GiB at matched 5 threads (**63×–77× faster**, **51×–53× less RAM**) and 36–49 s at ~1.1 GiB at 14 threads (**88×–122× faster**, **38×–40× less RAM**) vs 72 min at 42.5 GiB for R `lmtp` (5 outer-fold workers). Across $M = 10$ outcomes at $N = 5{,}000$, shared law storage delivers **58×–112× speedup** at 5 threads and **127×–228× speedup** at 14 threads (full tables, code, and plots in the [Technical Appendix](validation.qmd#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0)).
 :::
 
 ## Why `margot-rs` is fast and memory-bounded
 
 Three design choices account for the speed and memory profile of `margot-rs`:
 
-1. **Shared nuisance-law storage (`laws/v3/`):** Outcome-wide studies share the same exposure and pre-outcome observation processes across every outcome and every shift regime. `margot-rs` stores SHA-256-verified predictions in a framed binary store and reuses exposure, observation and natural-arm stage-one fits across outcomes and shifts instead of refitting them. On 40,000 participants across 40 outcomes, warm shifts average 11 to 12 seconds per outcome.
-2. **Native Rust parallelism without R worker copies:** R parallel pools duplicate large data frames across forked or socket workers, which quickly exhausts RAM. `margot-rs` keeps one cohort in memory and schedules outer folds, inner folds and candidate learners across a bounded thread pool inside the Rust executable.
-3. **Streaming R transport, lean results and lazy EIFs:** `margotrs` streams wide cohorts column-by-column in fixed chunks (omitting default missingness arrays on the wire), serialises the shared cohort once across multiple policies, and populates `< 5 MB` disk-backed `margotrs_fit` objects from `margot-rs inspect --format json`. Individual-outcome influence functions (`unit_d`) load lazily on demand into atomic R numeric vectors via `margotrs_eif()`.
+1. **Shared nuisance-law storage (`laws/v3/`):** Outcome-wide studies share the same exposure and pre-outcome observation processes across every outcome and every shift regime. `margot-rs` stores SHA-256-verified predictions in a framed binary store and reuses exposure, observation, and natural-arm stage-one fits across outcomes and shifts rather than refitting them.
+2. **Native Rust parallelism without R worker copies:** R parallel pools duplicate large data frames across forked or socket workers, which quickly exhausts RAM. `margot-rs` holds the cohort once in memory and schedules outer folds, inner folds, and candidate learners across a bounded thread pool inside the compiled executable.
+3. **Streaming R transport, lean results, and lazy EIFs:** `margotrs` streams wide cohorts column-by-column in fixed chunks, serialises the shared cohort once across multiple policies, and populates `< 5 MB` disk-backed `margotrs_fit` objects from `margot-rs inspect --format json`. Individual-outcome influence functions (`unit_d`) load lazily on demand into atomic R numeric vectors via `margotrs_eif()`.
 
-## Installation
+## Installation {#installation}
 
 Download a prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases), or build the `v0.9.0` Rust executable from the repository root (Rust 1.89 or later), then install the pure-R `margotrs` client (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
 
@@ -52,15 +61,63 @@ Verify the engine and R package versions. Compare the source digest below with t
 margotrs::margotrs_version(include_source_digest = TRUE)
 ```
 
-Add `export MARGOT_RS_BIN="/path/to/margot-rs/target/release/margot-rs"` to your shell profile (or `MARGOT_RS_BIN=...` to `~/.Renviron`) so `margotrs` finds the executable automatically in every R session.
+Add `export MARGOT_RS_BIN="/path/to/margot-rs/target/release/margot-rs"` to your shell profile (or `MARGOT_RS_BIN=...` to `~/.Renviron`) so `margotrs` locates the executable automatically in every R session.
 
 ## Your first analysis in R
 
-Suppose we have a three-occasion longitudinal cohort (`a1`, `a2`, `a3`) in wide format where the exposure takes integer levels `0`, `1`, `2` or `3`. We want to estimate the causal effect of shifting every participant up by one level where possible (`[1, 2, 3, 3]`) compared with the natural course (`[0, 1, 2, 3]`) on both a continuous outcome (`y_cont`) and a binary outcome (`y_bin`), adjusting for baseline covariates (`w1`, `w2`), time-varying covariates (`l2`, `l3`), monotone censoring (`r2`, `r3`, `r4`), baseline weights (`wt`) and cluster sampling (`cluster_id`).
+The self-contained script below simulates a three-occasion clustered cohort (`N = 1,200` participants in `300` clusters) where exposure takes integer levels `0`, `1`, `2`, or `3`, attrition is informative (`r2`, `r3`, `r4`), and baseline weights (`wt`) depend on `w1`. It estimates the causal effect of shifting every participant up by one level where possible (`0 -> 1`, `1 -> 2`, `2 -> 3`, `3 -> 3`) compared with the natural course on both a continuous outcome (`y_cont`) and a binary outcome (`y_bin`), using the recommended `five_fam_xbart` preset.
 
 ```r
 library(margotrs)
 
+# 1. simulate a 3-wave wide cohort (reused across the Applied R Workflow tutorial)
+simulate_lmtp_cohort <- function(n = 1200L, seed = 2026L) {
+  set.seed(seed)
+  expit <- function(z) 1 / (1 + exp(-z))
+
+  w1 <- rnorm(n)
+  w2 <- rbinom(n, 1L, 0.45)
+  wt <- exp(0.15 * pmin(pmax(w1, -2), 2))
+  cluster_id <- sprintf("c%03d", rep(seq_len(n / 4L), each = 4L))
+
+  a1 <- rbinom(n, 3L, expit(0.0 + 0.35 * w1 + 0.20 * w2))
+  r2 <- rbinom(n, 1L, expit(2.2 - 0.30 * w1 + 0.15 * a1))
+
+  l2 <- ifelse(r2 == 1L, 0.35 * w1 + 0.25 * (a1 - 1.5) + rnorm(n, 0, 0.7), NA_real_)
+  l2_s <- ifelse(r2 == 1L, l2, 0.0)
+  a2 <- ifelse(r2 == 1L, rbinom(n, 3L, expit(0.0 + 0.30 * l2_s + 0.20 * (a1 - 1.5))), NA_integer_)
+  a2_s <- ifelse(r2 == 1L, a2, 0L)
+  r3 <- ifelse(r2 == 1L, rbinom(n, 1L, expit(2.1 - 0.25 * l2_s + 0.10 * a2_s)), 0L)
+
+  l3 <- ifelse(r3 == 1L, 0.30 * l2_s + 0.25 * (a2_s - 1.5) + rnorm(n, 0, 0.7), NA_real_)
+  l3_s <- ifelse(r3 == 1L, l3, 0.0)
+  a3 <- ifelse(r3 == 1L, rbinom(n, 3L, expit(0.0 + 0.30 * l3_s + 0.20 * (a2_s - 1.5))), NA_integer_)
+  a3_s <- ifelse(r3 == 1L, a3, 0L)
+  r4 <- ifelse(r3 == 1L, rbinom(n, 1L, expit(2.0 - 0.25 * l3_s + 0.10 * a3_s)), 0L)
+
+  dose <- (a1 + a2_s + a3_s) / 3
+  y_cont <- ifelse(
+    r4 == 1L,
+    0.35 * w1 + 0.25 * w2 + 0.30 * l3_s + 0.45 * dose + 0.12 * sin(w1) * dose + rnorm(n, 0, 0.75),
+    NA_real_
+  )
+  y_bin <- ifelse(
+    r4 == 1L,
+    rbinom(n, 1L, expit(-1.2 + 0.35 * w1 + 0.25 * l3_s + 0.40 * dose)),
+    NA_integer_
+  )
+
+  data.frame(
+    pid = sprintf("p%04d", seq_len(n)), cluster_id = cluster_id, wt = wt,
+    w1 = w1, w2 = w2, a1 = a1, r2 = r2, l2 = l2, a2 = a2, r3 = r3,
+    l3 = l3, a3 = a3, r4 = r4, y_cont = y_cont, y_bin = y_bin,
+    stringsAsFactors = FALSE
+  )
+}
+
+cohort_df <- simulate_lmtp_cohort(n = 1200L, seed = 2026L)
+
+# 2. specify the outcome-free longitudinal cohort
 spec <- margotrs_lmtp_spec(
   data = cohort_df,
   id = "pid",
@@ -71,18 +128,19 @@ spec <- margotrs_lmtp_spec(
   censoring = c("r2", "r3"),
   weight = "wt",
   weight_mechanism = "known_baseline_rule",
-  weight_dependencies = character(0),
+  weight_dependencies = "w1",
   cluster = "cluster_id"
 )
 
+# 3. configure recommended nonlinear learners and shift policy
 learners <- margotrs_lmtp_learners(
-  preset = "trees_4fam",
+  preset = "five_fam_xbart",
   exposure_preset = "exposure_nonlinear",
   observation_preset = "observation_nonlinear"
 )
-
 policies <- list(shift_up = margotrs_lmtp_policy_shift(1L))
 
+# 4. estimate paired effects across both outcomes
 fit <- margotrs_lmtp_paired(
   spec = spec,
   outcomes = c("y_cont", "y_bin"),
@@ -90,9 +148,10 @@ fit <- margotrs_lmtp_paired(
   policies = policies,
   final_masks = "r4",
   learners = learners,
-  folds = 10L,
-  inner_folds = 5L,
+  folds = 5L,
+  inner_folds = 3L,
   trim = 0.999,
+  trim_scope = "per_occasion_positive",
   report_detail = "eif",
   seed = 2026L,
   threads = 8L,
@@ -100,24 +159,36 @@ fit <- margotrs_lmtp_paired(
   allow_in_repo = FALSE
 )
 
-margotrs_effects(fit)
-margotrs_contrast(fit, scale = "difference")
-margotrs_diagnostics(fit)
+margotrs_contrast(fit, scale = "difference")[, c("outcome", "policy", "estimate", "std_error", "ci_low", "ci_high", "interval_status")]
+margotrs_diagnostics(fit)$summary[, c("policy", "status", "failed_candidate_count", "max_fraction_positive_above_cap")]
 ```
+
+With `margot-rs 0.9.0`, the contrast table prints:
+
+```text
+  outcome   policy  estimate  std_error     ci_low   ci_high interval_status
+1   y_bin shift_up 0.1236371 0.05349029 0.01879804 0.2284761         nominal
+2  y_cont shift_up 0.4060495 0.04457655 0.31868111 0.4934180         nominal
+```
+
+For `y_cont`, shifting exposure up by one level across all three waves increases the population average from `0.955` (`SE = 0.033`) under the natural course to `1.361` (`SE = 0.052`), an estimated difference of `+0.406` (95% CI `[0.319, 0.493]`). For `y_bin`, risk rises from `37.1%` to `49.5%` (risk difference `+12.4 pp`, 95% CI `[+1.9, +22.8 pp]`; risk ratio `1.33`, 95% CI `[1.08, 1.65]`). Only `0.20%` of positive step factors hit the `trim = 0.999` cap (`max_fraction_positive_above_cap = 0.0020`), with zero failed candidates and zero degraded laws.
+
+If you plan to run [Baseline Policy Heterogeneity](heterogeneity.qmd) (`margotrs_subgroups()`, `margotrs_curve()`, `margotrs_targeting()`), set `report_detail = "scores"` (and `trim = 1.0` by default) in `margotrs_lmtp_paired()` so participant-level SDR scores are saved without refitting.
 
 Every call to `margotrs_lmtp_paired()`, `margotrs_lmtp_policy_mean()`, and `margotrs_lmtp_positivity()` enforces four safeguards by default:
 
 1. Outputs and checkpoints must sit outside a Git repository unless you pass `allow_in_repo = TRUE` (reserved for small synthetic scripts).
-2. Baseline weights paired with confidence intervals require explicit `weight_mechanism` and `weight_dependencies` declarations inside `margotrs_lmtp_spec()`.
+2. Baseline weights paired with confidence intervals require explicit `weight_mechanism` and `weight_dependencies` declarations inside `margotrs_lmtp_spec()`: name the baseline covariates that determine `weight` (or `character(0)` for constant or externally fixed sampling weights independent of `baseline`), so the engine verifies that every weight determinant is included in the adjustment set.
 3. Both `fail_on_degraded_exposure_law` and `fail_on_degraded_nuisance_law` default to `TRUE`, failing fast with structured candidate failure reasons whenever every non-intercept learner fails in a fold (while `continue_on_outcome_error = TRUE` isolates outcome-specific failures in multi-outcome batches).
-4. Every estimate and contrast carries an explicit `interval_status` (`"nominal"`, `"approximate_binding_trim"` or `"unavailable"`) so heavy trimming never hides behind an unqualified confidence interval.
+4. Every estimate and contrast carries an explicit `interval_status` (`"nominal"`, `"approximate_binding_trim"`, or `"unavailable"`) so heavy trimming never hides behind an unqualified confidence interval. Remember that `"nominal"` certifies that trimming did not bind—not that nuisance bias is zero (see [Methods & Diagnostics](methods-and-diagnostics.qmd#trimming-trim_scope-and-honest-interval-labels-interval_status)).
 
 ## Where to go next
 
-- **[Applied R Workflow](r-workflow.qmd):** outcome-free `margotrs_lmtp_spec()`, stacked/nested target-trial `margotrs_lmtp_nested_spec()`, learner presets (`margotrs_lmtp_learners()`, including opt-in `"hal"` and `"six_fam_hal"`), discrete and continuous policy constructors (`margotrs_lmtp_policy_*()`), `T = 1..64` paired and single-arm estimation (including `final_mask` positivity warming, `trim_scope`, `T = 1` censoring-only AIPW via `exposures = NULL`, and retained stage predictions), lossless `margotrs_read()`, tidy contrasts, and `lmtp`/`ife` interoperability.
-- **[Survival & Competing Risks](survival.qmd):** discrete-time survival and competing-risks LMTP curves (`margotrs_lmtp_survival_spec()`, `margotrs_lmtp_survival()`), cause-specific cumulative incidence, right-endpoint RMTL and single-event RMST, bounded monotone PAVA projections, prefix and continuous exposures, censoring-only survival, and survival CLI usage.
+- **[Applied R Workflow](r-workflow.qmd):** wide-table layout diagram, outcome-free positivity audits and decision guide, discrete and continuous policies, stacked/nested target trials (`margotrs_lmtp_nested_spec()`), `T = 1` censoring-only AIPW, lossless `margotrs_read()`, tidy contrasts, and `lmtp`/`ife` interoperability.
+- **[Survival & Competing Risks](survival.qmd):** discrete-time survival and competing-risks LMTP curves (`margotrs_lmtp_survival_spec()`, `margotrs_lmtp_survival()`), cause-specific cumulative incidence, right-endpoint RMTL and single-event RMST, bounded monotone PAVA projections, prefix and continuous exposures, and censoring-only survival.
 - **[Baseline Policy Heterogeneity](heterogeneity.qmd):** prespecified discrete subgroups (`margotrs_subgroups()`) and continuous spline/hinge/linear CATE curves (`margotrs_curve()`) with simultaneous Gaussian sup-$t$ confidence bands, cluster-disjoint splitting (`margotrs_split_clusters()`), held-out Qini/TOC/BLP/MSPE targeting evaluation (`margotrs_targeting()`), held-out policy-value gain decomposition (`margotrs_policy_value()`), and base-R diagnostic `plot()` methods.
-- **[CLI, Batches & Checkpoints](cli-and-checkpoints.qmd):** running `plan`, `positivity`, `run-batch`, `inspect`, `export`, and `prune-law-store`, resuming across thread counts, and handling crash recovery.
-- **[Statistical Contract & Support Audits](methods-and-diagnostics.qmd):** causal and statistical estimands, SDR recursion, outcome-free positivity audits, trimming labels and degradation checks.
-- **[Technical Appendix: Validation & Performance](validation.qmd):** Coverage for individual outcomes and both outcomes together with version 0.9.0, earlier comparisons with R, and benchmarks for speed and memory use.
-- **[For coding agents](https://raw.githubusercontent.com/go-bayes/margot-rs/main/skills/margot-rs/SKILL.md):** installable `SKILL.md` operating manual and plain-text [`llms.txt`](llms.txt) index.
+- **[CLI, Batches & Checkpoints](cli-and-checkpoints.qmd):** running `plan`, `positivity`, `run-batch`, `run-survival`, `inspect`, `export`, and `prune-law-store`, generating JSON requests from R, sharing `laws/v3/` caches, and resuming across thread counts.
+- **[Statistical Contract & Support Audits](methods-and-diagnostics.qmd):** causal and statistical estimands, SDR recursion, step-factor trimming scopes, honest interval labels, and reading `margotrs_diagnostics()`.
+- **[Technical Appendix: Validation & Performance](validation.qmd):** individual and joint interval coverage with version 0.9.0, earlier comparisons with R `lmtp`, and workstation throughput and memory benchmarks.
+- **[CLI, Schema v2 & R Reference](reference.qmd):** lookup tables for all CLI flags, exit codes, report detail tiers (`eif`, `scores`, `compact`, `full`), and all 34 exported `margotrs_*` R functions.
+- **[For coding agents](https://raw.githubusercontent.com/go-bayes/margot-rs/v0.9.0/skills/margot-rs/SKILL.md):** installable `SKILL.md` operating manual and plain-text [`llms.txt`](llms.txt) index.

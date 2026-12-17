@@ -9,33 +9,56 @@ website:
   description: "Pure-Rust sequentially doubly robust estimation for longitudinal modified treatment policies"
   site-url: https://go-bayes.github.io/margot-rs
   repo-url: https://github.com/go-bayes/margot-rs
+  repo-subdir: site
+  repo-actions: [issue]
+  page-navigation: true
   navbar:
     left:
-      - text: "Quick Start"
+      - text: "Get Started"
         href: index.qmd
-      - text: "R Workflow"
-        href: r-workflow.qmd
-      - text: "Survival"
-        href: survival.qmd
-      - text: "Heterogeneity"
-        href: heterogeneity.qmd
-      - text: "CLI & Checkpoints"
-        href: cli-and-checkpoints.qmd
-      - text: "Methods & Diagnostics"
-        href: methods-and-diagnostics.qmd
-      - text: "Validation"
-        href: validation.qmd
+      - text: "Tutorials"
+        menu:
+          - text: "Applied R Workflow"
+            href: r-workflow.qmd
+          - text: "Survival & Competing Risks"
+            href: survival.qmd
+          - text: "Baseline Policy Heterogeneity"
+            href: heterogeneity.qmd
+      - text: "Methods"
+        menu:
+          - text: "Methods & Diagnostics"
+            href: methods-and-diagnostics.qmd
+          - text: "Validation & Performance"
+            href: validation.qmd
       - text: "Reference"
-        href: reference.qmd
-      - text: "Changelog"
-        href: changelog.qmd
+        menu:
+          - text: "CLI, Schema v2 & R Reference"
+            href: reference.qmd
+          - text: "CLI, Batches & Checkpoints"
+            href: cli-and-checkpoints.qmd
+          - text: "Changelog"
+            href: changelog.qmd
     right:
       - text: "v0.9.0 (Alpha)"
-        href: https://github.com/go-bayes/margot-rs/releases
+        href: https://github.com/go-bayes/margot-rs/releases/tag/v0.9.0
       - text: "Agent Guide"
-        href: https://raw.githubusercontent.com/go-bayes/margot-rs/main/skills/margot-rs/SKILL.md
+        href: https://raw.githubusercontent.com/go-bayes/margot-rs/v0.9.0/skills/margot-rs/SKILL.md
       - icon: github
         href: https://github.com/go-bayes/margot-rs
+  sidebar:
+    - id: tutorials
+      title: "Tutorials"
+      style: floating
+      contents:
+        - index.qmd
+        - r-workflow.qmd
+        - survival.qmd
+        - heterogeneity.qmd
+        - cli-and-checkpoints.qmd
+        - methods-and-diagnostics.qmd
+        - validation.qmd
+        - reference.qmd
+        - changelog.qmd
   page-footer:
     left: "Built on the methodological foundations of Iván Díaz, Nicholas Williams and collaborators (`lmtp`)."
     right: "MIT Licence · v0.9.0 (Alpha)"
@@ -43,6 +66,11 @@ website:
 format:
   html:
     theme: cosmo
+    css: styles.css
     toc: true
+    toc-depth: 3
     code-copy: true
+    code-overflow: wrap
+    fig-align: center
+    lightbox: true
     link-external-newwindow: false

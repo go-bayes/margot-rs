@@ -5,7 +5,7 @@ subtitle: "Prespecified CATE subgroups and spline curves with simultaneous sup-t
 
 Marginal longitudinal modified treatment policy (LMTP) estimates describe the population-average effect of a policy shift. Applied studies ask a second question: *for whom* does the shift help most, and how strongly does the expected effect vary across characteristics measured before the first exposure?
 
-`margotrs` answers both prespecified and held-out heterogeneity questions from the participant-level sequentially doubly robust (SDR) scores retained by `report_detail = "scores"` (or `"full"`). Every estimator reconciles against the engine's marginal estimate and cluster-robust standard error, reports interval-status and leverage checks, computes within-family simultaneous Gaussian sup-$t$ confidence bands for subgroups, curves, and fixed-cutpoint targeting tiers alongside pointwise Wald intervals (with pointwise intervals for fixed policy-value comparisons), and ships lean base-R `plot()` methods with zero third-party plotting dependencies.
+`margotrs` answers both prespecified and held-out heterogeneity questions from the participant-level sequentially doubly robust (SDR) scores retained by `report_detail = "scores"` (or `"full"`). Every estimator reconciles against the engine's marginal estimate and cluster-robust standard error and reports interval-status and leverage checks. Subgroups, curves, and fixed-cutpoint targeting tiers compute within-family simultaneous Gaussian sup-$t$ confidence bands alongside pointwise Wald intervals (while fixed policy-value comparisons report pointwise intervals), and all four objects ship with lean base-R `plot()` methods requiring no third-party plotting packages.
 
 For the underlying proofs, cluster-sandwich derivations, and identification conditions, see [Baseline Policy Heterogeneity Foundations](https://github.com/go-bayes/margot-rs/blob/main/docs/foundations/baseline-policy-heterogeneity.md).
 
@@ -78,7 +78,7 @@ cohort <- simulate_het_cohort(n = 2400L, seed = 2026L)
 
 ## Part 1: Prespecified subgroups and continuous CATE curves
 
-Use a tree-capable outcome learner preset (`"trees_4fam"` or `"five_fam_xbart"`) so the stage outcome regressions can represent exposure-by-modifier interactions alongside the exposure and observation models (supporting double-robustness cancellation under Proposition 2 in the foundations document), and set `report_detail = "scores"` to retain participant-level augmented outcomes in a compact JSON format.
+Use a tree-capable outcome learner preset (`"trees_4fam"` or `"five_fam_xbart"`) so the stage outcome regressions can represent exposure-by-modifier interactions alongside the exposure and observation models. This enables double-robustness cancellation (Proposition 2 in the foundations document: nuisance estimation errors in the outcome regressions and in the exposure/censoring weights enter only as a product, so the conditional projection remains consistent when either side converges quickly). Set `report_detail = "scores"` to retain participant-level augmented outcomes in a compact JSON format. The demonstration below uses `trees_4fam` with linear exposure and observation models for speed; applied studies with nonlinear confounding should prefer `five_fam_xbart` with `exposure_nonlinear` and `observation_nonlinear`.
 
 ```r
 out_root <- tempfile("margotrs-het-")
@@ -164,7 +164,11 @@ cv$contrasts[, c("contrast", "estimate", "std_error", "ci_low", "ci_high", "band
 plot(cv)
 ```
 
-The joint constancy test strongly rejects a flat effect across `age_z` ($\chi^2(3) = 20.46$, $p = 0.00014$), with a simultaneous 95% sup-$t$ critical value of `2.717` across the 17 grid points (no wider than the Scheffé bound $\sqrt{\chi^2_{4, 0.95}} = 3.08$). The projected contrast between `age_z = +1` and `age_z = -1` is `+0.531` (`SE = 0.143`, 95% pointwise CI `[0.251, 0.812]`, 95% simultaneous band `[0.211, 0.852]`, $p = 0.00020$). Notice that `plot(cv)` also surfaces the maximum single-unit variance share in the subtitle (`max var share 57.3%` at the extreme untrimmed boundary), signalling immediately when trimming or closer support inspection is warranted.
+The joint constancy test strongly rejects a flat effect across `age_z` ($\chi^2(3) = 20.46$, $p = 0.00014$), with a simultaneous 95% sup-$t$ critical value of `2.717` across the 17 grid points (no wider than the Scheffé bound $\sqrt{\chi^2_{4, 0.95}} = 3.08$). The projected contrast between `age_z = +1` and `age_z = -1` is `+0.531` (`SE = 0.143`, 95% pointwise CI `[0.251, 0.812]`, 95% simultaneous band `[0.211, 0.852]`, $p = 0.00020$). Notice that `plot(cv)` also surfaces the maximum single-unit variance share in the subtitle (`max var share 57.3%` at the extreme untrimmed boundary), signalling immediately when closer support inspection is warranted.
+
+::: {.callout-tip title="What to do when max_unit_variance_share is high"}
+Whenever `max_unit_variance_share` exceeds roughly 10%, one cluster drives the uncertainty of a boundary point or subgroup. Before reporting the curve, inspect which clusters carry extreme scores (`head(sc_full[order(-abs(sc_full$score)), ], 5)`), check whether the extreme weights come from boundary covariates (`age_z` near $\pm 2$), and run a sensitivity fit with `trim = 0.999` and `margotrs_scores(..., allow_trimmed = TRUE)` to verify whether the headline contrast (`+1` vs `-1`) holds once extreme inverse-probability weights are capped.
+:::
 
 ![Diagnostic base-R curve plot of the natural-spline projection across age_z showing nested 95% pointwise Wald CI and 95% simultaneous sup-t band, zero line, and marginal ATE.](assets/fig_het_curve.png)
 

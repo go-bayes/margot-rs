@@ -1,20 +1,26 @@
 ---
 title: "Applied R Workflow"
-subtitle: "Running outcome-wide LMTP studies with margotrs and lmtp"
+subtitle: "From outcome-free specification and positivity auditing to multi-outcome estimation, continuous shifts, and nested target trials"
 ---
 
-The pure-R `margotrs` package (`v0.9.0`) separates outcome-free cohort specification from estimation, supports discrete, deterministic continuous-exposure, and discrete-time survival / competing-risks LMTPs across `1..64` occasions (as well as stacked/nested target-trial clustered SDR and baseline policy heterogeneity), streams wide cohorts directly to the compiled `margot-rs` binary in bounded memory, verifies outputs, writes an atomic `manifest.json` for lossless reloading, and returns lean disk-backed result objects (`< 5 MB`) with lazy influence-function loading. For time-to-event outcomes and competing risks, see the dedicated [Survival & Competing Risks](survival.qmd) tutorial; for prespecified CATE subgroups/curves and held-out Qini/TOC/policy-value evaluation, see [Baseline Policy Heterogeneity](heterogeneity.qmd). Because `margotrs` contains no compiled C or Rust FFI code (`NeedsCompilation: no`), installing or updating the R package takes seconds and avoids cross-language memory issues.
+The pure-R `margotrs` package (`v0.9.0`) separates outcome-free cohort specification from estimation. It supports discrete, deterministic continuous-exposure, and discrete-time survival / competing-risks LMTPs across `1..64` occasions, alongside stacked/nested target-trial clustered SDR and baseline policy heterogeneity.
 
-## Outcome-free cohort specification (`margotrs_lmtp_spec()`)
+Under the hood, `margotrs` streams wide cohorts directly to the compiled `margot-rs` binary in bounded memory, verifies outputs, writes an atomic `manifest.json` for lossless reloading, and returns lean disk-backed result objects (`< 5 MB`) with lazy influence-function loading. Because `margotrs` contains no compiled C or Rust FFI code (`NeedsCompilation: no`), installing or updating the R package takes seconds. For time-to-event outcomes and competing risks, see [Survival & Competing Risks](survival.qmd); for subgroup CATEs, spline curves, and targeting evaluation, see [Baseline Policy Heterogeneity](heterogeneity.qmd).
 
-All three workflows—`margotrs_lmtp_positivity()`, `margotrs_lmtp_paired()`, and `margotrs_lmtp_policy_mean()`—share one outcome-free `"margotrs_lmtp_spec"` object built once from wide-format data (one row per baseline participant). Holding `data` by reference without mutating or copying columns keeps specification time and R heap growth near zero even at $N = 47{,}224 \times 512$ covariates, while guaranteeing `law_store_dir` compatibility and strict outcome blinding between positivity auditing and estimation.
+## 1. Outcome-free cohort specification (`margotrs_lmtp_spec()`)
 
-Within each wave, place the **censoring (observation) indicator at the rightmost position of that wave**, following the same wide-table convention used by `lmtp` and `margot`. One unambiguous censoring convention applies everywhere in `margotrs`:
+All three LMTP workflows—`margotrs_lmtp_positivity()`, `margotrs_lmtp_paired()`, and `margotrs_lmtp_policy_mean()`—share one outcome-free `"margotrs_lmtp_spec"` object built once from wide-format data (one row per baseline participant). Holding `data` by reference without copying columns keeps specification time and R heap growth near zero even at $N = 47{,}224 \times 512$ covariates, while guaranteeing `law_store_dir` compatibility and strict outcome blinding between positivity auditing and estimation.
 
-- `censoring` in `margotrs_lmtp_spec()` is strictly `NULL` (complete follow-up through occasion $T$, failing closed on any missing exposure or covariate) or a character vector of length $T - 1$ naming the shared `R2..RT` indicators.
+Within each wave, place the **censoring (observation) indicator at the rightmost position of that wave**, following the same wide-table convention used by `lmtp` and `margot`. One unambiguous censoring rule applies to every end-of-follow-up LMTP fit:
+
+- `censoring` in `margotrs_lmtp_spec()` is strictly `NULL` (complete follow-up through occasion $T$, failing closed on any missing exposure or covariate) or a character vector of length $T - 1$ naming the shared pre-terminal indicators `R2..RT`.
 - Terminal outcome masks (`R_{T+1}`) are supplied at estimation time via `final_masks` (`NULL` derives `!is.na(y)` per outcome while still enforcing monotonicity against `R_T`).
 
-For example, in a three-occasion longitudinal study ($T = 3$ exposures `a1`, `a2`, `a3` with final outcomes `y_cont`, `y_bin`):
+::: {.callout-note title="Censoring length differs in survival workflows"}
+In end-of-follow-up LMTP (`margotrs_lmtp_spec()`), `censoring` has length $T - 1$ (`r2`, `r3` for $T = 3$) and the final wave mask (`r4`) is passed as `final_masks` at estimation time. In discrete-time survival (`margotrs_lmtp_survival_spec()`), every interval produces an event indicator, so `censoring` has full length $\tau$ (`r2..r5` for $\tau = 4$). Both tracks are aligned in the diagram below.
+:::
+
+![Wide-table chronological ordering and censoring alignment for end-of-follow-up LMTP (Track A: T = 3, censoring has length T - 1 plus final_masks) and discrete-time survival / competing risks (Track B: tau = 4, censoring has length tau).](assets/fig_wave_layout.svg)
 
 | Wave | Columns (left → right) | Role in `margotrs_lmtp_spec()` / estimation |
 |---|---|---|
@@ -25,9 +31,11 @@ For example, in a three-occasion longitudinal study ($T = 3$ exposures `a1`, `a2
 
 To enforce strict outcome blinding in pre-registered pipelines, pass a cohort data frame without outcomes to `margotrs_lmtp_spec()` and supply outcomes later via `outcome_data = outcomes_df` on `margotrs_lmtp_paired()` or `margotrs_lmtp_policy_mean()`. `margotrs` matches `outcome_data` 1-to-1 against `spec$id` without copying `spec$data`.
 
-### Specifying modified treatment policies
+## 2. Specifying modified treatment policies
 
-Nine explicit constructors build `"margotrs_lmtp_policy"` objects, each supporting optional `waves` subset scheduling (leaving unshifted occasions at the identity map so the engine skips redundant exposure laws automatically):
+Nine explicit constructors build `"margotrs_lmtp_policy"` objects, each supporting optional `waves` subset scheduling (leaving unshifted occasions at the identity map so the engine skips redundant exposure laws automatically).
+
+![Observed versus shifted exposure distributions for discrete shift(+1) clamped at the top level (Panel A) and continuous shift(+0.5) with guarded boundary = "keep" (Panel B).](assets/fig_policy_shifts.png)
 
 **Discrete-exposure policies (`exposure_type = "discrete"`, default):**
 
@@ -44,15 +52,15 @@ Nine explicit constructors build `"margotrs_lmtp_policy"` objects, each supporti
 8. **`margotrs_lmtp_policy_fn(fn, waves = NULL, allow_singular_shift = FALSE)`:** row-local deterministic shift function `fn(data, trt)` checked for row-local invariance against cross-row aggregations.
 9. **`margotrs_lmtp_policy_natural()`:** explicit identity / natural-course policy for continuous exposures.
 
-## Choosing learner libraries (`margotrs_lmtp_learners()` and `margotrs_library()`)
+## 3. Choosing learner libraries (`margotrs_lmtp_learners()` and `margotrs_library()`)
 
 All nuisance models use cross-fitted ensembles built from pure-Rust weighted learners. `margotrs_lmtp_learners()` bundles every role cleanly and keeps separate `continuous_outcome` and `binary_outcome` slots so mixed-outcome batches never misassign link functions. Override any single role with `margotrs_library()`:
 
 | Preset | Role | Included learners |
 |---|---|---|
 | `"linear"` | Outcome (`continuous` or `binary`) | Weighted average + standardised ridge (`1e-4`, continuous) or standardised logistic (binary) |
-| `"trees_4fam"` | Outcome (`continuous` or `binary`) | Weighted average + standardised GLM + random forest + histogram gradient boosting (fast baseline default) |
-| `"five_fam_xbart"` | Outcome (`continuous` or `binary`) | `"trees_4fam"` + accelerated Bayesian additive regression trees (`xbart`; recommended default for applied studies) |
+| `"trees_4fam"` | Outcome (`continuous` or `binary`) | Weighted average + standardised GLM + random forest + histogram gradient boosting (fast baseline; can undercover under strong nonlinear confounding) |
+| `"five_fam_xbart"` | Outcome (`continuous` or `binary`) | `"trees_4fam"` + accelerated Bayesian additive regression trees (`xbart`; **recommended default** for applied studies) |
 | `"hal"` | Outcome (`continuous` or `binary`) | Weighted average + standardised GLM + pure-Rust screened zero-order Highly Adaptive Lasso (opt-in) |
 | `"six_fam_hal"` | Outcome (`continuous` or `binary`) | `"five_fam_xbart"` + screened zero-order Highly Adaptive Lasso (opt-in sensitivity/high-flexibility ensemble; ~4×–6× slower than `five_fam_xbart`) |
 | `"exposure_linear"` / `"exposure_nonlinear"` | Discrete exposure (`exposure_preset`) | Weighted average + standardised proportional odds across `c(0.01, 0.1, 1.0)` at `tolerance = 1e-6`, `max_iterations = 400` (`+` random forest and histogram boosting in `nonlinear`) |
@@ -61,16 +69,21 @@ All nuisance models use cross-fitted ensembles built from pure-Rust weighted lea
 
 All penalised GLM learners default to `glm_standardize = TRUE`. Outcome presets default to `glm_penalty = 1e-4` (`tolerance = 1e-12, max_iterations = 150` for closed-form continuous ridge; `tolerance = 1e-6, max_iterations = 400` for iterative binary logistic regression). Exposure, observation, and density-ratio presets default to the three-tier standardised safeguard ladder `c(0.01, 0.1, 1.0)` at `tolerance = 1e-6, max_iterations = 400`.
 
-## Positivity auditing (`final_mask`), `trim_scope`, and paired estimation (`T = 1..64`)
+## 4. Positivity auditing, reading the audit, and paired estimation
 
-Assess support before examining the outcomes. For example, `r4` in the code below indicates whether we observed each participant at the final wave. Pass the name of that column to `margotrs_lmtp_positivity()` as `final_mask` so the engine can fit and save the model for continued observation through the final wave (`q_T`). Use the same `spec`, `learners` and `law_store_dir` in `margotrs_lmtp_paired()` to reuse the fitted exposure and observation models.
-
-The paired diagnostics show how much the comparison depends on a few participants (`paired_d2_sum`, `paired_sqrt_d2_sum`, `paired_top_1pct_d2_share`, `paired_max_unit_d2_share` and `paired_n_var`). When you specify a trimming quantile, the `capped_paired_*` fields describe the comparison after trimming.
-
-By default, `trim_scope = "pooled_all"` pools the step factors across occasions and includes zeros after censoring. Use `"pooled_positive"` to pool only positive factors. In the example below, `"per_occasion_positive"` sets a separate threshold at each occasion using positive factors at that occasion.
+Assess empirical support *before* inspecting outcomes. The runnable script below reuses `simulate_lmtp_cohort()` from [Quick Start](index.qmd#your-first-analysis-in-r), separates baseline/exposure columns from outcomes for strict blinding, audits a moderate shift (`shift_up = +1`) beside an aggressive shift (`shift_up2 = +2`), and warms a shared `law_store_dir` (including terminal retention $q_T$ via `final_mask = "r4"`).
 
 ```r
 library(margotrs)
+
+# reuse simulate_lmtp_cohort() from Quick Start
+cohort_df <- simulate_lmtp_cohort(n = 1200L, seed = 2026L)
+baseline_and_exposure_df <- cohort_df[, setdiff(names(cohort_df), c("y_cont", "y_bin"))]
+outcomes_df <- cohort_df[, c("pid", "y_cont", "y_bin")]
+
+study_out <- tempfile("margot-workflow-")
+dir.create(study_out, recursive = TRUE)
+law_store <- file.path(study_out, "law_store")
 
 spec <- margotrs_lmtp_spec(
   data = baseline_and_exposure_df,
@@ -82,63 +95,103 @@ spec <- margotrs_lmtp_spec(
   censoring = c("r2", "r3"),
   weight = "wt",
   weight_mechanism = "known_baseline_rule",
-  weight_dependencies = character(0),
+  weight_dependencies = "w1",
   cluster = "cluster_id"
 )
 
-learners <- margotrs_lmtp_learners(preset = "five_fam_xbart")
-policies <- list(
-  shift_up = margotrs_lmtp_policy_shift(1L),
-  shift_down = margotrs_lmtp_policy_shift(-1L)
+learners <- margotrs_lmtp_learners(
+  preset = "five_fam_xbart",
+  exposure_preset = "exposure_nonlinear",
+  observation_preset = "observation_nonlinear"
 )
-law_store <- file.path(study_out, "law_store")
 
-# 1. outcome-free positivity audit with terminal final_mask (warms g_1..g_T and q_1..q_T)
+# 1. outcome-free positivity audit comparing a moderate (+1) and aggressive (+2) shift
 pos <- margotrs_lmtp_positivity(
   spec = spec,
-  policies = policies,
+  policies = list(
+    shift_up = margotrs_lmtp_policy_shift(1L),
+    shift_up2 = margotrs_lmtp_policy_shift(2L)
+  ),
   learners = learners,
-  folds = 10L,
-  inner_folds = 5L,
+  folds = 5L,
+  inner_folds = 3L,
   trim = 0.999,
   trim_scope = "per_occasion_positive",
   final_mask = "r4",
   seed = 2026L,
-  threads = 10L,
+  threads = 8L,
   out_dir = file.path(study_out, "positivity"),
   law_store_dir = law_store
 )
 print(pos)
-pos$policies[, c("policy_name", "paired_sqrt_d2_sum", "paired_top_1pct_d2_share", "paired_n_var")]
+pos$policies[, c("policy_name", "capped_ess", "paired_sqrt_d2_sum",
+                 "paired_top_1pct_d2_share", "paired_n_var")]
+```
 
-# 2. paired estimation with separate outcome_data and warm law_store reuse
+Printing `pos$policies` immediately exposes the difference between the two candidate policies before any outcome is touched:
+
+```text
+  policy_name capped_ess paired_sqrt_d2_sum paired_top_1pct_d2_share paired_n_var
+1    shift_up       97.2          0.1020795                0.5437797     6.647712
+2   shift_up2       11.1          0.3379345                0.8835587     2.837085
+```
+
+![Outcome-free positivity audit comparing shift(+1) against shift(+2) across three waves: marginal observed versus policy-implied prevalence (Panel A) and preview capped arm ESS, paired contrast effective sample size, and top 1% contrast weight share (Panel B).](assets/fig_positivity_audit.png)
+
+### Reading a positivity audit: when to adjust your policy
+
+Treat positivity diagnostics as design judgements rather than rigid pass/fail cutoffs, and always read them before fitting outcomes:
+
+1. **Blocking support failures (`blocking_reasons` or `zero_fitted_destination_mass_count > 0`):** The policy assigns exposure levels that receive zero fitted support. Do not estimate this policy as specified.
+2. **Collapsed effective sample size (`capped_ess` or `paired_n_var`):** In the audit above, `shift_up2` drops preview arm ESS to `11` out of `1,200` and pushes `88.4%` of contrast weight onto the top 1% of units (`paired_n_var = 2.8`). Even `shift_up` across all three waves in this modest `N = 1,200` cohort concentrates `54.4%` of contrast weight in the top 1%, signalling that a single-wave or two-wave shift (or a larger cohort) would give much steadier inference.
+3. **Preview trimming impact (`fraction_positive_above_cap`):** If more than `1%` of positive step factors exceed the cap under your chosen `trim` and `trim_scope`, estimation will flag `"approximate_binding_trim"`.
+
+When an audit reveals poor support, revise the *causal estimand* before unblinding outcomes: narrow the shift magnitude (for example `+1` instead of `+2`), restrict intervention waves (`waves = 1:2`), coarsen sparse exposure levels, or commit in advance to disclosing a binding trim alongside the untrimmed sensitivity shift.
+
+Once you have selected a supported policy set, pass the exact same `spec`, `learners`, `folds`, `seed`, and `law_store_dir` into `margotrs_lmtp_paired()` so the engine reuses every verified exposure and observation law already written to `law_store`:
+
+```r
+# 2. paired estimation reusing the warmed law_store
 fit <- margotrs_lmtp_paired(
   spec = spec,
   outcomes = c("y_cont", "y_bin"),
   outcome_kinds = c(y_cont = "continuous", y_bin = "binary"),
-  policies = policies,
+  policies = list(shift_up = margotrs_lmtp_policy_shift(1L)),
   outcome_data = outcomes_df,
   final_masks = "r4",
   learners = learners,
-  folds = 10L,
-  inner_folds = 5L,
+  folds = 5L,
+  inner_folds = 3L,
   trim = 0.999,
   trim_scope = "per_occasion_positive",
   report_detail = "eif",
   seed = 2026L,
-  threads = 10L,
+  threads = 8L,
   out_dir = file.path(study_out, "paired"),
   law_store_dir = law_store
 )
 ```
 
-Both `fail_on_degraded_exposure_law` and `fail_on_degraded_nuisance_law` default to `TRUE`, paired with `continue_on_outcome_error = TRUE` in batches so outcome-specific nuisance degradation isolates cleanly into `fit$status$failed_outcomes` (a flat `data.frame` with columns `policy`, `outcome`, `stage`, `error`, and `degraded_tasks`, while full nested `degraded_laws` candidate records live in each policy's `report.json` and on fatal `margotrs_engine_error` conditions) while shared exposure or pre-terminal observation degradation aborts fatally. `record_timings` and `retain_input_json` both default to `FALSE` for thread-invariant checkpoint resume and low disk usage.
+Both `fail_on_degraded_exposure_law` and `fail_on_degraded_nuisance_law` default to `TRUE`, paired with `continue_on_outcome_error = TRUE` in batches. Outcome-specific nuisance failures isolate cleanly into `fit$status$failed_outcomes` (columns `policy`, `outcome`, `stage`, `error`, `degraded_tasks`), while shared exposure or pre-terminal observation degradation aborts fatally. `record_timings` and `retain_input_json` both default to `FALSE` for thread-invariant checkpoint resume and low disk usage.
 
-## Continuous-exposure LMTPs (`exposure_type = "continuous"`)
+## 5. Continuous-exposure LMTPs (`exposure_type = "continuous"`)
 
 For continuous exposures, declare `exposure_type = "continuous"` (with `exposure_domain = NULL`) in `margotrs_lmtp_spec()`, select a density-ratio preset in `margotrs_lmtp_learners()`, and build deterministic continuous policies with `margotrs_lmtp_policy_shift_continuous()`, `margotrs_lmtp_policy_threshold()`, or `margotrs_lmtp_policy_fn()`. The engine estimates cross-fitted density ratios via split-first / stack-second binary classification and caches them in `laws/v3/`:
 
 ```r
+set.seed(2026L)
+n <- 1000L
+expit <- function(z) 1 / (1 + exp(-z))
+w1 <- rnorm(n); w2 <- rbinom(n, 1L, 0.5)
+dose_1 <- pmin(pmax(2.4 + 0.4 * w1 + rnorm(n, 0, 0.8), 0), 5)
+r2 <- rbinom(n, 1L, expit(2.2 - 0.25 * w1))
+l2 <- ifelse(r2 == 1L, 0.3 * w1 + 0.2 * dose_1 + rnorm(n, 0, 0.7), NA_real_)
+l2_s <- ifelse(r2 == 1L, l2, 0.0)
+dose_2 <- ifelse(r2 == 1L, pmin(pmax(2.4 + 0.3 * l2_s + 0.2 * dose_1 + rnorm(n, 0, 0.8), 0), 5), NA_real_)
+r3 <- ifelse(r2 == 1L, rbinom(n, 1L, expit(2.1 - 0.2 * l2_s)), 0L)
+y_cont <- ifelse(r3 == 1L, 0.4 * w1 + 0.3 * l2_s + 0.35 * (dose_1 + ifelse(r2 == 1L, dose_2, 0)) / 2 + rnorm(n, 0, 0.7), NA_real_)
+cont_df <- data.frame(pid = sprintf("p%04d", seq_len(n)), w1, w2, dose_1, r2, l2, dose_2, r3, y_cont)
+
 cont_spec <- margotrs_lmtp_spec(
   data = cont_df,
   id = "pid",
@@ -155,15 +208,13 @@ cont_learners <- margotrs_lmtp_learners(
   observation_preset = "observation_nonlinear"
 )
 
-cont_policies <- list(
-  plus_half = margotrs_lmtp_policy_shift_continuous(delta = 0.5, min = 0, max = 5, boundary = "keep")
-)
-
 cont_fit <- margotrs_lmtp_paired(
   spec = cont_spec,
   outcomes = "y_cont",
   outcome_kinds = "continuous",
-  policies = cont_policies,
+  policies = list(
+    plus_half = margotrs_lmtp_policy_shift_continuous(delta = 0.5, min = 0, max = 5, boundary = "keep")
+  ),
   final_masks = "r3",
   learners = cont_learners,
   folds = 5L,
@@ -172,22 +223,34 @@ cont_fit <- margotrs_lmtp_paired(
   trim_scope = "per_occasion_positive",
   seed = 2026L,
   threads = 8L,
-  out_dir = file.path(study_out, "continuous_paired")
+  out_dir = tempfile("margot-continuous-")
 )
+margotrs_contrast(cont_fit, scale = "difference")
 ```
 
-## Stacked / nested target-trial clustered SDR (`margotrs_lmtp_nested_spec()`)
+## 6. Stacked / nested target-trial clustered SDR (`margotrs_lmtp_nested_spec()`)
 
 For emulated nested target trials where the same individual (`person`) contributes multiple eligible trial starts (`trial`), use `margotrs_lmtp_nested_spec()`. It enforces unique `(person, trial)` rows, automatically clusters cross-fitting and finite-cluster EIF inference by `person`, encodes `trial` as a baseline covariate (one-hot encoding factor/character trial labels automatically), and supports `"supplied"` (default, nominal clustered Hajek intervals for fixed baseline/trial weights) or `"equal_per_trial"` mixture weighting:
 
 ```r
+# stack two trial starts per person from a synthetic cohort
+trial_a <- cohort_df[1:600, c("pid", "w1", "w2", "a1", "r2", "l2", "a2", "r3", "y_cont")]
+trial_a$trial_wave <- "trial_1"
+trial_b <- cohort_df[1:600, c("pid", "w1", "w2", "a2", "r3", "l3", "a3", "r4", "y_cont")]
+names(trial_b) <- c("pid", "w1", "w2", "a1", "r2", "l2", "a2", "r3", "y_cont")
+trial_b$trial_wave <- "trial_2"
+person_trial_df <- rbind(trial_a, trial_b)
+person_trial_df <- person_trial_df[!is.na(person_trial_df$a1), ]
+person_trial_df$a1 <- as.integer(person_trial_df$a1 >= 2L)
+person_trial_df$a2 <- ifelse(person_trial_df$r2 == 1L, as.integer(person_trial_df$a2 >= 2L), NA_integer_)
+
 nested_spec <- margotrs_lmtp_nested_spec(
   data = person_trial_df,
-  person = "person_id",
+  person = "pid",
   trial = "trial_wave",
   exposures = c("a1", "a2"),
   exposure_domain = 0:1,
-  baseline = c("age", "sex"),
+  baseline = c("w1", "w2"),
   time_varying = list("l2"),
   censoring = "r2",
   trial_weighting = "supplied"
@@ -201,16 +264,16 @@ nested_fit <- margotrs_lmtp_paired(
   final_masks = "r3",
   learners = margotrs_lmtp_learners(preset = "five_fam_xbart"),
   folds = 5L,
-  inner_folds = 5L,
+  inner_folds = 3L,
   trim = 0.999,
   trim_scope = "per_occasion_positive",
   seed = 2026L,
   threads = 8L,
-  out_dir = file.path(study_out, "nested_trials")
+  out_dir = tempfile("margot-nested-")
 )
 ```
 
-## Single-arm estimation (`margotrs_lmtp_policy_mean()`) and `T = 1` censoring-only AIPW
+## 7. Single-arm estimation (`margotrs_lmtp_policy_mean()`) and `T = 1` censoring-only AIPW
 
 Use `margotrs_lmtp_policy_mean()` for schema-v2 single-arm estimation across $1 \le T \le 64$ occasions, including one-occasion censoring-only *augmented inverse probability weighting (AIPW)* without adding any dummy exposure column:
 
@@ -223,7 +286,7 @@ co_spec <- margotrs_lmtp_spec(
   baseline = c("w1", "w2"),
   weight = "wt",
   weight_mechanism = "known_baseline_rule",
-  weight_dependencies = character(0),
+  weight_dependencies = "w1",
   cluster = "cluster_id"
 )
 
@@ -231,15 +294,16 @@ co_fit <- margotrs_lmtp_policy_mean(
   spec = co_spec,
   outcomes = "y_cont",
   outcome_kinds = "continuous",
-  learners = margotrs_lmtp_learners(preset = "trees_4fam"),
-  folds = 10L,
-  inner_folds = 5L,
+  final_masks = "r4",
+  learners = margotrs_lmtp_learners(preset = "five_fam_xbart"),
+  folds = 5L,
+  inner_folds = 3L,
   trim = 0.999,
   report_detail = "full",
   retain_stage_predictions = TRUE,
   seed = 2026L,
-  threads = 10L,
-  out_dir = file.path(study_out, "censoring_only")
+  threads = 8L,
+  out_dir = tempfile("margot-censoring-only-")
 )
 
 margotrs_effects(co_fit)
@@ -248,7 +312,7 @@ sp <- margotrs_stage_predictions(co_fit, outcome = "y_cont")
 
 To contrast two arbitrary non-identity regimes (for example, static `1` vs static `0`, or two distinct dynamic kernels), fit both policies via `margotrs_lmtp_policy_mean()` on the same `spec`, folds, seed, and `trim` with `report_detail = "eif"` or `"full"`, then pass them to `margotrs_contrast()`.
 
-## Reloading, tidy contrasts, lazy EIFs, and `lmtp` interoperability
+## 8. Reloading, tidy contrasts, lazy EIFs, and `lmtp` interoperability
 
 Every workflow writes an atomic `manifest.json` so saved directories reopen losslessly in a fresh R session with `margotrs_read()` without loading influence functions into memory:
 
@@ -260,7 +324,6 @@ fit <- margotrs_read(file.path(study_out, "paired"))
 eff       <- margotrs_effects(fit)
 diff_nat  <- margotrs_contrast(fit, scale = "difference")                # source = "engine" (zero EIF load)
 ratio_nat <- margotrs_contrast(fit, scale = "ratio")                     # unavailable ratios recorded cleanly
-pvp_diff  <- margotrs_contrast(fit, policy = "shift_up", reference = "shift_down", scale = "difference")
 
 # 3. run-wide support, learner weights, degradation and failure tables
 diag <- margotrs_diagnostics(fit)
@@ -270,13 +333,13 @@ eif_up <- margotrs_eif(fit, outcome = "y_cont", policy = "shift_up", arm = "shif
 
 # 5. explicit lmtp / ife adapters (optional Suggests packages: ife for margotrs_as_lmtp(),
 #    lmtp for lmtp::lmtp_contrast(); reproduces margot-rs SEs to < 3e-17)
-lmtp_up   <- margotrs_as_lmtp(fit, outcome = "y_cont", policy = "shift_up", arm = "shift")
-lmtp_down <- margotrs_as_lmtp(fit, outcome = "y_cont", policy = "shift_down", arm = "shift")
-lmtp::lmtp_contrast(lmtp_up, ref = lmtp_down)
+lmtp_up  <- margotrs_as_lmtp(fit, outcome = "y_cont", policy = "shift_up", arm = "shift")
+lmtp_nat <- margotrs_as_lmtp(fit, outcome = "y_cont", policy = "shift_up", arm = "natural")
+lmtp::lmtp_contrast(lmtp_up, ref = lmtp_nat)
 
-ctr_lmtp  <- margotrs_as_lmtp_contrast(fit, scale = "difference", outcome = "y_cont", policy = "shift_up")
+ctr_lmtp <- margotrs_as_lmtp_contrast(fit, scale = "difference", outcome = "y_cont", policy = "shift_up")
 ```
 
-`margotrs` intentionally keeps plotting, publication tables, and prose templates out of the package shell. Downstream packages (such as `margot`) consume `margotrs_fit`'s versioned contract (`estimates`, `status`, `diagnostics`, `metadata`, `paths`) and the unified `margotrs_effects()` / `margotrs_contrast()` schemas directly.
+`margotrs` keeps publication tables and prose templates out of the package shell (while shipping four lean base-R diagnostic `plot()` methods for heterogeneity objects). Downstream packages (such as `margot`) consume `margotrs_fit`'s versioned contract (`estimates`, `status`, `diagnostics`, `metadata`, `paths`) and the unified `margotrs_effects()` / `margotrs_contrast()` schemas directly.
 
 One variance convention deserves care when comparing `margotrs_as_lmtp()` against a fresh fit from R's `lmtp` package. `margot-rs` computes finite-cluster standard errors using centred unit influence functions (`unit_d`), and `margotrs_as_lmtp()` populates the `ife` object from those centred scores so `lmtp::lmtp_contrast()` reproduces `margot-rs` standard errors to machine precision (`< 3e-17`). A native `lmtp::lmtp_sdr()` fit uses an uncentred weighted-score variance formula that can differ slightly under unequal baseline weights or unequal cluster sizes.

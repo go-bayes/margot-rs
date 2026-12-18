@@ -7,7 +7,13 @@ subtitle: "Pure-Rust longitudinal modified treatment policy estimation for outco
 
 `margot-rs` estimates causal effects under *longitudinal modified treatment policies (LMTPs)* in pure safe Rust (`#![forbid(unsafe_code)]`, zero FFI, MSRV 1.89). A modified treatment policy asks what the population outcome would be if each participant's natural exposure were shifted inside observed support at one or more waves—and loss to follow-up were prevented—compared with the natural course under prevented loss to follow-up.
 
-The package builds directly on the methodological foundations and open-source design of Iván Díaz, Nicholas Williams, and their collaborators in the [`lmtp`](https://github.com/nt-williams/lmtp) R package. For most applied studies, start with `lmtp`: it supports arbitrary custom shift functions and is well validated for standard cohort sizes. Reach for `margot-rs` when longitudinal or outcome-wide studies exhaust memory or take days to run in R. `margot-rs` compiles Díaz and Williams’s *sequentially doubly robust (SDR)* estimator together with weighted parametric and tree learners, shared nuisance-law storage across policies, and constant-memory streaming I/O into a single compiled executable.
+The package builds directly on the methodological foundations of Iván Díaz, Nicholas Williams, Katherine Hoffman, and Edward Schenck and the open-source [`lmtp`](https://github.com/nt-williams/lmtp) R package by Nicholas Williams and Iván Díaz. **For most applied studies, start with CRAN `lmtp`**—it is the reference R implementation, supports both TMLE and SDR, accepts any `SuperLearner` library (including custom wrappers) and general custom shift functions, and is well validated for standard cohort sizes.
+
+| Start with CRAN `lmtp` (recommended default) | Add `margot-rs` as a companion when you need |
+|---|---|
+| Single-outcome or modest multi-outcome cohorts that run comfortably in R | Outcome-wide batches sharing nuisance laws across outcomes and policies (`laws/v3/`) |
+| TMLE or SDR with any `SuperLearner` library (including custom wrappers) and general custom shifts | Bounded workstation memory on large or wide cohorts ($N \times p$) without duplicating data frames across R workers |
+| Direct use of the mature CRAN ecosystem | Multi-horizon discrete-time survival / competing-risks sharing across horizons, baseline policy heterogeneity scores, deterministic zero-FFI CLI execution, and direct `lmtp` / `ife` handoff via `margotrs_as_lmtp()` |
 
 ![Observed versus shifted exposure distributions for discrete shift(+1) clamped at the top level (Panel A) and continuous shift(+0.5) with guarded boundary = "keep" (Panel B).](assets/fig_policy_shifts.png)
 
@@ -26,16 +32,16 @@ Measured on 10-core and 16-core Apple Silicon workstations (`arm64` macOS, up to
 - **Bounded R-to-Rust streaming transport ($N = 47{,}224 \times 512$ covariates):** `margotrs_lmtp_spec()` runs in 0.06 s (+0.3 MB R heap), column-by-column streaming writes the shared cohort once in ~12 s (+73 MiB peak Vcells), and splicing four policies adds ~0.4 s total.
 - **Large audit reports (4.09 GB `full` JSON):** stream-exported in 3.7 seconds at 15.4 MB Rust RAM; `margotrs_fit` objects remain under 5 MB via disk-backed `inspect --format json` summaries and lazy per-outcome atomic EIF loading.
 - **Interval coverage and learner choice (version 0.9.0):** In a [two-wave simulation with nonlinear confounding](validation.qmd#coverage-090) using version 0.9.0, `trees_4fam` with five outer folds covered the true continuous difference in only 40 of 100 studies at the 95% level because nuisance bias exceeded twice the standard error. In a follow-up simulation that changed learners, outer folds, and the nominal level together (`five_fam_xbart`, ten outer folds, and 97.5% Bonferroni intervals targeting 95% joint coverage across continuous and binary outcomes), [both differences were covered together](validation.qmd#do-both-intervals-include-their-targets-in-the-same-study) in 91 of 100 studies with milder loss to follow-up and 84 of 100 with heavier loss. For applied studies with nonlinear confounding, start with `five_fam_xbart`.
-- **Head-to-head vs R `lmtp 1.5.4` (`v0.9.1`, seven regimes):** across discrete ($N = 5\text{k}, 10\text{k}$), wide ($p = 250$), multi-outcome ($M = 10$), continuous shift, discrete-time survival ($\tau = 4$), and nested target-trial clustered designs, `margotrs 0.9.1` runs **10×–60× faster at matched 5 threads** (**20×–118× faster at 14 threads**) in **23×–52× less peak RAM** (full tables, code, and plots in the [Technical Appendix](validation.qmd#multi-regime-comparison-with-r-lmtp-1.5.4-v0.9.1)).
+- **Estimator parity and `lmtp` bridge:** `margotrs_as_lmtp()` matched `lmtp::lmtp_contrast()` standard errors within $2 \times 10^{-17}$ across 120 fits at $N = 40{,}024$ (measured on `v0.3.0`). Reproducible concordance checks and workstation resource comparisons alongside CRAN `lmtp 1.5.4` across seven regimes are documented in the [Technical Appendix](validation.qmd#multi-regime-comparison-with-r-lmtp-1.5.4-v0.9.1).
 :::
 
-## Why `margot-rs` is fast and memory-bounded
+## Architecture for outcome-wide and memory-bounded studies
 
-Three design choices account for the speed and memory profile of `margot-rs`:
+Three design choices shape the memory footprint and throughput of `margot-rs`:
 
 1. **Shared nuisance-law storage (`laws/v3/`):** Outcome-wide studies share the same exposure and pre-outcome observation processes across every outcome and every shift regime. `margot-rs` stores SHA-256-verified predictions in a framed binary store and reuses exposure, observation, and natural-arm stage-one fits across outcomes and shifts rather than refitting them.
-2. **Native Rust parallelism without R worker copies:** R parallel pools duplicate large data frames across forked or socket workers, which quickly exhausts RAM. `margot-rs` holds the cohort once in memory and schedules outer folds, inner folds, and candidate learners across a bounded thread pool inside the compiled executable.
-3. **Streaming R transport, lean results, and lazy EIFs:** `margotrs` streams wide cohorts column-by-column in fixed chunks, serialises the shared cohort once across multiple policies, and populates `< 5 MB` disk-backed `margotrs_fit` objects from `margot-rs inspect --format json`. Individual-outcome influence functions (`unit_d`) load lazily on demand into atomic R numeric vectors via `margotrs_eif()`.
+2. **Shared-memory Rust thread scheduling:** `margot-rs` holds one read-only cohort in memory and schedules outer folds, inner folds, and candidate learners across a bounded thread pool inside the compiled executable, keeping resident memory modest as thread counts scale.
+3. **Streaming R transport, lean results, and lazy EIFs:** `margotrs` streams wide cohorts column-by-column in fixed chunks, serialises the shared cohort once across multiple policies, and populates `< 5 MB` disk-backed `margotrs_fit` objects from `margot-rs inspect --format json`. Individual-outcome influence functions (`unit_d`) load lazily on demand into `"margotrs_eif"` objects via `margotrs_eif()`.
 
 ## Installation {#installation}
 
@@ -200,5 +206,5 @@ Every call to `margotrs_lmtp_paired()`, `margotrs_lmtp_policy_mean()`, and `marg
 - **[CLI, Batches & Checkpoints](cli-and-checkpoints.qmd):** running `plan`, `positivity`, `run-batch`, `run-survival`, `inspect`, `export`, and `prune-law-store`, generating JSON requests from R, sharing `laws/v3/` caches, and resuming across thread counts.
 - **[Statistical Contract & Support Audits](methods-and-diagnostics.qmd):** causal and statistical estimands, SDR recursion, step-factor trimming scopes, honest interval labels, and reading `margotrs_diagnostics()`.
 - **[Technical Appendix: Validation & Performance](validation.qmd):** individual and joint interval coverage with version 0.9.0, earlier comparisons with R `lmtp`, and workstation throughput and memory benchmarks.
-- **[CLI, Schema v2 & R Reference](reference.qmd):** lookup tables for all CLI flags, exit codes, report detail tiers (`eif`, `scores`, `compact`, `full`), and all 34 exported `margotrs_*` R functions.
+- **[CLI, Schema v2 & R Reference](reference.qmd):** lookup tables for all CLI flags, exit codes, report detail tiers (`eif`, `scores`, `compact`, `full`), and all 35 exported `margotrs_*` R functions (plus 6 base-R `plot()` methods).
 - **[For coding agents](https://raw.githubusercontent.com/go-bayes/margot-rs/v0.10.0/skills/margot-rs/SKILL.md):** installable `SKILL.md` operating manual and plain-text [`llms.txt`](llms.txt) index.

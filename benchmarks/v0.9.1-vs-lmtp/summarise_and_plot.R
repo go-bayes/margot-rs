@@ -115,13 +115,13 @@ plot_df <- do.call(rbind, lapply(seq_len(nrow(summary_df)), function(i) {
 ann_wall <- data.frame(
   regime = factor(unname(regime_labels[summary_df$regime]), levels = rev(unname(regime_labels[regimes]))),
   x = summary_df$lmtp_wall_s * 1.18,
-  lbl = sprintf("%.0fx faster", summary_df$speedup_xbart5_t14),
+  lbl = sprintf("%.0fx", summary_df$speedup_xbart5_t14),
   stringsAsFactors = FALSE
 )
 ann_ram <- data.frame(
   regime = factor(unname(regime_labels[summary_df$regime]), levels = rev(unname(regime_labels[regimes]))),
   x = summary_df$lmtp_rss_gib * 1.18,
-  lbl = sprintf("%.0fx less RAM", summary_df$ram_ratio_xbart5_t14),
+  lbl = sprintf("%.0fx", summary_df$ram_ratio_xbart5_t14),
   stringsAsFactors = FALSE
 )
 
@@ -141,7 +141,7 @@ p_wall <- ggplot(plot_df, aes(x = wall_s, y = regime, colour = series)) +
     breaks = c(1, 5, 10, 30, 100, 300, 1000)
   ) +
   scale_colour_manual(values = pal[1:3]) +
-  labs(title = "A. End-to-end wall time (log scale)", x = "Wall time (seconds, lower is faster)", y = NULL) +
+  labs(title = "A. End-to-end wall time (log scale)", x = "Wall time (seconds)", y = NULL) +
   theme_pub()
 
 p_ram <- ggplot(plot_df, aes(x = rss_gib, y = regime, colour = series)) +
@@ -160,15 +160,15 @@ p_ram <- ggplot(plot_df, aes(x = rss_gib, y = regime, colour = series)) +
     breaks = c(0.1, 0.3, 1, 3, 10, 30)
   ) +
   scale_colour_manual(values = pal[1:3]) +
-  labs(title = "B. Peak process-tree RAM (log scale)", x = "Peak summed RSS (GiB, lower is leaner)", y = NULL) +
+  labs(title = "B. Peak process-tree RAM (log scale)", x = "Peak summed RSS (GiB)", y = NULL) +
   theme_pub() +
   theme(axis.text.y = element_blank())
 
 fig1 <- (p_wall + p_ram) +
   plot_layout(guides = "collect", widths = c(1.15, 1.0)) +
   plot_annotation(
-    title = "margotrs 0.9.1 (five_fam_xbart) vs CRAN lmtp 1.5.4 across seven LMTP regimes",
-    subtitle = "Paired SDR contrasts on identical synthetic cohorts (Apple Silicon arm64, R 4.6.2); callouts compare 14-thread margotrs vs 5-worker lmtp.",
+    title = "Workstation wall time and peak RAM: margotrs 0.9.1 alongside CRAN lmtp 1.5.4",
+    subtitle = "Paired SDR contrasts on synthetic cohorts (one timed run per cell, different learner stacks; Apple Silicon arm64, R 4.6.2); labels show 14-thread to 5-worker ratios.",
     theme = theme(
       plot.title = element_text(face = "bold", size = 12.5, colour = "#111827"),
       plot.subtitle = element_text(size = 9.5, colour = "#4B5563"),

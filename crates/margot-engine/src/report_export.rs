@@ -103,6 +103,10 @@ struct RunView<T> {
     resolved_policies: Value,
     #[serde(default)]
     exposure_law_digests: Vec<String>,
+    #[serde(default)]
+    cohort_digest: Option<String>,
+    #[serde(default)]
+    fold_digest: Option<String>,
     domain: Vec<i32>,
     natural: Point,
     shift: Point,
@@ -175,6 +179,10 @@ struct SingleArmRunView<T> {
     resolved_policies: Value,
     #[serde(default)]
     exposure_law_digests: Vec<String>,
+    #[serde(default)]
+    cohort_digest: Option<String>,
+    #[serde(default)]
+    fold_digest: Option<String>,
     domain: Vec<i32>,
     policy: Point,
     interval_unavailable_reasons: Vec<String>,
@@ -662,6 +670,12 @@ impl<T: Serialize> RunView<T> {
         if let Some(unit) = self.sampling_unit {
             summary["sampling_unit"] = json!(unit);
         }
+        if let Some(d) = self.cohort_digest.as_deref() {
+            summary["cohort_digest"] = json!(d);
+        }
+        if let Some(d) = self.fold_digest.as_deref() {
+            summary["fold_digest"] = json!(d);
+        }
         if let Some(units) = self.independent_units {
             summary["independent_units"] = json!(units);
         }
@@ -857,6 +871,12 @@ impl<T: Serialize> SingleArmRunView<T> {
         });
         if let Some(unit) = self.sampling_unit {
             summary["sampling_unit"] = json!(unit);
+        }
+        if let Some(d) = self.cohort_digest.as_deref() {
+            summary["cohort_digest"] = json!(d);
+        }
+        if let Some(d) = self.fold_digest.as_deref() {
+            summary["fold_digest"] = json!(d);
         }
         if let Some(units) = self.independent_units {
             summary["independent_units"] = json!(units);

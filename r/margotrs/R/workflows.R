@@ -1054,7 +1054,7 @@
 #'     final_mask = "r2",
 #'     learners = margotrs_lmtp_learners(
 #'       "linear", exposure_preset = "exposure_linear",
-#'       observation_preset = "observation_linear"
+#'       observation = list(list(algorithm = "mean"))
 #'     ),
 #'     folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
 #'   )

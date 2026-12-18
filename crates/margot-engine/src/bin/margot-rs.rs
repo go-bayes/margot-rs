@@ -22,7 +22,7 @@ use std::{
 const HELP: &str = "margot-rs plan REQUEST.json|- [--out FILE] [--overwrite]
 margot-rs run INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail full|compact|eif|scores] [--out FILE] [--overwrite]
 margot-rs run-batch INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--continue-on-outcome-error] [--preflight-failures-json FILE] [--threads N] [--report-detail full|compact|eif|scores] [--out FILE] [--overwrite]
-margot-rs run-survival INPUT.json|- [--threads N] [--report-detail full|compact|eif] [--out FILE] [--overwrite]
+margot-rs run-survival INPUT.json|- [--threads N] [--report-detail full|compact|eif|scores] [--out FILE] [--overwrite]
 margot-rs positivity INPUT.json|- [--checkpoint-dir DIR] [--law-store-dir DIR] [--threads N] [--report-detail compact|full] [--out FILE] [--overwrite]
 margot-rs prune-law-store DIR [--dry-run] [--stale-builds] [--out FILE] [--overwrite]
 margot-rs inspect REPORT.json|- [--format text|json] [--include-eif] [--include-stage-predictions] [--include-scores] [--outcome NAME]

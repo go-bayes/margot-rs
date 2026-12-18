@@ -591,26 +591,103 @@ fn omitted_weight_mechanism_non_unit_weights_withholds_intervals_and_inspect_wor
 }
 
 #[test]
-fn survival_rejects_report_detail_scores() {
-    let mut cfg = base_config(
+fn survival_report_detail_scores_retains_augmented_scores_and_projects() {
+    let mut cfg_full = base_config(
         Trim::with_scope(1.0, TrimScope::PerOccasionPositive).unwrap(),
         false,
     );
-    cfg.fitting.report_detail = ReportDetail::Scores;
+    cfg_full.fitting.report_detail = ReportDetail::Full;
+    let mut cfg_scores = cfg_full.clone();
+    cfg_scores.fitting.report_detail = ReportDetail::Scores;
+
     let cohort = simulate_survival(60, 2, 2, false, false, false, 707);
-    let input = SurvivalRunInput {
+    let rep_full = SurvivalRunInput {
         schema_version: SURVIVAL_SCHEMA,
-        config: cfg,
+        config: cfg_full,
+        cohort: cohort.clone(),
+        natural: Some(MultiWavePolicyImages::Shared(vec![0, 1])),
+        shift: Some(MultiWavePolicyImages::Shared(vec![1, 1])),
+        policy: None,
+    }
+    .run()
+    .expect("full survival run");
+    let rep_scores = SurvivalRunInput {
+        schema_version: SURVIVAL_SCHEMA,
+        config: cfg_scores,
         cohort,
         natural: Some(MultiWavePolicyImages::Shared(vec![0, 1])),
         shift: Some(MultiWavePolicyImages::Shared(vec![1, 1])),
         policy: None,
-    };
-    let err = input
-        .run()
-        .expect_err("survival run must reject report_detail = scores");
-    assert!(
-        err.to_string().contains("scores"),
-        "expected scores rejection message, got: {err}"
-    );
+    }
+    .run()
+    .expect("scores survival run");
+
+    assert_eq!(rep_scores.outer_membership, rep_full.outer_membership);
+    assert_eq!(rep_scores.outer_membership.len(), 60);
+    for (hf, hs) in rep_full
+        .horizon_results
+        .iter()
+        .zip(&rep_scores.horizon_results)
+    {
+        match (hf, hs) {
+            (SurvivalHorizonReport::Paired(f), SurvivalHorizonReport::Paired(s)) => {
+                assert_eq!(s.shifted_ci.augmented_outcome, f.shifted_ci.augmented_outcome);
+                assert_eq!(s.natural_ci.augmented_outcome, f.natural_ci.augmented_outcome);
+                assert!(s.contrast_ci.augmented_outcome.is_empty());
+                assert_eq!(s.shifted_ci.unit_d, f.shifted_ci.unit_d);
+                assert!(s.shifted_ci.participant_d.is_empty());
+                assert!(s.shifted_ci.unit_u.is_empty());
+            }
+            _ => panic!("expected paired horizon reports"),
+        }
+    }
+    match (rep_full.rmtl.as_ref(), rep_scores.rmtl.as_ref()) {
+        (
+            Some(SurvivalLinearSummary::Paired { shifted: sf, natural: nf, .. }),
+            Some(SurvivalLinearSummary::Paired { shifted: ss, natural: ns, contrast: cs, .. }),
+        ) => {
+            assert_eq!(ss.augmented_outcome, sf.augmented_outcome);
+            assert_eq!(ns.augmented_outcome, nf.augmented_outcome);
+            assert!(cs.augmented_outcome.is_empty());
+            assert!(ss.participant_d.is_empty());
+            assert!(ss.unit_u.is_empty());
+        }
+        _ => panic!("expected paired rmtl summaries"),
+    }
+    match (rep_full.rmst.as_ref(), rep_scores.rmst.as_ref()) {
+        (
+            Some(SurvivalLinearSummary::Paired { shifted: sf, natural: nf, .. }),
+            Some(SurvivalLinearSummary::Paired { shifted: ss, natural: ns, contrast: cs, .. }),
+        ) => {
+            assert_eq!(ss.augmented_outcome, sf.augmented_outcome);
+            assert_eq!(ns.augmented_outcome, nf.augmented_outcome);
+            assert!(cs.augmented_outcome.is_empty());
+            assert!(ss.participant_d.is_empty());
+            assert!(ss.unit_u.is_empty());
+        }
+        _ => panic!("expected paired rmst summaries"),
+    }
+
+    // Verify streaming projection with include_scores = true preserves augmented_outcome + outer_membership
+    // while stripping participant_d / unit_u / unit_d.
+    let raw = serde_json::to_vec(&rep_scores).expect("serialize scores survival report");
+    let mut projected = Vec::new();
+    let mut proj_opts = margot_engine::report_export::ProjectionOptions::default();
+    proj_opts.include_scores = true;
+    margot_engine::report_export::write_projection_with_options(
+        std::io::Cursor::new(&raw),
+        &mut projected,
+        proj_opts,
+    )
+    .expect("stream scores projection of survival report");
+    let proj_rep: margot_engine::SurvivalRunReport =
+        serde_json::from_slice(&projected).expect("parse projected survival report");
+    assert_eq!(proj_rep.outer_membership, rep_scores.outer_membership);
+    match &proj_rep.horizon_results[0] {
+        SurvivalHorizonReport::Paired(p) => {
+            assert_eq!(p.shifted_ci.augmented_outcome.len(), 60);
+            assert!(p.shifted_ci.unit_d.is_empty());
+        }
+        _ => panic!("expected paired projected horizon"),
+    }
 }

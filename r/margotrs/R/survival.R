@@ -290,6 +290,8 @@ margotrs_lmtp_survival_spec <- function(
       n_participants = n,
       independent_units = independent_units,
       sampling_unit = sampling_unit,
+      participant_ids = participant_ids,
+      cluster_ids = cluster_ids,
       at_risk = at_risk
     ),
     class = "margotrs_lmtp_survival_spec"
@@ -632,7 +634,10 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
 #' @param seed Positive integer seed.
 #' @param threads Optional positive integer thread count.
 #' @param out_dir External output directory for `manifest.json` and `report.json`.
-#' @param report_detail `"eif"` (default), `"compact"`, or `"full"`.
+#' @param report_detail `"eif"` (default), `"scores"`, `"compact"`, or `"full"`.
+#'   Use `"scores"` (or `"full"`) to retain compact participant-level augmented
+#'   scores and `outer_membership` for [margotrs_scores()] and baseline policy
+#'   heterogeneity analyses.
 #' @param fail_on_degraded_exposure_law,fail_on_degraded_nuisance_law Logical
 #'   guards against mean-only nuisance degradation.
 #' @param record_timings,retain_input_json,overwrite,allow_in_repo Execution
@@ -659,7 +664,7 @@ margotrs_lmtp_survival <- function(
   seed,
   threads = NULL,
   out_dir,
-  report_detail = c("eif", "compact", "full"),
+  report_detail = c("eif", "scores", "compact", "full"),
   fail_on_degraded_exposure_law = TRUE,
   fail_on_degraded_nuisance_law = TRUE,
   record_timings = FALSE,
@@ -843,6 +848,11 @@ margotrs_lmtp_survival <- function(
     input_md5 = input_md5,
     cohort_digest = as.character(.margotrs_or(report$cohort_digest, "")),
     fold_digest = as.character(.margotrs_or(report$fold_digest, "")),
+    cohort_design_digest = .margotrs_cohort_design_digest(
+      spec$participant_ids,
+      if (!is.null(spec$weight)) spec$data[[spec$weight]] else NULL,
+      spec$cluster_ids
+    ),
     reference_is_natural = report$reference_is_natural,
     policy_descriptions = report$policy_descriptions,
     policy = policy_name,
@@ -978,6 +988,34 @@ margotrs_diagnostics.margotrs_lmtp_survival_fit <- function(x, ...) {
   x$diagnostics
 }
 
+.margotrs_verify_survival_report_fingerprint <- function(x, unavailable_fn = stop) {
+  rpath <- x$paths$report
+  if (is.null(rpath) || !file_test("-f", rpath)) {
+    unavailable_fn("survival report.json is not available on disk")
+  }
+  fp <- x$diagnostics$fingerprint
+  if (!is.null(fp$run_id) && nzchar(fp$run_id) && !is.null(x$paths$manifest)) {
+    if (!file_test("-f", x$paths$manifest)) {
+      stop("manifest.json on disk is missing; saved survival run was overwritten", call. = FALSE)
+    }
+    cur_man <- tryCatch(.margotrs_read_json(x$paths$manifest), error = function(e) NULL)
+    if (is.null(cur_man) || !identical(as.character(.margotrs_or(cur_man$run_id, "")), fp$run_id)) {
+      stop("saved survival run on disk no longer matches this fit (manifest run_id changed)", call. = FALSE)
+    }
+  }
+  if (!is.null(fp$report_size) && is.finite(fp$report_size)) {
+    cur_sz <- as.numeric(file.info(rpath)$size)
+    if (!is.finite(cur_sz) || !identical(cur_sz, fp$report_size)) {
+      stop("report.json on disk no longer matches this survival fit (file size changed)", call. = FALSE)
+    }
+  }
+  if (!is.null(fp$report_md5) && nzchar(fp$report_md5) &&
+      !identical(unname(tools::md5sum(rpath)), fp$report_md5)) {
+    stop("report.json on disk no longer matches this survival fit (content hash changed)", call. = FALSE)
+  }
+  rpath
+}
+
 #' @rdname margotrs_eif
 #' @export
 margotrs_eif.margotrs_lmtp_survival_fit <- function(
@@ -1008,30 +1046,8 @@ margotrs_eif.margotrs_lmtp_survival_fit <- function(
     target_h <- as.integer(horizon)
   }
   if (!target_h %in% x$horizons) stop("horizon ", target_h, " not present in survival fit", call. = FALSE)
-  rpath <- x$paths$report
-  if (is.null(rpath) || !file_test("-f", rpath)) {
-    .margotrs_eif_unavailable_error("survival report.json is not available on disk")
-  }
+  rpath <- .margotrs_verify_survival_report_fingerprint(x, unavailable_fn = .margotrs_eif_unavailable_error)
   fp <- x$diagnostics$fingerprint
-  if (!is.null(fp$run_id) && nzchar(fp$run_id) && !is.null(x$paths$manifest)) {
-    if (!file_test("-f", x$paths$manifest)) {
-      stop("manifest.json on disk is missing; saved survival run was overwritten", call. = FALSE)
-    }
-    cur_man <- tryCatch(.margotrs_read_json(x$paths$manifest), error = function(e) NULL)
-    if (is.null(cur_man) || !identical(as.character(.margotrs_or(cur_man$run_id, "")), fp$run_id)) {
-      stop("saved survival run on disk no longer matches this fit (manifest run_id changed)", call. = FALSE)
-    }
-  }
-  if (!is.null(fp$report_size) && is.finite(fp$report_size)) {
-    cur_sz <- as.numeric(file.info(rpath)$size)
-    if (!is.finite(cur_sz) || !identical(cur_sz, fp$report_size)) {
-      stop("report.json on disk no longer matches this survival fit (file size changed)", call. = FALSE)
-    }
-  }
-  if (!is.null(fp$report_md5) && nzchar(fp$report_md5) &&
-      !identical(unname(tools::md5sum(rpath)), fp$report_md5)) {
-    stop("report.json on disk no longer matches this survival fit (content hash changed)", call. = FALSE)
-  }
   rep_obj <- .margotrs_read_json(rpath)
   if (!is.null(fp$cohort_digest) && nzchar(fp$cohort_digest) &&
       !identical(as.character(.margotrs_or(rep_obj$cohort_digest, "")), fp$cohort_digest)) {
@@ -1071,7 +1087,7 @@ margotrs_eif.margotrs_lmtp_survival_fit <- function(
   }
   ud <- est_obj$unit_d
   if (is.null(ud) || !length(ud)) {
-    .margotrs_eif_unavailable_error("unit_d is unavailable in this survival report (use report_detail = 'eif' or 'full')")
+    .margotrs_eif_unavailable_error("unit_d is unavailable in this survival report (use report_detail = 'eif', 'scores', or 'full')")
   }
   vals <- as.numeric(unlist(ud, use.names = FALSE))
   names(vals) <- names(ud)

@@ -709,11 +709,12 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
 #' @examples
 #' \donttest{
 #' if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
+#'   y1 <- rep(c(0L, 0L, 0L, 1L), 15)
 #'   df <- data.frame(
-#'     id = paste0("s", 1:40), w = seq(-1, 1, length.out = 40),
-#'     a1 = rep(0:1, 20),
-#'     y1 = rep(c(0L, 0L, 0L, 1L), 10),
-#'     y2 = rep(c(0L, 1L, 0L, 1L), 10)
+#'     id = paste0("s", 1:60), w = seq(-1, 1, length.out = 60),
+#'     a1 = rep(0:1, 30),
+#'     y1 = y1,
+#'     y2 = pmax(y1, rep(c(0L, 1L, 0L, 1L, 1L, 0L), 10))
 #'   )
 #'   spec <- margotrs_lmtp_survival_spec(
 #'     df, id = "id", events = c("y1", "y2"),

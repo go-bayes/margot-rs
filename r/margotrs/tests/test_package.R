@@ -1275,7 +1275,7 @@ test_live_workflows <- function(root) {
   expect_error(margotrs_as_lmtp(fit_surv), "margotrs_eif")
   expect_error(margotrs_as_lmtp_contrast(fit_surv), "applies to LMTP fits")
   expect_error(margotrs_stage_predictions(fit_surv), "not supported for discrete-time survival fits")
-  expect_error(margotrs_contrast(fit_p, ref = fit_surv), "cannot contrast")
+  expect_error(margotrs_contrast(fit, ref = fit_surv), "cannot contrast")
   if (requireNamespace("ife", quietly = TRUE)) {
     lmtp_s <- margotrs_as_lmtp(eif_s)
     stopifnot(inherits(lmtp_s, "lmtp"))

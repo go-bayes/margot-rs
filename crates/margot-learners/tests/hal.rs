@@ -686,3 +686,159 @@ fn workspace_budget_bounds_reported_bytes_and_large_max_knots_2d_succeeds() {
         Err(Failure::InvalidDesign)
     ));
 }
+
+#[test]
+fn binary_logistic_is_bit_invariant_to_interleaved_zero_weight_rows_and_workspace_budget() {
+    let (x_base, _, y_base, _) = step_dataset(140);
+    // Non-uniform positive IPW-style weights.
+    let w_base: Vec<f64> = (0..140)
+        .map(|i| 0.4 + 1.8 * (((i * 29 + 7) % 140) as f64 / 140.0))
+        .collect();
+
+    // Interleave zero-weight rows with extreme covariates/outcomes throughout the design.
+    let mut rows_ext = Vec::with_capacity(160);
+    let mut y_ext = Vec::with_capacity(160);
+    let mut w_ext = Vec::with_capacity(160);
+    for i in 0..140 {
+        if i % 7 == 0 {
+            rows_ext.push(vec![1e8 * (i as f64 + 1.0), -1e8, 1e7]);
+            y_ext.push(f64::from(u8::from(i % 2 == 0)));
+            w_ext.push(0.0);
+        }
+        rows_ext.push(x_base.row(i).to_vec());
+        y_ext.push(y_base[i]);
+        w_ext.push(w_base[i]);
+    }
+    let x_ext = make_design(rows_ext, &["x0", "x1", "x2"]);
+
+    let learner = WeightedHalLearner {
+        config: HalConfig {
+            max_degree: 2,
+            max_knots_1d: 8,
+            max_knots_2d: 3,
+            screen_features: 3,
+            max_2d_basis: 32,
+            min_support: 0.02,
+            l2_stabilizer: 1e-6,
+            n_lambda: 8,
+            lambda_min_ratio: 1e-2,
+        },
+    };
+    let controls = Controls {
+        penalty: 5e-3,
+        tolerance: 1e-8,
+        max_iterations: 400,
+        standardize: false,
+    };
+    let ratios = learner.config.ratio_grid().unwrap();
+    let base_fits: Vec<_> = learner
+        .auto_ratio_fits(
+            FitRequest::unchecked_for_benchmark(
+                "bin_base",
+                &ResponseKind::Binary,
+                &x_base,
+                &y_base,
+                &w_base,
+            )
+            .with_controls(controls),
+            &ratios,
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let ext_fits: Vec<_> = learner
+        .auto_ratio_fits(
+            FitRequest::unchecked_for_benchmark(
+                "bin_ext",
+                &ResponseKind::Binary,
+                &x_ext,
+                &y_ext,
+                &w_ext,
+            )
+            .with_controls(controls),
+            &ratios,
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+
+    assert_eq!(base_fits.len(), ratios.len());
+    for (mb, me) in base_fits.iter().zip(&ext_fits) {
+        assert!(mb.diagnostics.relative_gradient_norm <= controls.tolerance);
+        assert_eq!(
+            serde_json::to_string(&mb.hal_parameters().unwrap()).unwrap(),
+            serde_json::to_string(&me.hal_parameters().unwrap()).unwrap()
+        );
+        assert_eq!(predict_vec(mb, &x_base), predict_vec(me, &x_base));
+    }
+
+    // Tight workspace budget must enforce the reported bound honestly and produce
+    // bit-for-bit identical parameters independent of the memory budget.
+    let single_req = FitRequest::unchecked_for_benchmark(
+        "bin_single",
+        &ResponseKind::Binary,
+        &x_base,
+        &y_base,
+        &w_base,
+    )
+    .with_controls(Controls {
+        penalty: 1e-2,
+        tolerance: 1e-7,
+        max_iterations: 400,
+        standardize: false,
+    });
+    let default_model = learner.fit(single_req).unwrap();
+    let exact_budget = default_model.diagnostics.workspace_bound_bytes;
+    let exact_model = learner
+        .fit(single_req.with_workspace_bytes(exact_budget))
+        .unwrap();
+    assert!(exact_model.diagnostics.workspace_bound_bytes <= exact_budget);
+    assert!(exact_model.diagnostics.relative_gradient_norm <= 1e-7);
+    assert_eq!(
+        serde_json::to_string(&default_model.hal_parameters().unwrap()).unwrap(),
+        serde_json::to_string(&exact_model.hal_parameters().unwrap()).unwrap()
+    );
+    let under_budget = learner
+        .fit(single_req.with_workspace_bytes(exact_budget.saturating_sub(8)))
+        .unwrap_err();
+    assert_eq!(under_budget.failure, Failure::WorkspaceExceeded);
+
+    // Coarse valid tolerance (> 0.025) must converge cleanly without panicking in clamp().
+    let coarse_model = learner
+        .fit(single_req.with_controls(Controls {
+            penalty: 1e-2,
+            tolerance: 0.05,
+            max_iterations: 400,
+            standardize: false,
+        }))
+        .unwrap();
+    assert!(coarse_model.diagnostics.relative_gradient_norm <= 0.05);
+
+    // Full-row normalised weight allocation must be budgeted even when n_pos is tiny.
+    let big_n = 2000;
+    let big_rows: Vec<Vec<f64>> = (0..big_n).map(|i| vec![(i % 2) as f64]).collect();
+    let big_x = make_design(big_rows, &["x0"]);
+    let big_y: Vec<f64> = (0..big_n).map(|i| (i % 2) as f64).collect();
+    let mut big_w = vec![0.0; big_n];
+    big_w[0] = 1.0;
+    big_w[1] = 1.0;
+    let tiny_ws_err = learner
+        .fit(
+            FitRequest::unchecked_for_benchmark(
+                "tiny_ws_full_n",
+                &ResponseKind::Real,
+                &big_x,
+                &big_y,
+                &big_w,
+            )
+            .with_controls(Controls {
+                penalty: 1e-2,
+                tolerance: 1e-6,
+                max_iterations: 100,
+                standardize: false,
+            })
+            .with_workspace_bytes(4096),
+        )
+        .unwrap_err();
+    assert_eq!(tiny_ws_err.failure, Failure::WorkspaceExceeded);
+}

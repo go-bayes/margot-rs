@@ -2925,6 +2925,192 @@ test_simultaneous_bands_and_plots <- function() {
   sg_nc <- margotrs_subgroups(sc, df, group = "grp", contrasts = "none",
                               id = "id", weight = "w", cluster = "cl")
   expect_error(plot(sg_nc, which = "contrasts"), "no subgroup contrasts")
+
+  # Offline tests for plot.margotrs_fit() and plot.margotrs_lmtp_survival_fit()
+  mk_fit_fixture <- function(mode = "paired") {
+    est <- data.frame(
+      outcome = c("y1", "y2", "y1", "y2", "y1", "y2", "y1", "y2"),
+      outcome_kind = c("continuous", "binary", "continuous", "binary", "continuous", "binary", "continuous", "binary"),
+      policy = c("up", "up", "high", "high", "up", "up", "up", "up"),
+      reference = c("natural", "natural", "natural", "natural", "natural", "natural", NA_character_, NA_character_),
+      estimand = c("difference", "difference", "difference", "difference", "mean_ratio", "risk_ratio", "policy_mean", "policy_mean"),
+      scale = c("difference", "difference", "difference", "difference", "ratio", "ratio", "level", "level"),
+      estimate = c(0.25, 0.08, 0.42, 0.14, 1.18, 1.12, 1.15, 0.62),
+      std_error = c(0.05, 0.03, 0.06, 0.04, 0.04, 0.05, 0.04, 0.03),
+      ci_low = c(0.15, 0.02, 0.30, NA_real_, 1.09, 1.02, 1.07, 0.56),
+      ci_high = c(0.35, 0.14, 0.54, NA_real_, 1.28, 1.23, 1.23, 0.68),
+      interval_status = c("nominal", "approximate_binding_trim", "nominal", "unavailable", "nominal", "nominal", "nominal", "nominal"),
+      degraded_exposure_laws = 0L,
+      degraded_nuisance_laws = 0L,
+      stringsAsFactors = FALSE
+    )
+    structure(
+      list(
+        status = list(overall = "completed", completed_outcomes = c("y1", "y2")),
+        estimates = est,
+        metadata = list(
+          estimation_mode = mode,
+          policies = c("up", "high"),
+          reference = if (identical(mode, "single_arm")) NA_character_ else "natural",
+          outcomes = c("y1", "y2")
+        ),
+        diagnostics = list(per_policy = list(up = list(outcomes = c("y1", "y2")), high = list(outcomes = c("y1", "y2")))),
+        paths = list()
+      ),
+      class = "margotrs_fit"
+    )
+  }
+  f_pair <- mk_fit_fixture("paired")
+  f_sa <- mk_fit_fixture("single_arm")
+  stopifnot(identical(plot(f_pair), f_pair))
+  stopifnot(identical(plot(f_pair, policy = "up", sort = "estimate"), f_pair))
+  stopifnot(identical(plot(f_pair, scale = "ratio", policy = "up"), f_pair))
+  stopifnot(identical(plot(f_pair, scale = "policy_mean"), f_pair))
+  stopifnot(identical(plot(f_sa), f_sa))
+
+  # Verify multi-panel mfg is NOT clobbered by par() restoration
+  op_mp <- graphics::par(mfrow = c(1L, 2L))
+  on.exit(graphics::par(op_mp), add = TRUE)
+  plot(f_pair, policy = "up")
+  mfg_after_1 <- graphics::par("mfg")
+  plot(f_sa)
+  mfg_after_2 <- graphics::par("mfg")
+  stopifnot(identical(mfg_after_1[1:2], c(1L, 1L)), identical(mfg_after_2[1:2], c(1L, 2L)))
+  graphics::par(op_mp)
+
+  mk_surv_fixture <- function(paired = TRUE, has_competing = FALSE, interval_status = "nominal", oor = FALSE) {
+    ef <- if (has_competing) "event_free" else "survival"
+    if (paired) {
+      est <- data.frame(
+        horizon = rep(1:3, 6L),
+        policy = "shift",
+        reference = "natural",
+        estimand = rep(c(
+          "cumulative_incidence_shifted", "cumulative_incidence_reference", "cumulative_incidence_difference",
+          paste0(ef, "_shifted"), paste0(ef, "_reference"), paste0(ef, "_difference")
+        ), each = 3L),
+        estimate = c(
+          if (oor) -0.03 else 0.08, 0.15, 0.22,
+          0.10, 0.20, 0.30,
+          -0.02, -0.05, -0.08,
+          if (oor) 1.03 else 0.92, 0.85, 0.78,
+          0.90, 0.80, 0.70,
+          0.02, 0.05, 0.08
+        ),
+        projected = c(
+          0.08, 0.15, 0.22,
+          0.10, 0.20, 0.30,
+          rep(NA_real_, 3L),
+          0.92, 0.85, 0.78,
+          0.90, 0.80, 0.70,
+          rep(NA_real_, 3L)
+        ),
+        se = rep(0.02, 18L),
+        ci_low = c(
+          if (oor) -0.07 else 0.04, 0.11, 0.18,
+          0.06, 0.16, 0.26,
+          -0.06, -0.09, -0.12,
+          if (oor) 0.99 else 0.88, 0.81, 0.74,
+          0.86, 0.76, 0.66,
+          -0.02, 0.01, 0.04
+        ),
+        ci_high = c(
+          if (oor) 0.01 else 0.12, 0.19, 0.26,
+          0.14, 0.24, 0.34,
+          0.02, -0.01, -0.04,
+          if (oor) 1.07 else 0.96, 0.89, 0.82,
+          0.94, 0.84, 0.74,
+          0.06, 0.09, 0.12
+        ),
+        out_of_range = rep(oor, 18L),
+        stringsAsFactors = FALSE
+      )
+      rt <- data.frame(
+        summary = c("rmtl_shifted", "rmtl_reference", "rmtl_difference",
+                    if (!has_competing) c("rmst_shifted", "rmst_reference", "rmst_difference")),
+        convention = "discrete_right_endpoint",
+        policy = "shift",
+        reference = "natural",
+        estimate = c(0.45, 0.60, -0.15, if (!has_competing) c(2.55, 2.40, 0.15)),
+        se = c(0.04, 0.04, 0.03, if (!has_competing) c(0.04, 0.04, 0.03)),
+        ci_low = c(0.37, 0.52, -0.21, if (!has_competing) c(2.47, 2.32, 0.09)),
+        ci_high = c(0.53, 0.68, -0.09, if (!has_competing) c(2.63, 2.48, 0.21)),
+        stringsAsFactors = FALSE
+      )
+    } else {
+      est <- data.frame(
+        horizon = rep(1:3, 2L),
+        policy = "shift",
+        reference = NA_character_,
+        estimand = rep(c("cumulative_incidence", ef), each = 3L),
+        estimate = c(0.08, 0.15, 0.22, 0.92, 0.85, 0.78),
+        projected = c(0.08, 0.15, 0.22, 0.92, 0.85, 0.78),
+        se = rep(0.02, 6L),
+        ci_low = c(0.04, 0.11, 0.18, 0.88, 0.81, 0.74),
+        ci_high = c(0.12, 0.19, 0.26, 0.96, 0.89, 0.82),
+        out_of_range = rep(FALSE, 6L),
+        stringsAsFactors = FALSE
+      )
+      rt <- data.frame(
+        summary = c("rmtl", if (!has_competing) "rmst"),
+        convention = "discrete_right_endpoint",
+        policy = "shift",
+        reference = NA_character_,
+        estimate = c(0.45, if (!has_competing) 2.55),
+        se = c(0.04, if (!has_competing) 0.04),
+        ci_low = c(0.37, if (!has_competing) 2.47),
+        ci_high = c(0.53, if (!has_competing) 2.63),
+        stringsAsFactors = FALSE
+      )
+    }
+    structure(
+      list(
+        kind = "lmtp_survival",
+        estimation_mode = if (paired) "survival_paired" else "survival_single_arm",
+        has_competing = has_competing,
+        horizons = 1:3,
+        interval_widths = c(1.0, 1.0, 1.0),
+        estimates = est,
+        restricted_time = rt,
+        diagnostics = list(
+          interval_status = interval_status,
+          trim_binding_warning = identical(interval_status, "approximate_binding_trim"),
+          degraded_exposure_laws = list(),
+          degraded_nuisance_laws = list()
+        ),
+        metadata = list(policy = "shift", reference = if (paired) "natural" else NA_character_)
+      ),
+      class = c("margotrs_lmtp_survival_fit", "margotrs_fit")
+    )
+  }
+  sf_p <- mk_surv_fixture(TRUE, FALSE)
+  sf_s <- mk_surv_fixture(FALSE, FALSE)
+  sf_cr <- mk_surv_fixture(TRUE, TRUE)
+  sf_approx <- mk_surv_fixture(TRUE, FALSE, interval_status = "approximate_binding_trim", oor = TRUE)
+  sf_unavail <- mk_surv_fixture(TRUE, FALSE, interval_status = "unavailable")
+  stopifnot(identical(plot(sf_p), sf_p))
+  stopifnot(identical(plot(sf_p, estimand = "survival"), sf_p))
+  stopifnot(identical(plot(sf_p, estimand = "survival", projected = TRUE), sf_p))
+  stopifnot(identical(plot(sf_p, estimand = "difference"), sf_p))
+  stopifnot(identical(plot(sf_p, estimand = "rmst"), sf_p))
+  stopifnot(identical(plot(sf_p, estimand = "rmst", show_ci = FALSE), sf_p))
+  stopifnot(identical(plot(sf_p, estimand = "rmtl"), sf_p))
+  stopifnot(identical(plot(sf_s, estimand = "cumulative_incidence"), sf_s))
+  stopifnot(identical(plot(sf_s, estimand = "rmst"), sf_s))
+  stopifnot(identical(plot(sf_cr, estimand = "event_free"), sf_cr))
+  stopifnot(identical(plot(sf_cr, estimand = "rmtl"), sf_cr))
+  stopifnot(identical(plot(sf_approx, estimand = "cumulative_incidence"), sf_approx))
+  stopifnot(identical(plot(sf_unavail, estimand = "rmst"), sf_unavail))
+  expect_error(plot(sf_cr, estimand = "survival"), "event_free")
+  expect_error(plot(sf_cr, estimand = "rmst"), "rmtl")
+  expect_error(plot(sf_s, estimand = "difference"), "paired")
+  expect_error(plot(sf_p, estimand = "difference", projected = TRUE), "projected")
+  expect_error(plot(sf_p, estimand = "rmst", projected = TRUE), "projected")
+  sf_noproj <- sf_p
+  sf_noproj$estimates$projected <- NA_real_
+  expect_error(plot(sf_noproj, estimand = "cumulative_incidence", projected = TRUE), "monotone_projection")
+  stopifnot(identical(graphics::par("mfrow"), mfrow_before))
+  stopifnot(all(abs(graphics::par("mar") - mar_before) < 1e-12))
 }
 
 run_all <- function() {

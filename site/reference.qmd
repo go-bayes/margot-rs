@@ -1,9 +1,9 @@
 ---
 title: "CLI, Schema v2 & R Reference"
-subtitle: "Concise lookup tables for margot-rs v0.9.1 commands, exit codes, report tiers, and R functions"
+subtitle: "Concise lookup tables for margot-rs v0.10.0 commands, exit codes, report tiers, and R functions"
 ---
 
-Use this page as a compact reference for `margot-rs v0.9.1` commands, options, exported tables and all 34 exported `margotrs_*` R functions. In R, run `?margotrs_lmtp_spec`, `?margotrs_lmtp_survival_spec`, `?margotrs_lmtp_nested_spec`, `?margotrs_lmtp_paired`, `?margotrs_lmtp_survival`, `?margotrs_lmtp_policy_mean`, `?margotrs_contrast`, `?margotrs_subgroups`, `?margotrs_curve`, `?margotrs_targeting`, or `?margotrs_policy_value` for full argument documentation.
+Use this page as a compact reference for `margot-rs v0.10.0` commands, options, exported tables and all 35 exported `margotrs_*` R functions (plus 6 base-R S3 `plot()` methods). In R, run `?margotrs_install_engine`, `?margotrs_lmtp_spec`, `?margotrs_lmtp_survival_spec`, `?margotrs_lmtp_nested_spec`, `?margotrs_lmtp_paired`, `?margotrs_lmtp_survival`, `?margotrs_lmtp_policy_mean`, `?margotrs_contrast`, `?margotrs_subgroups`, `?margotrs_curve`, `?margotrs_targeting`, or `?margotrs_policy_value` for full argument documentation.
 
 ## 1. CLI subcommands
 
@@ -15,7 +15,7 @@ Use `-` as the input path to read JSON from standard input (`prune-law-store` ta
 | `positivity` | Audit discrete or continuous exposure support across 1 to 64 occasions without outcomes (optional `final_mask` fits and caches terminal $q_T$ and emits paired contrast-weight leverage; supports `trim_scope` and `fail_on_degraded_*_law` gates) | `--threads N`, `--law-store-dir DIR`, `--checkpoint-dir DIR`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
 | `run` | Fit a single outcome (paired v1 at 2 occasions, paired v2 across 1–64 occasions, or single-arm v2 across 1–64 occasions; discrete or continuous exposures) | `--threads N`, `--report-detail full\|compact\|eif\|scores` (`eif` and `scores` require v2), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--out FILE`, `--overwrite` |
 | `run-batch` | Fit multiple outcomes on a shared cohort (paired v1 at 2 occasions, paired v2 across 1–64 occasions, or single-arm v2 across 1–64 occasions; discrete or continuous exposures) | `--threads N`, `--report-detail full\|compact\|eif\|scores` (`eif` and `scores` require v2), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--continue-on-outcome-error` (v2 only), `--preflight-failures-json FILE` (v2 only), `--out FILE`, `--overwrite` |
-| `run-survival` | Fit paired or single-arm discrete-time survival and competing-risks LMTP curves across 1–64 intervals (discrete, continuous, prefix, or censoring-only exposures, PAVA monotone projections, right-endpoint RMTL/RMST; rejects `scores`) | `--threads N`, `--report-detail full\|compact\|eif`, `--out FILE`, `--overwrite` |
+| `run-survival` | Fit paired or single-arm discrete-time survival and competing-risks LMTP curves across 1–64 intervals (discrete, continuous, prefix, or censoring-only exposures, PAVA monotone projections, right-endpoint RMTL/RMST, optional `scores` retention) | `--threads N`, `--report-detail full\|compact\|eif\|scores`, `--out FILE`, `--overwrite` |
 | `inspect` | Stream-summarise any plan, positivity, run, batch, or survival report in constant memory | `--format text\|json`, `--include-eif`, `--include-stage-predictions`, `--include-scores` (all three projections require `--format json`; stage predictions require a full single-arm report with `retain_stage_predictions = true`), `--outcome=NAME` (filters a batch projection) |
 | `export` | Stream-write aggregate CSV tables omitting individual identifiers | `--out-dir DIR` (required), `--overwrite` |
 | `prune-law-store` | Remove legacy pre-v3 or stale-build `laws/v3/` files while keeping corrupt frames | `DIR`, `--dry-run`, `--stale-builds`, `--out FILE`, `--overwrite` |
@@ -35,7 +35,7 @@ Use `-` as the input path to read JSON from standard input (`prune-law-store` ta
 | Tier | Contains `unit_d` (EIF)? | Contains participant scores? | Contains fold-level predictions? | Typical size ($N = 40{,}000$, 40 outcomes) | Best use |
 |---|---|---|---|---|---|
 | `"eif"` | Yes | No | No | ~20 MB | Recommended default for applied R studies, contrasts and `lmtp`/`ife` handoff |
-| `"scores"` | Yes | Yes | No | ~35 MB | Baseline policy heterogeneity (`margotrs_scores()`, subgroups, curves, targeting); rejected by `run-survival` |
+| `"scores"` | Yes | Yes | No | ~35 MB | Baseline policy heterogeneity (`margotrs_scores()`, subgroups, curves, targeting) across paired, single-arm, and survival fits |
 | `"compact"` | No | No | No | ~10 MB | Lightweight CSV export when cross-policy EIF contrasts are not needed |
 | `"full"` | Yes | Yes | Yes | Multi-GB, streamed in O(1) RAM | Deep fold-level audit, debugging and `retain_stage_predictions = TRUE` |
 
@@ -52,10 +52,11 @@ Batch exports prepend an `outcome` column sorted by name, and `timings.csv` adds
 
 Use `margot-rs --source-digest` or `margotrs_version(include_source_digest = TRUE)` to check the source of the installed engine. The digest identifies the Rust sources and build manifests. Use the archive checksum to verify a downloaded binary.
 
-## 4. Exported R functions (`margotrs 0.9.1`, 34 exports)
+## 4. Exported R functions (`margotrs 0.10.0`, 35 exports + 6 base-R `plot()` methods)
 
 | Group | Function | Role |
 |---|---|---|
+| Setup | `margotrs_install_engine()` | Download and SHA-256-verify a prebuilt `margot-rs` release executable into `tools::R_user_dir("margotrs", "cache")/bin` (no Rust toolchain required). |
 | Setup | `margotrs_lmtp_spec()` | Zero-copy outcome-free cohort specification (`exposure_type = "discrete"` or `"continuous"`, `censoring = R2..RT`, `exposures = NULL` for `T = 1` censoring-only, explicit `weight_dependencies`). |
 | Setup | `margotrs_lmtp_survival_spec()` | Discrete-time survival and competing-risks cohort specification (`events = Y1..Y_tau`, optional mutually exclusive `competing = D1..D_tau`, `exposures` for `T_A = 0..tau`, `censoring = R2..R_{tau+1}`, weights, and clustering). |
 | Setup | `margotrs_lmtp_nested_spec()` | Stacked / nested target-trial specification enforcing unique `(person, trial)` rows, person-level clustering, automatic trial-origin baseline encoding, and `"supplied"` / `"equal_per_trial"` weighting. |
@@ -80,7 +81,7 @@ Use `margot-rs --source-digest` or `margotrs_version(include_source_digest = TRU
 | Accessors | `margotrs_diagnostics()` | Structured list of diagnostic tables (`summary`, `support`, `learners`, `degraded_exposure`, `degraded_nuisance`, `failed_outcomes`, `timings`; survival fits include per-occasion risk-set/absorption support and interval diagnostics). |
 | Accessors | `margotrs_eif()` | Lazily load one outcome's (via `inspect --include-eif`) or survival horizon's (on demand from `report.json`) centred influence function (`unit_d`) into an atomic numeric vector with integrity and fingerprint verification. |
 | Accessors | `margotrs_stage_predictions()` | Lazily stream retained held-out `stage_predictions` and `outer_membership` from a `full` single-arm report. |
-| Heterogeneity | `margotrs_scores()` | Extract participant-level augmented outcomes (`report_detail = "scores"` or `"full"`) with reconciliation metadata for paired or single-arm LMTP fits. |
+| Heterogeneity | `margotrs_scores()` | Extract participant-level augmented outcomes (`report_detail = "scores"` or `"full"`) with reconciliation metadata for paired, single-arm, or survival/competing-risks (horizon risk & RMTL/RMST) LMTP fits. |
 | Heterogeneity | `margotrs_subgroups()` | Weighted prespecified discrete baseline subgroup effects and contrasts with cluster-sandwich SEs, simultaneous sup-$t$ bands, leverage diagnostics, and base-R `plot()`. |
 | Heterogeneity | `margotrs_curve()` | Weighted least-squares projection onto a prespecified continuous baseline basis (`"linear"`, `"hinge"`, `"ns"`, or custom) with pointwise intervals, simultaneous sup-$t$ bands, constancy Wald test, and base-R `plot()`. |
 | Heterogeneity | `margotrs_split_clusters()` | Deterministic cluster-disjoint development/evaluation splitter with preserved caller RNG state. |

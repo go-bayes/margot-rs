@@ -3,7 +3,7 @@ title: "margot-rs"
 subtitle: "Pure-Rust longitudinal modified treatment policy estimation for outcome-wide causal studies"
 ---
 
-> **Current version:** [`v0.9.1` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.9.1) · [Release history](changelog.qmd) · [Version DOI `10.5281/zenodo.25376912`](https://doi.org/10.5281/zenodo.25376912) ([Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets, and R helpers may still evolve.
+> **Current version:** [`v0.10.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.10.0) · [Release history](changelog.qmd) · [Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets, and R helpers may still evolve.
 
 `margot-rs` estimates causal effects under *longitudinal modified treatment policies (LMTPs)* in pure safe Rust (`#![forbid(unsafe_code)]`, zero FFI, MSRV 1.89). A modified treatment policy asks what the population outcome would be if each participant's natural exposure were shifted inside observed support at one or more waves—and loss to follow-up were prevented—compared with the natural course under prevented loss to follow-up.
 
@@ -42,16 +42,17 @@ Three design choices account for the speed and memory profile of `margot-rs`:
 Install the pure-R `margotrs` client (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later), then download and SHA-256-verify the prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases) directly in R (no Rust toolchain required):
 
 ```r
+remotes::install_github("go-bayes/margot-rs", subdir = "r/margotrs")
 margotrs::margotrs_install_engine()
 margotrs::margotrs_version(include_source_digest = TRUE)
 ```
 
 `margotrs_install_engine()` verifies the archive against `SHA256SUMS.txt`, runs `margot-rs --version`, and installs the executable into `tools::R_user_dir("margotrs", "cache")/bin`, where future R sessions discover it automatically without setting `MARGOT_RS_BIN`.
 
-Or build the `v0.9.1` Rust executable from source (Rust 1.89 or later):
+Or build the `v0.10.0` Rust executable from source (Rust 1.89 or later):
 
 ```sh
-git clone --branch v0.9.1 --depth 1 https://github.com/go-bayes/margot-rs.git
+git clone --branch v0.10.0 --depth 1 https://github.com/go-bayes/margot-rs.git
 cd margot-rs
 cargo build --release --locked --bin margot-rs
 export MARGOT_RS_BIN="$PWD/target/release/margot-rs"
@@ -62,7 +63,7 @@ Verify the engine and R package versions. Compare the source digest below with t
 
 ```sh
 "$MARGOT_RS_BIN" --version
-# margot-rs 0.9.1 (schema 1)
+# margot-rs 0.10.0 (schema 1)
 "$MARGOT_RS_BIN" --source-digest
 ```
 
@@ -200,4 +201,4 @@ Every call to `margotrs_lmtp_paired()`, `margotrs_lmtp_policy_mean()`, and `marg
 - **[Statistical Contract & Support Audits](methods-and-diagnostics.qmd):** causal and statistical estimands, SDR recursion, step-factor trimming scopes, honest interval labels, and reading `margotrs_diagnostics()`.
 - **[Technical Appendix: Validation & Performance](validation.qmd):** individual and joint interval coverage with version 0.9.0, earlier comparisons with R `lmtp`, and workstation throughput and memory benchmarks.
 - **[CLI, Schema v2 & R Reference](reference.qmd):** lookup tables for all CLI flags, exit codes, report detail tiers (`eif`, `scores`, `compact`, `full`), and all 34 exported `margotrs_*` R functions.
-- **[For coding agents](https://raw.githubusercontent.com/go-bayes/margot-rs/v0.9.1/skills/margot-rs/SKILL.md):** installable `SKILL.md` operating manual and plain-text [`llms.txt`](llms.txt) index.
+- **[For coding agents](https://raw.githubusercontent.com/go-bayes/margot-rs/v0.10.0/skills/margot-rs/SKILL.md):** installable `SKILL.md` operating manual and plain-text [`llms.txt`](llms.txt) index.

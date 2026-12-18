@@ -1,3 +1,12 @@
+# margotrs 0.10.0
+
+* **35 exports + 6 base-R S3 `plot()` methods (zero new external dependencies):**
+  * **Survival baseline policy heterogeneity (PR #33):** `margotrs_lmtp_survival()` now supports `report_detail = "scores"`, and `margotrs_scores()` now extracts participant-level survival scores for horizon risks (`cumulative_incidence`, `survival`, `event_free`) and restricted mean time summaries (`rmtl`, `rmst`) across paired, single-arm, and cross-fit (`ref =`) survival fits, feeding directly into `margotrs_subgroups()`, `margotrs_curve()`, `margotrs_policy_value()`, and `margotrs_targeting()`.
+  * **Base-R S3 `plot()` methods for primary fits (PR #34):** Added `plot.margotrs_fit()` (forest plots for differences, ratios, and policy means) and `plot.margotrs_lmtp_survival_fit()` (horizon step curves with PAVA `projected = TRUE` overlays, `difference`, `rmtl`, and `rmst` views, competing-risks guards, and dashed `approximate_binding_trim` interval borders).
+  * **Zero-toolchain binary installer (PR #35):** Added `margotrs_install_engine()` to download prebuilt GitHub Release binaries directly from R, verify archive checksums against `SHA256SUMS.txt`, smoke-test `margot-rs --version`, and install into `tools::R_user_dir("margotrs", "cache")/bin` (automatically discovered by subsequent R sessions).
+* **Faster screened HAL engine (`margot-rs 0.10.0`, PR #36):** Compacted HAL basis/solver arrays onto positive-weight rows, added branchless 4-bit nibble LUTs, extended exact `O(1)` nested indicator overlaps, added an L1-resident Gaussian sub-Gram, and replaced binary logistic HAL's row-space inner sweeps with an exact Hessian-weighted Gram-space proximal-Newton + chord-Newton solver. Delivers **3.98×–6.34×** standalone binary HAL speedups (raising penalty-path convergence from `8/16` to `16/16`) and **1.50×–6.03×** end-to-end `six_fam_hal` paired LMTP speedups.
+* Compatible with `margot-rs >= 0.9.0` (survival `report_detail = "scores"` requires `margot-rs >= 0.10.0`).
+
 # margotrs 0.9.1
 
 * Paired with `margot-rs 0.9.1`, delivering 1.13×–1.39× bit-identical wall-time speedups across tree, XBART, proportional-odds exposure solver, wide (`p = 250–500`), continuous, and multi-outcome workloads via reused scratch buffers, sparse tiny-node categorical splitting, fixed-`k` Gini scans, 1024-row tiled bounds-free histogram accumulation, fair per-worker thread shares with cooperative idle-core lending, and longest-processing-time-first dispatch.

@@ -172,7 +172,8 @@ impl Learner for WeightedHalLearner {
 
 struct PreparedHal {
     binary: bool,
-    w: Weights,
+    weight_scale: f64,
+    scaled_weight_total: f64,
     w_pos: Vec<f64>,
     y_pos: Vec<f64>,
     uniform_w: Option<f64>,
@@ -192,8 +193,23 @@ impl WeightedHalLearner {
             ResponseKind::Binary => true,
             ResponseKind::Categorical(_) => return Err(Failure::UnsupportedResponse),
         };
-        let w = Weights::new(r.case_weights, r.features.rows())?;
         let n = r.features.rows();
+        let full_weight_bytes = n.saturating_mul(std::mem::size_of::<f64>());
+        if full_weight_bytes > r.workspace_bytes {
+            return Err(Failure::WorkspaceExceeded);
+        }
+        let w = Weights::new(r.case_weights, n)?;
+        let weight_scale = w.scale;
+        let scaled_weight_total = w.scaled_total;
+        let n_pos = w.values.iter().filter(|&&wi| wi > 0.0).count();
+        let prep_peak_bytes = full_weight_bytes.saturating_add(
+            n_pos
+                .saturating_mul(std::mem::size_of::<usize>())
+                .saturating_add(n_pos.saturating_mul(std::mem::size_of::<f64>() * 3)),
+        );
+        if prep_peak_bytes > r.workspace_bytes {
+            return Err(Failure::WorkspaceExceeded);
+        }
         let pos_rows: Vec<usize> = (0..n).filter(|&i| w.values[i] > 0.0).collect();
         let w_pos: Vec<f64> = pos_rows.iter().map(|&i| w.values[i]).collect();
         let y_pos: Vec<f64> = pos_rows.iter().map(|&i| r.response[i]).collect();
@@ -215,11 +231,21 @@ impl WeightedHalLearner {
         };
         let (y_anchor, y_delta_mean, wr_init) =
             initial_weighted_residuals(r, &w, &w_pos, &y_pos, binary, classes.as_ref())?;
-        let basis = HalBasis::build(r, &pos_rows, &w_pos, uniform_w, &wr_init, &self.config)?;
+        drop(w);
+        let basis = HalBasis::build(
+            r,
+            &pos_rows,
+            &w_pos,
+            uniform_w,
+            &wr_init,
+            &self.config,
+            prep_peak_bytes,
+        )?;
         let lambda_max = basis.lambda_max(&wr_init);
         Ok(PreparedHal {
             binary,
-            w,
+            weight_scale,
+            scaled_weight_total,
             w_pos,
             y_pos,
             uniform_w,
@@ -435,7 +461,8 @@ impl WeightedHalLearner {
         if prep.binary {
             solve_logistic_path(
                 r,
-                &prep.w,
+                prep.weight_scale,
+                prep.scaled_weight_total,
                 &prep.w_pos,
                 &prep.y_pos,
                 prep.classes.as_ref().expect("binary classes"),
@@ -450,7 +477,8 @@ impl WeightedHalLearner {
         } else {
             solve_gaussian_path(
                 r,
-                &prep.w,
+                prep.weight_scale,
+                prep.scaled_weight_total,
                 &prep.w_pos,
                 &prep.y_pos,
                 prep.uniform_w,
@@ -479,6 +507,30 @@ fn sigmoid(eta: f64) -> f64 {
 
 fn soft_threshold(value: f64, threshold: f64) -> f64 {
     value.signum() * (value.abs() - threshold).max(0.0)
+}
+
+#[inline]
+fn soft_threshold_update(z: f64, lambda: f64, denom: f64) -> f64 {
+    let s = soft_threshold(z, lambda);
+    if s == 0.0 { 0.0 } else { s / denom }
+}
+
+#[inline]
+fn charge_capacity(
+    live_bytes: &mut usize,
+    current_cap_bytes: &mut usize,
+    needed_bytes: usize,
+    limit: usize,
+) -> Result<(), Failure> {
+    if needed_bytes > *current_cap_bytes {
+        let add = needed_bytes - *current_cap_bytes;
+        if live_bytes.saturating_add(add) > limit {
+            return Err(Failure::WorkspaceExceeded);
+        }
+        *live_bytes = live_bytes.saturating_add(add);
+        *current_cap_bytes = needed_bytes;
+    }
+    Ok(())
 }
 
 fn binary_null_intercept(cls: &Classes) -> Result<f64, Failure> {
@@ -552,11 +604,20 @@ struct BasisColumn {
 }
 
 #[inline]
+fn nibble_lut_bytes(words: usize) -> usize {
+    words
+        .saturating_mul(16)
+        .saturating_mul(std::mem::size_of::<[f64; 16]>())
+}
+
+#[inline]
 fn fill_nibble_lut(values: &[f64], out: &mut Vec<[f64; 16]>) {
     let words = values.len().div_ceil(64);
     let groups = words * 16;
     out.clear();
-    out.reserve(groups);
+    if out.capacity() < groups {
+        out.reserve_exact(groups);
+    }
     let mut g_idx = 0usize;
     let n = values.len();
     while g_idx < groups {
@@ -670,24 +731,6 @@ fn fill_word_sums(values: &[f64], out: &mut Vec<f64>) {
 }
 
 #[inline]
-fn valid_word_mask(w_idx: usize, words: usize, n: usize) -> u64 {
-    if w_idx + 1 < words {
-        u64::MAX
-    } else {
-        let rem = n & 63;
-        if rem == 0 {
-            if n == 0 {
-                0
-            } else {
-                u64::MAX
-            }
-        } else {
-            (1u64 << rem) - 1
-        }
-    }
-}
-
-#[inline]
 fn axpy_sub(dst: &mut [f64], src: &[f64], scale: f64) {
     let len = dst.len().min(src.len());
     let (d_chunks, d_rem) = dst[..len].as_chunks_mut::<4>();
@@ -746,46 +789,6 @@ impl BasisColumn {
                 continue;
             }
             sum += dot_word_lut(word, w_idx << 4, lut);
-        }
-        sum
-    }
-
-    fn dot_slice_with_word_sums(&self, values: &[f64], word_sums: &[f64]) -> f64 {
-        let n = values.len();
-        if self.indices.is_some() && self.nnz.saturating_mul(2) <= n {
-            return self.dot_slice(values);
-        }
-        let words = self.bits.len();
-        let mut sum = 0.0;
-        for (w_idx, (&word, &w_sum)) in self.bits.iter().zip(word_sums).enumerate() {
-            if word == 0 {
-                continue;
-            }
-            let mask = valid_word_mask(w_idx, words, n);
-            if word == mask {
-                sum += w_sum;
-                continue;
-            }
-            let base = w_idx << 6;
-            let ones = word.count_ones();
-            let valid_ones = mask.count_ones();
-            if ones.saturating_mul(2) > valid_ones {
-                let mut inv = (!word) & mask;
-                let mut sub = 0.0;
-                while inv != 0 {
-                    let tz = inv.trailing_zeros() as usize;
-                    sub += values[base + tz];
-                    inv &= inv - 1;
-                }
-                sum += w_sum - sub;
-            } else {
-                let mut m = word;
-                while m != 0 {
-                    let tz = m.trailing_zeros() as usize;
-                    sum += values[base + tz];
-                    m &= m - 1;
-                }
-            }
         }
         sum
     }
@@ -855,6 +858,7 @@ impl HalBasis {
         uniform_w: Option<f64>,
         wr_init: &[f64],
         cfg: &HalConfig,
+        prep_peak_bytes: usize,
     ) -> Result<Self, Failure> {
         let n_pos = pos_rows.len();
         let p = r.features.names().len();
@@ -865,7 +869,7 @@ impl HalBasis {
                 basis_1d_count: 0,
                 basis_2d_count: 0,
                 words,
-                build_peak_bytes: 0,
+                build_peak_bytes: prep_peak_bytes,
             });
         }
 
@@ -877,7 +881,7 @@ impl HalBasis {
         if live_bytes > r.workspace_bytes {
             return Err(Failure::WorkspaceExceeded);
         }
-        let mut build_peak_bytes = live_bytes;
+        let mut build_peak_bytes = live_bytes.max(prep_peak_bytes);
 
         let w_total: f64 = w_pos.iter().sum();
         let mut cols: Vec<BasisColumn> = Vec::new();
@@ -1167,7 +1171,8 @@ impl HalBasis {
 #[allow(clippy::too_many_arguments)]
 fn build_fitted_hal(
     r: &FitRequest<'_>,
-    w: &Weights,
+    weight_scale: f64,
+    scaled_weight_total: f64,
     classes: Option<&Classes>,
     basis: &HalBasis,
     cfg: &HalConfig,
@@ -1256,8 +1261,8 @@ fn build_fitted_hal(
             class_domain,
             class_counts,
             missing_classes,
-            weight_scale: w.scale,
-            scaled_weight_total: w.scaled_total,
+            weight_scale,
+            scaled_weight_total,
             workspace_bound_bytes: workspace_bound.max(basis.build_peak_bytes),
             elapsed_seconds: started.elapsed().as_secs_f64(),
             random_stream: r.random_stream,
@@ -1295,14 +1300,17 @@ fn nested_subset_weight(a: &BasisColumn, b: &BasisColumn, wa: f64, wb: f64) -> O
             }
         }
         (Some((fb1, cb1)), Some((fb2, cb2))) => {
-            if a.feature_a == b.feature_a && fb1 == fb2 {
-                if a.cut_a >= b.cut_a && cb1 >= cb2 {
-                    Some(wa)
-                } else if b.cut_a >= a.cut_a && cb2 >= cb1 {
-                    Some(wb)
-                } else {
-                    None
-                }
+            let (b_ca, b_cb) = if a.feature_a == b.feature_a && fb1 == fb2 {
+                (b.cut_a, cb2)
+            } else if a.feature_a == fb2 && fb1 == b.feature_a {
+                (cb2, b.cut_a)
+            } else {
+                return None;
+            };
+            if a.cut_a >= b_ca && cb1 >= b_cb {
+                Some(wa)
+            } else if b_ca >= a.cut_a && b_cb >= cb1 {
+                Some(wb)
             } else {
                 None
             }
@@ -1310,68 +1318,25 @@ fn nested_subset_weight(a: &BasisColumn, b: &BasisColumn, wa: f64, wb: f64) -> O
     }
 }
 
-fn dot_bitset_and(
-    a: &[u64],
-    b: &[u64],
-    values: &[f64],
-    word_sums: &[f64],
-    uniform_w: Option<f64>,
-) -> f64 {
-    if let Some(uw) = uniform_w {
-        let len = a.len().min(b.len());
-        let (ac, ar) = a[..len].as_chunks::<4>();
-        let (bc, br) = b[..len].as_chunks::<4>();
-        let mut c0 = 0u64;
-        let mut c1 = 0u64;
-        let mut c2 = 0u64;
-        let mut c3 = 0u64;
-        for (wa, wb) in ac.iter().zip(bc) {
-            c0 += u64::from((wa[0] & wb[0]).count_ones());
-            c1 += u64::from((wa[1] & wb[1]).count_ones());
-            c2 += u64::from((wa[2] & wb[2]).count_ones());
-            c3 += u64::from((wa[3] & wb[3]).count_ones());
-        }
-        for (&wa, &wb) in ar.iter().zip(br) {
-            c0 += u64::from((wa & wb).count_ones());
-        }
-        return (c0 + c1 + c2 + c3) as f64 * uw;
+#[inline]
+fn dot_bitset_and_uniform(a: &[u64], b: &[u64], uw: f64) -> f64 {
+    let len = a.len().min(b.len());
+    let (ac, ar) = a[..len].as_chunks::<4>();
+    let (bc, br) = b[..len].as_chunks::<4>();
+    let mut c0 = 0u64;
+    let mut c1 = 0u64;
+    let mut c2 = 0u64;
+    let mut c3 = 0u64;
+    for (wa, wb) in ac.iter().zip(bc) {
+        c0 += u64::from((wa[0] & wb[0]).count_ones());
+        c1 += u64::from((wa[1] & wb[1]).count_ones());
+        c2 += u64::from((wa[2] & wb[2]).count_ones());
+        c3 += u64::from((wa[3] & wb[3]).count_ones());
     }
-    let n = values.len();
-    let words = a.len().min(b.len());
-    let mut sum = 0.0;
-    for w_idx in 0..words {
-        let m = a[w_idx] & b[w_idx];
-        if m == 0 {
-            continue;
-        }
-        let mask = valid_word_mask(w_idx, words, n);
-        let w_sum = word_sums[w_idx];
-        if m == mask {
-            sum += w_sum;
-            continue;
-        }
-        let base = w_idx << 6;
-        let ones = m.count_ones();
-        let valid_ones = mask.count_ones();
-        if ones.saturating_mul(2) > valid_ones {
-            let mut inv = (!m) & mask;
-            let mut sub = 0.0;
-            while inv != 0 {
-                let tz = inv.trailing_zeros() as usize;
-                sub += values[base + tz];
-                inv &= inv - 1;
-            }
-            sum += w_sum - sub;
-        } else {
-            let mut cur = m;
-            while cur != 0 {
-                let tz = cur.trailing_zeros() as usize;
-                sum += values[base + tz];
-                cur &= cur - 1;
-            }
-        }
+    for (&wa, &wb) in ar.iter().zip(br) {
+        c0 += u64::from((wa & wb).count_ones());
     }
-    sum
+    (c0 + c1 + c2 + c3) as f64 * uw
 }
 
 struct ActiveGram {
@@ -1400,9 +1365,8 @@ impl ActiveGram {
         k: usize,
         basis: &mut HalBasis,
         wr_orig: &[f64],
-        weights: &[f64],
         w_word_sums: &[f64],
-        w_lut: Option<&[[f64; 16]]>,
+        w_lut: &[[f64; 16]],
         uniform_w: Option<f64>,
         live_bytes: &mut usize,
     ) -> Result<(), Failure> {
@@ -1438,24 +1402,14 @@ impl ActiveGram {
                 w_a,
                 basis.cols[kb].weight_sum,
             )
-            .unwrap_or_else(|| {
-                if uniform_w.is_none() {
-                    if let Some(lut) = w_lut {
-                        return dot_bitset_and_lut(
-                            &basis.cols[k].bits,
-                            &basis.cols[kb].bits,
-                            lut,
-                            w_word_sums,
-                        );
-                    }
-                }
-                dot_bitset_and(
+            .unwrap_or_else(|| match uniform_w {
+                Some(uw) => dot_bitset_and_uniform(&basis.cols[k].bits, &basis.cols[kb].bits, uw),
+                None => dot_bitset_and_lut(
                     &basis.cols[k].bits,
                     &basis.cols[kb].bits,
-                    weights,
+                    w_lut,
                     w_word_sums,
-                    uniform_w,
-                )
+                ),
             });
             row.push(g_ab);
             self.gram[b].push(g_ab);
@@ -1472,7 +1426,8 @@ impl ActiveGram {
 #[allow(clippy::too_many_arguments)]
 fn solve_gaussian_path(
     r: &FitRequest<'_>,
-    w: &Weights,
+    weight_scale: f64,
+    scaled_weight_total: f64,
     w_pos: &[f64],
     y_pos: &[f64],
     uniform_w: Option<f64>,
@@ -1515,20 +1470,21 @@ fn solve_gaussian_path(
     let mut live_bytes = base_bytes;
     let mut g_act: Vec<f64> = Vec::new();
     let mut w_word_sums: Vec<f64> = Vec::new();
-    fill_word_sums(w_pos, &mut w_word_sums);
     let mut w_lut: Vec<[f64; 16]> = Vec::new();
-    let lut_bytes = basis
-        .words
-        .saturating_mul(16)
-        .saturating_mul(std::mem::size_of::<[f64; 16]>());
-    let use_w_lut =
-        uniform_w.is_none() && live_bytes.saturating_add(lut_bytes) <= r.workspace_bytes;
-    if use_w_lut {
-        fill_nibble_lut(w_pos, &mut w_lut);
-    }
-    let w_lut_opt = use_w_lut.then_some(w_lut.as_slice());
+    let mut w_lut_cap_bytes = 0usize;
     let mut wr_word_sums: Vec<f64> = Vec::new();
     let mut wr_lut: Vec<[f64; 16]> = Vec::new();
+    let mut wr_lut_cap_bytes = 0usize;
+    let mut sub_gram_cap_bytes = 0usize;
+    let lut_bytes = nibble_lut_bytes(basis.words);
+    if m > 0 {
+        if uniform_w.is_none() {
+            charge_capacity(&mut live_bytes, &mut w_lut_cap_bytes, lut_bytes, r.workspace_bytes)?;
+            fill_word_sums(w_pos, &mut w_word_sums);
+            fill_nibble_lut(w_pos, &mut w_lut);
+        }
+        charge_capacity(&mut live_bytes, &mut wr_lut_cap_bytes, lut_bytes, r.workspace_bytes)?;
+    }
     let mut nz_init: Vec<(usize, f64)> = Vec::new();
     let mut sub_gram: Vec<f64> = Vec::new();
     let mut sub_g: Vec<f64> = Vec::new();
@@ -1559,7 +1515,8 @@ fn solve_gaussian_path(
                 } else {
                     outcomes.push(Ok(build_fitted_hal(
                         r,
-                        w,
+                        weight_scale,
+                        scaled_weight_total,
                         None,
                         basis,
                         cfg,
@@ -1591,10 +1548,7 @@ fn solve_gaussian_path(
         const MAX_ACTIVATE_PER_ITER: usize = 64;
         {
             fill_word_sums(&wr, &mut wr_word_sums);
-            let use_wr_lut = live_bytes.saturating_add(lut_bytes) <= r.workspace_bytes;
-            if use_wr_lut {
-                fill_nibble_lut(&wr, &mut wr_lut);
-            }
+            fill_nibble_lut(&wr, &mut wr_lut);
             let mut initial_viol: Vec<(f64, usize)> = Vec::new();
             for (k, &bk) in beta.iter().enumerate() {
                 if !gram_cache.in_set[k] {
@@ -1604,19 +1558,16 @@ fn solve_gaussian_path(
                             k,
                             basis,
                             &wr_orig,
-                            w_pos,
                             &w_word_sums,
-                            w_lut_opt,
+                            &w_lut,
                             uniform_w,
                             &mut live_bytes,
                         )?;
                     } else {
-                        let dot = if use_wr_lut {
-                            basis.cols[k].dot_slice_with_lut(&wr_lut, &wr_word_sums)
-                        } else {
-                            basis.cols[k].dot_slice_with_word_sums(&wr, &wr_word_sums)
-                        };
-                        let v = dot.abs() - lambda;
+                        let v = basis.cols[k]
+                            .dot_slice_with_lut(&wr_lut, &wr_word_sums)
+                            .abs()
+                            - lambda;
                         if v > 0.0 {
                             initial_viol.push((v, k));
                         }
@@ -1633,9 +1584,8 @@ fn solve_gaussian_path(
                     k,
                     basis,
                     &wr_orig,
-                    w_pos,
                     &w_word_sums,
-                    w_lut_opt,
+                    &w_lut,
                     uniform_w,
                     &mut live_bytes,
                 )?;
@@ -1685,14 +1635,7 @@ fn solve_gaussian_path(
                             continue;
                         }
                         let z = grad_a + wa * old_b;
-                        let next_b = {
-                            let s = soft_threshold(z, lambda);
-                            if s == 0.0 {
-                                0.0
-                            } else {
-                                s / (wa + l2)
-                            }
-                        };
+                        let next_b = soft_threshold_update(z, lambda, wa + l2);
                         let delta = next_b - old_b;
                         if delta != 0.0 {
                             beta[ka] = next_b;
@@ -1714,24 +1657,24 @@ fn solve_gaussian_path(
                     // flushing only the net coefficient delta back to full g_act once at the end.
                     const MAX_SUB_GRAM_DIM: usize = 512;
                     let s = nz_pos.len();
-                    let sub_gram_bytes = s
-                        .saturating_mul(s)
-                        .saturating_mul(std::mem::size_of::<f64>());
-                    let w_lut_bytes = if use_w_lut { lut_bytes } else { 0 };
-                    let can_use_sub_gram = s > 0
-                        && s * 4 < active_n * 3
-                        && s <= MAX_SUB_GRAM_DIM
-                        && live_bytes
-                            .saturating_add(w_lut_bytes)
-                            .saturating_add(sub_gram_bytes)
-                            <= r.workspace_bytes;
-                    if can_use_sub_gram {
+                    if s > 0 && s * 4 < active_n * 3 && s <= MAX_SUB_GRAM_DIM {
+                        let sub_bytes = s
+                            .saturating_mul(s)
+                            .saturating_mul(std::mem::size_of::<f64>());
+                        charge_capacity(
+                            &mut live_bytes,
+                            &mut sub_gram_cap_bytes,
+                            sub_bytes,
+                            r.workspace_bytes,
+                        )?;
                         sub_g.clear();
                         sub_w.clear();
                         sub_beta.clear();
                         sub_snap.clear();
                         sub_gram.clear();
-                        sub_gram.reserve(s * s);
+                        if sub_gram.capacity() < s * s {
+                            sub_gram.reserve_exact(s * s);
+                        }
                         for &a in &nz_pos {
                             let ka = gram_cache.cols[a];
                             sub_g.push(g_act[a]);
@@ -1757,14 +1700,7 @@ fn solve_gaussian_path(
                                 let old_b = sub_beta[i];
                                 let wa = sub_w[i];
                                 let z = (sub_g[i] - wa * intercept_delta) + wa * old_b;
-                                let next_b = {
-                                    let st = soft_threshold(z, lambda);
-                                    if st == 0.0 {
-                                        0.0
-                                    } else {
-                                        st / (wa + l2)
-                                    }
-                                };
+                                let next_b = soft_threshold_update(z, lambda, wa + l2);
                                 let delta = next_b - old_b;
                                 if delta != 0.0 {
                                     sub_beta[i] = next_b;
@@ -1816,14 +1752,7 @@ fn solve_gaussian_path(
                                 let old_b = beta[ka];
                                 let wa = gram_cache.w_sum[a];
                                 let z = (g_act[a] - wa * intercept_delta) + wa * old_b;
-                                let next_b = {
-                                    let st = soft_threshold(z, lambda);
-                                    if st == 0.0 {
-                                        0.0
-                                    } else {
-                                        st / (wa + l2)
-                                    }
-                                };
+                                let next_b = soft_threshold_update(z, lambda, wa + l2);
                                 let delta = next_b - old_b;
                                 if delta != 0.0 {
                                     beta[ka] = next_b;
@@ -1873,10 +1802,7 @@ fn solve_gaussian_path(
             }
 
             fill_word_sums(&wr, &mut wr_word_sums);
-            let use_wr_lut = live_bytes.saturating_add(lut_bytes) <= r.workspace_bytes;
-            if use_wr_lut {
-                fill_nibble_lut(&wr, &mut wr_lut);
-            }
+            fill_nibble_lut(&wr, &mut wr_lut);
             let wr_abs_sum: f64 = wr.iter().map(|v| v.abs()).sum();
             let g0 = wr.iter().sum::<f64>().abs();
             let mut absolute = g0;
@@ -1892,11 +1818,7 @@ fn solve_gaussian_path(
                     if gram_cache.in_set[k] != included {
                         continue;
                     }
-                    let s = if use_wr_lut {
-                        col.dot_slice_with_lut(&wr_lut, &wr_word_sums)
-                    } else {
-                        col.dot_slice_with_word_sums(&wr, &wr_word_sums)
-                    };
+                    let s = col.dot_slice_with_lut(&wr_lut, &wr_word_sums);
                     match coeff_kkt_violation(s, beta[k], lambda, l2, wr_abs_sum) {
                         Ok((violation, scale)) => {
                             absolute = absolute.max(violation);
@@ -1926,9 +1848,8 @@ fn solve_gaussian_path(
                     k,
                     basis,
                     &wr_orig,
-                    w_pos,
                     &w_word_sums,
-                    w_lut_opt,
+                    &w_lut,
                     uniform_w,
                     &mut live_bytes,
                 )?;
@@ -1957,7 +1878,8 @@ fn solve_gaussian_path(
                 if emit_this {
                     outcomes.push(Ok(build_fitted_hal(
                         r,
-                        w,
+                        weight_scale,
+                        scaled_weight_total,
                         None,
                         basis,
                         cfg,
@@ -2021,7 +1943,8 @@ fn logistic_objective(
 #[allow(clippy::too_many_arguments)]
 fn solve_logistic_path(
     r: &FitRequest<'_>,
-    w: &Weights,
+    weight_scale: f64,
+    scaled_weight_total: f64,
     w_pos: &[f64],
     y_pos: &[f64],
     classes: &Classes,
@@ -2053,10 +1976,8 @@ fn solve_logistic_path(
     let mut trial_beta = vec![0.0; m];
     let mut col_dot_g = vec![0.0; m];
     let mut col_h_diag: Vec<f64> = Vec::new();
-    let mut g_word_sums: Vec<f64> = Vec::new();
-    let mut h_word_sums: Vec<f64> = Vec::new();
-    let mut h_lut: Vec<[f64; 16]> = Vec::new();
-    let mut g_lut: Vec<[f64; 16]> = Vec::new();
+    let mut word_sums: Vec<f64> = Vec::new();
+    let mut scratch_lut: Vec<[f64; 16]> = Vec::new();
     let mut work_cols: Vec<usize> = Vec::new();
     let mut gram_cols: Vec<usize> = Vec::new();
     let mut h_gram_vec: Vec<f64> = Vec::new();
@@ -2068,10 +1989,13 @@ fn solve_logistic_path(
     let mut work_init_b: Vec<f64> = Vec::new();
     let mut work_nz: Vec<usize> = Vec::new();
     let mut live_bytes = base_bytes;
-    let lut_bytes = basis
-        .words
-        .saturating_mul(16)
-        .saturating_mul(std::mem::size_of::<[f64; 16]>());
+    let mut lut_cap_bytes = 0usize;
+    let mut work_gram_cap_bytes = 0usize;
+    let mut h_gram_cap_bytes = 0usize;
+    let lut_bytes = nibble_lut_bytes(basis.words);
+    if m > 0 {
+        charge_capacity(&mut live_bytes, &mut lut_cap_bytes, lut_bytes, r.workspace_bytes)?;
+    }
     let mut outcomes = Vec::with_capacity(if keep_last_only { 1 } else { penalties.len() });
 
     const MAX_LOGISTIC_ACTIVATE_PER_ITER: usize = 64;
@@ -2114,7 +2038,8 @@ fn solve_logistic_path(
                 } else {
                     outcomes.push(Ok(build_fitted_hal(
                         r,
-                        w,
+                        weight_scale,
+                        scaled_weight_total,
                         Some(classes),
                         basis,
                         cfg,
@@ -2145,7 +2070,8 @@ fn solve_logistic_path(
             for i in 0..n {
                 g_vec[i] = w_pos[i] * (y_pos[i] - sigmoid(eta[i]));
             }
-            fill_word_sums(&g_vec, &mut g_word_sums);
+            fill_word_sums(&g_vec, &mut word_sums);
+            fill_nibble_lut(&g_vec, &mut scratch_lut);
             let mut initial_viol: Vec<(f64, usize)> = Vec::new();
             for k in 0..m {
                 if !active[k] {
@@ -2155,7 +2081,7 @@ fn solve_logistic_path(
                         active_list.push(k);
                     } else {
                         let v = basis.cols[k]
-                            .dot_slice_with_word_sums(&g_vec, &g_word_sums)
+                            .dot_slice_with_lut(&scratch_lut, &word_sums)
                             .abs()
                             - lambda;
                         if v > 0.0 {
@@ -2200,15 +2126,14 @@ fn solve_logistic_path(
             let mut absolute = g0;
             let mut relative = g0 / (1.0 + g_abs_sum);
             let mut numeric_err = None;
-            let use_g_lut = active_list.len() >= 16
-                && live_bytes.saturating_add(lut_bytes) <= r.workspace_bytes;
+            let use_g_lut = active_list.len() >= 16;
             if use_g_lut {
-                fill_word_sums(&g_vec, &mut g_word_sums);
-                fill_nibble_lut(&g_vec, &mut g_lut);
+                fill_word_sums(&g_vec, &mut word_sums);
+                fill_nibble_lut(&g_vec, &mut scratch_lut);
             }
             for &k in &active_list {
                 let s = if use_g_lut {
-                    basis.cols[k].dot_slice_with_lut(&g_lut, &g_word_sums)
+                    basis.cols[k].dot_slice_with_lut(&scratch_lut, &word_sums)
                 } else {
                     basis.cols[k].dot_slice(&g_vec)
                 };
@@ -2247,21 +2172,14 @@ fn solve_logistic_path(
                     g_abs_sum += gi.abs();
                     h_sum += hi;
                 }
-                fill_word_sums(&g_vec, &mut g_word_sums);
-                let use_g_lut_full = live_bytes.saturating_add(lut_bytes) <= r.workspace_bytes;
-                if use_g_lut_full {
-                    fill_nibble_lut(&g_vec, &mut g_lut);
-                }
+                fill_word_sums(&g_vec, &mut word_sums);
+                fill_nibble_lut(&g_vec, &mut scratch_lut);
                 let g0_full = g_sum.abs();
                 absolute = g0_full;
                 relative = g0_full / (1.0 + g_abs_sum);
                 let mut to_activate: Vec<(f64, usize)> = Vec::new();
                 for (k, col) in basis.cols.iter().enumerate() {
-                    let s = if use_g_lut_full {
-                        col.dot_slice_with_lut(&g_lut, &g_word_sums)
-                    } else {
-                        col.dot_slice_with_word_sums(&g_vec, &g_word_sums)
-                    };
+                    let s = col.dot_slice_with_lut(&scratch_lut, &word_sums);
                     col_dot_g[k] = s;
                     match coeff_kkt_violation(s, beta[k], lambda, l2, g_abs_sum) {
                         Ok((violation, scale)) => {
@@ -2325,23 +2243,30 @@ fn solve_logistic_path(
             }
 
             let s = work_cols.len();
-            let gram_bytes = s
-                .saturating_mul(s)
-                .saturating_mul(std::mem::size_of::<f64>())
-                .saturating_add(n.saturating_mul(std::mem::size_of::<f64>()));
-            let use_gram = s > 0
-                && s <= MAX_LOGISTIC_GRAM_DIM
-                && live_bytes.saturating_add(gram_bytes) <= r.workspace_bytes;
-
             let mut d0 = 0.0_f64;
             let mut used_reused_gram = false;
             if s == 0 {
                 d0 = g_sum / h_sum.max(1e-12);
-            } else if use_gram {
+            } else if s <= MAX_LOGISTIC_GRAM_DIM {
                 // Exact Gram-space proximal-Newton quadratic solver in L1/L2 cache.
                 // Reuse the cached Hessian-Gram matrix (exact chord-Newton) when the
                 // working set is unchanged and diagonal Hessian weights shifted by <= 25%,
                 // always paired with the exact current gradient and Armijo line search.
+                let gram_bytes = s
+                    .saturating_mul(s)
+                    .saturating_mul(std::mem::size_of::<f64>());
+                charge_capacity(
+                    &mut live_bytes,
+                    &mut work_gram_cap_bytes,
+                    gram_bytes,
+                    r.workspace_bytes,
+                )?;
+                charge_capacity(
+                    &mut live_bytes,
+                    &mut h_gram_cap_bytes,
+                    n.saturating_mul(std::mem::size_of::<f64>()),
+                    r.workspace_bytes,
+                )?;
                 let can_reuse_gram = gram_valid
                     && gram_reuse_count < 4
                     && gram_cols == work_cols
@@ -2364,22 +2289,15 @@ fn solve_logistic_path(
                     gram_reuse_count += 1;
                     used_reused_gram = true;
                 } else {
-                    fill_word_sums(&h_vec, &mut h_word_sums);
-                    let use_h_lut = live_bytes
-                        .saturating_add(gram_bytes)
-                        .saturating_add(lut_bytes)
-                        <= r.workspace_bytes;
-                    if use_h_lut {
-                        fill_nibble_lut(&h_vec, &mut h_lut);
-                    }
+                    fill_word_sums(&h_vec, &mut word_sums);
+                    fill_nibble_lut(&h_vec, &mut scratch_lut);
                     work_h_diag.clear();
                     for &k in &work_cols {
-                        let hk = if use_h_lut {
-                            basis.cols[k].dot_slice_with_lut(&h_lut, &h_word_sums)
-                        } else {
-                            basis.cols[k].dot_slice_with_word_sums(&h_vec, &h_word_sums)
-                        };
-                        work_h_diag.push(hk);
+                        work_h_diag.push(basis.cols[k].dot_slice_with_lut(&scratch_lut, &word_sums));
+                    }
+                    work_gram.clear();
+                    if work_gram.capacity() < s * s {
+                        work_gram.reserve_exact(s * s);
                     }
                     work_gram.resize(s * s, 0.0);
                     for a in 0..s {
@@ -2395,22 +2313,12 @@ fn solve_logistic_path(
                             let col_b = &basis.cols[kb];
                             let hab = nested_subset_weight(col_a, col_b, ha, work_h_diag[b])
                                 .unwrap_or_else(|| {
-                                    if use_h_lut {
-                                        dot_bitset_and_lut(
-                                            &col_a.bits,
-                                            &col_b.bits,
-                                            &h_lut,
-                                            &h_word_sums,
-                                        )
-                                    } else {
-                                        dot_bitset_and(
-                                            &col_a.bits,
-                                            &col_b.bits,
-                                            &h_vec,
-                                            &h_word_sums,
-                                            None,
-                                        )
-                                    }
+                                    dot_bitset_and_lut(
+                                        &col_a.bits,
+                                        &col_b.bits,
+                                        &scratch_lut,
+                                        &word_sums,
+                                    )
                                 });
                             work_gram[a * s + b] = hab;
                             work_gram[b * s + a] = hab;
@@ -2419,6 +2327,9 @@ fn solve_logistic_path(
                     gram_cols.clear();
                     gram_cols.extend_from_slice(&work_cols);
                     h_gram_vec.clear();
+                    if h_gram_vec.capacity() < n {
+                        h_gram_vec.reserve_exact(n);
+                    }
                     h_gram_vec.extend_from_slice(&h_vec);
                     gram_h_sum = h_sum;
                     gram_valid = true;
@@ -2427,7 +2338,8 @@ fn solve_logistic_path(
 
                 let inv_h_sum = 1.0 / gram_h_sum.max(1e-12);
                 d0 = g_sum * inv_h_sum;
-                let inner_tol = (relative * 0.01).clamp(tol * 0.02, 5e-4);
+                let lo = tol * 0.02;
+                let inner_tol = (relative * 0.01).clamp(lo, lo.max(5e-4));
                 let inner_limit = 600usize;
                 let mut sweep = 0usize;
                 while sweep < inner_limit {
@@ -2445,14 +2357,7 @@ fn solve_logistic_path(
                             continue;
                         }
                         let z = grad_a + ha * cur_b;
-                        let next_b = {
-                            let st = soft_threshold(z, lambda);
-                            if st == 0.0 {
-                                0.0
-                            } else {
-                                st / (ha + l2).max(1e-12)
-                            }
-                        };
+                        let next_b = soft_threshold_update(z, lambda, (ha + l2).max(1e-12));
                         let delta = next_b - cur_b;
                         if delta != 0.0 {
                             work_b[a] = next_b;
@@ -2481,14 +2386,7 @@ fn solve_logistic_path(
                                 let cur_b = work_b[a];
                                 let ha = work_h_diag[a];
                                 let z = (work_r[a] - ha * d0) + ha * cur_b;
-                                let next_b = {
-                                    let st = soft_threshold(z, lambda);
-                                    if st == 0.0 {
-                                        0.0
-                                    } else {
-                                        st / (ha + l2).max(1e-12)
-                                    }
-                                };
+                                let next_b = soft_threshold_update(z, lambda, (ha + l2).max(1e-12));
                                 let delta = next_b - cur_b;
                                 if delta != 0.0 {
                                     work_b[a] = next_b;
@@ -2549,14 +2447,7 @@ fn solve_logistic_path(
                         let h_k = col_h_diag[pos];
                         let cur_b = beta[k] + d_beta[k];
                         let z = rh_k + h_k * cur_b;
-                        let next_b = {
-                            let st = soft_threshold(z, lambda);
-                            if st == 0.0 {
-                                0.0
-                            } else {
-                                st / (h_k + l2).max(1e-12)
-                            }
-                        };
+                        let next_b = soft_threshold_update(z, lambda, (h_k + l2).max(1e-12));
                         let delta = next_b - cur_b;
                         if delta != 0.0 {
                             d_beta[k] += delta;
@@ -2646,7 +2537,8 @@ fn solve_logistic_path(
                 if emit_this {
                     outcomes.push(Ok(build_fitted_hal(
                         r,
-                        w,
+                        weight_scale,
+                        scaled_weight_total,
                         Some(classes),
                         basis,
                         cfg,
@@ -2752,12 +2644,7 @@ mod tests {
                     indices: None,
                 };
                 let expected = naive_dot_bits(bits, &values);
-                let got_ws = col.dot_slice_with_word_sums(&values, &word_sums);
                 let got_lut = col.dot_slice_with_lut(&lut, &word_sums);
-                assert!(
-                    (got_ws - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
-                    "n={n}: ws={got_ws} expected={expected}"
-                );
                 assert!(
                     (got_lut - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
                     "n={n}: lut={got_lut} expected={expected}"
@@ -2767,12 +2654,7 @@ mod tests {
             for a in &patterns {
                 for b in &patterns {
                     let expected = naive_dot_and(a, b, &values);
-                    let got_and = dot_bitset_and(a, b, &values, &word_sums, None);
                     let got_lut = dot_bitset_and_lut(a, b, &lut, &word_sums);
-                    assert!(
-                        (got_and - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
-                        "n={n}: and={got_and} expected={expected}"
-                    );
                     assert!(
                         (got_lut - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
                         "n={n}: and_lut={got_lut} expected={expected}"
@@ -2781,7 +2663,7 @@ mod tests {
                     // Uniform-weight popcnt path.
                     let uw = 0.25;
                     let u_expected = naive_dot_and(a, b, &vec![uw; n]);
-                    let u_got = dot_bitset_and(a, b, &[], &[], Some(uw));
+                    let u_got = dot_bitset_and_uniform(a, b, uw);
                     assert!((u_got - u_expected).abs() <= 1e-12 * (1.0 + u_expected.abs()));
                 }
             }

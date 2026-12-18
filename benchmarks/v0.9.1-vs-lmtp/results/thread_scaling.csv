@@ -1,0 +1,5 @@
+workload,preset,n,p,folds,inner_folds,threads,wall_s,speedup_vs_t1,parity
+thread_scaling_xbart5_n2k_p30,five_fam_xbart,2000,30,5,5,1,86.36,1.00,BIT_IDENTICAL
+thread_scaling_xbart5_n2k_p30,five_fam_xbart,2000,30,5,5,5,17.74,4.87,BIT_IDENTICAL
+thread_scaling_xbart5_n2k_p30,five_fam_xbart,2000,30,5,5,7,13.51,6.39,BIT_IDENTICAL
+thread_scaling_xbart5_n2k_p30,five_fam_xbart,2000,30,5,5,10,9.79,8.82,BIT_IDENTICAL

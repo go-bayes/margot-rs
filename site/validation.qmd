@@ -1,11 +1,11 @@
 ---
 title: "Technical Appendix: Validation, Performance & Development"
-subtitle: "Interval coverage with v0.9.0 and earlier comparisons with R"
+subtitle: "Interval coverage, multi-regime v0.9.1 benchmarks against R lmtp, and scaling"
 ---
 
 How often do confidence intervals include the true effect? With `margot-rs` 0.9.0, we examined [coverage for each outcome](#coverage-090) and [coverage for both outcomes together](#do-both-intervals-include-their-targets-in-the-same-study). We also report [earlier simulations with 0.3.0](#earlier-simulations-with-version-0.3.0). The simulations used different designs and learners. We therefore cannot attribute changes in coverage to the software version alone.
 
-We used `margot-rs` 0.5.0 for the [comparison with R `lmtp` 1.5.4](#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0). We measured speed and memory use on 10-core and 16-core Apple Silicon workstations (`arm64` macOS, Rust `1.94`–`1.96`, R `4.6.2`, `lmtp >= 1.5.0`, `ife >= 0.2.0`). We have yet to measure throughput on x86-64 Linux.
+We report a new [multi-regime `v0.9.1` comparison with R `lmtp` 1.5.4](#multi-regime-comparison-with-r-lmtp-1.5.4-v0.9.1) across discrete, wide, multi-outcome, continuous-shift, survival, and nested target-trial clustered designs, together with the [archived `v0.5.0` accuracy and 40k scaling comparison](#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0). We measured speed and memory use on 10-core and 16-core Apple Silicon workstations (`arm64` macOS, Rust `1.94`–`1.96`, R `4.6.2`, `lmtp 1.5.4`, `ife 0.2.5`). We have yet to measure throughput on x86-64 Linux.
 
 ## 1. Independent estimator parity
 
@@ -106,7 +106,42 @@ We tested response rescaling, response translation, extreme covariate offsets an
 
 Live `SIGKILL` tests across four interruption boundaries (pre-publish backup, partial CSV retirement during `publishing`, post-`committed` cleanup and fresh `overwrite = FALSE` runs) plus mid-batch Rust checkpoint interruptions reproduced bit-identical estimates and CSV digests on resume. `margot-rs prune-law-store --stale-builds` verified full frame SHA-256 digests and preserved truncated or checksum-damaged files while removing valid stale-build frames.
 
-## 5. Head-to-head comparison with R `lmtp 1.5.4` (`v0.5.0`)
+## 5. Multi-regime comparison with R `lmtp 1.5.4` (`v0.9.1`) {#multi-regime-comparison-with-r-lmtp-1.5.4-v0.9.1}
+
+To benchmark every major workflow shipped through `v0.9.1` on identical synthetic cohorts, we compared `margotrs 0.9.1` (`margot-rs 0.9.1`, `trees_4fam` and `five_fam_xbart` at matched 5 threads and 14 workstation threads) against CRAN `lmtp 1.5.4` (`SuperLearner 2.0.42` with `SL.mean`, `SL.glmnet 5.2`, `SL.ranger 0.18.0`, and `SL.xgboost 3.2.1.1`; 5 `future::multisession` outer-fold workers with single-threaded learners) under R `4.6.2` on a 16-core Apple Silicon workstation (`arm64` macOS). Peak memory is summed across the entire process group and descendant workers (`measure_rss.py`, 50 ms polling). Reproducible scripts, raw CSVs, and software provenance live in [`benchmarks/v0.9.1-vs-lmtp/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.9.1-vs-lmtp).
+
+| Regime (paired SDR contrast) | R `lmtp 1.5.4` (5 workers) | `margotrs 0.9.1` `five_fam_xbart` (5 / 14 thr) | `margotrs 0.9.1` `trees_4fam` (5 / 14 thr) | Speedup (5 / 14 thr) | Peak RAM reduction (5 / 14 thr) | Estimate (SE): `lmtp` vs `XBART` |
+|:--|:--|:--|:--|---:|---:|:--|
+| Discrete LMTP ($N = 5\text{k}, p = 51$, 5×5) | `411.2 s` · `12.49 GiB` | `37.7 s` (`0.28 GiB`) / `17.8 s` (`0.42 GiB`) | `29.3 s` (`0.27 GiB`) / `14.0 s` (`0.41 GiB`) | `11×–14×` / `23×–29×` | `44×–46×` / `30×–31×` | `+0.370 (0.020)` vs `+0.376 (0.025)` |
+| Discrete LMTP ($N = 10\text{k}, p = 51$, 5×5) | `919.1 s` · `18.53 GiB` | `57.9 s` (`0.38 GiB`) / `27.4 s` (`0.60 GiB`) | `45.1 s` (`0.38 GiB`) / `21.5 s` (`0.60 GiB`) | `16×–20×` / `34×–43×` | `48×–49×` / `31×` | `+0.369 (0.016)` vs `+0.377 (0.017)` |
+| Wide design ($N = 5\text{k}, p = 250$, 5×3) | `728.9 s` · `15.02 GiB` | `72.8 s` (`0.46 GiB`) / `37.1 s` (`0.58 GiB`) | `51.4 s` (`0.46 GiB`) / `26.7 s` (`0.60 GiB`) | `10×–14×` / `20×–27×` | `32×–33×` / `25×–26×` | `+0.327 (0.019)` vs `+0.351 (0.025)` |
+| Multi-outcome ($M = 10, N = 2\text{k}$, 5×5) | `1,629.9 s` · `7.25 GiB` | `109.3 s` (`0.21 GiB`) / `44.7 s` (`0.31 GiB`) | `43.4 s` (`0.20 GiB`) / `19.2 s` (`0.29 GiB`) | `15×–38×` / `36×–85×` | `35×–36×` / `23×–25×` | `+0.346 (0.025)` vs `+0.324 (0.044)` |
+| Continuous shift ($N = 5\text{k}, p = 50$, 5×3) | `257.6 s` · `12.25 GiB` | `13.3 s` (`0.25 GiB`) / `7.2 s` (`0.31 GiB`) | `9.6 s` (`0.24 GiB`) / `5.1 s` (`0.30 GiB`) | `19×–27×` / `36×–51×` | `49×–52×` / `39×–40×` | `+0.208 (0.010)` vs `+0.204 (0.010)` |
+| Discrete survival ($N = 2.5\text{k}, \tau = 4$, 5×3) | `873.9 s` · `6.58 GiB` | `30.9 s` (`0.23 GiB`) / `14.1 s` (`0.29 GiB`) | `14.6 s` (`0.24 GiB`) / `7.4 s` (`0.28 GiB`) | `28×–60×` / `62×–118×` | `28×–29×` / `23×–24×` | `-0.071 (0.045)` vs `-0.063 (0.052)` |
+| Nested clustered ($1\text{k}$ clusters × 4, 5×3) | `197.1 s` · `9.80 GiB` | `11.7 s` (`0.24 GiB`) / `6.2 s` (`0.29 GiB`) | `8.0 s` (`0.22 GiB`) / `4.6 s` (`0.28 GiB`) | `17×–25×` / `32×–43×` | `41×–44×` / `33×–35×` | `+0.318 (0.028)` vs `+0.321 (0.029)` |
+
+Across all seven regimes, `margotrs 0.9.1` and CRAN `lmtp 1.5.4` return broadly aligned point estimates, with `margotrs` reporting equal or wider standard errors across the seven synthetic regimes (reflecting different learner stacks), while `margotrs` runs **10×–60× faster at matched 5 threads** (**20×–118× faster at 14 threads**) in **23×–52× less peak RAM**. The largest single-run gain appears in discrete-time survival (`62×–118×` faster at 14 threads), where `margot-rs` fits shared exposure and censoring trees once across all four horizons rather than refitting separate chains per horizon and arm.
+
+![Multi-regime wall time and peak RAM comparison: margotrs 0.9.1 (five_fam_xbart at 5 and 14 threads) versus CRAN lmtp 1.5.4 (5 workers) across seven LMTP regimes.](assets/fig_v091_vs_lmtp_regimes.png)
+
+### Bit-identical throughput gains from `v0.9.0` to `v0.9.1`
+
+Compared head-to-head against `v0.9.0` on a 10-core Apple Silicon workstation (`arm64` macOS, 10 threads; recorded in `benchmarks/v0.9.1-vs-lmtp/results/v090_vs_v091.csv` and `results/thread_scaling.csv`), `v0.9.1` cuts wall time by **1.13×–1.39×** across tree, XBART, wide (`p = 250–500`), continuous, and multi-outcome workloads while fixing thread-budget oversubscription in `run-survival` (−9.9% CPU-seconds). Every workload and thread count (`1, 5, 7, 10`) produced byte-for-byte identical CSV estimates, standard errors, and weights:
+
+| Workload (10 threads, Apple Silicon arm64) | `v0.9.0` | `v0.9.1` | Speedup | CPU-s change | CSV parity |
+|:--|---:|---:|---:|---:|:--|
+| `W1` `trees_4fam` ($N = 20\text{k}, p = 50$, 5×5) | 68.97 s | **49.65 s** | **1.39×** | −20.7% | Bit-identical |
+| `W2` `five_fam_xbart` ($N = 20\text{k}, p = 50$, 5×5) | 77.70 s | **57.34 s** | **1.36×** | −18.6% | Bit-identical |
+| `W3` Wide `trees_4fam` ($N = 20\text{k}, p = 250$, 5×3) | 110.92 s | **80.45 s** | **1.38×** | −21.5% | Bit-identical |
+| `W4` Multi-outcome ($M = 10$, 2 policies, $N = 5\text{k}$) | 104.56 s | **92.84 s** | **1.13×** | −6.7% | Bit-identical |
+| `W5` Continuous shift ($N = 10\text{k}, p = 50$, `five_fam_xbart`) | 30.54 s | **26.35 s** | **1.16×** | −1.3% | Bit-identical |
+| `W6` Survival ($N = 10\text{k}, \tau = 6$, 10-core host) | 25.19 s | **24.95 s** | **1.01×** | −9.9% | Bit-identical |
+| `W7` `six_fam_hal` ($N = 3\text{k}, p = 30$, 5×3) | 114.64 s | **110.60 s** | **1.04×** | −0.0% | Bit-identical |
+| `W8` Wide stress ($N = 20\text{k}, p = 500$, 5×3) | 223.06 s | **192.96 s** | **1.16×** | −20.9% | Bit-identical |
+
+![Bit-identical wall-time speedups from v0.9.0 to v0.9.1 across eight workloads (Panel A) and strong thread scaling from 1 to 10 threads on N = 2,000, p = 30, five_fam_xbart (Panel B).](assets/fig_v091_speedup.png)
+
+## 6. Head-to-head comparison with R `lmtp 1.5.4` (`v0.5.0`) {#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0}
 
 To give R users a direct comparison on identical synthetic data, we compared complete workflows for `margotrs 0.5.0` (`margot-rs 0.5.0`, `exposure_nonlinear` and `observation_nonlinear`, with both `trees_4fam` and `five_fam_xbart`; learner compositions are documented in the [Reference](reference.qmd)) against R `lmtp 1.5.4` (`SuperLearner 2.0.42` with `SL.mean`, `SL.glmnet` (`glmnet 5.2`), `SL.ranger` (`ranger 0.18.0`), and `SL.xgboost` (`xgboost 3.2.1.1`)) under R `4.6.2` on Apple Silicon (`arm64` macOS). Both engines ran 5 outer cross-fitting folds, 5 inner SuperLearner folds, and untrimmed weights (`trim = 1.0`). Because R `lmtp` parallelises across outer cross-fitting folds (one worker per fold, so additional workers sit idle), R `lmtp` ran with 5 `future::multisession` workers and single-threaded nuisance learners (`R_RANGER_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`, `MKL_NUM_THREADS=1`, `RCPP_PARALLEL_NUM_THREADS=1`). Weighted centred influence-function Wald intervals were computed for R `lmtp` contrasts to ensure consistent finite-sample weighting. Reproducible synthetic benchmark scripts and summary CSVs live in [`benchmarks/v0.5.0-vs-lmtp/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.5.0-vs-lmtp).
 
@@ -149,8 +184,8 @@ Two structural differences explain the gap. First, parallel `multisession` worke
 
 ![Speedup and memory reduction factors of margotrs 0.5.0 over R lmtp 1.5.4](assets/fig4_speedup_memory_ratios.png)
 
-## 6. Development and AI-assisted engineering disclosure
+## 7. Development and AI-assisted engineering disclosure
 
 `margot-rs` was conceived and directed by Joseph Bulbulia to make outcome-wide longitudinal causal inference practical on local research workstations without compromising Robins–Hernán identification rules or `lmtp` interoperability.
 
-The Rust engine, R client, and test suites were developed and refined from `v0.1.0` through `v0.9.0` through an iterative multi-model engineering workflow combining frontier models from Google (Gemini), Anthropic (Claude), and OpenAI (GPT / Codex families). Across structured review iterations, independent reviewers audited source code, numerical stability, concurrency, crash recovery, and benchmark evidence, and proposed targeted simplifications to remove unnecessary complexity. Every methodological, numerical, and performance claim reported in this documentation rests on executable Rust and R regression suites, independent reference implementations, and Monte Carlo simulations.
+The Rust engine, R client, and test suites were developed and refined from `v0.1.0` through `v0.9.1` through an iterative multi-model engineering workflow combining frontier models from Google (Gemini), Anthropic (Claude), and OpenAI (GPT / Codex families). Across structured review iterations, independent reviewers audited source code, numerical stability, concurrency, crash recovery, and benchmark evidence, and proposed targeted simplifications to remove unnecessary complexity. Every methodological, numerical, and performance claim reported in this documentation rests on executable Rust and R regression suites, independent reference implementations, and Monte Carlo simulations.

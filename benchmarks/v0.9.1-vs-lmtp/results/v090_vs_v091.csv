@@ -1,0 +1,9 @@
+workload,label,base_wall_s,v091_wall_s,speedup,base_cpu_s,v091_cpu_s,cpu_pct_change,parity
+W1_trees4_20k_p50_t10,"Trees 4-fam (N=20k, p=50)",68.97,49.65,1.39,550.83,436.55,-20.7,BIT_IDENTICAL
+W2_xbart5_20k_p50_t10,"Five-fam XBART (N=20k, p=50)",77.70,57.34,1.36,646.23,525.91,-18.6,BIT_IDENTICAL
+W3_wide_20k_p250_t10,"Wide design (N=20k, p=250)",110.92,80.45,1.38,778.17,610.83,-21.5,BIT_IDENTICAL
+W4_multi_5k_m10_2pol_t10,"Multi-outcome (M=10, 2 policies)",104.56,92.84,1.13,919.88,858.43,-6.7,BIT_IDENTICAL
+W5_cont_10k_p50_t10,"Continuous shift (N=10k, p=50)",30.54,26.35,1.16,244.22,241.04,-1.3,BIT_IDENTICAL
+W6_surv_10k_tau6_t10,"Survival 10-core (N=10k, tau=6)",25.19,24.95,1.01,385.03,347.00,-9.9,BIT_IDENTICAL
+W7_hal6_3k_p30_t10,"Six-fam HAL (N=3k, p=30)",114.64,110.60,1.04,880.93,880.50,-0.0,BIT_IDENTICAL
+W8_wide_20k_p500_t10,"Wide stress (N=20k, p=500)",223.06,192.96,1.16,1506.02,1191.27,-20.9,BIT_IDENTICAL

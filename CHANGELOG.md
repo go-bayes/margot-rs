@@ -4,6 +4,18 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
+## [0.9.1] - 2026-12-18
+
+### Changed
+- **Bit-identical tree, ordinal, and parallel scheduling speedups (`margot-learners`, `margot-engine`, PR #31):**
+  - Reused split-scan suffix and histogram block scratch buffers across calls (`arena.rs`, `xbart.rs`), added a sparse bitmask touched-bin categorical splitting path for tiny forest nodes (`rows.len() <= 64`), halved categorical forest scratch memory (`f64`-only class mass), specialised `GiniScan` reset/gain and `scan_feature_split` for `k = 2..=4` classes with empty-bin skipping, upgraded wide column-major scalar histogram accumulation to 1024-row tiled bounds-free 4-way unrolling (`accumulate_4way`) with a register fast path for binary features, and short-circuited `exp_negative(0.0)` with inlined `softmax`/`normalise` (`link.rs`).
+  - Added workspace-admitted row pre-scaling and skipped identically zero `j+1..m` Jacobian entries in the dense proportional-odds Hessian loop (`ordinal.rs`, `fit.rs`).
+  - Replaced unbalanced outer-fold `threads = 1` + shared-budget dispatch with fair per-worker thread shares (`map_ordered_with_worker_shares`), RAII idle-core lending (`ScopeLender`) with cooperative debt handback (`ThreadBudget::is_in_debt`), longest-processing-time-first dispatch with exact canonical replay, and `outer_workers`-scaled flattened inner-fold byte caps (`ensemble.rs`, `multi_wave.rs`, `batch.rs`).
+  - Fixed thread-budget oversubscription in `run-survival` (`survival.rs`) so `--threads N` is strictly respected while reducing total CPU-seconds by ~10%.
+  - Delivers 1.13×–1.39× wall-time speedups across discrete, XBART, wide (`p = 250–500`), continuous, and multi-outcome workloads with byte-for-byte identical CSV estimates, standard errors, and weights.
+- **Web documentation, runnable tutorials, clarifying figures, and `v0.9.1` vs `lmtp 1.5.4` benchmarks (PR #30 & `v0.9.1`):**
+  - Added eight clarifying tutorial figures (six reproducible 300-dpi PNGs generated against compiled `margot-rs` plus two schematic SVGs), runnable end-to-end tutorials across all main documentation pages, `five_fam_xbart` recommended default guidance, positivity reading guide, and refreshed multi-regime `v0.9.1` vs CRAN `lmtp 1.5.4` benchmarks in `benchmarks/v0.9.1-vs-lmtp/`.
+
 ## [0.9.0] - 2026-12-13
 
 * The engine now stops when no observed outcome supports an assigned exposure path. For discrete exposures it also checks that training folds contain responses at the required exposure levels. A passing check cannot establish support for every history.

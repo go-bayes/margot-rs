@@ -1,6 +1,6 @@
 {
   "title": "margot-rs: Pure-Rust Longitudinal Modified Treatment Policy (LMTP) Estimation Engine",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "upload_type": "software",
   "license": "MIT",
   "creators": [

@@ -4,6 +4,22 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
+## [0.10.0] - 2026-12-18
+
+### Added
+- **Survival baseline policy heterogeneity (`margot-sdr`, `margot-engine`, `r/margotrs`, PR #33):**
+  - Enabled `--report-detail scores` on `run-survival` and streaming `--include-scores` projection for `survival_paired` and `survival_single_arm` reports in `margot-rs inspect`.
+  - Extended `margotrs_lmtp_survival()` and `margotrs_scores()` to retain and extract participant-level scores for `cumulative_incidence`, `survival`, `event_free`, `rmtl`, and `rmst` (paired, single-arm, and cross-fit `ref =` contrasts), feeding seamlessly into `margotrs_subgroups()`, `margotrs_curve()`, `margotrs_policy_value()`, and `margotrs_targeting()`.
+- **Base-R S3 `plot()` methods for primary LMTP and survival fits (`r/margotrs`, PR #34):**
+  - Added zero-dependency base-R `plot.margotrs_fit()` (forest plots for `difference`, `ratio`, and `policy_mean` contrasts) and `plot.margotrs_lmtp_survival_fit()` (horizon curves for `cumulative_incidence`, `survival`, `event_free`, `difference`, `rmtl`, and `rmst`, optional PAVA `projected = TRUE` overlay, competing-risks guards, out-of-range raw SDR annotations, and dashed `approximate_binding_trim` interval borders).
+- **Zero-toolchain SHA-256-verified R binary installer (`r/margotrs`, PR #35):**
+  - Added `margotrs_install_engine()` to download prebuilt release binaries from GitHub Releases directly from R, verify archive checksums against `SHA256SUMS.txt`, smoke-test `margot-rs --version`, and install into `tools::R_user_dir("margotrs", "cache")/bin` (automatically discovered by `.margotrs_locate_bin()`).
+
+### Changed
+- **Faster pure-Rust screened HAL with full binary penalty-path convergence (`margot-learners`, PR #36):**
+  - Compacted HAL basis bitsets and Gaussian/logistic solver vectors strictly onto positive-weight rows (guaranteeing bit-for-bit invariance to zero-weight rows while releasing the full-row normalized weight vector after preparation), replaced serial bitset scans with branchless 4-bit nibble lookup tables and 64-row word sums, extended exact `O(1)` nested indicator overlaps to all 1D/2D feature pairs, added an L1-resident Gaussian sub-Gram with batched delta flush, and replaced row-space binary logistic HAL inner sweeps with an exact Hessian-weighted Gram-space proximal-Newton + chord-Newton solver with strict workspace accounting and budget-independent determinism.
+  - Delivers **1.37×** faster standalone Gaussian HAL paths, **3.98×–6.34×** faster standalone binary logistic HAL paths while lifting penalty-path convergence from `8/16` to `16/16` with 9-digit objective parity on shared penalties, and **1.50×–6.03×** end-to-end wall-time speedups on full 6-learner `six_fam_hal` paired LMTP benchmarks (cutting an $N = 3{,}000, p = 30$ combined continuous + binary `six_fam_hal` run from `885.5 s` to `146.9 s`).
+
 ## [0.9.1] - 2026-12-18
 
 ### Changed

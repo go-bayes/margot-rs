@@ -3,7 +3,7 @@ title: "Applied R Workflow"
 subtitle: "From outcome-free specification and positivity auditing to multi-outcome estimation, continuous shifts, and nested target trials"
 ---
 
-The pure-R `margotrs` package (`v0.9.1`) separates outcome-free cohort specification from estimation. It supports discrete, deterministic continuous-exposure, and discrete-time survival / competing-risks LMTPs across `1..64` occasions, alongside stacked/nested target-trial clustered SDR and baseline policy heterogeneity.
+The pure-R `margotrs` package (`v0.10.0`) separates outcome-free cohort specification from estimation. It supports discrete, deterministic continuous-exposure, and discrete-time survival / competing-risks LMTPs across `1..64` occasions, alongside stacked/nested target-trial clustered SDR and baseline policy heterogeneity.
 
 Under the hood, `margotrs` streams wide cohorts directly to the compiled `margot-rs` binary in bounded memory, verifies outputs, writes an atomic `manifest.json` for lossless reloading, and returns lean disk-backed result objects (`< 5 MB`) with lazy influence-function loading. Because `margotrs` contains no compiled C or Rust FFI code (`NeedsCompilation: no`), installing or updating the R package takes seconds. For time-to-event outcomes and competing risks, see [Survival & Competing Risks](survival.qmd); for subgroup CATEs, spline curves, and targeting evaluation, see [Baseline Policy Heterogeneity](heterogeneity.qmd).
 

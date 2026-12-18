@@ -143,7 +143,7 @@ jobs:
           fi
           mkdir -p "$RUNNER_TEMP/r-check-offline"
           cd "$RUNNER_TEMP/r-check-offline"
-          R CMD check --no-manual "$MARGOTRS_TARBALL"
+          _R_CHECK_CRAN_INCOMING_=TRUE _R_CHECK_CRAN_INCOMING_REMOTE_=FALSE R CMD check --as-cran --no-manual "$MARGOTRS_TARBALL"
           cat margotrs.Rcheck/00check.log
           if grep -Eq '^Status:.*(ERROR|WARNING)' margotrs.Rcheck/00check.log; then
             echo "Offline R CMD check reported ERROR or WARNING."
@@ -157,7 +157,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/r-check-live"
           cd "$RUNNER_TEMP/r-check-live"
-          R CMD check --no-manual "$MARGOTRS_TARBALL"
+          _R_CHECK_CRAN_INCOMING_=TRUE _R_CHECK_CRAN_INCOMING_REMOTE_=FALSE R CMD check --as-cran --no-manual "$MARGOTRS_TARBALL"
           cat margotrs.Rcheck/00check.log
           if grep -Eq '^Status:.*(ERROR|WARNING)' margotrs.Rcheck/00check.log; then
             echo "Live R CMD check reported ERROR or WARNING."

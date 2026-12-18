@@ -22,3 +22,6 @@ Maps each level of \code{exposure_domain} (by position) to a target integer leve
 Supply either \code{images} (shared across occasions, optionally restricted to
 \code{waves}) or \code{by_occasion} (one image vector per occasion).
 }
+\examples{
+margotrs_lmtp_policy_map(images = c(1L, 2L, 3L, 3L))
+}

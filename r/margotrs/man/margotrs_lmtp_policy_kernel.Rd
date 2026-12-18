@@ -23,3 +23,7 @@ Defines a row-stochastic transition matrix over \code{exposure_domain}, either
 shared across occasions (\code{matrix}, optionally restricted to \code{waves}) or
 varying by occasion (\code{by_occasion}).
 }
+\examples{
+K <- matrix(c(0.5, 0.5, 0.0, 1.0), nrow = 2, byrow = TRUE)
+margotrs_lmtp_policy_kernel(matrix = K)
+}

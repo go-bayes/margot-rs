@@ -105,6 +105,27 @@ test_presets_and_learners <- function(root) {
     identical(lrn_hal$binary_outcome[[6L]]$algorithm$hal$n_lambda, 10L)
   )
 
+  # Default preset in v1.0.0 is five_fam_xbart
+  lrn_def <- margotrs_lmtp_learners()
+  stopifnot(
+    inherits(lrn_def, "margotrs_lmtp_learners"),
+    identical(lrn_def$presets$outcome, "five_fam_xbart"),
+    identical(length(lrn_def$continuous_outcome), 5L),
+    identical(length(lrn_def$binary_outcome), 5L)
+  )
+  # Consistent argument ordering across all four workflow entry points
+  pos_args <- names(formals(margotrs_lmtp_positivity))
+  paired_args <- names(formals(margotrs_lmtp_paired))
+  pm_args <- names(formals(margotrs_lmtp_policy_mean))
+  surv_args <- names(formals(margotrs_lmtp_survival))
+  stopifnot(
+    match("trim_scope", pos_args) == match("trim", pos_args) + 1L,
+    match("final_mask", pos_args) == match("policies", pos_args) + 1L,
+    match("trim_scope", paired_args) == match("trim", paired_args) + 1L,
+    match("trim_scope", pm_args) == match("trim", pm_args) + 1L,
+    match("trim_scope", surv_args) == match("trim", surv_args) + 1L
+  )
+
   lrn <- margotrs_lmtp_learners(preset = "linear", exposure_preset = "exposure_linear",
                                 observation_preset = "observation_linear")
   stopifnot(inherits(lrn, "margotrs_lmtp_learners"),
@@ -196,6 +217,27 @@ test_spec_and_streaming <- function(root) {
   # streaming JSON writer exact precision & omitted default missingness/reasons
   body_path <- file.path(root, "body.jsonpart")
   spliced_path <- file.path(root, "spliced.json")
+  # Default preset in v1.0.0 is five_fam_xbart
+  lrn_def <- margotrs_lmtp_learners()
+  stopifnot(
+    inherits(lrn_def, "margotrs_lmtp_learners"),
+    identical(lrn_def$presets$outcome, "five_fam_xbart"),
+    identical(length(lrn_def$continuous_outcome), 5L),
+    identical(length(lrn_def$binary_outcome), 5L)
+  )
+  # Consistent argument ordering across all four workflow entry points
+  pos_args <- names(formals(margotrs_lmtp_positivity))
+  paired_args <- names(formals(margotrs_lmtp_paired))
+  pm_args <- names(formals(margotrs_lmtp_policy_mean))
+  surv_args <- names(formals(margotrs_lmtp_survival))
+  stopifnot(
+    match("trim_scope", pos_args) == match("trim", pos_args) + 1L,
+    match("final_mask", pos_args) == match("policies", pos_args) + 1L,
+    match("trim_scope", paired_args) == match("trim", paired_args) + 1L,
+    match("trim_scope", pm_args) == match("trim", pm_args) + 1L,
+    match("trim_scope", surv_args) == match("trim", surv_args) + 1L
+  )
+
   lrn <- margotrs_lmtp_learners(preset = "linear", exposure_preset = "exposure_linear",
                                 observation_preset = "observation_linear")
   ro <- margotrs:::.margotrs_resolve_outcomes(spec, c("y_cont", "y_bin"),
@@ -523,6 +565,9 @@ test_live_workflows <- function(root) {
             nrow(partial_fit$status$failed_outcomes) == 1L,
             identical(partial_fit$status$failed_outcomes$outcome[[1L]], "y_bad"))
   expect_error(margotrs_effects(partial_fit), "allow_partial = TRUE")
+  expect_error(margotrs_eif(partial_fit, outcome = "y_cont", bin = bin), "allow_partial = TRUE")
+  eif_part_ok <- margotrs_eif(partial_fit, outcome = "y_cont", allow_partial = TRUE, bin = bin)
+  stopifnot(inherits(eif_part_ok, "margotrs_eif"), isTRUE(eif_part_ok$partial_batch))
   stopifnot(nrow(margotrs_effects(partial_fit, allow_partial = TRUE)) >= 2L)
 
   # 6. Degraded-law fail-fast default & allow_degraded override
@@ -1147,30 +1192,94 @@ test_live_workflows <- function(root) {
   )
   stopifnot(file.exists(file.path(surv_dir, "input.json")), is.null(fit_surv$report))
   # Overwriting with retain_input_json = FALSE must remove stale input.json
+  ver <- margotrs_version(bin = bin)
+  stopifnot(
+    isTRUE(ver$compatible),
+    is.character(ver$engine_version) && nzchar(ver$engine_version),
+    identical(ver$package_version, as.character(utils::packageVersion("margotrs")))
+  )
+
   fit_surv <- margotrs_lmtp_survival(
     spec = spec_surv,
     policy = margotrs_lmtp_policy_static(1L),
     learners = fast_lrn,
-    folds = 3L, inner_folds = 2L, trim = 0.99, seed = 42L, threads = 1L,
+    folds = 3L, inner_folds = 2L, trim = 0.99, seed = 0L, threads = 1L,
     out_dir = surv_dir, report_detail = "eif", retain_input_json = FALSE, overwrite = TRUE,
     fail_on_degraded_exposure_law = FALSE, fail_on_degraded_nuisance_law = FALSE,
     bin = bin
   )
-  stopifnot(!file.exists(file.path(surv_dir, "input.json")))
+  stopifnot(
+    !file.exists(file.path(surv_dir, "input.json")),
+    identical(fit_surv$metadata$contract_version, "1.0.0"),
+    identical(fit_surv$metadata$seed, 0L),
+    identical(fit_surv$metadata$outer_folds, 3L),
+    is.character(fit_surv$metadata$engine_version) && nzchar(fit_surv$metadata$engine_version),
+    identical(fit_surv$metadata$package_version, as.character(utils::packageVersion("margotrs")))
+  )
   eff_s <- margotrs_effects(fit_surv, estimand = "cumulative_incidence_difference")
   rr_s <- margotrs_contrast(fit_surv, scale = "risk_ratio")
   sr_s <- margotrs_contrast(fit_surv, scale = "survival_ratio")
+  eif_s <- margotrs_eif(fit_surv, horizon = 2L, arm = "shifted", bin = bin)
   stopifnot(
     nrow(eff_s) == 2L,
     all(is.finite(eff_s$estimate)),
-    all(is.finite(eff_s$se)),
-    nrow(rr_s) == 2L, all(is.na(rr_s$se)), all(is.finite(rr_s$log_se)),
-    nrow(sr_s) == 2L, all(is.na(sr_s$se)), all(is.finite(sr_s$log_se)),
+    all(is.finite(eff_s$std_error)),
+    all(eff_s$se_scale == "identity"),
+    all(eff_s$conf_level == 0.95),
+    all(eff_s$interval_status %in% c("nominal", "approximate_binding_trim")),
+    nrow(rr_s) == 2L, all(is.finite(rr_s$std_error)), all(rr_s$se_scale == "log"),
+    nrow(sr_s) == 2L, all(is.finite(sr_s$std_error)), all(sr_s$se_scale == "log"),
     !is.null(fit_surv$restricted_time),
+    all(is.finite(fit_surv$restricted_time$std_error)),
+    all(fit_surv$restricted_time$se_scale == "identity"),
+    all(fit_surv$restricted_time$conf_level == 0.95),
     any(grepl("^rmst_", fit_surv$restricted_time$summary)),
     any(grepl("^rmtl_", fit_surv$restricted_time$summary)),
-    length(margotrs_eif(fit_surv, horizon = 2L, arm = "shifted")) == length(unique(df_s$cl))
+    inherits(eif_s, "margotrs_eif"),
+    identical(eif_s$horizon, 2L),
+    identical(eif_s$representation, "unit_d"),
+    length(eif_s$eif) == length(unique(df_s$cl)),
+    length(eif_s$id) == length(unique(df_s$cl)),
+    is.finite(eif_s$point),
+    is.finite(eif_s$std_error)
   )
+  # Verify unified v1.0.0 manifest.json contract on disk across all 4 workflows
+  check_manifest_v1 <- function(dir_path, expected_kind) {
+    m <- jsonlite::read_json(file.path(dir_path, "manifest.json"), simplifyVector = FALSE)
+    stopifnot(
+      identical(m$contract_version, "1.0.0"),
+      identical(m$kind, expected_kind),
+      !is.null(m$metadata$inner_folds),
+      is.character(m$metadata$cohort_digest) && nzchar(m$metadata$cohort_digest),
+      is.character(m$metadata$fold_digest) && nzchar(m$metadata$fold_digest),
+      is.character(m$metadata$cohort_design_digest) && nzchar(m$metadata$cohort_design_digest),
+      !is.null(m$metadata$learner_presets)
+    )
+  }
+  check_manifest_v1(file.path(root, "positivity"), "lmtp_positivity")
+  check_manifest_v1(file.path(root, "paired"), "lmtp_paired")
+  check_manifest_v1(file.path(root, "sa_shift"), "lmtp_policy_mean")
+  check_manifest_v1(surv_dir, "lmtp_survival")
+  stopifnot(
+    "unavailable_reasons" %in% names(fit_surv$estimates),
+    "unavailable_reasons" %in% names(fit_surv$restricted_time)
+  )
+  # Survival accessors fail closed on unexpected ... arguments
+  expect_error(margotrs_effects(fit_surv, outcome = "y"), "does not support")
+  expect_error(margotrs_contrast(fit_surv, ref = fit_surv), "does not support")
+  expect_error(margotrs_contrast(fit_surv, conf_level = 0.99), "does not support")
+  expect_error(margotrs_eif(fit_surv, horizon = 2L, estimand = "survival"), "does not support")
+  expect_error(margotrs_diagnostics(fit_surv, bogus = TRUE), "does not support")
+  # Character dispatch to survival margotrs_contrast() with bin = bin works cleanly
+  stopifnot(nrow(margotrs_contrast(surv_dir, scale = "difference", bin = bin)) == 2L)
+  expect_error(margotrs_as_lmtp(fit_surv), "margotrs_eif")
+  expect_error(margotrs_as_lmtp_contrast(fit_surv), "applies to LMTP fits")
+  expect_error(margotrs_stage_predictions(fit_surv), "not supported for discrete-time survival fits")
+  expect_error(margotrs_contrast(fit, ref = fit_surv), "cannot contrast")
+  if (requireNamespace("ife", quietly = TRUE)) {
+    lmtp_s <- margotrs_as_lmtp(eif_s)
+    stopifnot(inherits(lmtp_s, "lmtp"))
+  }
   expect_error(margotrs_eif(fit_surv, horizon = 2L, arm = "policy"), "shifted, natural")
   fit_surv_re <- margotrs_read(surv_dir, bin = bin)
   stopifnot(inherits(fit_surv_re, "margotrs_lmtp_survival_fit"),
@@ -1264,8 +1373,9 @@ test_live_workflows <- function(root) {
     learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
     out_dir = ow_surv_dir, report_detail = "eif", overwrite = TRUE, bin = bin
   )
-  stopifnot(length(margotrs_eif(fit_surv_b, horizon = 2L)) == length(unique(df_s$cl)))
-  expect_error(margotrs_eif(fit_surv_a, horizon = 2L), "no longer matches")
+  eif_b <- margotrs_eif(fit_surv_b, horizon = 2L, bin = bin)
+  stopifnot(inherits(eif_b, "margotrs_eif"), length(eif_b$eif) == length(unique(df_s$cl)))
+  expect_error(margotrs_eif(fit_surv_a, horizon = 2L, bin = bin), "no longer matches")
 
   # Censoring-only survival must reject non-NULL policy; float horizons must fail closed
   spec_surv_co <- margotrs_lmtp_survival_spec(
@@ -1350,8 +1460,8 @@ test_live_workflows <- function(root) {
   expect_error(margotrs_contrast(fit_surv_b, horizon = 1.9), "integer")
   expect_error(margotrs_eif(fit_surv_b, horizon = 1.9), "integer")
   stopifnot(identical(
-    margotrs_eif(fit_surv_b, horizon = 2L, arm = "shift"),
-    margotrs_eif(fit_surv_b, horizon = 2L, arm = "shifted")
+    margotrs_eif(fit_surv_b, horizon = 2L, arm = "shift", bin = bin),
+    margotrs_eif(fit_surv_b, horizon = 2L, arm = "shifted", bin = bin)
   ))
   # Survival baseline policy heterogeneity: report_detail = "scores", all 5 estimands,
   # cross-fit single-arm contrasts, competing-risks guards, and subgroups/curve/targeting/policy_value
@@ -1403,7 +1513,8 @@ test_live_workflows <- function(root) {
   expect_error(margotrs_scores(fit_surv_sc, estimand = "rmst", horizon = 2L, bin = bin), "omit horizon")
   expect_error(margotrs_scores(fit_surv_sc, estimand = "cumulative_incidence", horizon = 1.5, bin = bin), "integer")
   # EIF extraction also works on report_detail = "scores"
-  stopifnot(length(margotrs_eif(fit_surv_sc, horizon = 2L)) == length(unique(df_s$cl)))
+  eif_sc <- margotrs_eif(fit_surv_sc, horizon = 2L, bin = bin)
+  stopifnot(inherits(eif_sc, "margotrs_eif"), length(eif_sc$eif) == length(unique(df_s$cl)))
 
   # Downstream heterogeneity workflow on survival scores (subgroups, spline curve, targeting, policy_value)
   df_s_het <- df_s
@@ -1422,7 +1533,7 @@ test_live_workflows <- function(root) {
   stopifnot(
     inherits(sg_surv, "margotrs_subgroups"),
     nrow(sg_surv$subgroups) == 2L,
-    all(is.finite(sg_surv$subgroups$se)),
+    all(is.finite(sg_surv$subgroups$std_error)),
     sg_surv$reconciliation$point_gap < 1e-12,
     sg_surv$reconciliation$se_gap < 1e-12,
     inherits(cv_surv, "margotrs_curve"),
@@ -2715,7 +2826,7 @@ test_simultaneous_bands_and_plots <- function() {
   expect_error(margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), id = "id", weight = "w", cluster = "cl", band_draws = 100L, conf_level = 0.999), "too small")
   expect_error(margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), id = "id", weight = "w", cluster = "cl", band_seed = 1e12), "band_seed")
 
-  # Basis-rescaling invariance (Sol P1): scaling one basis column by 1e7 leaves crit_value & rank invariant
+  # Basis-rescaling invariance: scaling one basis column by 1e7 leaves crit_value & rank invariant
   cv_unscaled <- margotrs_curve(
     sc, df, modifier = "v", at = seq(-1.5, 1.5, length.out = 11L),
     basis = function(v) cbind(intercept = rep(1.0, length(v)), lin = v),
@@ -2734,7 +2845,7 @@ test_simultaneous_bands_and_plots <- function() {
     max(abs(cv_unscaled$grid_vcov - cv_scaled$grid_vcov)) < 1e-12
   )
 
-  # Box-Muller normal RNG cache preservation (Sol P1): caller's next rnorm(1) is completely untouched
+  # Box-Muller normal RNG cache preservation: caller's next rnorm(1) is completely untouched
   old_rng <- RNGkind()
   on.exit(suppressWarnings(do.call(RNGkind, as.list(old_rng))), add = TRUE)
   RNGkind("Mersenne-Twister", "Box-Muller", "Rejection")
@@ -2749,7 +2860,7 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(identical(bm_actual, bm_expected))
   suppressWarnings(do.call(RNGkind, as.list(old_rng)))
 
-  # Positional backwards compatibility (Sol P2): allow_partial remains in its original positional slot
+  # Positional backwards compatibility: allow_partial remains in its original positional slot
   tg_pos <- margotrs_targeting(
     sc, df, "pred", seq(0.2, 1.0, by = 0.2), "outcome", NULL, NULL,
     "id", "w", "cl", NULL, NULL, "id", "w", "cl",
@@ -2758,7 +2869,7 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(inherits(tg_pos, "margotrs_targeting"))
 
   # Zero-variance Qini tier with positive TOC variance retains separate unavailable reasons
-  # and must NEVER emit a false singleton [est, est] band (Astra #1, Sol P3)
+  # and must NEVER emit a false singleton [est, est] band
   df_zv <- data.frame(
     id = paste0("z", 1:8),
     w = rep(1.0, 8L),
@@ -2777,9 +2888,9 @@ test_simultaneous_bands_and_plots <- function() {
     is.na(tg_zv$simultaneous_band$toc_unavailable_reasons)
   )
 
-  # High conf_level = 0.999 works out of the box with default band_draws = NULL (Fable #1),
+  # High conf_level = 0.999 works out of the box with default band_draws = NULL,
   # single-coordinate analytic quantile works even with small band_draws, tiny conf_level fails closed,
-  # extreme 1 - 2^-53 stays finite via Sidak fallback, and Sidak caps simulated crit_value (Astra #5, Fable #2)
+  # extreme 1 - 2^-53 stays finite via Sidak fallback, and Sidak caps simulated crit_value
   cv_999 <- margotrs_curve(sc, df, modifier = "v", at = c(-1, 0, 1), basis = "linear",
                            id = "id", weight = "w", cluster = "cl", conf_level = 0.999)
   sidak_3_999 <- stats::qnorm(-expm1(log1p(-0.001) / 3) / 2, lower.tail = FALSE)
@@ -2811,7 +2922,7 @@ test_simultaneous_bands_and_plots <- function() {
     identical(cv_ext$simultaneous_band$method, "sidak_tail_fallback")
   )
 
-  # Extreme outcome rescaling (1e-180) must preserve positive SE and rank (Astra #2)
+  # Extreme outcome rescaling (1e-180) must preserve positive SE and rank
   sc_tiny <- make_sc(df$id, y0 * 1e-180, y1 * 1e-180, df$w, cl = df$cl, sampling_unit = "cluster")
   cv_tiny <- margotrs_curve(sc_tiny, df, modifier = "v", at = c(-1, 0, 1), basis = "linear",
                             id = "id", weight = "w", cluster = "cl", band_draws = 2000L, band_seed = 5L)
@@ -2902,7 +3013,7 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(identical(graphics::par("mfrow"), mfrow_before))
   stopifnot(all(abs(graphics::par("mar") - mar_before) < 1e-12))
 
-  # Opus regression checks: isolated finite curve intervals, single-tier targeting, and policy_mean legend
+  # Regression checks: isolated finite curve intervals, single-tier targeting, and policy_mean legend
   cv_iso <- cv_ns
   keep_iso <- c(5L, 12L)
   cv_iso$grid$ci_low[-keep_iso] <- NA_real_
@@ -3005,7 +3116,9 @@ test_simultaneous_bands_and_plots <- function() {
           0.90, 0.80, 0.70,
           rep(NA_real_, 3L)
         ),
-        se = rep(0.02, 18L),
+        std_error = rep(0.02, 18L),
+        se_scale = rep("identity", 18L),
+        conf_level = rep(0.95, 18L),
         ci_low = c(
           if (oor) -0.07 else 0.04, 0.11, 0.18,
           0.06, 0.16, 0.26,
@@ -3022,6 +3135,7 @@ test_simultaneous_bands_and_plots <- function() {
           0.94, 0.84, 0.74,
           0.06, 0.09, 0.12
         ),
+        interval_status = rep(interval_status, 18L),
         out_of_range = rep(oor, 18L),
         stringsAsFactors = FALSE
       )
@@ -3032,9 +3146,12 @@ test_simultaneous_bands_and_plots <- function() {
         policy = "shift",
         reference = "natural",
         estimate = c(0.45, 0.60, -0.15, if (!has_competing) c(2.55, 2.40, 0.15)),
-        se = c(0.04, 0.04, 0.03, if (!has_competing) c(0.04, 0.04, 0.03)),
+        std_error = c(0.04, 0.04, 0.03, if (!has_competing) c(0.04, 0.04, 0.03)),
+        se_scale = "identity",
+        conf_level = 0.95,
         ci_low = c(0.37, 0.52, -0.21, if (!has_competing) c(2.47, 2.32, 0.09)),
         ci_high = c(0.53, 0.68, -0.09, if (!has_competing) c(2.63, 2.48, 0.21)),
+        interval_status = interval_status,
         stringsAsFactors = FALSE
       )
     } else {
@@ -3045,9 +3162,12 @@ test_simultaneous_bands_and_plots <- function() {
         estimand = rep(c("cumulative_incidence", ef), each = 3L),
         estimate = c(0.08, 0.15, 0.22, 0.92, 0.85, 0.78),
         projected = c(0.08, 0.15, 0.22, 0.92, 0.85, 0.78),
-        se = rep(0.02, 6L),
+        std_error = rep(0.02, 6L),
+        se_scale = rep("identity", 6L),
+        conf_level = rep(0.95, 6L),
         ci_low = c(0.04, 0.11, 0.18, 0.88, 0.81, 0.74),
         ci_high = c(0.12, 0.19, 0.26, 0.96, 0.89, 0.82),
+        interval_status = rep(interval_status, 6L),
         out_of_range = rep(FALSE, 6L),
         stringsAsFactors = FALSE
       )
@@ -3057,9 +3177,12 @@ test_simultaneous_bands_and_plots <- function() {
         policy = "shift",
         reference = NA_character_,
         estimate = c(0.45, if (!has_competing) 2.55),
-        se = c(0.04, if (!has_competing) 0.04),
+        std_error = c(0.04, if (!has_competing) 0.04),
+        se_scale = "identity",
+        conf_level = 0.95,
         ci_low = c(0.37, if (!has_competing) 2.47),
         ci_high = c(0.53, if (!has_competing) 2.63),
+        interval_status = interval_status,
         stringsAsFactors = FALSE
       )
     }

@@ -119,3 +119,15 @@ weighted projection \verb{b(v)' beta} under the stated regularity conditions (no
 nonparametric conditional effects without controlling approximation bias and
 first-order fitted-nuisance error in each basis direction).
 }
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-scores-run")
+if (dir.exists(run_dir) && exists("baseline_df")) {
+  fit <- margotrs_read(run_dir)
+  sc <- margotrs_scores(fit, outcome = "y")
+  cv <- margotrs_curve(sc, data = baseline_df,
+                       modifier = "age", id = "id")
+  print(cv)
+}
+}
+}

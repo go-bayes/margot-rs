@@ -92,3 +92,19 @@ occasion \code{T}, failing closed on any \code{NA}) or a character vector of len
 Set \code{exposures = NULL} for a \code{T = 1} censoring-only specification (usable
 with \code{\link[=margotrs_lmtp_policy_mean]{margotrs_lmtp_policy_mean()}} without adding a dummy exposure column).
 }
+\examples{
+df <- data.frame(
+  id = paste0("p", 1:8),
+  w = seq(-1, 1, length.out = 8),
+  a1 = c(0L, 1L, 0L, 1L, 0L, 1L, 0L, 1L),
+  a2 = c(1L, 1L, 0L, 0L, 1L, 0L, 1L, 0L),
+  l2 = seq(0.1, 0.8, length.out = 8),
+  r2 = rep(1L, 8)
+)
+spec <- margotrs_lmtp_spec(
+  data = df, id = "id", exposures = c("a1", "a2"),
+  exposure_domain = 0:1, baseline = "w",
+  time_varying = list("l2"), censoring = "r2"
+)
+print(spec)
+}

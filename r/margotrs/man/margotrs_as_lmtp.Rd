@@ -13,7 +13,8 @@ margotrs_as_lmtp(
   verify_se = TRUE,
   tol = 1e-10,
   allow_degraded = FALSE,
-  bin = NULL
+  bin = NULL,
+  allow_partial = FALSE
 )
 }
 \arguments{
@@ -37,6 +38,9 @@ Rust.}
 \item{allow_degraded}{Logical scalar (default \code{FALSE}).}
 
 \item{bin}{Optional path to the \code{margot-rs} executable.}
+
+\item{allow_partial}{Logical scalar (default \code{FALSE}); set \code{TRUE} to allow
+converting an outcome from a partial batch fit.}
 }
 \value{
 An object of class \code{"lmtp"}.
@@ -46,5 +50,17 @@ Lazily loads a single outcome's atomic EIF via \code{\link[=margotrs_eif]{margot
 an \code{ife::influence_func_estimate()} S4 object, verifies standard-error
 agreement with Rust within \code{tol}, and returns an \code{"lmtp"} S3 object usable
 with \code{lmtp::lmtp_contrast()}. Metadata attached under \code{attr(obj, "margotrs")}
-keeps a compact scalar \code{fit_signature} with no duplicated EIF vector.
+keeps a compact scalar \code{fit_signature} with no duplicated EIF vector. Note
+that a survival \code{"margotrs_eif"} represents unprojected cumulative incidence
+\code{F(h)}, which has the opposite sign to \code{lmtp::lmtp_survival()} (\code{1 - F(h)}).
+}
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-run")
+if (dir.exists(run_dir) && requireNamespace("ife", quietly = TRUE)) {
+  fit <- margotrs_read(run_dir)
+  obj <- margotrs_as_lmtp(fit, outcome = "y", arm = "shift")
+  print(obj)
+}
+}
 }

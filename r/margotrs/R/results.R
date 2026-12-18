@@ -11,7 +11,16 @@
 #' @param path Path to a saved output directory (or `manifest.json` /
 #'   `report.json` file).
 #' @param bin Optional path to the `margot-rs` executable.
-#' @return A `"margotrs_fit"` or `"margotrs_positivity"` object.
+#' @return A `"margotrs_fit"`, `"margotrs_lmtp_survival_fit"`, or
+#'   `"margotrs_positivity"` object.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   print(fit)
+#' }
+#' }
 #' @export
 margotrs_read <- function(path, bin = NULL) {
   if (!is.character(path) || length(path) != 1L || is.na(path) || !nzchar(path)) {
@@ -188,9 +197,12 @@ margotrs_read <- function(path, bin = NULL) {
       has_competing = isTRUE(summary_rep$has_competing),
       trim = as.numeric(.margotrs_or(summary_rep$trim, NA_real_)),
       trim_scope = as.character(.margotrs_or(summary_rep$trim_scope, NA_character_)),
+      outer_folds = as.integer(.margotrs_or(summary_rep$outer_folds, NA_integer_)),
+      inner_folds = as.integer(.margotrs_or(summary_rep$inner_folds, NA_integer_)),
       folds = as.integer(.margotrs_or(summary_rep$outer_folds, NA_integer_)),
-      seed = as.integer(.margotrs_or(summary_rep$root_seed, NA_integer_)),
-      pkg_version = .margotrs_pkg_version()
+      seed = as.numeric(.margotrs_or(summary_rep$root_seed, NA_real_)),
+      engine_version = as.character(.margotrs_or(summary_rep$engine_version, NA_character_)),
+      package_version = .margotrs_pkg_version()
     )
     paths <- list(
       out_dir = dir_path,
@@ -267,15 +279,27 @@ margotrs_read <- function(path, bin = NULL) {
 #'
 #' @param x A `"margotrs_fit"` object or path to a saved output directory.
 #' @param estimand Optional character vector filter (`"policy_mean"`,
-#'   `"difference"`, `"risk_ratio"`, `"mean_ratio"`).
+#'   `"difference"`, `"risk_ratio"`, `"mean_ratio"`, or survival estimand names).
 #' @param policy Optional character vector filter on policy names.
 #' @param outcome Optional character vector filter on outcome names.
+#' @param horizon Optional integer vector filter on survival horizons.
 #' @param allow_partial Logical scalar (default `FALSE`).
 #' @param allow_degraded Logical scalar (default `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable (used when `x` is a
 #'   directory path).
 #' @param ... Additional arguments passed to methods.
-#' @return A 23-column tidy `data.frame` matching [margotrs_contrast()].
+#' @return A tidy `data.frame` of estimates, standard errors (`std_error`,
+#'   `se_scale`), confidence intervals (`conf_level`, `ci_low`, `ci_high`),
+#'   and `interval_status` (23 columns for ordinary LMTP fits; horizon-indexed
+#'   survival estimates for `"margotrs_lmtp_survival_fit"` objects).
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   margotrs_effects(fit, estimand = "difference")
+#' }
+#' }
 #' @export
 margotrs_effects <- function(x, ...) UseMethod("margotrs_effects")
 
@@ -330,6 +354,14 @@ margotrs_effects.margotrs_fit <- function(x, estimand = NULL, policy = NULL, out
 #'   directory path).
 #' @param ... Additional arguments passed to methods.
 #' @return A named list of diagnostic `data.frame`s.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   names(margotrs_diagnostics(fit))
+#' }
+#' }
 #' @export
 margotrs_diagnostics <- function(x, ...) UseMethod("margotrs_diagnostics")
 
@@ -408,19 +440,36 @@ margotrs_diagnostics.margotrs_positivity <- function(x, ...) {
 #' @param x A `"margotrs_fit"` object or path to a saved output directory.
 #' @param outcome Single character outcome name.
 #' @param policy Optional policy name (defaults to sole policy when unambiguous).
-#' @param arm Optional arm selector: `"shift"` / `"natural"` for paired fits,
-#'   `"policy"` for single-arm fits.
+#' @param arm Optional arm selector: `"shift"` / `"natural"` for paired fits
+#'   (or `"shifted"` / `"natural"` for paired survival fits), `"policy"` for
+#'   single-arm fits.
+#' @param horizon Optional single integer horizon for survival fits (defaults
+#'   to the maximum fitted horizon).
 #' @param cluster Optional named character vector mapping `participant_id` to
 #'   `cluster_id` (only required for legacy `participant_d`-only cluster reports).
 #' @param allow_degraded Logical scalar (default `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable.
-#' @param ... Additional arguments passed to methods.
+#' @param ... Additional arguments passed to methods (unexpected arguments raise
+#'   an error on survival fits).
 #' @param spec Optional original cohort specification for ordinary LMTP fits.
 #'   The fitted design digest must match. Clustered fits require unit-level influence values.
+#' @param allow_partial Logical scalar (default `FALSE`); set `TRUE` to allow
+#'   extracting an EIF from a partial batch fit.
 #' @return A `"margotrs_eif"` list containing atomic `eif`, `id`, `weights`,
-#'   `point`, `std_error`, compatibility digests, and scalar `fit_signature`.
-#'   With `spec`, `baseline_mass` gives each independent unit's share of the
-#'   baseline weight in `id` order. The inference `weights` remain unchanged.
+#'   `point`, `std_error`, compatibility digests, and scalar `fit_signature`
+#'   (plus `horizon` for survival fits, where `eif` is the unprojected
+#'   cumulative-incidence influence function). With `spec`, `baseline_mass`
+#'   gives each independent unit's share of the baseline weight in `id` order.
+#'   The inference `weights` remain unchanged.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   eif <- margotrs_eif(fit, outcome = "y", arm = "shift")
+#'   str(eif[c("outcome", "point", "std_error")])
+#' }
+#' }
 #' @export
 margotrs_eif <- function(x, ...) UseMethod("margotrs_eif")
 
@@ -487,8 +536,13 @@ margotrs_eif.character <- function(x, ..., bin = NULL) {
 #' @export
 margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
                                       cluster = NULL, allow_degraded = FALSE,
-                                      bin = NULL, ..., spec = NULL) {
+                                      bin = NULL, ..., spec = NULL,
+                                      allow_partial = FALSE) {
   .margotrs_flag(allow_degraded, "allow_degraded")
+  .margotrs_flag(allow_partial, "allow_partial")
+  if (identical(x$status$overall, "partial") && !allow_partial) {
+    stop("refusing EIF extraction from partial fit without allow_partial = TRUE", call. = FALSE)
+  }
   if (missing(outcome) || !is.character(outcome) || length(outcome) != 1L || is.na(outcome) || !nzchar(outcome)) {
     stop("supply a single outcome name", call. = FALSE)
   }
@@ -645,6 +699,7 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
       fit_signature = sig,
       degraded_exposure_laws = as.integer(length(fit$degraded_exposure_laws)),
       degraded_nuisance_laws = as.integer(length(fit$degraded_nuisance_laws)),
+      partial_batch = identical(x$status$overall, "partial"),
       contrast_point = if (!is.null(fit$contrast)) as.numeric(fit$contrast$point) else NULL,
       contrast_se = if (!is.null(fit$contrast)) as.numeric(fit$contrast$standard_error) else NULL,
       risk_ratio_unavailable_reasons = if (!is.null(fit$risk_ratio)) as.character(unlist(fit$risk_ratio$interval_unavailable_reasons)) else character(0)
@@ -834,21 +889,37 @@ print.margotrs_eif <- function(x, ...) {
 #' a time (`source = "eif"`). Unavailable ratio contrasts are recorded cleanly
 #' with `interval_status = "unavailable"` instead of raising an error.
 #'
-#' @param x A `"margotrs_fit"` object or saved output directory.
+#' @param x A `"margotrs_fit"` or `"margotrs_lmtp_survival_fit"` object, or
+#'   saved output directory.
 #' @param ref Optional reference `"margotrs_fit"` object (or directory) for
 #'   cross-fit contrasts.
-#' @param scale `"difference"` (default) or `"ratio"`.
+#' @param scale `"difference"` (default) or `"ratio"` for ordinary fits;
+#'   `"difference"`, `"risk_ratio"`, `"survival_ratio"`, or
+#'   `"event_free_ratio"` for paired survival fits.
 #' @param policy Optional policy name(s) in `x`.
 #' @param reference Optional reference policy name in `ref` (or in `x` when
 #'   `ref = NULL` for within-fit policy-vs-policy contrasts).
 #' @param outcome Optional character vector of outcome names (defaults to all
 #'   common outcomes).
+#' @param horizon Optional integer horizon filter for survival fits.
 #' @param conf_level Confidence level in `(0, 1)` (default `0.95`).
 #' @param allow_partial Logical scalar (default `FALSE`).
 #' @param allow_degraded Logical scalar (default `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable.
+#' @param cluster Optional participant-to-cluster mapping forwarded to
+#'   [margotrs_eif()] when contrasting legacy `participant_d`-only clustered
+#'   reports.
 #' @param ... Additional arguments passed to methods.
-#' @return A 23-column tidy `data.frame`.
+#' @return A tidy `data.frame` of causal contrasts with `estimate`, `std_error`,
+#'   `se_scale`, `conf_level`, `ci_low`, `ci_high`, and `interval_status`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   margotrs_contrast(fit, scale = "difference")
+#' }
+#' }
 #' @export
 margotrs_contrast <- function(x, ...) UseMethod("margotrs_contrast")
 
@@ -883,6 +954,9 @@ margotrs_contrast.margotrs_fit <- function(
   }
   if (!is.null(ref) && is.character(ref) && length(ref) == 1L) {
     ref <- margotrs_read(ref, bin = bin)
+  }
+  if (!is.null(ref) && inherits(ref, "margotrs_lmtp_survival_fit")) {
+    stop("cannot contrast an LMTP fit against a discrete-time survival fit", call. = FALSE)
   }
   if (!is.null(ref) && !inherits(ref, "margotrs_fit")) {
     stop("ref must be NULL, a margotrs_fit object, or a saved output directory", call. = FALSE)
@@ -959,8 +1033,8 @@ margotrs_contrast.margotrs_fit <- function(
         } else {
           # catch ONLY typed EIF/interval unavailability; let integrity, binary, and degraded-law errors propagate
           row_eif <- tryCatch({
-            ea <- margotrs_eif(x, outcome = y, policy = p, arm = "shift", allow_degraded = allow_degraded, bin = bin)
-            eb <- margotrs_eif(x, outcome = y, policy = p, arm = "natural", allow_degraded = allow_degraded, bin = bin)
+            ea <- margotrs_eif(x, outcome = y, policy = p, arm = "shift", allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
+            eb <- margotrs_eif(x, outcome = y, policy = p, arm = "natural", allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
             .margotrs_contrast_row_from_eifs(ea, eb, scale = "ratio", conf_level = conf_level)
           }, margotrs_eif_unavailable = function(e) {
             diff_row <- est_df[est_df$policy == p & est_df$outcome == y & est_df$estimand == "difference", , drop = FALSE]
@@ -1100,13 +1174,13 @@ margotrs_contrast.margotrs_fit <- function(
       ref_lbl <- if (ref_is_natural_label) as.character(ref_obj$metadata$reference) else resolved_ref_pol
       row_i <- if (scale == "ratio") {
         tryCatch({
-          ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
-          eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
+          ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
+          eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
           .margotrs_contrast_row_from_eifs(ea, eb, scale = scale, conf_level = conf_level)
         }, margotrs_eif_unavailable = function(e) make_eif_unavail_row(p, y, ref_lbl, conditionMessage(e)))
       } else {
-        ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
-        eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
+        ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
+        eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
         .margotrs_contrast_row_from_eifs(ea, eb, scale = scale, conf_level = conf_level)
       }
       parts[[length(parts) + 1L]] <- row_i
@@ -1131,6 +1205,15 @@ margotrs_contrast.margotrs_fit <- function(
 #' @param ... Additional arguments passed to methods.
 #' @return A list with `stage_predictions` and `outer_membership` (or a named
 #'   list of such lists when `outcome = NULL` in a multi-outcome batch).
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-pm-full")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   sp <- margotrs_stage_predictions(fit, outcome = "y")
+#'   names(sp)
+#' }
+#' }
 #' @export
 margotrs_stage_predictions <- function(x, ...) UseMethod("margotrs_stage_predictions")
 
@@ -1143,6 +1226,9 @@ margotrs_stage_predictions.character <- function(x, ..., bin = NULL) {
 #' @rdname margotrs_stage_predictions
 #' @export
 margotrs_stage_predictions.margotrs_fit <- function(x, outcome = NULL, policy = NULL, bin = NULL, ...) {
+  if (inherits(x, "margotrs_lmtp_survival_fit")) {
+    stop("margotrs_stage_predictions() is not supported for discrete-time survival fits", call. = FALSE)
+  }
   if (!is.null(outcome) && (!is.character(outcome) || length(outcome) != 1L || is.na(outcome) || !nzchar(outcome))) {
     stop("outcome must be NULL or a single nonempty character string", call. = FALSE)
   }

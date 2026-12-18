@@ -18,6 +18,9 @@
 #' @param waves Optional vector of positive integer occasion indices (1-based)
 #'   on which to apply the shift. `NULL` applies the shift on every occasion.
 #' @return A `"margotrs_lmtp_policy"` object.
+#' @examples
+#' margotrs_lmtp_policy_shift(1L)
+#' margotrs_lmtp_policy_shift(1L, waves = 2L)
 #' @export
 margotrs_lmtp_policy_shift <- function(delta, waves = NULL) {
   if (!.margotrs_integer_levels(delta) || length(delta) != 1L) {
@@ -38,6 +41,8 @@ margotrs_lmtp_policy_shift <- function(delta, waves = NULL) {
 #' @param level Single integer exposure level belonging to `exposure_domain`.
 #' @param waves Optional vector of positive integer occasion indices (1-based).
 #' @return A `"margotrs_lmtp_policy"` object.
+#' @examples
+#' margotrs_lmtp_policy_static(1L)
 #' @export
 margotrs_lmtp_policy_static <- function(level, waves = NULL) {
   if (!.margotrs_integer_levels(level) || length(level) != 1L) {
@@ -61,6 +66,8 @@ margotrs_lmtp_policy_static <- function(level, waves = NULL) {
 #' @param waves Optional vector of positive integer occasion indices when using
 #'   `images`; cannot be combined with `by_occasion`.
 #' @return A `"margotrs_lmtp_policy"` object.
+#' @examples
+#' margotrs_lmtp_policy_map(images = c(1L, 2L, 3L, 3L))
 #' @export
 margotrs_lmtp_policy_map <- function(images = NULL, by_occasion = NULL, waves = NULL) {
   if (is.null(images) == is.null(by_occasion)) {
@@ -101,6 +108,9 @@ margotrs_lmtp_policy_map <- function(images = NULL, by_occasion = NULL, waves = 
 #' @param waves Optional vector of positive integer occasion indices when using
 #'   `matrix`; cannot be combined with `by_occasion`.
 #' @return A `"margotrs_lmtp_policy"` object.
+#' @examples
+#' K <- matrix(c(0.5, 0.5, 0.0, 1.0), nrow = 2, byrow = TRUE)
+#' margotrs_lmtp_policy_kernel(matrix = K)
 #' @export
 margotrs_lmtp_policy_kernel <- function(matrix = NULL, by_occasion = NULL, waves = NULL) {
   if (is.null(matrix) == is.null(by_occasion)) {
@@ -148,6 +158,8 @@ margotrs_lmtp_policy_kernel <- function(matrix = NULL, by_occasion = NULL, waves
 #' @param waves Optional vector of positive integer occasion indices when
 #'   `delta` is scalar; unshifted occasions receive `delta = 1`.
 #' @return A `"margotrs_lmtp_policy"` object.
+#' @examples
+#' margotrs_lmtp_policy_risk_ratio_ipsi(treated_level = 1L, delta = 1.5)
 #' @export
 margotrs_lmtp_policy_risk_ratio_ipsi <- function(treated_level, delta, waves = NULL) {
   if (!.margotrs_integer_levels(treated_level) || length(treated_level) != 1L) {
@@ -173,6 +185,8 @@ margotrs_lmtp_policy_risk_ratio_ipsi <- function(treated_level, delta, waves = N
 #' Evaluates the observed exposure without modification across all occasions.
 #'
 #' @return A `"margotrs_lmtp_policy"` object.
+#' @examples
+#' margotrs_lmtp_policy_natural()
 #' @export
 margotrs_lmtp_policy_natural <- function() {
   structure(list(kind = "natural", waves = NULL), class = c("margotrs_lmtp_policy", "list"))
@@ -199,6 +213,8 @@ margotrs_lmtp_policy_natural <- function() {
 #'   boundary point.
 #' @param label Optional character label recorded in compact reports.
 #' @return A `"margotrs_lmtp_policy"` object.
+#' @examples
+#' margotrs_lmtp_policy_shift_continuous(delta = 0.5, max = 5.0)
 #' @export
 margotrs_lmtp_policy_shift_continuous <- function(
   delta,
@@ -243,7 +259,7 @@ margotrs_lmtp_policy_shift_continuous <- function(
 #' Construct a continuous-exposure threshold policy
 #'
 #' Truncates exposure into `[lower, upper]` (`pmin(pmax(a, lower), upper)`) and
-#' marks observations outside `[lower, upper]` as structural zeros (`r = 0`).
+#' marks observations outside `[lower, upper]` as structural zeros (`r_t = 0`).
 #' Note that a threshold onto a point with zero natural probability mass is
 #' singular and is refused by default unless `allow_singular_shift = TRUE`.
 #'
@@ -253,6 +269,8 @@ margotrs_lmtp_policy_shift_continuous <- function(
 #' @param allow_singular_shift Logical flag (default `FALSE`).
 #' @param label Optional character label recorded in compact reports.
 #' @return A `"margotrs_lmtp_policy"` object.
+#' @examples
+#' margotrs_lmtp_policy_threshold(lower = 1.0)
 #' @export
 margotrs_lmtp_policy_threshold <- function(
   lower = -Inf,
@@ -302,6 +320,8 @@ margotrs_lmtp_policy_threshold <- function(
 #' @param allow_singular_shift Logical flag (default `FALSE`).
 #' @param label Optional character label recorded in compact reports.
 #' @return A `"margotrs_lmtp_policy"` object.
+#' @examples
+#' margotrs_lmtp_policy_fn(function(data, trt) pmin(data[[trt]] + 0.5, 5.0))
 #' @export
 margotrs_lmtp_policy_fn <- function(
   fn,

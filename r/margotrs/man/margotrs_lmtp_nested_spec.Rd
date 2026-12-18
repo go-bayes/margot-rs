@@ -28,26 +28,50 @@ margotrs_lmtp_nested_spec(
 \item{data}{Data frame containing one row per eligible person-trial.}
 
 \item{person}{Character column name identifying unique individuals (passed
-as \code{cluster} to \code{\link{margotrs_lmtp_spec}}).}
+as \code{cluster} to \code{\link[=margotrs_lmtp_spec]{margotrs_lmtp_spec()}}).}
 
-\item{trial}{Character column name identifying trial start / origin.}
+\item{trial}{Character column name identifying trial start / origin. Numeric
+or integer columns are added directly to \code{baseline}; character or factor
+columns are one-hot encoded into numeric baseline indicator columns
+(omitting the reference level) and replace any direct references to \code{trial}
+in \code{baseline} or \code{weight_dependencies}.}
 
-\item{exposures}{Character vector of exposure column names, or \code{NULL} for
-censoring-only (\code{T = 1}) specifications.}
+\item{exposures}{Character vector of exposure column names (\code{A1}, ..., \code{AT}),
+or \code{NULL} for censoring-only (\code{T = 1}) specifications.}
 
-\item{id}{Optional character column name for unique person-trial row IDs.}
+\item{id}{Optional character column name for unique person-trial row IDs.
+When \code{NULL} (default), a collision-free \code{.margotrs_row_id} column is
+constructed from \code{person} and \code{trial}, and separate \code{outcome_data} frames
+may join either on \code{.margotrs_row_id} or directly on \verb{(person, trial)}.}
 
-\item{trial_weighting}{Weighting scheme for stacked person-trial rows:
-\code{"supplied"} (default, exact nominal clustered intervals for fixed
-baseline weights) or \code{"equal_per_trial"} (exact fixed-mixture point
-estimates with \code{weight_mechanism = "estimated"} by default).}
+\item{trial_weighting}{How to weight stacked person-trial rows:
+\itemize{
+\item \code{"supplied"} (default): keeps the supplied \code{weight} column (or equal
+unit weights when \code{weight = NULL}) untouched. When row weights are fixed
+at each trial's baseline (e.g. unit weights or known survey weights),
+clustered Hajek influence-function intervals for the stacked
+person-trial estimand are nominal.
+\item \code{"equal_per_trial"}: normalises base weights within each trial origin
+\code{s} so trial \code{s} carries exact mixture mass \code{trial_weights[s]} (default
+\code{1 / S} per trial start). Because sample-estimated trial totals enter
+the weight denominators, \code{weight_mechanism} defaults to \code{"estimated"},
+producing exact fixed-mixture point estimates while withholding nominal
+pooled-weight intervals unless explicitly overridden.
+}}
 
-\item{trial_weights}{Optional positive numeric vector of target mixture weights
-across trial origins (used when \code{trial_weighting = "equal_per_trial"}).}
+\item{trial_weights}{Optional positive numeric vector of target mixture
+weights across trial origins (only used when
+\code{trial_weighting = "equal_per_trial"}). If named, names must match the
+unique values of \code{trial}; if unnamed, entries align with numerically
+sorted numeric/integer trials, \code{levels(trial)} (present levels) for
+factors, or byte-sorted labels for character columns. Normalised
+internally to sum to 1.}
 
-\item{exposure_domain}{Optional integer vector of discrete exposure levels.}
+\item{exposure_domain}{Optional integer vector of discrete exposure levels
+(must be \code{NULL} when \code{exposure_type = "continuous"}).}
 
-\item{baseline}{Character vector of baseline covariate column names.}
+\item{baseline}{Character vector of baseline covariate column names. The
+trial-origin covariate(s) are automatically included if absent.}
 
 \item{time_varying}{Optional list of length \code{T - 1} of time-varying
 covariate column names.}
@@ -55,26 +79,48 @@ covariate column names.}
 \item{censoring}{Optional character vector of length \code{T - 1} of retention
 mask column names.}
 
-\item{weight}{Optional character name of an existing positive numeric base weight column.}
+\item{weight}{Optional character name of an existing positive numeric base
+weight column. When \code{trial_weighting == "equal_per_trial"}, the adjusted
+stacked weight is written to \code{.margotrs_nested_weight} on the spec's
+internal data copy.}
 
-\item{weight_mechanism}{Optional weight mechanism string.}
+\item{weight_mechanism}{Optional weight mechanism string (defaults to
+\code{"estimated"} when \code{trial_weighting == "equal_per_trial"}).}
 
-\item{weight_dependencies}{Optional character vector of weight-dependency covariates.}
+\item{weight_dependencies}{Optional character vector of covariate names on
+which the weights depend (automatically includes the trial-origin
+covariate(s) when \code{trial_weighting == "equal_per_trial"}).}
 
-\item{original_missingness}{Optional missingness specification.}
+\item{original_missingness}{Optional missingness specification passed to
+\code{\link[=margotrs_lmtp_spec]{margotrs_lmtp_spec()}}.}
 
-\item{observation_reason}{Optional observation reason specification.}
+\item{observation_reason}{Optional observation reason specification passed
+to \code{\link[=margotrs_lmtp_spec]{margotrs_lmtp_spec()}}.}
 
 \item{exposure_type}{\code{"discrete"} (default) or \code{"continuous"}.}
 }
 \value{
-A \code{"margotrs_lmtp_spec"} object with an additional \code{$nested} metadata list.
+A \code{"margotrs_lmtp_spec"} object with an additional \verb{$nested} metadata
+entry recording trial origin, weighting scheme, and target mixture weights.
 }
 \description{
-Convenience constructor wrapping \code{\link{margotrs_lmtp_spec}} for stacked or
+Convenience constructor wrapping \code{\link[=margotrs_lmtp_spec]{margotrs_lmtp_spec()}} for stacked or
 emulated nested target trials where the same individual (\code{person}) may enter
-multiple eligible trial starts (\code{trial}). Enforces unique \code{(person, trial)}
+multiple eligible trial starts (\code{trial}). Enforces unique \verb{(person, trial)}
 pairs, clusters cross-fitting and influence-function inference by \code{person},
-includes the trial-origin column as a baseline covariate, and supports explicit
-target-trial weighting.
+includes the trial-origin column as a baseline covariate, and supports
+explicit target-trial weighting.
+}
+\examples{
+df <- data.frame(
+  person = rep(paste0("u", 1:6), each = 2),
+  trial = rep(1:2, times = 6),
+  w = rep(seq(-1, 1, length.out = 6), each = 2),
+  a1 = rep(c(0L, 1L), 6)
+)
+spec <- margotrs_lmtp_nested_spec(
+  data = df, person = "person", trial = "trial",
+  exposures = "a1", exposure_domain = 0:1, baseline = "w"
+)
+print(spec)
 }

@@ -5,7 +5,7 @@
 \title{Configure nuisance learner libraries for LMTP workflows}
 \usage{
 margotrs_lmtp_learners(
-  preset = c("trees_4fam", "five_fam_xbart", "hal", "six_fam_hal", "linear"),
+  preset = c("five_fam_xbart", "trees_4fam", "hal", "six_fam_hal", "linear"),
   exposure_preset = c("exposure_nonlinear", "exposure_linear"),
   observation_preset = c("observation_nonlinear", "observation_linear"),
   learner_args = list(),
@@ -20,8 +20,8 @@ margotrs_lmtp_learners(
 )
 }
 \arguments{
-\item{preset}{Outcome and \code{stage_one} preset: \code{"trees_4fam"} (default),
-\code{"five_fam_xbart"}, \code{"hal"}, \code{"six_fam_hal"}, or \code{"linear"}.}
+\item{preset}{Outcome and \code{stage_one} preset: \code{"five_fam_xbart"} (default),
+\code{"trees_4fam"}, \code{"hal"}, \code{"six_fam_hal"}, or \code{"linear"}.}
 
 \item{exposure_preset}{Exposure preset: \code{"exposure_nonlinear"} (default) or
 \code{"exposure_linear"}.}
@@ -64,4 +64,8 @@ shared by \code{\link[=margotrs_lmtp_positivity]{margotrs_lmtp_positivity()}}, \
 \code{\link[=margotrs_lmtp_policy_mean]{margotrs_lmtp_policy_mean()}}. Separating \code{continuous_outcome} and
 \code{binary_outcome} ensures mixed-outcome batches never misassign link
 functions.
+}
+\examples{
+lrn <- margotrs_lmtp_learners()
+print(lrn)
 }

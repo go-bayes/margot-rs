@@ -7,10 +7,12 @@
 margotrs_lmtp_positivity(
   spec,
   policies = list(),
+  final_mask = NULL,
   learners = margotrs_lmtp_learners(),
   folds = 10L,
   inner_folds = 5L,
   trim = NULL,
+  trim_scope = "pooled_all",
   combiner = c("simplex", "normalised_nnls"),
   all_zero_policy = c("fail", "best_validation_loss"),
   seed,
@@ -25,24 +27,35 @@ margotrs_lmtp_positivity(
   retain_input_json = FALSE,
   overwrite = FALSE,
   allow_in_repo = FALSE,
-  bin = NULL,
-  trim_scope = "pooled_all",
-  final_mask = NULL
+  bin = NULL
 )
 }
 \arguments{
 \item{spec}{A \code{\link[=margotrs_lmtp_spec]{margotrs_lmtp_spec()}} object (must have exposures; not
 censoring-only).}
 
-\item{policies}{Optional named list of \code{\link[=margotrs_lmtp_policy_shift]{margotrs_lmtp_policy_shift()}} /
-\verb{_static()} / \verb{_map()} / \verb{_kernel()} / \verb{_risk_ratio_ipsi()} objects to
-evaluate for support.}
+\item{policies}{Optional named list of discrete or continuous policy
+constructors (\code{\link[=margotrs_lmtp_policy_shift]{margotrs_lmtp_policy_shift()}}, \verb{_static()}, \verb{_map()},
+\verb{_kernel()}, \verb{_risk_ratio_ipsi()}, \verb{_shift_continuous()}, \verb{_threshold()},
+\verb{_fn()}, \verb{_natural()}) to evaluate for support.}
+
+\item{final_mask}{Optional outcome-free terminal wave-retention mask
+(\verb{R_\{T+1\}}): \code{NULL} (default), a single column name in \code{spec$data}, or a
+logical / \code{0}/\code{1} vector of length \code{spec$n_participants} (monotone with
+\code{spec$censoring}). Enables retention-adjusted positivity for \code{T = 1} and
+full \code{q_1..q_T} retention adjustment for \code{T >= 2}.}
 
 \item{learners}{A \code{\link[=margotrs_lmtp_learners]{margotrs_lmtp_learners()}} object.}
 
 \item{folds, inner_folds}{Outer and inner cross-validation fold counts.}
 
 \item{trim}{Optional preview cap quantile in \verb{(0, 1]}.}
+
+\item{trim_scope}{Quantile population for \code{trim}: \code{"pooled_all"} (default,
+all rows and occasions including structural zeros), \code{"pooled_positive"}
+(strictly positive step factors pooled across occasions), or
+\code{"per_occasion_positive"} (strictly positive step factors per occasion).
+Ignored when \code{trim} is \code{NULL} or \code{1.0}.}
 
 \item{combiner}{Ensemble combiner: \code{"simplex"} or \code{"normalised_nnls"}.}
 
@@ -74,18 +87,6 @@ timings omission.}
 \item{overwrite, allow_in_repo}{Standard directory safety guards.}
 
 \item{bin}{Optional path to the \code{margot-rs} executable.}
-
-\item{trim_scope}{Quantile population for \code{trim}: \code{"pooled_all"} (default,
-all rows and occasions including structural zeros), \code{"pooled_positive"}
-(strictly positive step factors pooled across occasions), or
-\code{"per_occasion_positive"} (strictly positive step factors per occasion).
-Ignored when \code{trim} is \code{NULL} or \code{1.0}.}
-
-\item{final_mask}{Optional outcome-free terminal wave-retention mask
-(\verb{R_\{T+1\}}): \code{NULL} (default), a single column name in \code{spec$data}, or a
-logical / \code{0}/\code{1} vector of length \code{spec$n_participants} (monotone with
-\code{spec$censoring}). Enables retention-adjusted positivity for \code{T = 1} and
-full \verb{q_1..q_T} retention adjustment for \code{T >= 2}.}
 }
 \value{
 An object of class \code{"margotrs_positivity"}.
@@ -95,8 +96,32 @@ Audits cross-fitted exposure and retention support for one or more modified
 treatment policies without loading outcomes. When \code{spec$censoring} is present
 (\code{T >= 2}), fits pre-terminal retention laws \verb{q_1..q_\{T-1\}}. When an
 outcome-free terminal wave-retention mask \code{final_mask} (\verb{R_\{T+1\}}) is also
-supplied (for any \code{T = 1..64}), fits the terminal retention law \verb{q_T} as
+supplied (for any \verb{T = 1..64}), fits the terminal retention law \code{q_T} as
 well, includes it in retention-adjusted ESS, preview caps, and paired
 contrast-weight leverage diagnostics, and warms \code{law_store_dir} for
 downstream estimation.
+}
+\examples{
+\donttest{
+if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
+  df <- data.frame(
+    id = paste0("p", 1:40), w = seq(-1, 1, length.out = 40),
+    a1 = rep(0:1, 20), r2 = rep(c(1L, 1L, 1L, 1L, 0L), 8)
+  )
+  spec <- margotrs_lmtp_spec(df, id = "id", exposures = "a1",
+                             exposure_domain = 0:1, baseline = "w")
+  out <- tempfile("margotrs-pos-")
+  pos <- margotrs_lmtp_positivity(
+    spec, policies = list(treat = margotrs_lmtp_policy_static(1L)),
+    final_mask = "r2",
+    learners = margotrs_lmtp_learners(
+      "linear", exposure_preset = "exposure_linear",
+      observation = list(list(algorithm = "mean"))
+    ),
+    folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
+  )
+  print(pos)
+  unlink(out, recursive = TRUE)
+}
+}
 }

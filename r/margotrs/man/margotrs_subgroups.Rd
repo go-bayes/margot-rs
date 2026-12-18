@@ -104,3 +104,15 @@ fitted-score sandwich intervals (\code{"nominal_fitted_score"}) requiring
 independent clusters, adequate local support, and negligible first-order
 fitted-nuisance error in every subgroup.
 }
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-scores-run")
+if (dir.exists(run_dir) && exists("baseline_df")) {
+  fit <- margotrs_read(run_dir)
+  sc <- margotrs_scores(fit, outcome = "y")
+  sg <- margotrs_subgroups(sc, data = baseline_df,
+                           group = "age_band", id = "id")
+  print(sg)
+}
+}
+}

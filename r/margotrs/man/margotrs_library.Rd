@@ -24,7 +24,7 @@ margotrs_library(
   hal_screen_features = 12L,
   hal_max_2d_basis = 384L,
   hal_n_lambda = 16L,
-  hal_penalty = 1e-4
+  hal_penalty = 1e-04
 )
 }
 \arguments{
@@ -35,9 +35,8 @@ margotrs_library(
 \code{"density_ratio_nonlinear"}.}
 
 \item{outcome_kind}{Required (\code{"continuous"} or \code{"binary"}) for outcome
-presets (\code{"linear"}, \code{"trees_4fam"}, \code{"five_fam_xbart"},
-\code{"hal"}, \code{"six_fam_hal"}); must be \code{NULL}
-for exposure and observation presets.}
+presets (\code{"linear"}, \code{"trees_4fam"}, \code{"five_fam_xbart"}, \code{"hal"},
+\code{"six_fam_hal"}); must be \code{NULL} for exposure and observation presets.}
 
 \item{n_trees}{Positive integer tree count for random forest candidates.}
 
@@ -51,7 +50,9 @@ for exposure and observation presets.}
 \item{glm_standardize}{Logical scalar controlling predictor standardisation
 in linear/GLM candidates. Defaults to \code{TRUE}.}
 
-\item{hal_max_degree, hal_max_knots_1d, hal_max_knots_2d, hal_screen_features, hal_max_2d_basis, hal_n_lambda, hal_penalty}{Tuning parameters for \code{"hal"} and \code{"six_fam_hal"} (screened zero-order Highly Adaptive Lasso). \code{hal_penalty} is used when \code{hal_n_lambda = 0L} (fixed-penalty mode).}
+\item{hal_max_degree, hal_max_knots_1d, hal_max_knots_2d, hal_screen_features, hal_max_2d_basis, hal_n_lambda, hal_penalty}{Tuning parameters for \code{"hal"} and \code{"six_fam_hal"} (screened zero-order
+Highly Adaptive Lasso). \code{hal_penalty} is used when \code{hal_n_lambda = 0L}
+(fixed-penalty mode).}
 }
 \value{
 An unnamed list of candidate learner specifications.
@@ -62,4 +63,8 @@ Constructs a validated candidate list suitable for passing to
 GLMs (\code{tolerance = 1e-6}, \code{max_iterations = 400L}) with a standardised
 three-tier penalty safeguard ladder (\code{0.01}, \code{0.1}, \code{1.0}) to prevent
 high-dimensional L-BFGS stalls.
+}
+\examples{
+lib <- margotrs_library("five_fam_xbart", "continuous")
+length(lib)
 }

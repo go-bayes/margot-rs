@@ -26,8 +26,11 @@ least one must be finite.}
 A \code{"margotrs_lmtp_policy"} object.
 }
 \description{
-Truncates exposure into \code{[lower, upper]} (\code{pmin(pmax(a, lower), upper)}) and
-marks observations outside \code{[lower, upper]} as structural zeros (\code{r = 0}).
+Truncates exposure into \verb{[lower, upper]} (\code{pmin(pmax(a, lower), upper)}) and
+marks observations outside \verb{[lower, upper]} as structural zeros (\code{r_t = 0}).
 Note that a threshold onto a point with zero natural probability mass is
 singular and is refused by default unless \code{allow_singular_shift = TRUE}.
+}
+\examples{
+margotrs_lmtp_policy_threshold(lower = 1.0)
 }

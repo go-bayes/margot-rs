@@ -165,13 +165,13 @@ eif_h4 <- margotrs_eif(fit, horizon = 4L, arm = "shifted")
 With `margot-rs 0.9.0`, `margotrs_contrast(fit, scale = "difference")` and `fit$restricted_time` report lower point estimates for cumulative incidence at every horizon (`-1.2 pp` at $h = 1$, `-3.7 pp` at $h = 2$, `-11.2 pp` at $h = 3$, and `-16.1 pp` at $h = 4$). The 95% pointwise intervals exclude zero at horizon 3 (`[-17.6, -4.9 pp]`) and for the 4-interval restricted-time summaries (`rmtl_difference = -0.322`, 95% CI `[-0.563, -0.080]`; `rmst_difference = +0.322`, 95% CI `[+0.080, +0.563]`), while the pointwise intervals at horizons 1, 2, and 4 include zero:
 
 ```text
-  summary         convention              estimate     se  ci_low ci_high
-1 rmtl_shifted    discrete_right_endpoint    0.446  0.142   0.168   0.724
-2 rmtl_reference  discrete_right_endpoint    0.767  0.062   0.645   0.889
-3 rmtl_difference discrete_right_endpoint   -0.322  0.123  -0.563  -0.080
-4 rmst_shifted    discrete_right_endpoint    3.554  0.142   3.276   3.832
-5 rmst_reference  discrete_right_endpoint    3.233  0.062   3.111   3.355
-6 rmst_difference discrete_right_endpoint    0.322  0.123   0.080   0.563
+  summary         convention              estimate std_error se_scale conf_level ci_low ci_high interval_status
+1 rmtl_shifted    discrete_right_endpoint    0.446     0.142 identity       0.95  0.168   0.724 nominal
+2 rmtl_reference  discrete_right_endpoint    0.767     0.062 identity       0.95  0.645   0.889 nominal
+3 rmtl_difference discrete_right_endpoint   -0.322     0.123 identity       0.95 -0.563  -0.080 nominal
+4 rmst_shifted    discrete_right_endpoint    3.554     0.142 identity       0.95  3.276   3.832 nominal
+5 rmst_reference  discrete_right_endpoint    3.233     0.062 identity       0.95  3.111   3.355 nominal
+6 rmst_difference discrete_right_endpoint    0.322     0.123 identity       0.95  0.080   0.563 nominal
 ```
 
 ![Single-event discrete-time survival LMTP output: discrete-time cumulative incidence F(h) from F(0) = 0 with raw SDR pointwise 95% CIs, hollow PAVA monotone projection rings, and shaded right-endpoint RMTL area (Panel A), alongside paired risk differences and 4-interval RMTL/RMST contrasts (Panel B).](assets/fig_survival_single.png)
@@ -180,7 +180,7 @@ With `margot-rs 0.9.0`, `margotrs_contrast(fit, scale = "difference")` and `fit$
 
 Three statistical conventions govern the outputs of `margotrs_lmtp_survival()`:
 
-1. **Raw SDR curves alongside bounded monotone PAVA projections:** Finite-sample SDR cumulative incidence estimates $\hat{F}(1), \dots, \hat{F}(\tau)$ are asymptotically monotone in $[0, 1]$ but can dip slightly between adjacent horizons in finite samples. When `monotone_projection = TRUE` (the default), `margot-rs` reports the unmodified SDR curve and its pointwise influence-function standard error and confidence interval in `estimate`, `se`, `ci_low`, and `ci_high`, and reports the bounded pool-adjacent-violators (PAVA) monotone projection in `projected`. Keeping raw SDR estimates separate from the monotone projection preserves valid influence-function inference on every horizon.
+1. **Raw SDR curves alongside bounded monotone PAVA projections:** Finite-sample SDR cumulative incidence estimates $\hat{F}(1), \dots, \hat{F}(\tau)$ are asymptotically monotone in $[0, 1]$ but can dip slightly between adjacent horizons in finite samples. When `monotone_projection = TRUE` (the default), `margot-rs` reports the unmodified SDR curve and its pointwise influence-function standard error and confidence interval in `estimate`, `std_error`, `se_scale`, `conf_level`, `ci_low`, `ci_high`, and `interval_status`, and reports the bounded pool-adjacent-violators (PAVA) monotone projection in `projected`. Keeping raw SDR estimates separate from the monotone projection preserves valid influence-function inference on every horizon.
 2. **Right-endpoint RMTL and RMST:** When the requested `horizons` form a contiguous prefix `1:H`, `margot-rs` computes right-endpoint restricted mean time lost $\text{RMTL}(H) = \sum_{h=1}^{H} \Delta_h F(h)$ (the shaded rectangles in Panel A above, where $\Delta_h$ comes from `interval_widths`, defaulting to `1` per interval) together with its joint influence-function standard error and 95% confidence interval across all horizons. In a single-event analysis (`competing = NULL`), `margot-rs` also emits right-endpoint restricted mean survival time $\text{RMST}(H) = \sum_{h=1}^{H} \Delta_h \{1 - F(h)\}$.
 3. **Survival trimming (`trim_scope = "per_occasion_positive"`):** In survival analyses, participants who already experienced an event or were censored in earlier waves contribute structural zero step factors at later intervals. Pooling structural zeros into a single quantile would shrink the empirical cap and distort trimming across horizons. `margotrs_lmtp_survival()` therefore defaults `trim_scope` to `"per_occasion_positive"`, computing a separate quantile cap over strictly positive step factors at each interval and reporting exact per-occasion counts inside `margotrs_diagnostics(fit)$support`.
 

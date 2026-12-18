@@ -45,3 +45,15 @@ curve and/or the Qini prioritisation curve from \code{\link[=margotrs_targeting]
 including pointwise intervals and simultaneous sup-t bands when fixed or
 development cutpoints were supplied.
 }
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-scores-run")
+if (dir.exists(run_dir) && exists("baseline_df")) {
+  fit <- margotrs_read(run_dir)
+  tg <- margotrs_targeting(fit, data = baseline_df,
+                           score = "priority_score",
+                           outcome = "y", id = "id")
+  plot(tg)
+}
+}
+}

@@ -236,6 +236,15 @@
 #' @param bin Optional path to the `margot-rs` executable.
 #' @param ... Reserved for S3 dispatch; unexpected arguments raise an error.
 #' @return An object of class `"margotrs_scores"`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-scores-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   sc <- margotrs_scores(fit, outcome = "y")
+#'   print(sc)
+#' }
+#' }
 #' @export
 margotrs_scores <- function(x, ...) UseMethod("margotrs_scores")
 
@@ -1534,6 +1543,17 @@ print.margotrs_scores <- function(x, ...) {
 #'   Must be named.
 #' @return An object of class `"margotrs_subgroups"` containing `groups`,
 #'   `contrasts`, `vcov`, `simultaneous_band`, `reconciliation`, and `metadata`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-scores-run")
+#' if (dir.exists(run_dir) && exists("baseline_df")) {
+#'   fit <- margotrs_read(run_dir)
+#'   sc <- margotrs_scores(fit, outcome = "y")
+#'   sg <- margotrs_subgroups(sc, data = baseline_df,
+#'                            group = "age_band", id = "id")
+#'   print(sg)
+#' }
+#' }
 #' @export
 margotrs_subgroups <- function(x, ...) UseMethod("margotrs_subgroups")
 
@@ -1911,6 +1931,17 @@ print.margotrs_subgroups <- function(x, ...) {
 #' @return An object of class `"margotrs_curve"` containing `grid`, `grid_vcov`,
 #'   `contrasts`, `coefficients`, `vcov`, `constancy_test`, `simultaneous_band`,
 #'   `condition_number`, `reconciliation`, and `metadata`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-scores-run")
+#' if (dir.exists(run_dir) && exists("baseline_df")) {
+#'   fit <- margotrs_read(run_dir)
+#'   sc <- margotrs_scores(fit, outcome = "y")
+#'   cv <- margotrs_curve(sc, data = baseline_df,
+#'                        modifier = "age", id = "id")
+#'   print(cv)
+#' }
+#' }
 #' @export
 margotrs_curve <- function(x, ...) UseMethod("margotrs_curve")
 

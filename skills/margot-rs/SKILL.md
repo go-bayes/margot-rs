@@ -77,9 +77,9 @@ law_store <- file.path(study_out, "law_store")
 
 # 2. positivity audit without outcomes (final_mask warms q_T and emits paired leverage)
 pos <- margotrs_lmtp_positivity(
-  spec = spec, policies = policies, learners = learners,
+  spec = spec, policies = policies, final_mask = "r4", learners = learners,
   folds = 10L, inner_folds = 5L, trim = 0.999,
-  trim_scope = "per_occasion_positive", final_mask = "r4",
+  trim_scope = "per_occasion_positive",
   seed = 2026L, threads = 10L,
   out_dir = file.path(study_out, "positivity"),
   law_store_dir = law_store

@@ -12,7 +12,7 @@ margotrs_lmtp_policy_fn(
 )
 }
 \arguments{
-\item{fn}{Function with signature \code{function(data, trt)} returning a finite
+\item{fn}{Function with signature \verb{function(data, trt)} returning a finite
 numeric vector of length \code{nrow(data)}.}
 
 \item{waves}{Optional vector of positive integer occasion indices (1-based).}
@@ -27,9 +27,12 @@ A \code{"margotrs_lmtp_policy"} object.
 \description{
 Wraps a deterministic row-local function \code{fn(data, trt)} for continuous
 exposures. At each active occasion \code{t}, \code{fn} receives a data frame restricted
-to the reached rows, declared pre-exposure history columns \code{H_t},
-and the current exposure column \code{trt}, and compilation checks row-local
-invariance on a small prefix slice to reject cross-row aggregations.
+to the reached rows, declared pre-exposure history columns \code{H_t}, and the
+current exposure column \code{trt}, and compilation checks row-local invariance on
+a small prefix slice to reject cross-row aggregations (such as sample means).
 User closures should not capture full-sample or future data from their
 enclosing environment.
+}
+\examples{
+margotrs_lmtp_policy_fn(function(data, trt) pmin(data[[trt]] + 0.5, 5.0))
 }

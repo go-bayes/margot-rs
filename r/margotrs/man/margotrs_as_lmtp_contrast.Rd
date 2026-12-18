@@ -47,3 +47,13 @@ as an \code{"lmtp_contrast"} S3 object (\code{type = "additive"} or \code{"rr"},
 \code{conf.high}, \code{p.value}, \code{interval_status}). Raises a typed
 \code{"margotrs_ratio_unavailable"} error if a ratio interval is unavailable.
 }
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-run")
+if (dir.exists(run_dir)) {
+  fit <- margotrs_read(run_dir)
+  obj <- margotrs_as_lmtp_contrast(fit, outcome = "y", scale = "difference")
+  print(obj)
+}
+}
+}

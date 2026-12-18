@@ -70,6 +70,14 @@
 #' @param xlim Optional length-2 numeric x-axis limits.
 #' @param ... Additional graphical arguments passed to [graphics::plot()].
 #' @return Invisibly returns `x`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   plot(fit)
+#' }
+#' }
 #' @export
 plot.margotrs_fit <- function(
   x,
@@ -234,6 +242,14 @@ plot.margotrs_fit <- function(
 #' @param ylim Optional length-2 numeric y-axis limits.
 #' @param ... Additional graphical arguments passed to [graphics::plot()].
 #' @return Invisibly returns `x`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-surv-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   plot(fit, estimand = "cumulative_incidence")
+#' }
+#' }
 #' @export
 plot.margotrs_lmtp_survival_fit <- function(
   x,

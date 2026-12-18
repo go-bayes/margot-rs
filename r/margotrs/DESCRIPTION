@@ -1,22 +1,23 @@
 Package: margotrs
 Title: Command-Line Client for the Pure-Rust 'Margot' LMTP Engine
-Version: 0.10.0
-Authors@R: person("Joseph A", "Bulbulia", role = c("aut", "cre"), email = "joseph.bulbulia@gmail.com", comment = c(ORCID = "0000-0002-5861-2056"))
-Description: Prepare outcome-free specifications, learner libraries and
+Version: 0.10.0.9000
+Authors@R: person("Joseph A.", "Bulbulia", role = c("aut", "cre"), email = "joseph.bulbulia@gmail.com", comment = c(ORCID = "0000-0002-5861-2056"))
+Description: Prepare outcome-free specifications, learner libraries, and
     modified treatment policies for longitudinal modified treatment policy
-    (LMTP) and discrete-time survival / competing-risks analyses, then invoke a
-    separately installed 'margot-rs' executable for positivity audits, paired
-    and single-arm estimation, survival curve estimation, lazy influence
-    function extraction, tidy contrast summaries, baseline policy heterogeneity
-    evaluation with simultaneous sup-t confidence bands, and base-R diagnostic
-    plots.
+    (LMTP) and discrete-time survival / competing-risks analyses (Diaz,
+    Williams, Hoffman, and Schenck 2023 <doi:10.1080/01621459.2021.1955691>),
+    then invoke a separately installed 'margot-rs' executable for positivity
+    audits, paired and single-arm estimation, survival curve estimation, lazy
+    influence function extraction, tidy contrast summaries, baseline policy
+    heterogeneity evaluation with simultaneous sup-t confidence bands, and
+    base-R diagnostic plots.
 License: MIT + file LICENSE
 Depends: R (>= 4.1.0)
 Imports: graphics, grDevices, jsonlite (>= 1.8.0), splines, stats, tools, utils
 Suggests: ife (>= 0.2.0), lmtp (>= 1.5.0)
-URL: https://github.com/go-bayes/margot-rs
+URL: https://go-bayes.github.io/margot-rs/, https://github.com/go-bayes/margot-rs
 BugReports: https://github.com/go-bayes/margot-rs/issues
-SystemRequirements: margot-rs command-line executable (version >= 0.9.0)
+SystemRequirements: margot-rs command-line executable (version >= 0.10.0)
 Encoding: UTF-8
 Roxygen: list(markdown = TRUE)
 RoxygenNote: 8.0.0

@@ -1,0 +1,5 @@
+^cran-comments\.md$
+^\.DS_Store$
+.*\.Rproj$
+^\.Rproj\.user$
+^README\.Rmd$

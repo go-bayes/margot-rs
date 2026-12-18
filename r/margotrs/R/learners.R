@@ -29,6 +29,9 @@
 #'   Highly Adaptive Lasso). `hal_penalty` is used when `hal_n_lambda = 0L`
 #'   (fixed-penalty mode).
 #' @return An unnamed list of candidate learner specifications.
+#' @examples
+#' lib <- margotrs_library("five_fam_xbart", "continuous")
+#' length(lib)
 #' @export
 margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart",
                                         "hal", "six_fam_hal",
@@ -237,8 +240,8 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
 #' `binary_outcome` ensures mixed-outcome batches never misassign link
 #' functions.
 #'
-#' @param preset Outcome and `stage_one` preset: `"trees_4fam"` (default),
-#'   `"five_fam_xbart"`, `"hal"`, `"six_fam_hal"`, or `"linear"`.
+#' @param preset Outcome and `stage_one` preset: `"five_fam_xbart"` (default),
+#'   `"trees_4fam"`, `"hal"`, `"six_fam_hal"`, or `"linear"`.
 #' @param exposure_preset Exposure preset: `"exposure_nonlinear"` (default) or
 #'   `"exposure_linear"`.
 #' @param observation_preset Observation/censoring preset:
@@ -260,9 +263,12 @@ margotrs_library <- function(preset = c("linear", "trees_4fam", "five_fam_xbart"
 #' @param density_ratio Optional explicit binary candidate list for continuous
 #'   exposure density-ratio classification (overrides `density_ratio_preset`).
 #' @return An object of class `"margotrs_lmtp_learners"`.
+#' @examples
+#' lrn <- margotrs_lmtp_learners()
+#' print(lrn)
 #' @export
 margotrs_lmtp_learners <- function(
-  preset = c("trees_4fam", "five_fam_xbart", "hal", "six_fam_hal", "linear"),
+  preset = c("five_fam_xbart", "trees_4fam", "hal", "six_fam_hal", "linear"),
   exposure_preset = c("exposure_nonlinear", "exposure_linear"),
   observation_preset = c("observation_nonlinear", "observation_linear"),
   learner_args = list(),

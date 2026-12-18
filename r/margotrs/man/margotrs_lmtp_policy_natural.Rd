@@ -12,3 +12,6 @@ A \code{"margotrs_lmtp_policy"} object.
 \description{
 Evaluates the observed exposure without modification across all occasions.
 }
+\examples{
+margotrs_lmtp_policy_natural()
+}

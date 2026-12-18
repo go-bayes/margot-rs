@@ -3547,6 +3547,16 @@ test_heterogeneity_v011_hardening <- function() {
     is.na(sg_can$omnibus_test$statistic)
   )
 
+  # (a2) Astra: omnibus zero guard is translation-invariant under tiny non-zero contrast SE
+  d_tr <- data.frame(id = sprintf("t%04d", seq_len(512L)), grp = rep(c("a", "b"), each = 256L), stringsAsFactors = FALSE)
+  y_tr <- 1.0 + rep(c(-1.0, 1.0), 256L) * 2^-36 + (d_tr$grp == "b") * 2^-40
+  sc_tr_inv <- mk_sc(d_tr$id, rep(0.0, 512L), y_tr, rep(1.0, 512L), cl = NULL)
+  sg_tr_inv <- margotrs_subgroups(sc_tr_inv, d_tr, group = "grp", id = "id")
+  stopifnot(
+    identical(sg_tr_inv$omnibus_test$status, "nominal_fitted_score"),
+    is.finite(sg_tr_inv$omnibus_test$statistic)
+  )
+
   # (b) All 4 seats: Qini top_leverage_units attributes exact planted outlier (unclustered + clustered)
   df_out <- df
   phi1_out <- phi1
@@ -3686,6 +3696,7 @@ test_heterogeneity_v011_hardening <- function() {
   stopifnot(
     identical(plot(sg_tr), sg_tr),
     identical(plot(cv_tr), cv_tr),
+    identical(plot(cv_omit), cv_omit),
     identical(plot(pv_tr), pv_tr),
     identical(plot(tg_tr), tg_tr)
   )

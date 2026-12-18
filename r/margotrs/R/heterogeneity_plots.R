@@ -69,12 +69,6 @@
   any(.margotrs_is_approx(statuses))
 }
 
-.margotrs_approx_note <- function(statuses, style = c("dashed", "hollow")) {
-  style <- match.arg(style)
-  if (!.margotrs_has_approx(statuses)) return("")
-  if (identical(style, "hollow")) " | hollow = approx CI" else " | dashed edge = approx CI"
-}
-
 .margotrs_fmt_p_eq <- function(p) {
   if (!is.finite(p)) return("p = NA")
   if (p < 1e-4) return("p < 0.0001")
@@ -92,12 +86,6 @@
     return(c(rng[[1L]] - d, rng[[2L]] + d))
   }
   c(rng[[1L]] - pad * span, rng[[2L]] + pad * span)
-}
-
-.margotrs_fmt_p <- function(p) {
-  if (!is.finite(p)) return("NA")
-  if (p < 1e-4) return("< 0.0001")
-  sprintf("%.4f", p)
 }
 
 .margotrs_leverage_note <- function(max_shares) {
@@ -230,7 +218,6 @@ plot.margotrs_curve <- function(
     "n = ", n_show, if (n_omit > 0L) paste0(" (", n_omit, " omitted)") else "",
     ", units = ", u_show,
     .margotrs_leverage_note(g$max_unit_variance_share),
-    .margotrs_approx_note(g$interval_status[is.finite(g$ci_low) & is.finite(g$ci_high)], style = "dashed"),
     if (!is.null(ct) && is.finite(ct$p_value)) paste0(" | constancy ", .margotrs_fmt_p_eq(ct$p_value)) else ""
   )
   graphics::mtext(main, side = 3L, line = 1.8, adj = 0, font = 2L, cex = 1.0)
@@ -356,7 +343,7 @@ plot.margotrs_subgroups <- function(
   on.exit(graphics::par(op), add = TRUE)
 
   graphics::plot(
-    df$estimate, y_pos, type = "n", xlim = xlim, ylim = c(0.45, k + 0.85),
+    df$estimate, y_pos, type = "n", xlim = xlim, ylim = c(0.45, k + 1.15),
     xlab = xlab, ylab = "", yaxt = "n", main = "", bty = "l", ...
   )
   graphics::grid(ny = NA, col = pal$grid, lty = 1L)
@@ -415,7 +402,8 @@ plot.margotrs_subgroups <- function(
   }
   if (length(leg_lab)) {
     graphics::legend("top", legend = leg_lab, col = leg_col, lwd = leg_lwd,
-                     lty = leg_lty, pch = leg_pch, pt.bg = leg_bg, horiz = TRUE, bty = "n", cex = 0.72)
+                     lty = leg_lty, pch = leg_pch, pt.bg = leg_bg,
+                     ncol = min(2L, length(leg_lab)), bty = "n", cex = 0.72)
   }
 
   ot <- x$omnibus_test
@@ -423,14 +411,13 @@ plot.margotrs_subgroups <- function(
   sub_txt <- paste0(
     "n = ", x$reconciliation$n_participants, " (units = ", x$reconciliation$independent_units, ")",
     .margotrs_leverage_note(df$max_unit_variance_share),
-    .margotrs_approx_note(df$interval_status[is.finite(df$ci_low) & is.finite(df$ci_high)], style = "hollow"),
     if (!is.null(ot) && is.finite(ot$p_value)) {
       paste0(" | equal-effects ", .margotrs_fmt_p_eq(ot$p_value),
-             " (chi2, df=", ot$df, if (ot_approx) ", approx)" else ")")
+             " (df=", ot$df, if (ot_approx) ", approx)" else ")")
     } else ""
   )
-  graphics::mtext(main, side = 3L, line = 1.8, adj = 0, font = 2L, cex = 0.98)
-  graphics::mtext(sub_txt, side = 3L, line = 0.5, adj = 0, col = pal$muted, cex = 0.78)
+  graphics::mtext(main, side = 3L, line = 1.8, adj = 0, font = 2L, cex = 0.96)
+  graphics::mtext(sub_txt, side = 3L, line = 0.5, adj = 0, col = pal$muted, cex = 0.76)
   invisible(x)
 }
 
@@ -532,14 +519,13 @@ plot.margotrs_targeting <- function(
     }
     ttl <- if (!is.null(panel_title)) panel_title else "Targeting Operator Characteristic (TOC)"
     sub <- if (identical(m$cutpoint_source, "evaluation_quantile")) {
-      "descriptive evaluation-quantile tiers (no tier CI)"
+      "descriptive tiers (no tier CI)"
     } else {
-      paste0("cutpoints: ", m$cutpoint_source,
-             if (has_approx_toc) " | dashed edge = approx CI" else "")
+      paste0("cutpoints: ", m$cutpoint_source)
     }
-    if (is_lower) sub <- paste0(sub, " | outcome: lower is better")
-    graphics::mtext(ttl, side = 3L, line = 1.4, adj = 0, font = 2L, cex = 0.95)
-    graphics::mtext(sub, side = 3L, line = 0.3, adj = 0, col = pal$muted, cex = 0.76)
+    if (is_lower && !identical(which, "both")) sub <- paste0(sub, " | outcome: lower is better")
+    graphics::mtext(ttl, side = 3L, line = 1.4, adj = 0, font = 2L, cex = 0.92)
+    graphics::mtext(sub, side = 3L, line = 0.3, adj = 0, col = pal$muted, cex = 0.74)
   }
 
   draw_qini <- function(panel_title = NULL) {
@@ -590,20 +576,31 @@ plot.margotrs_targeting <- function(
       if (is.finite(cal$slope)) paste0(" | BLP = ", format(cal$slope, digits = 3L)) else ""
     )
     sub_extra <- paste0(
-      if (identical(m$cutpoint_source, "evaluation_quantile") && identical(which, "qini")) " | descriptive tiers" else "",
-      if (has_approx_qo) " | dashed edge = approx CI" else "",
-      if (is_lower) " | outcome: lower is better" else ""
+      if (identical(m$cutpoint_source, "evaluation_quantile") && identical(which, "qini")) " | descriptive" else "",
+      if (is_lower && !identical(which, "both")) " | outcome: lower is better" else ""
     )
-    graphics::mtext(ttl, side = 3L, line = 1.4, adj = 0, font = 2L, cex = 0.95)
-    graphics::mtext(paste0(sub_base, sub_extra), side = 3L, line = 0.3, adj = 0, col = pal$muted, cex = 0.74)
+    graphics::mtext(ttl, side = 3L, line = 1.4, adj = 0, font = 2L, cex = 0.92)
+    graphics::mtext(paste0(sub_base, sub_extra), side = 3L, line = 0.3, adj = 0, col = pal$muted, cex = 0.72)
   }
 
   if (identical(which, "both")) {
-    op <- graphics::par(mfrow = c(1L, 2L), mar = c(4.4, 4.4, 3.2, 1.2), oma = c(0, 0, if (is.null(main)) 0.4 else 2.0, 0))
+    outer_note <- if (!is.null(main)) {
+      if (is_lower) paste0(main, " (outcome: lower is better)") else main
+    } else if (is_lower) {
+      "Outcome orientation: lower is better"
+    } else {
+      NULL
+    }
+    op <- graphics::par(mfrow = c(1L, 2L), mar = c(4.4, 4.4, 3.2, 1.2), oma = c(0, 0, if (is.null(outer_note)) 0.4 else 2.0, 0))
     on.exit(graphics::par(op), add = TRUE)
     draw_toc()
     draw_qini()
-    if (!is.null(main)) graphics::mtext(main, outer = TRUE, side = 3L, line = 0.3, font = 2L, cex = 1.05)
+    if (!is.null(outer_note)) {
+      graphics::mtext(outer_note, outer = TRUE, side = 3L, line = 0.3,
+                      font = if (is.null(main)) 1L else 2L,
+                      col = if (is.null(main)) pal$muted else "black",
+                      cex = if (is.null(main)) 0.85 else 1.0)
+    }
   } else {
     op <- graphics::par(mar = c(4.6, 4.6, 3.4, 1.5))
     on.exit(graphics::par(op), add = TRUE)
@@ -667,7 +664,7 @@ plot.margotrs_policy_value <- function(
   }
 
   left_mar <- min(15, max(9.5, max(nchar(cmp$comparison)) * 0.48 + 1.5))
-  op <- graphics::par(mar = c(4.6, left_mar, 3.8, 1.5))
+  op <- graphics::par(mar = c(4.6, left_mar, 4.4, 1.5))
   on.exit(graphics::par(op), add = TRUE)
 
   graphics::plot(
@@ -709,19 +706,20 @@ plot.margotrs_policy_value <- function(
 
   trt_share <- x$values$treated_share[x$values$policy == "rule"]
   blc <- x$between_leaf_contrast
-  leaf_txt <- if (!is.null(blc) && nrow(blc) > 0L &&
-                  is.finite(blc$estimate[[1L]]) && is.finite(blc$ci_low[[1L]]) && is.finite(blc$ci_high[[1L]])) {
-    paste0(" | leaf diff ", format(blc$estimate[[1L]], digits = 2L),
-           " [", format(blc$ci_low[[1L]], digits = 2L), ", ", format(blc$ci_high[[1L]], digits = 2L), "]")
-  } else ""
-  sub_txt <- paste0(
+  sub_line1 <- paste0(
     "p_trt = ", sprintf("%.2f", trt_share),
     " | c = ", format(m$threshold, digits = 3L), " (", m$threshold_source, ")",
-    .margotrs_leverage_note(cmp$max_unit_variance_share),
-    .margotrs_approx_note(cmp$interval_status[ok_c], style = "hollow"),
-    leaf_txt
+    .margotrs_leverage_note(cmp$max_unit_variance_share)
   )
-  graphics::mtext(main, side = 3L, line = 1.9, adj = 0, font = 2L, cex = 0.96)
-  graphics::mtext(sub_txt, side = 3L, line = 0.6, adj = 0, col = pal$muted, cex = 0.72)
+  sub_line2 <- if (!is.null(blc) && nrow(blc) > 0L &&
+                   is.finite(blc$estimate[[1L]]) && is.finite(blc$ci_low[[1L]]) && is.finite(blc$ci_high[[1L]])) {
+    paste0("leaf diff ", format(blc$estimate[[1L]], digits = 2L),
+           " [", format(blc$ci_low[[1L]], digits = 2L), ", ", format(blc$ci_high[[1L]], digits = 2L), "]")
+  } else ""
+  graphics::mtext(main, side = 3L, line = 2.4, adj = 0, font = 2L, cex = 0.94)
+  graphics::mtext(sub_line1, side = 3L, line = 1.25, adj = 0, col = pal$muted, cex = 0.74)
+  if (nzchar(sub_line2)) {
+    graphics::mtext(sub_line2, side = 3L, line = 0.25, adj = 0, col = pal$muted, cex = 0.74)
+  }
   invisible(x)
 }

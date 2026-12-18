@@ -1281,11 +1281,9 @@ print.margotrs_scores <- function(x, ...) {
   # Form restriction influences directly to prevent catastrophic cancellation in C V C'
   U_c <- U_scaled %*% t(C_mat)
   u_scale <- max(abs(U_scaled))
-  c_scale <- max(abs(coef))
-  ref_scale <- max(if (is.finite(u_scale)) u_scale else 0.0, if (is.finite(c_scale)) c_scale else 0.0)
   for (j in seq_len(ncol(U_c))) {
     col_mx <- max(abs(U_c[, j]))
-    if (!is.finite(col_mx) || (ref_scale > 0 && col_mx <= 1e-13 * ref_scale) || col_mx == 0) {
+    if (!is.finite(col_mx) || (is.finite(u_scale) && u_scale > 0 && col_mx <= 1e-13 * u_scale) || col_mx == 0) {
       return(make_unavail("singular_restriction_covariance"))
     }
   }

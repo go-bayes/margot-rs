@@ -3488,7 +3488,7 @@ test_heterogeneity_v011_hardening <- function() {
     grepl("held-out", paste(capture.output(print(tg_lo_out)), collapse = "\n"), fixed = TRUE)
   )
 
-  # 4. Sol #1: survival_meta validation in dev_scores & legacy policy_descriptions fallback
+  # 4. survival_meta validation in dev_scores & legacy policy_descriptions fallback
   sm_a <- list(estimand = "rmst", horizon = NA_integer_, horizons = 1:3, interval_widths = c(1, 1, 1), has_competing = FALSE)
   sm_b <- list(estimand = "rmst", horizon = NA_integer_, horizons = 1:3, interval_widths = c(1, 2, 1), has_competing = FALSE)
   sm_c <- list(estimand = "survival", horizon = 3L, horizons = NULL, interval_widths = NULL, has_competing = FALSE)
@@ -3529,8 +3529,8 @@ test_heterogeneity_v011_hardening <- function() {
   fake_new_fit <- list(metadata = list(policy_definition = "{\"type\":\"shift\",\"delta\":1}"))
   stopifnot(identical(spdef(fake_new_fit, fake_proj, "shift"), "{\"type\":\"shift\",\"delta\":1}"))
 
-  # 5b. Council regression tests:
-  # (a) Astra: omnibus cancellation under perfectly correlated cluster-level subgroup scores
+  # 5b. Inference and leverage edge-case regression tests:
+  # (a) omnibus cancellation under perfectly correlated cluster-level subgroup scores
   g_can <- 31L
   cl_can <- rep(sprintf("k%02d", seq_len(g_can)), each = 2L)
   id_can <- sprintf("u%03d", seq_len(2L * g_can))
@@ -3547,7 +3547,7 @@ test_heterogeneity_v011_hardening <- function() {
     is.na(sg_can$omnibus_test$statistic)
   )
 
-  # (a2) Astra: omnibus zero guard is translation-invariant under tiny non-zero contrast SE
+  # (a2) omnibus zero guard is translation-invariant under tiny non-zero contrast SE
   d_tr <- data.frame(id = sprintf("t%04d", seq_len(512L)), grp = rep(c("a", "b"), each = 256L), stringsAsFactors = FALSE)
   y_tr <- 1.0 + rep(c(-1.0, 1.0), 256L) * 2^-36 + (d_tr$grp == "b") * 2^-40
   sc_tr_inv <- mk_sc(d_tr$id, rep(0.0, 512L), y_tr, rep(1.0, 512L), cl = NULL)
@@ -3557,7 +3557,7 @@ test_heterogeneity_v011_hardening <- function() {
     is.finite(sg_tr_inv$omnibus_test$statistic)
   )
 
-  # (b) All 4 seats: Qini top_leverage_units attributes exact planted outlier (unclustered + clustered)
+  # (b) Qini top_leverage_units attributes exact planted outlier (unclustered + clustered)
   df_out <- df
   phi1_out <- phi1
   # Plant a huge score spike in participant p0030 (cluster c010), which is NOT first in score sort order
@@ -3574,7 +3574,7 @@ test_heterogeneity_v011_hardening <- function() {
   q_top_id <- tg_out_id$top_leverage_units[tg_out_id$top_leverage_units$section == "qini", , drop = FALSE]
   stopifnot(identical(q_top_id$unit_id[[1L]], "p0030"))
 
-  # (c) Sol: constant B = 0.1 with random weights yields exact 0 TOC & Qini and unavailable interval
+  # (c) constant B = 0.1 with random weights yields exact 0 TOC & Qini and unavailable interval
   sc_c01 <- mk_sc(ids, rep(0.0, n), rep(0.1, n), w, cl = cl)
   tg_c01 <- margotrs_targeting(sc_c01, df, score = "pred_harm", q = c(0.5, 1.0),
                                cutpoints = c(-0.04, -Inf), id = "id", weight = "w", cluster = "cl")
@@ -3586,7 +3586,7 @@ test_heterogeneity_v011_hardening <- function() {
     is.na(tg_c01$toc$qini_ci_low[[1L]])
   )
 
-  # (d) Astra: balanced binary indicator S == score -> valid TOC CI, unavailable zero-SE Qini CI
+  # (d) balanced binary indicator S == score -> valid TOC CI, unavailable zero-SE Qini CI
   id8 <- sprintf("e%02d", 1:8)
   b8 <- c(0, 0, 0, 0, 1, 1, 1, 1)
   sc8 <- mk_sc(id8, rep(0.0, 8L), b8, rep(1.0, 8L), cl = NULL)
@@ -3600,7 +3600,7 @@ test_heterogeneity_v011_hardening <- function() {
     is.na(tg8$toc$qini_ci_low[[1L]])
   )
 
-  # (e) Sol: complete-case marginal_leverage under na_action = "omit" excludes dropped outlier cluster
+  # (e) complete-case marginal_leverage under na_action = "omit" excludes dropped outlier cluster
   phi1_drop <- phi1
   phi1_drop[[1L]] <- phi1_drop[[1L]] + 500.0   # row 1 is in cluster c001, dropped by df_na
   sc_drop <- mk_sc(ids, phi0, phi1_drop, w, cl = cl)
@@ -3609,7 +3609,7 @@ test_heterogeneity_v011_hardening <- function() {
                                      id = "id", weight = "w", cluster = "cl", na_action = "omit")
   stopifnot(tg_drop_omit$marginal_leverage$max_unit_variance_share < 0.25)
 
-  # 5. Sol #2: zero-SE pointwise intervals become unavailable with NA CI/p-value (never degenerate [x, x])
+  # 5. zero-SE pointwise intervals become unavailable with NA CI/p-value (never degenerate [x, x])
   sc_const <- mk_sc(ids, rep(1.0, n), rep(1.5, n), w, cl = cl)
   sc_zero_s <- mk_sc(ids, rep(1.0, n), rep(1.0, n), w, cl = cl)
   sg_zero <- margotrs_subgroups(sc_const, df, group = "grp", id = "id", weight = "w", cluster = "cl")

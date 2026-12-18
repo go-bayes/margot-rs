@@ -1,0 +1,492 @@
+# Base-R diagnostic plot methods for LMTP and discrete-time survival fit objects.
+# Uses only base graphics and grDevices (zero third-party plotting dependencies).
+
+.margotrs_fit_palette <- function(n) {
+  rep_len(c("#1f4e79", "#2a9d8f", "#c0392b", "#d97706", "#6b4c9a", "#3d5a80"), n)
+}
+
+.margotrs_plot_caption <- function(notes, pal) {
+  if (length(notes)) {
+    graphics::mtext(paste(notes, collapse = " | "), side = 3L, line = 0.35, cex = 0.78, col = pal$muted)
+  }
+  invisible(NULL)
+}
+
+.margotrs_draw_ci_point <- function(est, lo, hi, y, col, pch = 19L, ci_avail = TRUE,
+                                    show_ci = TRUE, approx = FALSE, lwd = 2.2, cex = 1.1) {
+  if (isTRUE(ci_avail)) {
+    if (isTRUE(show_ci)) {
+      graphics::segments(lo, y, hi, y, col = col, lwd = lwd, lty = if (isTRUE(approx)) 2L else 1L)
+    }
+    graphics::points(est, y, pch = pch, col = col, cex = cex)
+  } else {
+    graphics::points(est, y, pch = 1L, col = col, cex = cex, lwd = 1.6)
+  }
+  invisible(NULL)
+}
+
+.margotrs_prob_ylim <- function(vals) {
+  finite_vals <- vals[is.finite(vals)]
+  rng <- .margotrs_plot_range(finite_vals)
+  if (!length(finite_vals)) return(c(0.0, 1.0))
+  lo <- if (min(finite_vals) >= 0.0) max(0.0, rng[[1L]]) else rng[[1L]]
+  hi <- if (max(finite_vals) <= 1.0) min(1.0, rng[[2L]]) else rng[[2L]]
+  if (hi <= lo) c(0.0, 1.0) else c(lo, hi)
+}
+
+.margotrs_draw_curve_ribbon <- function(x, lo, hi, fill_col, line_col, approx = FALSE) {
+  .margotrs_plot_ribbon(x, lo, hi, col = fill_col, seg_col = line_col)
+  if (isTRUE(approx)) {
+    ok <- is.finite(x) & is.finite(lo) & is.finite(hi)
+    if (sum(ok) >= 2L) {
+      graphics::lines(x[ok], lo[ok], col = line_col, lty = 2L, lwd = 0.9)
+      graphics::lines(x[ok], hi[ok], col = line_col, lty = 2L, lwd = 0.9)
+    }
+  }
+  invisible(NULL)
+}
+
+#' Forest plot for an LMTP fit
+#'
+#' Draws a base-R horizontal forest plot of paired contrasts (`"difference"` or
+#' `"ratio"`) or `"policy_mean"` estimates from a `"margotrs_fit"` object
+#' returned by [margotrs_lmtp_paired()] or [margotrs_lmtp_policy_mean()].
+#' Distinguishes `"nominal"`, `"approximate_binding_trim"`, and `"unavailable"`
+#' intervals visually and restores modified graphical parameters on exit.
+#'
+#' @param x A `"margotrs_fit"` object.
+#' @param scale Estimand scale to plot: `"difference"` (default for paired
+#'   fits), `"ratio"`, or `"policy_mean"` (default for single-arm fits).
+#' @param policy Optional character vector of policy names to include.
+#' @param outcome Optional character vector of outcome names to include.
+#' @param sort Row ordering: `"none"` (preserve fit order top-to-bottom,
+#'   default) or `"estimate"` (sort outcomes by estimate ascending bottom-to-top).
+#' @param show_zero Logical; draw a vertical null reference line at `0`
+#'   (`"difference"`) or `1` (`"ratio"`) (default `TRUE`).
+#' @param allow_partial Logical scalar (default `FALSE`).
+#' @param allow_degraded Logical scalar (default `FALSE`).
+#' @param main Optional plot title.
+#' @param xlab Optional x-axis label.
+#' @param xlim Optional length-2 numeric x-axis limits.
+#' @param ... Additional graphical arguments passed to [graphics::plot()].
+#' @return Invisibly returns `x`.
+#' @export
+plot.margotrs_fit <- function(
+  x,
+  scale = c("difference", "ratio", "policy_mean"),
+  policy = NULL,
+  outcome = NULL,
+  sort = c("none", "estimate"),
+  show_zero = TRUE,
+  allow_partial = FALSE,
+  allow_degraded = FALSE,
+  main = NULL,
+  xlab = NULL,
+  xlim = NULL,
+  ...
+) {
+  if (missing(scale)) {
+    scale <- if (identical(x$metadata$estimation_mode, "single_arm")) "policy_mean" else "difference"
+  } else {
+    scale <- match.arg(scale)
+  }
+  sort <- match.arg(sort)
+  .margotrs_flag(show_zero, "show_zero")
+  .margotrs_flag(allow_partial, "allow_partial")
+  .margotrs_flag(allow_degraded, "allow_degraded")
+
+  if (identical(scale, "policy_mean")) {
+    df <- margotrs_effects(
+      x, estimand = "policy_mean", policy = policy, outcome = outcome,
+      allow_partial = allow_partial, allow_degraded = allow_degraded
+    )
+    ref_val <- NA_real_
+  } else {
+    df <- margotrs_contrast(
+      x, scale = scale, policy = policy, outcome = outcome,
+      allow_partial = allow_partial, allow_degraded = allow_degraded
+    )
+    ref_val <- if (identical(scale, "ratio")) 1.0 else 0.0
+  }
+  if (is.null(df) || !nrow(df)) stop("no estimates available to plot for scale = '", scale, "'", call. = FALSE)
+
+  n_dropped <- sum(!is.finite(df$estimate))
+  df <- df[is.finite(df$estimate), , drop = FALSE]
+  if (!nrow(df)) stop("no finite estimates available to plot", call. = FALSE)
+
+  outcomes <- unique(as.character(df$outcome))
+  pols <- unique(as.character(df$policy))
+  if (identical(sort, "estimate") && length(outcomes) > 1L) {
+    ord_vals <- vapply(outcomes, function(o) mean(df$estimate[df$outcome == o]), numeric(1L))
+    outcomes <- outcomes[order(ord_vals)]
+  } else {
+    outcomes <- rev(outcomes)
+  }
+
+  n_out <- length(outcomes)
+  n_pol <- length(pols)
+  cols <- .margotrs_fit_palette(n_pol)
+  pal <- .margotrs_plot_palette()
+  pchs <- rep_len(c(19L, 17L, 15L, 18L), n_pol)
+
+  # Top-to-bottom within-outcome dodging matches legend order left-to-right.
+  offsets <- if (n_pol == 1L) 0.0 else seq(0.20, -0.20, length.out = n_pol)
+  y_pos <- match(as.character(df$outcome), outcomes) + offsets[match(as.character(df$policy), pols)]
+  st_vec <- if ("interval_status" %in% names(df)) as.character(df$interval_status) else rep("nominal", nrow(df))
+  st_vec[is.na(st_vec)] <- "nominal"
+  ci_avail <- !identical(st_vec, "unavailable") & st_vec != "unavailable" &
+    is.finite(df$ci_low) & is.finite(df$ci_high)
+
+  if (is.null(xlim)) {
+    inc <- if (isTRUE(show_zero) && is.finite(ref_val)) ref_val else numeric(0)
+    xlim <- .margotrs_plot_range(
+      c(df$estimate, if (any(ci_avail)) c(df$ci_low[ci_avail], df$ci_high[ci_avail])),
+      include = inc
+    )
+  }
+  if (is.null(xlab)) {
+    xlab <- switch(scale,
+      difference = "Estimated difference (95% CI)",
+      ratio = "Estimated ratio (95% CI)",
+      policy_mean = "Estimated policy mean (95% CI)"
+    )
+  }
+  if (is.null(main)) {
+    ref_lbl <- if (!identical(scale, "policy_mean") && "reference" %in% names(df)) {
+      refs <- unique(stats::na.omit(as.character(df$reference)))
+      if (length(refs) == 1L) paste0(" vs ", refs) else ""
+    } else ""
+    pol_lbl <- if (n_pol == 1L) paste0(pols, ref_lbl) else paste0(n_pol, " policies", ref_lbl)
+    main <- paste0("LMTP ", gsub("_", " ", scale, fixed = TRUE), ": ", pol_lbl)
+  }
+
+  max_lbl <- max(nchar(outcomes, type = "width"), 4L)
+  left_mar <- min(14.0, max(5.2, 2.2 + 0.48 * max_lbl))
+  op <- graphics::par(mar = c(4.6, left_mar, 3.6, 1.4))
+  on.exit(graphics::par(op), add = TRUE)
+
+  top_pad <- if (n_pol > 1L) 1.05 else 0.55
+  graphics::plot(
+    NA, NA,
+    xlim = xlim, ylim = c(0.45, n_out + top_pad),
+    xlab = xlab, ylab = "", main = main,
+    yaxt = "n", bty = "l", ...
+  )
+  graphics::grid(nx = NULL, ny = NA, col = pal$grid, lty = 1L)
+  graphics::abline(h = seq_len(n_out), col = pal$grid, lty = 3L)
+  if (isTRUE(show_zero) && is.finite(ref_val)) {
+    graphics::abline(v = ref_val, col = pal$ref, lty = 2L, lwd = 1.2)
+  }
+  graphics::axis(2L, at = seq_len(n_out), labels = outcomes, las = 1L)
+
+  has_approx <- any(ci_avail & st_vec == "approximate_binding_trim")
+  has_unavail <- any(!ci_avail)
+  for (i in seq_len(nrow(df))) {
+    p_idx <- match(as.character(df$policy[[i]]), pols)
+    .margotrs_draw_ci_point(
+      est = df$estimate[[i]], lo = df$ci_low[[i]], hi = df$ci_high[[i]],
+      y = y_pos[[i]], col = cols[[p_idx]], pch = pchs[[p_idx]],
+      ci_avail = ci_avail[[i]], show_ci = TRUE,
+      approx = identical(st_vec[[i]], "approximate_binding_trim"),
+      lwd = 2.0, cex = 1.05
+    )
+  }
+
+  if (n_pol > 1L) {
+    graphics::legend(
+      "top", legend = pols, col = cols, pch = pchs, lwd = 2.0,
+      horiz = TRUE, bty = "n", cex = 0.85
+    )
+  }
+  notes <- c(
+    if (has_approx) "dashed CI: approximate_binding_trim",
+    if (has_unavail) "open circle: interval unavailable",
+    if (n_dropped > 0L) sprintf("%d non-finite row(s) omitted", n_dropped)
+  )
+  .margotrs_plot_caption(notes, pal)
+  invisible(x)
+}
+
+#' Diagnostic plot for a discrete-time survival LMTP fit
+#'
+#' Draws base-R cumulative incidence, survival (or event-free) curves, paired
+#' contrast curves, or right-endpoint RMTL/RMST summaries from a
+#' `"margotrs_lmtp_survival_fit"` object returned by [margotrs_lmtp_survival()].
+#' Restores modified graphical parameters on exit and uses zero third-party
+#' plotting dependencies.
+#'
+#' @param x A `"margotrs_lmtp_survival_fit"` object.
+#' @param estimand Curve or summary to plot: `"cumulative_incidence"` (default),
+#'   `"survival"`, `"event_free"`, `"difference"` (paired cumulative incidence
+#'   difference across horizons), `"rmtl"`, or `"rmst"`.
+#' @param projected Logical; for horizon curves (`"cumulative_incidence"`,
+#'   `"survival"`, `"event_free"`), plot bounded monotone PAVA projected point
+#'   curves instead of raw SDR estimates (default `FALSE`). Pointwise Wald
+#'   ribbons are suppressed when `projected = TRUE`. Rejected for
+#'   `"difference"`, `"rmtl"`, and `"rmst"`.
+#' @param show_ci Logical; draw shaded 95% confidence ribbons (curves) or
+#'   interval segments (RMTL/RMST) when available (default `TRUE`).
+#' @param show_zero Logical; draw a null reference line at `0` for difference
+#'   plots (default `TRUE`).
+#' @param allow_degraded Logical scalar (default `FALSE`).
+#' @param main Optional plot title.
+#' @param xlab,ylab Optional axis labels.
+#' @param ylim Optional length-2 numeric y-axis limits.
+#' @param ... Additional graphical arguments passed to [graphics::plot()].
+#' @return Invisibly returns `x`.
+#' @export
+plot.margotrs_lmtp_survival_fit <- function(
+  x,
+  estimand = c("cumulative_incidence", "survival", "event_free", "difference", "rmtl", "rmst"),
+  projected = FALSE,
+  show_ci = TRUE,
+  show_zero = TRUE,
+  allow_degraded = FALSE,
+  main = NULL,
+  xlab = NULL,
+  ylab = NULL,
+  ylim = NULL,
+  ...
+) {
+  estimand <- match.arg(estimand)
+  .margotrs_flag(projected, "projected")
+  .margotrs_flag(show_ci, "show_ci")
+  .margotrs_flag(show_zero, "show_zero")
+  .margotrs_flag(allow_degraded, "allow_degraded")
+  .margotrs_surv_check_degraded(x, allow_degraded)
+
+  paired <- identical(x$estimation_mode, "survival_paired")
+  has_comp <- isTRUE(x$has_competing)
+  if (identical(estimand, "survival") && has_comp) {
+    stop("survival is unavailable with competing events; use estimand = 'event_free', 'cumulative_incidence', or 'rmtl'",
+         call. = FALSE)
+  }
+  if (identical(estimand, "rmst") && has_comp) {
+    stop("rmst is unavailable when competing events are declared; use estimand = 'rmtl'", call. = FALSE)
+  }
+  if (identical(estimand, "difference") && !paired) {
+    stop("estimand = 'difference' requires a paired survival fit", call. = FALSE)
+  }
+  if (isTRUE(projected) && estimand %in% c("difference", "rmtl", "rmst")) {
+    stop("projected = TRUE applies only to cumulative_incidence, survival, or event_free curves", call. = FALSE)
+  }
+
+  pal <- .margotrs_plot_palette()
+  ref_col <- "#2a9d8f"
+  ref_fill <- grDevices::adjustcolor(ref_col, alpha.f = 0.16)
+  pol_lbl <- as.character(.margotrs_or(x$metadata$policy, if (paired) "shift" else "policy"))
+  ref_lbl <- as.character(.margotrs_or(x$metadata$reference, if (paired) "natural" else NA_character_))
+
+  st <- as.character(.margotrs_or(x$diagnostics$interval_status, "nominal"))
+  is_approx <- identical(st, "approximate_binding_trim") || isTRUE(x$diagnostics$trim_binding_warning)
+  is_unavail <- identical(st, "unavailable")
+  note_parts <- c(
+    if (is_approx) "dashed CI: approximate_binding_trim",
+    if (is_unavail) "intervals: unavailable"
+  )
+
+  # Restricted time (RMTL / RMST) summary plot
+  if (estimand %in% c("rmtl", "rmst")) {
+    rt <- x$restricted_time
+    if (is.null(rt) || !nrow(rt)) {
+      stop(estimand, " is unavailable in this survival fit (requires contiguous horizons 1..max_h)", call. = FALSE)
+    }
+    sub <- rt[grepl(paste0("^", estimand, "($|_)"), rt$summary), , drop = FALSE]
+    if (!nrow(sub)) stop(estimand, " summary rows not found in survival fit", call. = FALSE)
+
+    lbl_upper <- toupper(estimand)
+    ci_suffix <- if (isTRUE(show_ci) && !is_unavail) " (95% CI)" else ""
+    draw_rt_panel <- function(rows, labels, cols, panel_xlab, panel_main, null_zero = FALSE) {
+      ci_avail <- !is_unavail & is.finite(rows$ci_low) & is.finite(rows$ci_high)
+      x_lim <- .margotrs_plot_range(
+        c(rows$estimate, if (isTRUE(show_ci) && any(ci_avail)) c(rows$ci_low[ci_avail], rows$ci_high[ci_avail])),
+        include = if (isTRUE(null_zero) && isTRUE(show_zero)) 0.0 else numeric(0)
+      )
+      graphics::plot(
+        NA, NA, xlim = x_lim, ylim = c(0.5, nrow(rows) + 0.5),
+        xlab = panel_xlab, ylab = "", main = panel_main,
+        yaxt = "n", bty = "l", ...
+      )
+      graphics::grid(nx = NULL, ny = NA, col = pal$grid, lty = 1L)
+      if (isTRUE(null_zero) && isTRUE(show_zero)) {
+        graphics::abline(v = 0.0, col = pal$ref, lty = 2L, lwd = 1.2)
+      }
+      graphics::axis(2L, at = seq_len(nrow(rows)), labels = labels, las = 1L)
+      for (i in seq_len(nrow(rows))) {
+        .margotrs_draw_ci_point(
+          est = rows$estimate[[i]], lo = rows$ci_low[[i]], hi = rows$ci_high[[i]],
+          y = i, col = cols[[i]], pch = 19L,
+          ci_avail = ci_avail[[i]], show_ci = show_ci, approx = is_approx,
+          lwd = 2.4, cex = 1.2
+        )
+      }
+      .margotrs_plot_caption(note_parts, pal)
+    }
+
+    if (paired) {
+      arm_rows <- sub[sub$summary %in% paste0(estimand, c("_reference", "_shifted")), , drop = FALSE]
+      diff_row <- sub[sub$summary == paste0(estimand, "_difference"), , drop = FALSE]
+      op <- graphics::par(mfrow = c(1L, 2L), mar = c(4.6, 5.8, 3.6, 1.2))
+      on.exit(graphics::par(op), add = TRUE)
+      arm_lbls <- ifelse(grepl("_shifted$", arm_rows$summary), pol_lbl, ref_lbl)
+      arm_cols <- ifelse(grepl("_shifted$", arm_rows$summary), pal$primary, ref_col)
+      draw_rt_panel(
+        arm_rows, arm_lbls, arm_cols,
+        paste0(lbl_upper, ci_suffix),
+        .margotrs_or(main, paste0(lbl_upper, " by arm"))
+      )
+      if (nrow(diff_row) == 1L) {
+        draw_rt_panel(
+          diff_row, "Difference", pal$primary,
+          paste0(lbl_upper, " contrast", ci_suffix),
+          paste0(pol_lbl, " - ", ref_lbl),
+          null_zero = TRUE
+        )
+      }
+    } else {
+      op <- graphics::par(mar = c(4.6, 6.2, 3.6, 1.4))
+      on.exit(graphics::par(op), add = TRUE)
+      draw_rt_panel(
+        sub, pol_lbl, pal$primary,
+        paste0(lbl_upper, ci_suffix),
+        .margotrs_or(main, paste0(lbl_upper, ": ", pol_lbl))
+      )
+    }
+    return(invisible(x))
+  }
+
+  # Horizon curve plots (cumulative_incidence, survival, event_free, difference)
+  ef_name <- if (has_comp) "event_free" else "survival"
+  base_est <- if (identical(estimand, "cumulative_incidence")) {
+    "cumulative_incidence"
+  } else if (identical(estimand, "difference")) {
+    "cumulative_incidence_difference"
+  } else {
+    ef_name
+  }
+
+  est_df <- x$estimates
+  hs <- sort(unique(as.integer(x$horizons)))
+  widths <- as.numeric(x$interval_widths)
+  non_unit_w <- length(widths) >= max(hs) && any(abs(widths - 1.0) > 1e-12)
+  x_vals <- if (non_unit_w) cumsum(widths)[hs] else hs
+  if (is.null(xlab)) xlab <- if (non_unit_w) "Follow-up time" else "Horizon"
+
+  val_col <- if (isTRUE(projected)) {
+    if (!"projected" %in% names(est_df) || !any(is.finite(est_df$projected))) {
+      stop("projected = TRUE requires a fit estimated with monotone_projection = TRUE", call. = FALSE)
+    }
+    note_parts <- c(note_parts, "PAVA monotone projection (point curve)")
+    "projected"
+  } else {
+    "estimate"
+  }
+  draw_ci <- isTRUE(show_ci) && identical(val_col, "estimate") && !is_unavail
+
+  op <- graphics::par(mar = c(4.6, 4.8, 3.6, 1.4))
+  on.exit(graphics::par(op), add = TRUE)
+
+  if (identical(estimand, "difference")) {
+    sub <- est_df[est_df$estimand == base_est, , drop = FALSE]
+    sub <- sub[match(hs, sub$horizon), , drop = FALSE]
+    yv <- sub$estimate
+    if (is.null(ylim)) {
+      ylim <- .margotrs_plot_range(
+        c(yv, if (draw_ci) c(sub$ci_low, sub$ci_high)),
+        include = if (isTRUE(show_zero)) 0.0 else numeric(0)
+      )
+    }
+    graphics::plot(
+      x_vals, yv, type = "n", ylim = ylim, xaxt = "n",
+      xlab = xlab,
+      ylab = .margotrs_or(ylab, "Cumulative incidence difference"),
+      main = .margotrs_or(main, paste0("Risk difference: ", pol_lbl, " - ", ref_lbl)),
+      bty = "l", ...
+    )
+    graphics::axis(1L, at = x_vals, labels = x_vals)
+    graphics::grid(col = pal$grid, lty = 1L)
+    if (isTRUE(show_zero)) graphics::abline(h = 0.0, col = pal$ref, lty = 2L, lwd = 1.2)
+    if (draw_ci) {
+      .margotrs_draw_curve_ribbon(x_vals, sub$ci_low, sub$ci_high, pal$ci_fill, pal$primary, approx = is_approx)
+    }
+    graphics::lines(x_vals, yv, col = pal$primary, lwd = 2.2)
+    graphics::points(x_vals, yv, pch = 19L, col = pal$primary, cex = 0.95)
+    .margotrs_plot_caption(note_parts, pal)
+    return(invisible(x))
+  }
+
+  pretty_est <- switch(estimand,
+    cumulative_incidence = "Cumulative incidence",
+    survival = "Survival probability",
+    event_free = if (has_comp) "Event-free probability" else "Survival probability"
+  )
+  if (is.null(ylab)) ylab <- pretty_est
+
+  curves <- if (paired) {
+    list(
+      list(
+        df = est_df[est_df$estimand == paste0(base_est, "_reference"), , drop = FALSE],
+        label = ref_lbl, col = ref_col, fill = ref_fill, lty = 2L, pch = 1L, lwd = 2.0
+      ),
+      list(
+        df = est_df[est_df$estimand == paste0(base_est, "_shifted"), , drop = FALSE],
+        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, lty = 1L, pch = 19L, lwd = 2.3
+      )
+    )
+  } else {
+    list(
+      list(
+        df = est_df[est_df$estimand == base_est, , drop = FALSE],
+        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, lty = 1L, pch = 19L, lwd = 2.3
+      )
+    )
+  }
+  curves <- lapply(curves, function(crv) {
+    crv$df <- crv$df[match(hs, crv$df$horizon), , drop = FALSE]
+    crv$y <- crv$df[[val_col]]
+    crv
+  })
+  has_oor <- identical(val_col, "estimate") && any(vapply(curves, function(crv) {
+    any(isTRUE(crv$df$out_of_range) | (!is.na(crv$df$out_of_range) & as.logical(crv$df$out_of_range)) |
+          (is.finite(crv$y) & (crv$y < 0.0 | crv$y > 1.0)))
+  }, logical(1L)))
+  if (has_oor) note_parts <- c(note_parts, "raw estimate outside [0, 1]")
+
+  if (is.null(ylim)) {
+    all_vals <- unlist(lapply(curves, function(crv) {
+      c(crv$y, if (draw_ci) c(crv$df$ci_low, crv$df$ci_high))
+    }), use.names = FALSE)
+    ylim <- .margotrs_prob_ylim(all_vals)
+  }
+  default_main <- if (paired) {
+    paste0(pretty_est, ": ", pol_lbl, " vs ", ref_lbl)
+  } else {
+    paste0(pretty_est, ": ", pol_lbl)
+  }
+  graphics::plot(
+    x_vals, curves[[length(curves)]]$y, type = "n", ylim = ylim, xaxt = "n",
+    xlab = xlab, ylab = ylab, main = .margotrs_or(main, default_main),
+    bty = "l", ...
+  )
+  graphics::axis(1L, at = x_vals, labels = x_vals)
+  graphics::grid(col = pal$grid, lty = 1L)
+  if (draw_ci) {
+    for (crv in curves) {
+      .margotrs_draw_curve_ribbon(x_vals, crv$df$ci_low, crv$df$ci_high, crv$fill, crv$col, approx = is_approx)
+    }
+  }
+  for (crv in curves) {
+    graphics::lines(x_vals, crv$y, col = crv$col, lwd = crv$lwd, lty = crv$lty)
+    graphics::points(x_vals, crv$y, pch = crv$pch, col = crv$col, cex = 0.95, lwd = if (crv$pch == 1L) 1.5 else 1.0)
+  }
+  if (paired) {
+    leg_pos <- if (identical(estimand, "cumulative_incidence")) "topleft" else "bottomleft"
+    graphics::legend(
+      leg_pos, legend = c(pol_lbl, ref_lbl),
+      col = c(pal$primary, ref_col), lty = c(1L, 2L), pch = c(19L, 1L),
+      lwd = c(2.3, 2.0), bty = "n", cex = 0.88
+    )
+  }
+  .margotrs_plot_caption(note_parts, pal)
+  invisible(x)
+}

@@ -1006,6 +1006,10 @@ impl ThreadBudget {
         self.extra.load(Ordering::Acquire).max(0) as usize
     }
 
+    pub(crate) fn is_in_debt(&self) -> bool {
+        self.extra.load(Ordering::Acquire) < 0
+    }
+
     pub(crate) fn release(&self, count: usize) {
         if count > 0 {
             self.extra.fetch_add(count as isize, Ordering::Release);
@@ -1548,10 +1552,10 @@ pub(crate) fn map_ordered_with_worker_shares<J: Send, T: Send>(
 }
 
 /// Like `map_ordered`, but acquires extra helper threads from `budget`, returns each
-/// borrowed helper's token as soon as that helper drains the queue, and lends idle
+/// borrowed helper's token as soon as it drains the queue (or cooperatively after its
+/// current job when `budget` is in debt from a reclaiming lender), and lends idle
 /// `base_threads` cores (unused slots, exited own helpers, and the caller while joining)
-/// to `budget` for the duration of the pool so nested tasks (e.g. HAL sub-folds) and
-/// sibling outer folds keep every core saturated without oversubscription.
+/// to `budget` for the duration of the pool using signed-`AtomicIsize` reclaim accounting.
 pub(crate) fn map_ordered_budgeted<J: Send, T: Send>(
     jobs: Vec<J>,
     base_threads: usize,
@@ -1606,6 +1610,9 @@ pub(crate) fn map_ordered_budgeted<J: Send, T: Send>(
     let run_loop = |is_borrowed: bool, lend_on_exit: bool| {
         let mut results = Vec::new();
         loop {
+            if is_borrowed && budget.is_some_and(ThreadBudget::is_in_debt) {
+                break;
+            }
             let job = queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)

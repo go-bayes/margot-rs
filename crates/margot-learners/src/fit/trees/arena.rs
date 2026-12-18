@@ -1033,7 +1033,7 @@ impl Growth {
                     charge(&[self.depth + 1, p, bins, k, size_of::<ClassCell>()])?;
                     let mtry_bins = self.mtry.min(p).checked_mul(bins)?;
                     charge(&[mtry_bins, k, size_of::<f64>()])?; // small_classes
-                    charge(&[256 + 64, size_of::<Totals>()])?; // touched_cat_totals + packed_totals
+                    charge(&[256 + 128, size_of::<Totals>()])?; // touched_cat_totals + packed_totals + packed_suffix
                     charge(&[256 + 64, k, size_of::<f64>()])?; // touched_cat_classes + packed_cat_classes
                     charge(&[bins + 1, k, size_of::<f64>()])?; // suffix and left scan
                 } else {
@@ -1317,7 +1317,7 @@ pub(super) struct TreeScratch {
     packed_cat_classes: Vec<f64>,
     /// Reusable suffix buffer for `scan_feature_split` (avoids 6 KB stack memset per call).
     scan_suffix: Vec<Totals>,
-    /// Lazy tile gather buffers sized at most `min(n, 256)` — zero upfront allocation on tiny fits.
+    /// Lazy tile gather buffers (`block_terms` up to `min(n, 1024)`, `block_hlc` up to `min(n, 256)`).
     block_terms: Vec<Totals>,
     block_hlc: Vec<(f64, usize, usize)>,
     packed_totals: Vec<Totals>,

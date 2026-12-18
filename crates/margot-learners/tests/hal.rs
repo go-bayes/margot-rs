@@ -688,7 +688,7 @@ fn workspace_budget_bounds_reported_bytes_and_large_max_knots_2d_succeeds() {
 }
 
 #[test]
-fn binary_logistic_is_bit_invariant_to_interleaved_zero_weight_rows_and_fallback_matches_gram() {
+fn binary_logistic_is_bit_invariant_to_interleaved_zero_weight_rows_and_workspace_budget() {
     let (x_base, _, y_base, _) = step_dataset(140);
     // Non-uniform positive IPW-style weights.
     let w_base: Vec<f64> = (0..140)

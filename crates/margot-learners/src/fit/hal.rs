@@ -831,7 +831,7 @@ impl HalBasis {
             .len()
             .saturating_mul(self.words)
             .saturating_mul(std::mem::size_of::<u64>());
-        let n_vecs = if binary { 11 } else { 6 };
+        let n_vecs = if binary { 11 } else { 8 };
         let solver_bytes = n
             .saturating_mul(n_vecs)
             .saturating_mul(std::mem::size_of::<f64>())
@@ -874,10 +874,11 @@ impl HalBasis {
         }
 
         let bitset_col_bytes = words.saturating_mul(std::mem::size_of::<u64>());
-        // Base overhead: positive-row index + gathered column + scratch vectors.
+        // Base overhead: retained positive-row vectors (pos_rows, w_pos, y_pos, wr_init)
+        // plus per-feature scratch (col_vals, sorting pairs, distinct values).
         let mut live_bytes = n_pos
             .saturating_mul(std::mem::size_of::<usize>())
-            .saturating_add(n_pos.saturating_mul(std::mem::size_of::<f64>() * 3));
+            .saturating_add(n_pos.saturating_mul(std::mem::size_of::<f64>() * 7));
         if live_bytes > r.workspace_bytes {
             return Err(Failure::WorkspaceExceeded);
         }

@@ -3269,6 +3269,354 @@ test_install_engine <- function() {
   expect_error(margotrs_install_engine(target = "bogus-target"), "target must be")
 }
 
+test_heterogeneity_v011_hardening <- function() {
+  mk_sc <- function(ids, phi0, phi1, w, cl = NULL, outcome = "y",
+                    outcome_kind = "continuous", policy = "shift", reference = "natural",
+                    pol_def = NA_character_, ref_def = NA_character_,
+                    surv_meta = NULL, trim = 1.0) {
+    ord <- order(ids, method = "radix")
+    ids <- as.character(ids[ord]); phi0 <- as.numeric(phi0[ord]); phi1 <- as.numeric(phi1[ord])
+    w <- as.numeric(w[ord])
+    su <- if (is.null(cl)) "participant" else "cluster"
+    cl_u <- if (is.null(cl)) ids else as.character(cl[ord])
+    ws <- (w / max(w)) / sum(w / max(w))
+    ucl <- unique(cl_u); ci <- match(cl_u, ucl); g <- length(ucl)
+    ms <- function(y) {
+      pt <- sum(ws * y)
+      tc <- if (g == length(y)) ws * (y - pt) else drop(rowsum(ws * (y - pt), ci, reorder = FALSE))
+      list(pt = pt, se = if (g >= 2L) sqrt((g / (g - 1)) * sum(tc * tc)) else NA_real_)
+    }
+    ds <- phi1 - phi0; mc <- ms(ds); mp <- ms(phi1); mr <- ms(phi0)
+    act <- cbind(control = phi0, treated = phi1); rownames(act) <- ids
+    dd <- margotrs:::.margotrs_cohort_design_digest(ids, w, if (su == "cluster") cl_u else NULL)
+    im <- list(
+      trim = trim, trim_scope = if (trim < 1) "pooled_all" else "none",
+      trim_binding_warning = FALSE, regularisation_status = if (trim < 1) "trimmed" else "untrimmed",
+      engine_interval_status = "nominal", interval_unavailable_reasons = character(0),
+      degraded_exposure_laws = 0L, degraded_nuisance_laws = 0L
+    )
+    margotrs:::.margotrs_new_scores(
+      outcome, outcome_kind, "difference", policy, reference, NA_character_,
+      ids, ds, act, c(control = reference, treated = policy), NULL,
+      su, as.integer(g), mc$pt, mc$se, "engine", mp$pt, mp$se, mr$pt, mr$se,
+      im, FALSE, paste0("coh_", ids[[1L]]), "fold_1", dd,
+      NA_character_, NA_character_, "sig_1",
+      policy_definition = pol_def, reference_definition = ref_def,
+      survival_meta = surv_meta
+    )
+  }
+
+  set.seed(1101L)
+  n_cl <- 40L
+  n <- n_cl * 3L
+  cl <- rep(sprintf("c%03d", seq_len(n_cl)), each = 3L)
+  ids <- sprintf("p%04d", seq_len(n))
+  w <- stats::runif(n, 0.7, 1.5)
+  x <- stats::rnorm(n)
+  grp <- factor(rep(c("low", "mid", "high"), length.out = n), levels = c("low", "mid", "high"))
+  # Harm outcome: treatment REDUCES risk most when x > 0 (S < 0)
+  phi0 <- 0.30 + 0.05 * x + stats::rnorm(n, 0, 0.04)
+  true_tau <- -0.04 - 0.06 * x - 0.03 * (grp == "high")
+  phi1 <- phi0 + true_tau + stats::rnorm(n, 0, 0.03)
+  df <- data.frame(
+    id = ids, cl = cl, w = w, x = x, grp = grp,
+    assign = as.integer(x > 0),
+    pred_harm = true_tau + stats::rnorm(n, 0, 0.02),
+    rank_hi = -true_tau + stats::rnorm(n, 0, 0.02),
+    stringsAsFactors = FALSE
+  )
+  sc <- mk_sc(ids, phi0, phi1, w, cl = cl)
+
+  # 1. Subgroup omnibus Wald chi2 test & top_leverage_units
+  sg <- margotrs_subgroups(sc, df, group = "grp", id = "id", weight = "w", cluster = "cl")
+  C_man <- cbind(-1, diag(2L))
+  delta_m <- drop(C_man %*% sg$groups$estimate)
+  V_m <- C_man %*% sg$vcov %*% t(C_man)
+  chi2_man <- sum(delta_m * solve(V_m, delta_m))
+  stopifnot(
+    !is.null(sg$omnibus_test),
+    identical(sg$omnibus_test$df, 2L),
+    abs(sg$omnibus_test$statistic - chi2_man) < 1e-11,
+    abs(sg$omnibus_test$p_value - stats::pchisq(chi2_man, df = 2L, lower.tail = FALSE)) < 1e-12,
+    nrow(sg$top_leverage_units) > 0L,
+    all(c("section", "target", "unit_id", "variance_share") %in% names(sg$top_leverage_units))
+  )
+  # Max leverage unit share for first group matches groups$max_unit_variance_share
+  g1_lev <- sg$top_leverage_units[sg$top_leverage_units$section == "group" & sg$top_leverage_units$target == "low", , drop = FALSE]
+  stopifnot(abs(g1_lev$variance_share[[1L]] - sg$groups$max_unit_variance_share[[1L]]) < 1e-13)
+  # K = 2 omnibus statistic equals squared contrast z-statistic
+  df$bin_g <- ifelse(df$assign == 1L, "treat_leaf", "ctrl_leaf")
+  sg2 <- margotrs_subgroups(sc, df, group = "bin_g", id = "id", weight = "w", cluster = "cl")
+  z2 <- sg2$contrasts$estimate[[1L]] / sg2$contrasts$std_error[[1L]]
+  stopifnot(abs(sg2$omnibus_test$statistic - z2^2) < 1e-11)
+  sg_txt <- paste(capture.output(print(sg)), collapse = "\n")
+  stopifnot(grepl("omnibus test", sg_txt, fixed = TRUE))
+
+  # 2. Policy value: direction = "lower", between_leaf_contrast, exact decomposition, honest print
+  thr <- 0.02
+  pv_lo <- margotrs_policy_value(sc, df, assign = "assign", threshold = thr,
+                                 id = "id", weight = "w", cluster = "cl", direction = "lower")
+  pv_hi <- margotrs_policy_value(sc, df, assign = "assign", threshold = thr,
+                                 id = "id", weight = "w", cluster = "cl", direction = "higher")
+  # Natural gross_value unchanged; net_value adds threshold cost on harm scale
+  stopifnot(
+    identical(pv_lo$metadata$direction, "lower"),
+    max(abs(pv_lo$values$gross_value - pv_hi$values$gross_value)) < 1e-14,
+    abs(pv_lo$values$net_value[[1L]] - (pv_lo$values$gross_value[[1L]] + pv_lo$values$treated_share[[1L]] * thr)) < 1e-14,
+    pv_lo$reconciliation$decomposition_max_gap < 1e-13,
+    abs(pv_lo$reconciliation$delta_ctrl_minus_delta_trt_gap) < 1e-13,
+    # Harm reduction rule has positive gain over universal_control and positive between_leaf_contrast
+    pv_lo$comparisons$estimate[[1L]] > 0,
+    pv_lo$between_leaf_contrast$estimate[[1L]] > 0
+  )
+  # between_leaf_contrast matches margotrs_subgroups() 2-group contrast exactly (with sign flip for lower)
+  sg_leaf_est <- sg2$groups$estimate[sg2$groups$group == "treat_leaf"] -
+    sg2$groups$estimate[sg2$groups$group == "ctrl_leaf"]
+  stopifnot(
+    abs(pv_hi$between_leaf_contrast$estimate[[1L]] - sg_leaf_est) < 1e-13,
+    abs(pv_lo$between_leaf_contrast$estimate[[1L]] - (-sg_leaf_est)) < 1e-13,
+    abs(pv_hi$between_leaf_contrast$std_error[[1L]] - sg2$contrasts$std_error[[1L]]) < 1e-13,
+    abs(pv_lo$between_leaf_contrast$std_error[[1L]] - sg2$contrasts$std_error[[1L]]) < 1e-13,
+    nrow(pv_lo$top_leverage_units) > 0L
+  )
+  # Single-leaf rule yields unavailable between_leaf_contrast
+  df$all_one <- 1L
+  pv_one <- margotrs_policy_value(sc, df, assign = "all_one", id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    identical(pv_one$between_leaf_contrast$interval_status[[1L]], "unavailable"),
+    identical(pv_one$between_leaf_contrast$unavailable_reasons[[1L]], "single_assigned_leaf")
+  )
+  # Honest print label: unverified omits "held-out"; verified_ids_clusters includes "held-out"
+  pv_unv_txt <- paste(capture.output(print(pv_lo)), collapse = "\n")
+  stopifnot(!grepl("held-out", pv_unv_txt, fixed = TRUE),
+            grepl("direction = lower", pv_unv_txt, fixed = TRUE),
+            grepl("Between-leaf contrast", pv_unv_txt, fixed = TRUE))
+
+  # Build cluster-disjoint dev split for verified held-out checks & survival_meta guards
+  dev_cl <- rep(sprintf("d%03d", seq_len(20L)), each = 3L)
+  dev_ids <- sprintf("dp%04d", seq_len(60L))
+  dev_w <- stats::runif(60L, 0.8, 1.3)
+  dev_x <- stats::rnorm(60L)
+  dev_phi0 <- 0.30 + 0.05 * dev_x + stats::rnorm(60L, 0, 0.04)
+  dev_tau <- -0.04 - 0.06 * dev_x
+  dev_phi1 <- dev_phi0 + dev_tau + stats::rnorm(60L, 0, 0.03)
+  dev_df <- data.frame(
+    id = dev_ids, cl = dev_cl, w = dev_w,
+    pred_harm = dev_tau + stats::rnorm(60L, 0, 0.02),
+    rank_hi = -dev_tau + stats::rnorm(60L, 0, 0.02),
+    stringsAsFactors = FALSE
+  )
+  dev_sc <- mk_sc(dev_ids, dev_phi0, dev_phi1, dev_w, cl = dev_cl)
+  pv_ver <- margotrs_policy_value(sc, df, assign = "assign", threshold = thr,
+                                  id = "id", weight = "w", cluster = "cl",
+                                  dev_scores = dev_sc, dev_data = dev_df,
+                                  dev_id = "id", dev_weight = "w", dev_cluster = "cl",
+                                  direction = "lower")
+  stopifnot(identical(pv_ver$metadata$disjointness, "verified_ids_clusters"),
+            grepl("held-out", paste(capture.output(print(pv_ver)), collapse = "\n"), fixed = TRUE))
+
+  # 3. Targeting: direction = "lower" (outcome & rank), numeric cutpoints, dev_data message, honest print
+  tg_lo_out <- margotrs_targeting(
+    sc, df, score = "pred_harm", q = c(0.25, 0.5, 1.0),
+    score_scale = "outcome", cutpoints = "development",
+    id = "id", weight = "w", cluster = "cl",
+    dev_scores = dev_sc, dev_data = dev_df,
+    dev_id = "id", dev_weight = "w", dev_cluster = "cl",
+    direction = "lower"
+  )
+  tg_hi_neg <- margotrs_targeting(
+    mk_sc(ids, -phi0, -phi1, w, cl = cl),
+    transform(df, pred_harm = -pred_harm),
+    score = "pred_harm", q = c(0.25, 0.5, 1.0),
+    score_scale = "outcome", cutpoints = "development",
+    id = "id", weight = "w", cluster = "cl",
+    dev_scores = mk_sc(dev_ids, -dev_phi0, -dev_phi1, dev_w, cl = dev_cl),
+    dev_data = transform(dev_df, pred_harm = -pred_harm),
+    dev_id = "id", dev_weight = "w", dev_cluster = "cl",
+    direction = "higher"
+  )
+  stopifnot(
+    identical(tg_lo_out$metadata$direction, "lower"),
+    tg_lo_out$qini$estimate > 0,
+    abs(tg_lo_out$qini$estimate - tg_hi_neg$qini$estimate) < 1e-13,
+    abs(tg_lo_out$qini$std_error - tg_hi_neg$qini$std_error) < 1e-13,
+    max(abs(tg_lo_out$toc$toc - tg_hi_neg$toc$toc), na.rm = TRUE) < 1e-13,
+    abs(tg_lo_out$calibration$slope - tg_hi_neg$calibration$slope) < 1e-13,
+    abs(tg_lo_out$mspe_reduction$estimate - tg_hi_neg$mspe_reduction$estimate) < 1e-13,
+    # Cutpoints reported on raw outcome scale (non-decreasing, Inf for full cohort)
+    tg_lo_out$toc$cutpoint[[1L]] <= tg_lo_out$toc$cutpoint[[2L]],
+    is.infinite(tg_lo_out$toc$cutpoint[[3L]]) && tg_lo_out$toc$cutpoint[[3L]] > 0,
+    nrow(tg_lo_out$top_leverage_units) > 0L
+  )
+  # Numeric cutpoints on raw outcome scale under direction = "lower", score_scale = "outcome"
+  tg_lo_num <- margotrs_targeting(
+    sc, df, score = "pred_harm", q = c(0.3, 0.7, 1.0),
+    score_scale = "outcome", cutpoints = c(-0.08, -0.02, Inf),
+    id = "id", weight = "w", cluster = "cl", direction = "lower"
+  )
+  stopifnot(identical(tg_lo_num$toc$cutpoint, c(-0.08, -0.02, Inf)),
+            tg_lo_num$toc$toc[[1L]] > 0)
+  expect_error(
+    margotrs_targeting(sc, df, score = "pred_harm", q = c(0.3, 0.7),
+                       score_scale = "outcome", cutpoints = c(-0.02, -0.08),
+                       id = "id", weight = "w", cluster = "cl", direction = "lower"),
+    "non-decreasing"
+  )
+  # Rank scale with direction = "lower": higher rank_hi = higher priority, positive Qini for harm reduction
+  tg_lo_rank <- margotrs_targeting(
+    sc, df, score = "rank_hi", q = c(0.25, 0.5, 1.0),
+    score_scale = "rank", id = "id", weight = "w", cluster = "cl", direction = "lower"
+  )
+  stopifnot(tg_lo_rank$qini$estimate > 0, tg_lo_rank$calibration$slope > 0)
+  # Message when dev_data supplied with cutpoints = NULL
+  got_msg <- FALSE
+  withCallingHandlers(
+    margotrs_targeting(sc, df, score = "pred_harm", id = "id", weight = "w", cluster = "cl",
+                       dev_scores = dev_sc, dev_data = dev_df,
+                       dev_id = "id", dev_weight = "w", dev_cluster = "cl"),
+    message = function(m) {
+      if (grepl("cutpoints = 'development'", conditionMessage(m), fixed = TRUE)) got_msg <<- TRUE
+      invokeRestart("muffleMessage")
+    }
+  )
+  stopifnot(got_msg)
+  # Honest print header for targeting
+  stopifnot(
+    !grepl("held-out", paste(capture.output(print(tg_lo_num)), collapse = "\n"), fixed = TRUE),
+    grepl("held-out", paste(capture.output(print(tg_lo_out)), collapse = "\n"), fixed = TRUE)
+  )
+
+  # 4. Sol #1: survival_meta validation in dev_scores & legacy policy_descriptions fallback
+  sm_a <- list(estimand = "rmst", horizon = NA_integer_, horizons = 1:3, interval_widths = c(1, 1, 1), has_competing = FALSE)
+  sm_b <- list(estimand = "rmst", horizon = NA_integer_, horizons = 1:3, interval_widths = c(1, 2, 1), has_competing = FALSE)
+  sm_c <- list(estimand = "survival", horizon = 3L, horizons = NULL, interval_widths = NULL, has_competing = FALSE)
+  sc_surv_e <- mk_sc(ids, phi0, phi1, w, cl = cl, outcome = "rmst", surv_meta = sm_a)
+  sc_surv_d_ok <- mk_sc(dev_ids, dev_phi0, dev_phi1, dev_w, cl = dev_cl, outcome = "rmst", surv_meta = sm_a)
+  sc_surv_d_iw <- mk_sc(dev_ids, dev_phi0, dev_phi1, dev_w, cl = dev_cl, outcome = "rmst", surv_meta = sm_b)
+  sc_surv_d_es <- mk_sc(dev_ids, dev_phi0, dev_phi1, dev_w, cl = dev_cl, outcome = "rmst", surv_meta = sm_c)
+  sc_nonsurv_d <- mk_sc(dev_ids, dev_phi0, dev_phi1, dev_w, cl = dev_cl, outcome = "rmst", surv_meta = NULL)
+  pv_surv_ok <- margotrs_policy_value(sc_surv_e, df, assign = "assign", id = "id", weight = "w", cluster = "cl",
+                                      dev_scores = sc_surv_d_ok, dev_data = dev_df,
+                                      dev_id = "id", dev_weight = "w", dev_cluster = "cl")
+  stopifnot(identical(pv_surv_ok$metadata$disjointness, "verified_ids_clusters"))
+  expect_error(
+    margotrs_policy_value(sc_surv_e, df, assign = "assign", id = "id", weight = "w", cluster = "cl",
+                          dev_scores = sc_surv_d_iw, dev_data = dev_df,
+                          dev_id = "id", dev_weight = "w", dev_cluster = "cl"),
+    "interval_widths"
+  )
+  expect_error(
+    margotrs_policy_value(sc_surv_e, df, assign = "assign", id = "id", weight = "w", cluster = "cl",
+                          dev_scores = sc_surv_d_es, dev_data = dev_df,
+                          dev_id = "id", dev_weight = "w", dev_cluster = "cl"),
+    "survival estimand"
+  )
+  expect_error(
+    margotrs_policy_value(sc_surv_e, df, assign = "assign", id = "id", weight = "w", cluster = "cl",
+                          dev_scores = sc_nonsurv_d, dev_data = dev_df,
+                          dev_id = "id", dev_weight = "w", dev_cluster = "cl"),
+    "both be survival scores"
+  )
+  # Legacy cohort-digest policy_descriptions falls back to NA_character_
+  spdef <- get(".margotrs_survival_policy_def", envir = asNamespace("margotrs"))
+  fake_legacy_fit <- list(metadata = list())
+  fake_proj <- list(policy_descriptions = list(shift = "streamed_continuous_policy(cohort_digest=abc123, n=500)"))
+  stopifnot(is.na(spdef(fake_legacy_fit, fake_proj, "shift")))
+  fake_new_fit <- list(metadata = list(policy_definition = "{\"type\":\"shift\",\"delta\":1}"))
+  stopifnot(identical(spdef(fake_new_fit, fake_proj, "shift"), "{\"type\":\"shift\",\"delta\":1}"))
+
+  # 5. Sol #2: zero-SE pointwise intervals become unavailable with NA CI/p-value (never degenerate [x, x])
+  sc_const <- mk_sc(ids, rep(1.0, n), rep(1.5, n), w, cl = cl)
+  sc_zero_s <- mk_sc(ids, rep(1.0, n), rep(1.0, n), w, cl = cl)
+  sg_zero <- margotrs_subgroups(sc_const, df, group = "grp", id = "id", weight = "w", cluster = "cl")
+  cv_zero <- margotrs_curve(sc_const, df, modifier = "x", at = c(-1, 0, 1), id = "id", weight = "w", cluster = "cl")
+  pv_zero <- margotrs_policy_value(sc_const, df, assign = "assign", id = "id", weight = "w", cluster = "cl")
+  pv_zero_all <- margotrs_policy_value(sc_zero_s, df, assign = "assign", id = "id", weight = "w", cluster = "cl")
+  tg_zero <- margotrs_targeting(sc_const, df, score = "pred_harm", q = c(0.5, 1.0),
+                                cutpoints = c(-0.05, -Inf), id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    all(sg_zero$groups$std_error == 0),
+    all(sg_zero$groups$interval_status == "unavailable"),
+    all(grepl("zero_standard_error", sg_zero$groups$unavailable_reasons, fixed = TRUE)),
+    all(is.na(sg_zero$groups$ci_low) & is.na(sg_zero$groups$ci_high) & is.na(sg_zero$groups$p_value)),
+    all(cv_zero$grid$interval_status == "unavailable"),
+    all(is.na(cv_zero$grid$ci_low) & is.na(cv_zero$grid$p_value)),
+    # Constant universal arms and between_leaf_contrast have zero SE; rule has genuine assign variance
+    all(pv_zero$values$interval_status[2:3] == "unavailable"),
+    identical(pv_zero$between_leaf_contrast$interval_status[[1L]], "unavailable"),
+    is.na(pv_zero$between_leaf_contrast$p_value[[1L]]),
+    # When S == 0 and phi0 == 1 everywhere, all policy values and gains have zero SE
+    all(pv_zero_all$values$interval_status == "unavailable"),
+    all(pv_zero_all$comparisons$interval_status == "unavailable"),
+    identical(tg_zero$qini$interval_status[[1L]], "unavailable"),
+    identical(tg_zero$calibration$interval_status[[1L]], "unavailable"),
+    is.na(tg_zero$calibration$p_value_one[[1L]]),
+    identical(tg_zero$toc$interval_status[[1L]], "unavailable")
+  )
+
+  # 6. na_action = "omit" in margotrs_curve() and margotrs_targeting()
+  df_na <- df
+  df_na$x[1:6] <- NA_real_         # drops 2 full clusters (c001, c002)
+  df_na$pred_harm[1:6] <- NA_real_
+  expect_error(
+    margotrs_curve(sc, df_na, modifier = "x", at = c(-1, 0, 1), id = "id", weight = "w", cluster = "cl"),
+    "na_action = 'omit'"
+  )
+  expect_error(
+    margotrs_targeting(sc, df_na, score = "pred_harm", id = "id", weight = "w", cluster = "cl"),
+    "na_action = 'omit'"
+  )
+  cv_omit <- margotrs_curve(sc, df_na, modifier = "x", at = c(-1, 0, 1),
+                            id = "id", weight = "w", cluster = "cl", na_action = "omit")
+  tg_omit <- margotrs_targeting(sc, df_na, score = "pred_harm",
+                                id = "id", weight = "w", cluster = "cl",
+                                direction = "lower", na_action = "omit")
+  stopifnot(
+    identical(cv_omit$reconciliation$n_participants, n),
+    identical(cv_omit$reconciliation$n_complete, n - 6L),
+    identical(cv_omit$reconciliation$independent_units, n_cl),
+    identical(cv_omit$reconciliation$complete_units, n_cl - 2L),
+    identical(cv_omit$reconciliation$missing_modifier_n, 6L),
+    all(is.finite(cv_omit$grid$estimate)),
+    identical(tg_omit$reconciliation$n_complete, n - 6L),
+    identical(tg_omit$reconciliation$complete_units, n_cl - 2L),
+    identical(tg_omit$reconciliation$missing_score_n, 6L),
+    is.finite(tg_omit$qini$estimate),
+    nrow(cv_omit$top_leverage_units) > 0L
+  )
+  # NaN / Inf still rejected even under na_action = "omit"
+  df_inf <- df; df_inf$x[[1L]] <- Inf; df_inf$pred_harm[[1L]] <- NaN
+  expect_error(
+    margotrs_curve(sc, df_inf, modifier = "x", at = c(-1, 0, 1),
+                   id = "id", weight = "w", cluster = "cl", na_action = "omit"),
+    "NaN or infinite"
+  )
+  expect_error(
+    margotrs_targeting(sc, df_inf, score = "pred_harm",
+                       id = "id", weight = "w", cluster = "cl", na_action = "omit"),
+    "NaN or infinite"
+  )
+
+  # 7. Plots render cleanly for approximate_* status and direction = "lower"
+  sc_trim <- mk_sc(ids, phi0, phi1, w, cl = cl, trim = 0.99)
+  sg_tr <- margotrs_subgroups(sc_trim, df, group = "grp", id = "id", weight = "w", cluster = "cl", allow_trimmed = TRUE)
+  cv_tr <- margotrs_curve(sc_trim, df, modifier = "x", at = c(-1, 0, 1), id = "id", weight = "w", cluster = "cl", allow_trimmed = TRUE)
+  pv_tr <- margotrs_policy_value(sc_trim, df, assign = "assign", id = "id", weight = "w", cluster = "cl",
+                                 allow_trimmed = TRUE, direction = "lower")
+  tg_tr <- margotrs_targeting(sc_trim, df, score = "pred_harm", q = c(0.3, 0.7, 1.0),
+                              cutpoints = c(-0.08, -0.02, Inf), id = "id", weight = "w", cluster = "cl",
+                              allow_trimmed = TRUE, direction = "lower")
+  pdf_tmp <- tempfile("margotrs-v011-plots-", fileext = ".pdf")
+  grDevices::pdf(pdf_tmp)
+  on.exit({ grDevices::dev.off(); unlink(pdf_tmp) }, add = TRUE)
+  stopifnot(
+    identical(plot(sg_tr), sg_tr),
+    identical(plot(cv_tr), cv_tr),
+    identical(plot(pv_tr), pv_tr),
+    identical(plot(tg_tr), tg_tr)
+  )
+}
+
 run_all <- function() {
   root <- tempfile("margotrs-v050-")
   dir.create(root, recursive = TRUE)
@@ -3280,6 +3628,7 @@ run_all <- function() {
   test_heterogeneity_helpers()
   test_heterogeneity_stage2_offline()
   test_simultaneous_bands_and_plots()
+  test_heterogeneity_v011_hardening()
   test_install_engine()
   test_live_workflows(root)
   cat("All margotrs package tests passed.\n")

@@ -33,7 +33,8 @@ margotrs_policy_value(x, ...)
   allow_degraded = FALSE,
   allow_trimmed = FALSE,
   bin = NULL,
-  ...
+  ...,
+  direction = c("higher", "lower")
 )
 }
 \arguments{
@@ -87,10 +88,17 @@ is a \code{"margotrs_fit"} or path).}
 
 \item{allow_partial, allow_degraded, allow_trimmed}{Logical override flags
 (all default \code{FALSE}).}
+
+\item{direction}{\code{"higher"} (default: higher outcomes are beneficial) or
+\code{"lower"} (lower outcomes are beneficial, e.g. mortality or cumulative
+incidence; \code{values$gross_value} and \code{values$net_value} remain on the
+outcome's natural scale while paired gains and \code{between_leaf_contrast} are
+oriented so positive values favour the policy rule). Must be named.}
 }
 \value{
 An object of class \code{"margotrs_policy_value"} containing \code{values},
-\code{comparisons}, \code{marginal_leverage}, \code{reconciliation}, and \code{metadata}.
+\code{comparisons}, \code{between_leaf_contrast}, \code{marginal_leverage},
+\code{top_leverage_units}, \code{reconciliation}, and \code{metadata}.
 }
 \description{
 Estimates weighted gross value, benefit-threshold cost, net value, and

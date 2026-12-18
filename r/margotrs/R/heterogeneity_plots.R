@@ -16,7 +16,8 @@
 
 # Draw shaded confidence ribbons over contiguous finite runs without bridging NAs;
 # isolated single finite points are drawn as vertical error bars.
-.margotrs_plot_ribbon <- function(x, lo, hi, col, seg_col = col, seg_lwd = 3.0) {
+.margotrs_plot_ribbon <- function(x, lo, hi, col, seg_col = col, seg_lwd = 3.0,
+                                  border_col = NULL, border_lty = 2L) {
   ok <- is.finite(x) & is.finite(lo) & is.finite(hi)
   if (!any(ok)) return(invisible(NULL))
   r <- rle(ok)
@@ -30,11 +31,25 @@
         c(lo[idx], rev(hi[idx])),
         col = col, border = NA
       )
+      if (!is.null(border_col)) {
+        graphics::lines(x[idx], lo[idx], col = border_col, lty = border_lty, lwd = 1.0)
+        graphics::lines(x[idx], hi[idx], col = border_col, lty = border_lty, lwd = 1.0)
+      }
     } else {
-      graphics::segments(x[idx], lo[idx], x[idx], hi[idx], col = seg_col, lwd = seg_lwd)
+      graphics::segments(x[idx], lo[idx], x[idx], hi[idx], col = seg_col, lwd = seg_lwd,
+                         lty = if (is.null(border_col)) 1L else border_lty)
     }
   }
   invisible(NULL)
+}
+
+.margotrs_has_approx <- function(statuses) {
+  if (is.null(statuses) || !length(statuses)) return(FALSE)
+  any(!is.na(statuses) & startsWith(as.character(statuses), "approximate_"))
+}
+
+.margotrs_approx_note <- function(statuses) {
+  if (.margotrs_has_approx(statuses)) " | approx CI (dashed)" else ""
 }
 
 .margotrs_plot_range <- function(vals, include = numeric(0), pad = 0.08) {
@@ -142,8 +157,15 @@ plot.margotrs_curve <- function(
   )
   graphics::grid(col = pal$grid, lty = 1L)
 
-  if (has_band) .margotrs_plot_ribbon(xv, g$band_low, g$band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6)
-  if (has_ci) .margotrs_plot_ribbon(xv, g$ci_low, g$ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2)
+  approx_grid <- .margotrs_has_approx(g$interval_status[is.finite(g$ci_low) & is.finite(g$ci_high)])
+  if (has_band) {
+    .margotrs_plot_ribbon(xv, g$band_low, g$band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6,
+                          border_col = if (approx_grid) pal$accent else NULL, border_lty = 2L)
+  }
+  if (has_ci) {
+    .margotrs_plot_ribbon(xv, g$ci_low, g$ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2,
+                          border_col = if (approx_grid) pal$primary else NULL, border_lty = 2L)
+  }
 
   if (is_diff && isTRUE(show_zero)) graphics::abline(h = 0, col = pal$ref, lty = 3L)
   show_m <- isTRUE(show_marginal) && is.finite(x$reconciliation$marginal_estimate)
@@ -175,6 +197,7 @@ plot.margotrs_curve <- function(
     "n = ", x$reconciliation$n_participants, " (units = ", x$reconciliation$independent_units, ")",
     if (!is.null(ct) && is.finite(ct$p_value)) paste0(" | constancy p = ", .margotrs_fmt_p(ct$p_value)) else "",
     if (!is.null(sb) && is.finite(sb$crit_value)) paste0(" | sup-t = ", format(sb$crit_value, digits = 3L)) else "",
+    .margotrs_approx_note(g$interval_status[is.finite(g$ci_low) & is.finite(g$ci_high)]),
     .margotrs_leverage_note(g$max_unit_variance_share)
   )
   graphics::mtext(main, side = 3L, line = 1.8, adj = 0, font = 2L, cex = 1.0)
@@ -303,11 +326,13 @@ plot.margotrs_subgroups <- function(
   if (show_0) graphics::abline(v = 0, col = pal$ref, lty = 3L)
   if (show_m) graphics::abline(v = x$reconciliation$marginal_estimate, col = pal$muted, lty = 2L)
 
+  is_approx <- !is.na(df$interval_status) & startsWith(as.character(df$interval_status), "approximate_")
   if (has_band) {
     ok_b <- is.finite(df$band_low) & is.finite(df$band_high)
     if (any(ok_b)) {
+      b_lty <- ifelse(is_approx[ok_b], 2L, 1L)
       graphics::segments(df$band_low[ok_b], y_pos[ok_b], df$band_high[ok_b], y_pos[ok_b],
-                         col = pal$accent, lwd = 1.4)
+                         col = pal$accent, lwd = 1.4, lty = b_lty)
       cap <- 0.10
       graphics::segments(df$band_low[ok_b], y_pos[ok_b] - cap, df$band_low[ok_b], y_pos[ok_b] + cap,
                          col = pal$accent, lwd = 1.2)
@@ -318,8 +343,9 @@ plot.margotrs_subgroups <- function(
   if (has_ci) {
     ok_c <- is.finite(df$ci_low) & is.finite(df$ci_high)
     if (any(ok_c)) {
+      c_lty <- ifelse(is_approx[ok_c], 2L, 1L)
       graphics::segments(df$ci_low[ok_c], y_pos[ok_c], df$ci_high[ok_c], y_pos[ok_c],
-                         col = pal$primary, lwd = 3.0)
+                         col = pal$primary, lwd = 3.0, lty = c_lty)
     }
   }
   graphics::points(df$estimate, y_pos, pch = 19L, cex = 1.05, col = pal$primary)
@@ -344,10 +370,13 @@ plot.margotrs_subgroups <- function(
   }
 
   sb <- x$simultaneous_band
+  ot <- x$omnibus_test
   crit <- if (is_groups) sb$groups_crit_value else sb$contrasts_crit_value
   sub_txt <- paste0(
     "n = ", x$reconciliation$n_participants, " (units = ", x$reconciliation$independent_units, ")",
+    if (!is.null(ot) && is.finite(ot$p_value)) paste0(" | omnibus p = ", .margotrs_fmt_p(ot$p_value)) else "",
     if (!is.null(crit) && is.finite(crit)) paste0(" | sup-t = ", format(crit, digits = 3L)) else "",
+    .margotrs_approx_note(df$interval_status[is.finite(df$ci_low) & is.finite(df$ci_high)]),
     .margotrs_leverage_note(df$max_unit_variance_share)
   )
   graphics::mtext(main, side = 3L, line = 1.8, adj = 0, font = 2L, cex = 0.98)
@@ -403,6 +432,10 @@ plot.margotrs_targeting <- function(
   sb <- x$simultaneous_band
   xv <- ifelse(is.finite(td$treated_share), td$treated_share, td$q)
 
+  is_lower <- identical(m$direction, "lower")
+  approx_toc <- .margotrs_has_approx(td$interval_status[is.finite(td$toc_ci_low) & is.finite(td$toc_ci_high)])
+  approx_qo <- .margotrs_has_approx(td$interval_status[is.finite(td$qini_ci_low) & is.finite(td$qini_ci_high)])
+
   draw_toc <- function(panel_title = NULL) {
     ok <- is.finite(xv) & is.finite(td$toc)
     has_band <- isTRUE(show_band) && all(c("toc_band_low", "toc_band_high") %in% names(td)) &&
@@ -416,12 +449,19 @@ plot.margotrs_targeting <- function(
     } else ylim
     graphics::plot(
       xv[ok], td$toc[ok], type = "n", xlim = xlim, ylim = yl,
-      xlab = "Treated fraction", ylab = "TOC (top-q contrast minus ATE)",
+      xlab = "Treated fraction",
+      ylab = if (is_lower) "TOC (harm reduction vs ATE)" else "TOC (top-q contrast minus ATE)",
       main = "", bty = "l", las = 1L, ...
     )
     graphics::grid(col = pal$grid, lty = 1L)
-    if (has_band) .margotrs_plot_ribbon(xv, td$toc_band_low, td$toc_band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6)
-    if (has_ci) .margotrs_plot_ribbon(xv, td$toc_ci_low, td$toc_ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2)
+    if (has_band) {
+      .margotrs_plot_ribbon(xv, td$toc_band_low, td$toc_band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6,
+                            border_col = if (approx_toc) pal$accent else NULL, border_lty = 2L)
+    }
+    if (has_ci) {
+      .margotrs_plot_ribbon(xv, td$toc_ci_low, td$toc_ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2,
+                            border_col = if (approx_toc) pal$primary else NULL, border_lty = 2L)
+    }
     graphics::abline(h = 0, col = pal$ref, lty = 3L)
     if (any(ok)) {
       graphics::lines(xv[ok], td$toc[ok], col = pal$primary, lwd = 2.0)
@@ -437,10 +477,12 @@ plot.margotrs_targeting <- function(
     sub <- if (identical(m$cutpoint_source, "evaluation_quantile")) {
       "descriptive evaluation-quantile tiers (no tier CI)"
     } else if (!is.null(sb) && is.finite(sb$toc_crit_value)) {
-      paste0("cutpoints: ", m$cutpoint_source, " | sup-t = ", format(sb$toc_crit_value, digits = 3L))
+      paste0("cutpoints: ", m$cutpoint_source, " | sup-t = ", format(sb$toc_crit_value, digits = 3L),
+             if (approx_toc) " | approx CI (dashed)" else "")
     } else {
-      paste0("cutpoints: ", m$cutpoint_source)
+      paste0("cutpoints: ", m$cutpoint_source, if (approx_toc) " | approx CI (dashed)" else "")
     }
+    if (is_lower) sub <- paste0(sub, " | lower better")
     graphics::mtext(ttl, side = 3L, line = 1.4, adj = 0, font = 2L, cex = 0.95)
     graphics::mtext(sub, side = 3L, line = 0.3, adj = 0, col = pal$muted, cex = 0.78)
   }
@@ -459,12 +501,19 @@ plot.margotrs_targeting <- function(
     } else ylim
     graphics::plot(
       c(0, xv[ok]), c(0, td$qini_ordinate[ok]), type = "n", xlim = xlim, ylim = yl,
-      xlab = "Treated fraction", ylab = "Qini ordinate (treated share * TOC)",
+      xlab = "Treated fraction",
+      ylab = if (is_lower) "Qini ordinate (share * harm-reduction TOC)" else "Qini ordinate (treated share * TOC)",
       main = "", bty = "l", las = 1L, ...
     )
     graphics::grid(col = pal$grid, lty = 1L)
-    if (has_band) .margotrs_plot_ribbon(xv, td$qini_band_low, td$qini_band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6)
-    if (has_ci) .margotrs_plot_ribbon(xv, td$qini_ci_low, td$qini_ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2)
+    if (has_band) {
+      .margotrs_plot_ribbon(xv, td$qini_band_low, td$qini_band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6,
+                            border_col = if (approx_qo) pal$accent else NULL, border_lty = 2L)
+    }
+    if (has_ci) {
+      .margotrs_plot_ribbon(xv, td$qini_ci_low, td$qini_ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2,
+                            border_col = if (approx_qo) pal$primary else NULL, border_lty = 2L)
+    }
     graphics::abline(h = 0, col = pal$ref, lty = 3L)
     if (any(ok)) {
       graphics::lines(c(0, xv[ok]), c(0, td$qini_ordinate[ok]), col = pal$primary, lwd = 2.0)
@@ -550,10 +599,14 @@ plot.margotrs_policy_value <- function(
       include = 0.0
     )
   }
+  is_lower <- identical(m$direction, "lower")
   if (is.null(main)) {
-    main <- paste0("Held-out policy gains: ", m$policy, " vs ", m$reference, " (", m$outcome, ")")
+    pfx <- if (identical(m$disjointness, "verified_ids_clusters")) "Held-out policy gains: " else "Policy gains: "
+    main <- paste0(pfx, m$policy, " vs ", m$reference, " (", m$outcome, ")")
   }
-  if (is.null(xlab)) xlab <- "Paired net-value gain"
+  if (is.null(xlab)) {
+    xlab <- if (is_lower) "Paired net benefit gain (lower outcome better)" else "Paired net-value gain"
+  }
 
   left_mar <- min(15, max(9.5, max(nchar(cmp$comparison)) * 0.48 + 1.5))
   op <- graphics::par(mar = c(4.6, left_mar, 3.8, 1.5))
@@ -567,10 +620,11 @@ plot.margotrs_policy_value <- function(
   graphics::axis(2L, at = y_pos, labels = cmp$comparison, las = 1L, cex.axis = 0.85)
   graphics::abline(v = 0, col = pal$ref, lty = 3L)
 
+  is_approx <- !is.na(cmp$interval_status) & startsWith(as.character(cmp$interval_status), "approximate_")
   ok_c <- is.finite(cmp$ci_low) & is.finite(cmp$ci_high)
   if (any(ok_c)) {
     graphics::segments(cmp$ci_low[ok_c], y_pos[ok_c], cmp$ci_high[ok_c], y_pos[ok_c],
-                       col = pal$primary, lwd = 2.8)
+                       col = pal$primary, lwd = 2.8, lty = ifelse(is_approx[ok_c], 2L, 1L))
   }
   graphics::points(cmp$estimate, y_pos, pch = 19L, cex = 1.15, col = pal$primary)
 
@@ -592,6 +646,7 @@ plot.margotrs_policy_value <- function(
     "p_trt = ", sprintf("%.2f", trt_share),
     " | c = ", format(m$threshold, digits = 3L), " (", m$threshold_source, ")",
     if (is.finite(ac)) paste0(" | leaf diff = ", format(ac, digits = 3L)) else "",
+    .margotrs_approx_note(cmp$interval_status[ok_c]),
     .margotrs_leverage_note(cmp$max_unit_variance_share)
   )
   graphics::mtext(main, side = 3L, line = 1.9, adj = 0, font = 2L, cex = 0.96)

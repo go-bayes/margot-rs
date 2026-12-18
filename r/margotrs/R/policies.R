@@ -349,6 +349,53 @@ margotrs_lmtp_policy_fn <- function(
   )
 }
 
+.margotrs_policy_def_json <- function(pol, compiled, waves, exposure_type = "discrete",
+                                      exposure_domain = NULL) {
+  # Canonical, data-independent policy summary (never cohort shifted-exposure arrays
+  # and never user closure source) including resolved active waves and exposure domain.
+  w_int <- as.integer(waves)
+  if (w_int == 0L) {
+    return(as.character(jsonlite::toJSON(
+      list(exposure_type = "censoring_only", waves = 0L, kind = "censoring_only"),
+      auto_unbox = TRUE, digits = NA, null = "null"
+    )))
+  }
+  all_waves <- seq_len(w_int)
+  if (identical(exposure_type, "continuous")) {
+    if (is.null(pol) || identical(pol$kind, "natural") || identical(compiled$kind, "natural")) {
+      obj <- list(exposure_type = "continuous", waves = w_int, kind = "natural")
+    } else if (identical(pol$kind, "shift_continuous")) {
+      act_w <- if (is.null(pol$waves)) all_waves else as.integer(pol$waves)
+      delta_vec <- if (length(pol$delta) == 1L) rep(as.numeric(pol$delta), length(act_w)) else as.numeric(pol$delta)
+      obj <- list(
+        exposure_type = "continuous", waves = w_int,
+        kind = "shift_continuous", delta = delta_vec, min = pol$min, max = pol$max,
+        boundary = pol$boundary, active_waves = act_w,
+        allow_singular_shift = isTRUE(pol$allow_singular_shift)
+      )
+    } else if (identical(pol$kind, "threshold")) {
+      act_w <- if (is.null(pol$waves)) all_waves else as.integer(pol$waves)
+      obj <- list(
+        exposure_type = "continuous", waves = w_int,
+        kind = "threshold", lower = pol$lower, upper = pol$upper,
+        active_waves = act_w, allow_singular_shift = isTRUE(pol$allow_singular_shift)
+      )
+    } else {
+      # Custom user closures (policy_fn) cannot be canonically compared across environments
+      # without risking closure-captured data or literal leaks into manifest.json.
+      return(NA_character_)
+    }
+  } else {
+    obj <- list(
+      exposure_type = "discrete",
+      waves = w_int,
+      exposure_domain = as.integer(exposure_domain),
+      compiled = compiled
+    )
+  }
+  as.character(jsonlite::toJSON(obj, auto_unbox = TRUE, digits = NA, null = "null"))
+}
+
 #' @export
 print.margotrs_lmtp_policy <- function(x, ...) {
   w_str <- if (is.null(x$waves)) "all occasions" else paste0("waves ", paste(x$waves, collapse = ","))

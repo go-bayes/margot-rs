@@ -841,42 +841,13 @@
   estimation_mode <- if (single_arm) "single_arm" else "paired"
   run_id <- .margotrs_new_run_id()
   policy_def_json <- function(pol, compiled) {
-    # Store strictly data-free canonical policy definitions (never participant-level shifted values
-    # and never user closure source) including resolved active waves and exposure domain.
-    all_waves <- seq_len(as.integer(spec$waves))
-    if (is_continuous) {
-      if (is.null(pol) || identical(compiled$kind, "natural")) {
-        obj <- list(exposure_type = "continuous", waves = as.integer(spec$waves), kind = "natural")
-      } else if (identical(pol$kind, "shift_continuous")) {
-        act_w <- if (is.null(pol$waves)) all_waves else as.integer(pol$waves)
-        delta_vec <- if (length(pol$delta) == 1L) rep(as.numeric(pol$delta), length(act_w)) else as.numeric(pol$delta)
-        obj <- list(
-          exposure_type = "continuous", waves = as.integer(spec$waves),
-          kind = "shift_continuous", delta = delta_vec, min = pol$min, max = pol$max,
-          boundary = pol$boundary, active_waves = act_w,
-          allow_singular_shift = isTRUE(pol$allow_singular_shift)
-        )
-      } else if (identical(pol$kind, "threshold")) {
-        act_w <- if (is.null(pol$waves)) all_waves else as.integer(pol$waves)
-        obj <- list(
-          exposure_type = "continuous", waves = as.integer(spec$waves),
-          kind = "threshold", lower = pol$lower, upper = pol$upper,
-          active_waves = act_w, allow_singular_shift = isTRUE(pol$allow_singular_shift)
-        )
-      } else {
-        # Custom user closures (policy_fn) cannot be canonically compared across environments
-        # without risking closure-captured data or literal leaks into manifest.json.
-        return(NA_character_)
-      }
-    } else {
-      obj <- list(
-        exposure_type = "discrete",
-        waves = as.integer(spec$waves),
-        exposure_domain = as.integer(exposure_domain),
-        compiled = compiled
-      )
-    }
-    as.character(jsonlite::toJSON(obj, auto_unbox = TRUE, digits = NA, null = "null"))
+    .margotrs_policy_def_json(
+      pol = pol,
+      compiled = compiled,
+      waves = spec$waves,
+      exposure_type = if (is_continuous) "continuous" else "discrete",
+      exposure_domain = exposure_domain
+    )
   }
 
   first_cohort_digest <- ""

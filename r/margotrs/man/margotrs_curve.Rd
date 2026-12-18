@@ -34,7 +34,8 @@ margotrs_curve(x, ...)
   bin = NULL,
   ...,
   band_draws = NULL,
-  band_seed = 1L
+  band_seed = 1L,
+  na_action = c("fail", "omit")
 )
 }
 \arguments{
@@ -93,11 +94,16 @@ be named.}
 \item{band_seed}{Deterministic 32-bit integer seed for the simultaneous
 sup-t band (default \code{1L}); caller RNG state and normal cache are untouched.
 Must be named.}
+
+\item{na_action}{\code{"fail"} (default) refuses missing \code{modifier} values;
+\code{"omit"} drops participants with missing (\code{NA}) \code{modifier} values after
+full-cohort reconciliation and projects onto the complete-modifier
+subpopulation. Must be named.}
 }
 \value{
 An object of class \code{"margotrs_curve"} containing \code{grid}, \code{grid_vcov},
 \code{contrasts}, \code{coefficients}, \code{vcov}, \code{constancy_test}, \code{simultaneous_band},
-\code{condition_number}, \code{reconciliation}, and \code{metadata}.
+\code{top_leverage_units}, \code{condition_number}, \code{reconciliation}, and \code{metadata}.
 }
 \description{
 Estimates the weighted least-squares projection of participant-level

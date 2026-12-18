@@ -804,19 +804,27 @@ margotrs_lmtp_survival <- function(
   natural_wire <- NULL
   shift_wire <- NULL
   policy_wire <- NULL
+  policy_def <- NA_character_
+  reference_def <- NA_character_
   policy_name <- "natural"
   reference_name <- NA_character_
+  exp_type <- .margotrs_or(spec$exposure_type, "discrete")
   if (paired) {
     if (is.null(policy)) stop("policy is required when paired = TRUE", call. = FALSE)
     ref_pol <- if (is.null(reference)) margotrs_lmtp_policy_natural() else reference
     natural_wire <- .margotrs_compile_survival_policy(ref_pol, spec)
     shift_wire <- .margotrs_compile_survival_policy(policy, spec)
+    policy_def <- .margotrs_policy_def_json(policy, shift_wire, spec$exposure_waves, exp_type, spec$exposure_domain)
+    reference_def <- .margotrs_policy_def_json(ref_pol, natural_wire, spec$exposure_waves, exp_type, spec$exposure_domain)
     policy_name <- "policy"
     reference_name <- if (is.null(reference)) "natural" else "reference"
   } else if (spec$exposure_waves > 0L) {
     pol <- if (is.null(policy)) margotrs_lmtp_policy_natural() else policy
     policy_wire <- .margotrs_compile_survival_policy(pol, spec)
+    policy_def <- .margotrs_policy_def_json(pol, policy_wire, spec$exposure_waves, exp_type, spec$exposure_domain)
     policy_name <- if (is.null(policy)) "natural" else "policy"
+  } else {
+    policy_def <- .margotrs_policy_def_json(NULL, NULL, 0L, exp_type, NULL)
   }
 
   if (!is.null(horizons)) {
@@ -947,6 +955,8 @@ margotrs_lmtp_survival <- function(
     ),
     reference_is_natural = report$reference_is_natural,
     policy_descriptions = report$policy_descriptions,
+    policy_definition = policy_def,
+    reference_definition = reference_def,
     policy = policy_name,
     reference = reference_name,
     tau = spec$tau,

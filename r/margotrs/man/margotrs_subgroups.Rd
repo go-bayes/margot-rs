@@ -86,7 +86,8 @@ Must be named.}
 }
 \value{
 An object of class \code{"margotrs_subgroups"} containing \code{groups},
-\code{contrasts}, \code{vcov}, \code{simultaneous_band}, \code{reconciliation}, and \code{metadata}.
+\code{contrasts}, \code{vcov}, \code{omnibus_test}, \code{simultaneous_band},
+\code{top_leverage_units}, \code{reconciliation}, and \code{metadata}.
 }
 \description{
 Computes weighted subgroup policy effects (or single-arm policy means) and

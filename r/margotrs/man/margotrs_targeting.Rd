@@ -37,7 +37,9 @@ margotrs_targeting(x, ...)
   bin = NULL,
   ...,
   band_draws = NULL,
-  band_seed = 1L
+  band_seed = 1L,
+  direction = c("higher", "lower"),
+  na_action = c("fail", "omit")
 )
 }
 \arguments{
@@ -108,12 +110,25 @@ be named.}
 \item{band_seed}{Deterministic 32-bit integer seed for simultaneous sup-t
 bands (default \code{1L}); caller RNG state and normal cache are untouched.
 Must be named.}
+
+\item{direction}{\code{"higher"} (default: higher outcomes are beneficial) or
+\code{"lower"} (lower outcomes are beneficial, e.g. mortality or cumulative
+incidence; Qini and TOC are oriented so positive values indicate greater
+harm reduction in top-priority tiers, and when \code{score_scale = "outcome"},
+more negative predicted contrasts are prioritised first and numeric
+\code{cutpoints} are non-decreasing thresholds \code{score <= cutpoint}). Must be
+named.}
+
+\item{na_action}{\code{"fail"} (default) refuses missing \code{score} values; \code{"omit"}
+drops participants with missing (\code{NA}) \code{score} values after full-cohort
+reconciliation and evaluates targeting on the complete-score
+subpopulation. Must be named.}
 }
 \value{
 An object of class \code{"margotrs_targeting"} containing \code{qini}, \code{toc},
 \code{simultaneous_band}, \code{calibration}, \code{mspe_reduction}, \code{marginal_leverage},
-\code{reconciliation}, and \code{metadata}. In \code{toc}, the columns
-\code{toc_max_unit_variance_share}, \code{toc_top_1pct_variance_share} and
+\code{top_leverage_units}, \code{reconciliation}, and \code{metadata}. In \code{toc}, the
+columns \code{toc_max_unit_variance_share}, \code{toc_top_1pct_variance_share} and
 \code{toc_variance_n_eff} describe the targeting operator characteristic.
 The corresponding columns without the \code{toc_} prefix describe the Qini ordinate.
 }

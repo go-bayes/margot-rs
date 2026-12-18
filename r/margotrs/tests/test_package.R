@@ -565,8 +565,8 @@ test_live_workflows <- function(root) {
             nrow(partial_fit$status$failed_outcomes) == 1L,
             identical(partial_fit$status$failed_outcomes$outcome[[1L]], "y_bad"))
   expect_error(margotrs_effects(partial_fit), "allow_partial = TRUE")
-  expect_error(margotrs_eif(partial_fit, outcome = "y_ok", bin = bin), "allow_partial = TRUE")
-  eif_part_ok <- margotrs_eif(partial_fit, outcome = "y_ok", allow_partial = TRUE, bin = bin)
+  expect_error(margotrs_eif(partial_fit, outcome = "y_cont", bin = bin), "allow_partial = TRUE")
+  eif_part_ok <- margotrs_eif(partial_fit, outcome = "y_cont", allow_partial = TRUE, bin = bin)
   stopifnot(inherits(eif_part_ok, "margotrs_eif"), isTRUE(eif_part_ok$partial_batch))
   stopifnot(nrow(margotrs_effects(partial_fit, allow_partial = TRUE)) >= 2L)
 
@@ -1258,7 +1258,7 @@ test_live_workflows <- function(root) {
   }
   check_manifest_v1(file.path(root, "positivity"), "lmtp_positivity")
   check_manifest_v1(file.path(root, "paired"), "lmtp_paired")
-  check_manifest_v1(file.path(root, "policy_mean"), "lmtp_policy_mean")
+  check_manifest_v1(file.path(root, "sa_shift"), "lmtp_policy_mean")
   check_manifest_v1(surv_dir, "lmtp_survival")
   stopifnot(
     "unavailable_reasons" %in% names(fit_surv$estimates),

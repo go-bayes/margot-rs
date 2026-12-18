@@ -23,7 +23,7 @@ margotrs_lmtp_survival(
   seed,
   threads = NULL,
   out_dir,
-  report_detail = c("eif", "compact", "full"),
+  report_detail = c("eif", "scores", "compact", "full"),
   fail_on_degraded_exposure_law = TRUE,
   fail_on_degraded_nuisance_law = TRUE,
   record_timings = FALSE,
@@ -71,7 +71,10 @@ margotrs_lmtp_survival(
 
 \item{out_dir}{External output directory for \code{manifest.json} and \code{report.json}.}
 
-\item{report_detail}{\code{"eif"} (default), \code{"compact"}, or \code{"full"}.}
+\item{report_detail}{\code{"eif"} (default), \code{"scores"}, \code{"compact"}, or \code{"full"}.
+Use \code{"scores"} (or \code{"full"}) to retain participant-level augmented scores
+and \code{outer_membership} for \code{\link[=margotrs_scores]{margotrs_scores()}} and baseline policy
+heterogeneity analyses.}
 
 \item{fail_on_degraded_exposure_law, fail_on_degraded_nuisance_law}{Logical guards against mean-only nuisance degradation.}
 

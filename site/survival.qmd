@@ -285,6 +285,42 @@ margotrs_effects(co_fit)
 co_fit$restricted_time
 ```
 
+## Baseline policy heterogeneity for survival and restricted time
+
+Pass `report_detail = "scores"` (or `"full"`) to `margotrs_lmtp_survival()` with untrimmed weights (`trim = 1.0`, or override explicitly via `allow_trimmed = TRUE`) to retain compact participant-level SDR scores and `outer_membership` across every requested horizon, RMTL, and RMST. `margotrs_scores()` streams those scores directly into `margotrs_subgroups()`, `margotrs_curve()`, `margotrs_targeting()`, and `margotrs_policy_value()`:
+
+```r
+surv_scores_fit <- margotrs_lmtp_survival(
+  spec = spec,
+  policy = margotrs_lmtp_policy_shift(1L),
+  learners = learners,
+  folds = 5L,
+  inner_folds = 3L,
+  trim = 1.0,
+  seed = 2026L,
+  threads = 4L,
+  out_dir = tempfile("margot-surv-scores-"),
+  report_detail = "scores",
+  allow_in_repo = FALSE
+)
+
+# Horizon survival contrast or restricted mean survival time (RMST) contrast scores
+sc_rmst <- margotrs_scores(surv_scores_fit, estimand = "rmst")
+sc_surv4 <- margotrs_scores(surv_scores_fit, estimand = "survival", horizon = 4L)
+
+# Prespecified baseline subgroups and continuous CATE curve with simultaneous sup-t bands
+surv_df$risk_tier <- factor(ifelse(surv_df$w1 < 0, "lower", "higher"), levels = c("lower", "higher"))
+sg_rmst <- margotrs_subgroups(sc_rmst, surv_df, group = "risk_tier", id = "pid", weight = "wt", cluster = "cluster_id")
+cv_surv <- margotrs_curve(
+  sc_surv4, surv_df, modifier = "w1", at = seq(-1.5, 1.5, length.out = 25L),
+  basis = "ns", df = 3L, id = "pid", weight = "wt", cluster = "cluster_id"
+)
+plot(sg_rmst)
+plot(cv_surv)
+```
+
+For competing-risks fits, use `estimand = "cumulative_incidence"`, `"event_free"`, or `"rmtl"` (`"survival"` and `"rmst"` fail closed when competing events are declared). When `monotone_projection = TRUE` adjusts marginal curves via PAVA, participant scores always correspond to the unprojected horizon SDR functional.
+
 ## Reloading saved survival runs and using the CLI
 
 Every call to `margotrs_lmtp_survival()` stages `report.json` and an atomic `manifest.json` in `out_dir` while keeping the returned `"margotrs_lmtp_survival_fit"` object lean in memory. Reopen a saved run in a later R session with `margotrs_read()`:

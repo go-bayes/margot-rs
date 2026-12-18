@@ -17,10 +17,10 @@ use margot_core::{
 use margot_data::*;
 use margot_learners::ResponseKind;
 use margot_sdr::{
-    backward_step, evaluate_linear_paired, evaluate_linear_single_arm, evaluate_survival_paired,
-    evaluate_survival_single_arm, isotonic_pava_unit, MultiWaveArmPredictions,
-    SingleArmSpecification, Specification, StepFactor, SurvivalBaselineUnit, SurvivalParticipant,
-    SurvivalSingleArmParticipant,
+    backward_step, evaluate_linear_paired_with_scores, evaluate_linear_single_arm_with_scores,
+    evaluate_survival_paired_with_scores, evaluate_survival_single_arm_with_scores,
+    isotonic_pava_unit, MultiWaveArmPredictions, SingleArmSpecification, Specification, StepFactor,
+    SurvivalBaselineUnit, SurvivalParticipant, SurvivalSingleArmParticipant,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1464,12 +1464,8 @@ impl SurvivalRunInput {
                 "required causal interval unavailable: supply weight_mechanism = \"known_baseline_rule\" for non-unit baseline weights or set inference = \"point_allowed\"".into(),
             ));
         }
-        if cfg.report_detail == crate::ReportDetail::Scores {
-            return Err(EngineError::Invalid(
-                "report_detail = \"scores\" is not supported for survival runs; use \"full\", \"eif\", or \"compact\"".into(),
-            ));
-        }
-        let retain_contributions = cfg.report_detail.is_full();
+        let retain_audit = cfg.report_detail.is_full();
+        let retain_scores = cfg.report_detail.keeps_scores();
         let retain_unit_d = cfg.report_detail.keeps_eif();
 
         if paired {
@@ -1487,7 +1483,8 @@ impl SurvivalRunInput {
                 &cfg,
                 sampling_unit,
                 weight_mechanism,
-                retain_contributions,
+                retain_audit,
+                retain_scores,
                 retain_unit_d,
                 total_start,
             )
@@ -1505,7 +1502,8 @@ impl SurvivalRunInput {
                 &cfg,
                 sampling_unit,
                 weight_mechanism,
-                retain_contributions,
+                retain_audit,
+                retain_scores,
                 retain_unit_d,
                 total_start,
             )
@@ -1526,7 +1524,8 @@ fn run_survival_core<const A: usize>(
     cfg: &PipelineConfig,
     sampling_unit: SamplingUnit,
     weight_mechanism: WeightMechanism,
-    retain_contributions: bool,
+    retain_audit: bool,
+    retain_scores: bool,
     retain_unit_d: bool,
     total_start: Instant,
 ) -> Result<SurvivalRunReport> {
@@ -1806,11 +1805,12 @@ fn run_survival_core<const A: usize>(
                 sampling_unit,
                 weight_mechanism,
             };
-            let res = evaluate_survival_paired(
+            let res = evaluate_survival_paired_with_scores(
                 spec,
                 &participants,
                 cfg.inference,
-                retain_contributions,
+                retain_audit,
+                retain_scores,
                 retain_unit_d,
             )?;
             let ci = res.cumulative_incidence;
@@ -1828,9 +1828,9 @@ fn run_survival_core<const A: usize>(
             horizon_reports.push(SurvivalHorizonReport::Paired(Box::new(
                 SurvivalHorizonPairedReport {
                     horizon: h,
-                    shifted_ci: Estimate::from_sdr(ci.shifted),
-                    natural_ci: Estimate::from_sdr(ci.natural),
-                    contrast_ci: Estimate::from_sdr(ci.contrast),
+                    shifted_ci: Estimate::from_sdr_detail(ci.shifted, retain_audit),
+                    natural_ci: Estimate::from_sdr_detail(ci.natural, retain_audit),
+                    contrast_ci: Estimate::from_sdr_detail(ci.contrast, retain_audit),
                     shifted_event_free: shifted_ef,
                     natural_event_free: natural_ef,
                     contrast_event_free: shifted_ef - natural_ef,
@@ -1882,11 +1882,12 @@ fn run_survival_core<const A: usize>(
                 sampling_unit,
                 weight_mechanism,
             };
-            let res = evaluate_survival_single_arm(
+            let res = evaluate_survival_single_arm_with_scores(
                 spec,
                 &participants,
                 cfg.inference,
-                retain_contributions,
+                retain_audit,
+                retain_scores,
                 retain_unit_d,
             )?;
             let ci = res.cumulative_incidence;
@@ -1900,7 +1901,7 @@ fn run_survival_core<const A: usize>(
             horizon_reports.push(SurvivalHorizonReport::SingleArm(Box::new(
                 SurvivalHorizonSingleArmReport {
                     horizon: h,
-                    policy_ci: Estimate::from_sdr(ci.estimate),
+                    policy_ci: Estimate::from_sdr_detail(ci.estimate, retain_audit),
                     policy_event_free: ef,
                     projected_policy_ci: None,
                     projected_policy_event_free: None,
@@ -1974,20 +1975,21 @@ fn run_survival_core<const A: usize>(
                 sampling_unit,
                 weight_mechanism,
             };
-            let est = evaluate_linear_paired(
+            let est = evaluate_linear_paired_with_scores(
                 spec,
                 &units,
                 &rmtl_sh,
                 &rmtl_nat,
                 cfg.inference,
-                retain_contributions,
+                retain_audit,
+                retain_scores,
                 retain_unit_d,
             )?;
             SurvivalLinearSummary::Paired {
                 convention: "discrete_right_endpoint".into(),
-                shifted: Box::new(Estimate::from_sdr(est.shifted)),
-                natural: Box::new(Estimate::from_sdr(est.natural)),
-                contrast: Box::new(Estimate::from_sdr(est.contrast)),
+                shifted: Box::new(Estimate::from_sdr_detail(est.shifted, retain_audit)),
+                natural: Box::new(Estimate::from_sdr_detail(est.natural, retain_audit)),
+                contrast: Box::new(Estimate::from_sdr_detail(est.contrast, retain_audit)),
                 interval_unavailable_reasons: est
                     .interval_unavailable_reasons
                     .into_iter()
@@ -2007,17 +2009,18 @@ fn run_survival_core<const A: usize>(
                 sampling_unit,
                 weight_mechanism,
             };
-            let est = evaluate_linear_single_arm(
+            let est = evaluate_linear_single_arm_with_scores(
                 spec,
                 &units,
                 &rmtl_pol,
                 cfg.inference,
-                retain_contributions,
+                retain_audit,
+                retain_scores,
                 retain_unit_d,
             )?;
             SurvivalLinearSummary::SingleArm {
                 convention: "discrete_right_endpoint".into(),
-                policy: Box::new(Estimate::from_sdr(est.estimate)),
+                policy: Box::new(Estimate::from_sdr_detail(est.estimate, retain_audit)),
                 interval_unavailable_reasons: est
                     .interval_unavailable_reasons
                     .into_iter()
@@ -2044,7 +2047,7 @@ fn run_survival_core<const A: usize>(
         .map(|a| (arms[a].to_owned(), policies[a].describe(t_a)))
         .collect();
     let reference_is_natural = (A == 2).then(|| policies[0].is_all_identity(t_a));
-    let outer_membership: BTreeMap<String, u16> = if cfg.report_detail.is_full() {
+    let outer_membership: BTreeMap<String, u16> = if cfg.report_detail.keeps_scores() {
         folds
             .membership()
             .map(|(k, v)| (k.to_owned(), v))

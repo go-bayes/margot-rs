@@ -1275,10 +1275,11 @@ fn sniff_report_header(prefix: &[u8]) -> Option<SniffedHeader> {
                 if s.contains('\\') {
                     return None;
                 }
-                estimation_mode = if s == "single_arm" {
-                    ModeField::SingleArm
-                } else {
-                    ModeField::Invalid
+                estimation_mode = match s.as_str() {
+                    "single_arm" => ModeField::SingleArm,
+                    "survival_paired" => ModeField::SurvivalPaired,
+                    "survival_single_arm" => ModeField::SurvivalSingleArm,
+                    _ => ModeField::Invalid,
                 };
             }
             "planner_version" => {
@@ -1364,6 +1365,7 @@ struct FilterOptions<'a> {
     validate_root_mode: bool,
     allow_single_arm: bool,
     require_single_arm: bool,
+    allow_survival: bool,
     only_outcome: Option<&'a str>,
 }
 
@@ -1376,6 +1378,7 @@ impl FilterOptions<'static> {
         validate_root_mode: false,
         allow_single_arm: true,
         require_single_arm: false,
+        allow_survival: true,
         only_outcome: None,
     };
 
@@ -1387,6 +1390,7 @@ impl FilterOptions<'static> {
         validate_root_mode: false,
         allow_single_arm: true,
         require_single_arm: false,
+        allow_survival: true,
         only_outcome: None,
     };
 }
@@ -1844,15 +1848,27 @@ fn filter_object<R: BufRead, W: Write>(
             let mut val_buf = Vec::with_capacity(32);
             copy_value(r, &mut val_buf)?;
             let parsed: Result<String, _> = serde_json::from_slice(&val_buf);
-            if !matches!(parsed.as_deref(), Ok("single_arm")) {
-                return Err(io::Error::other("unsupported estimation_mode in report"));
-            }
-            if !opts.allow_single_arm {
+            let parsed_mode = match parsed.as_deref() {
+                Ok("single_arm") => ModeField::SingleArm,
+                Ok("survival_paired") => ModeField::SurvivalPaired,
+                Ok("survival_single_arm") => ModeField::SurvivalSingleArm,
+                _ => return Err(io::Error::other("unsupported estimation_mode in report")),
+            };
+            if parsed_mode == ModeField::SingleArm && !opts.allow_single_arm {
                 return Err(io::Error::other(
                     "single-arm report requires schema_version 2",
                 ));
             }
-            seen_mode = ModeField::SingleArm;
+            if matches!(
+                parsed_mode,
+                ModeField::SurvivalPaired | ModeField::SurvivalSingleArm
+            ) && (container != FilterContainer::Root || !opts.allow_survival)
+            {
+                return Err(io::Error::other(
+                    "unsupported survival report schema version",
+                ));
+            }
+            seen_mode = parsed_mode;
             if emitted_any {
                 w.write_all(b",")?;
             }
@@ -1935,6 +1951,15 @@ fn filter_object<R: BufRead, W: Write>(
                             "single-arm report requires schema_version 2",
                         ));
                     }
+                    if matches!(
+                        seen_mode,
+                        ModeField::SurvivalPaired | ModeField::SurvivalSingleArm
+                    ) && seen_schema != Some(crate::SURVIVAL_SCHEMA)
+                    {
+                        return Err(io::Error::other(
+                            "unsupported survival report schema version",
+                        ));
+                    }
                     if container == FilterContainer::RunObj
                         && (seen_mode == ModeField::SingleArm) != opts.require_single_arm
                     {
@@ -1986,7 +2011,10 @@ fn read_prefix_and_sniff<R: io::Read + io::Seek>(
     Ok(sniff_report_header(&prefix[..filled]))
 }
 
-fn validate_projection_header(kind: SniffedKind, mode: ModeField) -> io::Result<(bool, bool)> {
+fn validate_projection_header(
+    kind: SniffedKind,
+    mode: ModeField,
+) -> io::Result<(bool, bool, bool)> {
     if mode == ModeField::Invalid {
         return Err(io::Error::other("unsupported estimation_mode in report"));
     }
@@ -1994,9 +2022,17 @@ fn validate_projection_header(kind: SniffedKind, mode: ModeField) -> io::Result<
         (SniffedKind::Positivity(1), ModeField::Absent)
         | (SniffedKind::Plan(margot_core::SCHEMA_VERSION | 2), ModeField::Absent)
         | (SniffedKind::Batch(RUN_SCHEMA), ModeField::Absent)
-        | (SniffedKind::Run(RUN_SCHEMA), ModeField::Absent) => Ok((false, false)),
-        (SniffedKind::Batch(2) | SniffedKind::Run(2), ModeField::Absent) => Ok((true, false)),
-        (SniffedKind::Batch(2) | SniffedKind::Run(2), ModeField::SingleArm) => Ok((true, true)),
+        | (SniffedKind::Run(RUN_SCHEMA), ModeField::Absent) => Ok((false, false, false)),
+        (SniffedKind::Batch(2) | SniffedKind::Run(2), ModeField::Absent) => {
+            Ok((true, false, false))
+        }
+        (SniffedKind::Batch(2) | SniffedKind::Run(2), ModeField::SingleArm) => {
+            Ok((true, true, false))
+        }
+        (
+            SniffedKind::Run(crate::SURVIVAL_SCHEMA),
+            ModeField::SurvivalPaired | ModeField::SurvivalSingleArm,
+        ) => Ok((false, false, true)),
         (SniffedKind::Positivity(_), ModeField::SingleArm) => Err(io::Error::other(
             "positivity report must not declare estimation_mode",
         )),
@@ -2108,15 +2144,15 @@ pub fn write_projection_with_options<R: io::Read + io::Seek, W: io::Write>(
     options: ProjectionOptions<'_>,
 ) -> io::Result<()> {
     let sniffed = read_prefix_and_sniff(&mut reader)?;
-    let (allow_single_arm, require_single_arm) = if let Some(hdr) = sniffed {
-        let (allow, req) = validate_projection_header(hdr.kind, hdr.estimation_mode)?;
+    let (allow_single_arm, require_single_arm, allow_survival) = if let Some(hdr) = sniffed {
+        let (allow, req, surv) = validate_projection_header(hdr.kind, hdr.estimation_mode)?;
         // If a schema-v2 batch header did not declare estimation_mode before `outcomes`,
         // forbid a late root `estimation_mode` after `outcomes` unless fallback resolves it;
         // fallback is O(1) memory via HEADER_ONLY when keys are non-canonical.
         if matches!(hdr.kind, SniffedKind::Batch(2)) && !req {
-            (false, false)
+            (false, false, false)
         } else {
-            (allow, req)
+            (allow, req, surv)
         }
     } else {
         // Unknown key order or escaped keys: scan top-level header fields in O(1) memory,
@@ -2159,6 +2195,7 @@ pub fn write_projection_with_options<R: io::Read + io::Seek, W: io::Write>(
             validate_root_mode: true,
             allow_single_arm,
             require_single_arm,
+            allow_survival,
             only_outcome: options.only_outcome,
         },
     )?;

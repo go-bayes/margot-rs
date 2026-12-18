@@ -185,10 +185,10 @@
 
 #' Lazily extract participant-level augmented scores from a saved report
 #'
-#' Streams only the requested outcome's unweighted participant-level
-#' `augmented_outcome` scores and `outer_membership` from a saved
-#' `report_detail = "scores"` or `report_detail = "full"` report via
-#' `margot-rs inspect --format json --include-scores --outcome=<y>`.
+#' Streams unweighted participant-level `augmented_outcome` scores and
+#' `outer_membership` from a saved `report_detail = "scores"` or
+#' `report_detail = "full"` report via `margot-rs inspect --format json
+#' --include-scores` (filtering to `--outcome=<y>` for multi-outcome batches).
 #'
 #' For paired fits contrasted against their stored reference arm (or cross-fit
 #' policy-vs-policy contrasts), returns the additive contrast score vector
@@ -215,10 +215,19 @@
 #'   unambiguous).
 #' @param reference Optional reference policy name for within-fit or cross-fit
 #'   policy-vs-policy contrast scores.
-#' @param ref Optional reference `"margotrs_fit"` object (or directory path)
-#'   for cross-fit policy-vs-policy contrast scores.
+#' @param ref Optional reference `"margotrs_fit"` or `"margotrs_lmtp_survival_fit"`
+#'   object (or saved output directory) for cross-fit policy-vs-policy contrast
+#'   scores.
+#' @param estimand For discrete-time survival fits (`"margotrs_lmtp_survival_fit"`),
+#'   the target functional: `"cumulative_incidence"` (default), `"survival"`,
+#'   `"event_free"`, `"rmtl"`, or `"rmst"`.
+#' @param horizon For discrete-time survival horizon estimands
+#'   (`"cumulative_incidence"`, `"survival"`, `"event_free"`), single integer
+#'   horizon in `x$horizons` (defaults to `max(x$horizons)`). Must be `NULL`
+#'   for `"rmtl"` and `"rmst"`.
 #' @param arm Optional single-arm selector (`"shift"`, `"natural"`, or
-#'   `"policy"`). Cannot be combined with `reference` or `ref`.
+#'   `"policy"`; `"shifted"` is also accepted for survival fits). Cannot be
+#'   combined with `reference` or `ref`.
 #' @param allow_partial Logical scalar (default `FALSE`).
 #' @param allow_degraded Logical scalar (default `FALSE`).
 #' @param allow_trimmed Logical scalar (default `FALSE`). Untrimmed scores
@@ -236,12 +245,369 @@ margotrs_scores.character <- function(x, ..., bin = NULL) {
   margotrs_scores(margotrs_read(x, bin = bin), ..., bin = bin)
 }
 
+.margotrs_load_survival_score_payload <- function(x, allow_degraded, bin) {
+  .margotrs_surv_check_degraded(x, allow_degraded)
+  rpath <- .margotrs_verify_survival_report_fingerprint(
+    x,
+    unavailable_fn = function(msg) stop(msg, call. = FALSE)
+  )
+  fp <- x$diagnostics$fingerprint
+  bin_path <- .margotrs_locate_bin(bin = bin)
+  proj <- tryCatch(
+    .margotrs_inspect_projection(rpath, bin = bin_path, include_scores = TRUE),
+    margotrs_engine_error = function(e) {
+      if (grepl("--include-scores|unsupported estimation_mode", conditionMessage(e))) {
+        stop("installed margot-rs binary does not support survival inspect --include-scores; rebuild or upgrade margot-rs",
+             call. = FALSE)
+      }
+      stop(e)
+    }
+  )
+  if (!is.null(fp$cohort_digest) && nzchar(fp$cohort_digest) &&
+      !identical(as.character(.margotrs_or(proj$cohort_digest, "")), fp$cohort_digest)) {
+    stop("report.json on disk no longer matches this survival fit (cohort_digest changed)", call. = FALSE)
+  }
+  if (!is.null(fp$fold_digest) && nzchar(fp$fold_digest) &&
+      !identical(as.character(.margotrs_or(proj$fold_digest, "")), fp$fold_digest)) {
+    stop("report.json on disk no longer matches this survival fit (fold_digest changed)", call. = FALSE)
+  }
+  dd <- x$metadata$cohort_design_digest
+  if (is.null(dd) || !is.character(dd) || length(dd) != 1L || is.na(dd) || !nzchar(dd)) dd <- NA_character_
+  trim_val <- as.numeric(.margotrs_or(proj$trim, .margotrs_or(x$metadata$trim, 1.0)))
+  trim_scope <- .margotrs_normalise_trim_scope(trim_val, .margotrs_or(proj$trim_scope, x$metadata$trim_scope))
+  trim_bind <- isTRUE(proj$trim_binding_warning)
+  list(
+    proj = proj,
+    report = normalizePath(rpath, mustWork = TRUE),
+    cohort_design_digest = dd,
+    trim = trim_val,
+    trim_scope = trim_scope,
+    trim_binding_warning = trim_bind,
+    regularisation_status = as.character(.margotrs_or(proj$regularisation_status, NA_character_)),
+    degraded_exposure_laws = as.integer(length(proj$degraded_exposure_laws)),
+    degraded_nuisance_laws = as.integer(length(proj$degraded_nuisance_laws))
+  )
+}
+
+.margotrs_extract_survival_target <- function(x, proj, estimand, target_h) {
+  paired <- identical(proj$estimation_mode, "survival_paired")
+  if (estimand %in% c("rmtl", "rmst")) {
+    lin <- proj[[estimand]]
+    if (is.null(lin)) {
+      stop(estimand, " is unavailable in this survival fit (requires contiguous horizons 1..max_h",
+           if (identical(estimand, "rmst")) " and no competing events" else "", ")", call. = FALSE)
+    }
+    unavail <- if (length(lin$interval_unavailable_reasons) > 0L) {
+      as.character(unlist(lin$interval_unavailable_reasons))
+    } else character(0)
+    return(list(
+      paired = paired,
+      shifted = if (paired) lin$shifted else NULL,
+      natural = if (paired) lin$natural else NULL,
+      contrast = if (paired) lin$contrast else NULL,
+      policy = if (!paired) lin$policy else NULL,
+      unavail = unavail,
+      reflect = FALSE
+    ))
+  }
+  hrs <- proj$horizon_results
+  match_idx <- which(vapply(hrs, function(hr) as.integer(hr$horizon) == target_h, logical(1)))
+  if (!length(match_idx)) {
+    stop("report.json on disk no longer contains horizon ", target_h, call. = FALSE)
+  }
+  hr <- hrs[[match_idx[[1L]]]]
+  unavail <- if (length(hr$interval_unavailable_reasons) > 0L) {
+    as.character(unlist(hr$interval_unavailable_reasons))
+  } else character(0)
+  list(
+    paired = paired,
+    shifted = if (paired) hr$shifted_ci else NULL,
+    natural = if (paired) hr$natural_ci else NULL,
+    contrast = if (paired) hr$contrast_ci else NULL,
+    policy = if (!paired) hr$policy_ci else NULL,
+    unavail = unavail,
+    reflect = estimand %in% c("survival", "event_free")
+  )
+}
+
+.margotrs_check_survival_cached_point <- function(x, estimand, target_h, arm_role, pt) {
+  if (!is.finite(pt)) return(invisible(NULL))
+  if (estimand %in% c("rmtl", "rmst")) {
+    if (is.null(x$restricted_time)) return(invisible(NULL))
+    row_nm <- switch(arm_role,
+      shifted = paste0(estimand, "_shifted"),
+      natural = paste0(estimand, "_reference"),
+      policy = estimand
+    )
+    cached <- x$restricted_time[x$restricted_time$summary == row_nm, , drop = FALSE]
+  } else {
+    row_nm <- switch(arm_role,
+      shifted = "cumulative_incidence_shifted",
+      natural = "cumulative_incidence_reference",
+      policy = "cumulative_incidence"
+    )
+    cached <- x$estimates[x$estimates$horizon == target_h & x$estimates$estimand == row_nm, , drop = FALSE]
+  }
+  if (nrow(cached) == 1L && is.finite(cached$estimate[[1L]])) {
+    exp_pt <- cached$estimate[[1L]]
+    if (abs(pt - exp_pt) > 1e-10 * max(1, abs(exp_pt))) {
+      stop("report.json on disk no longer matches this survival fit (estimate changed)", call. = FALSE)
+    }
+  }
+  invisible(NULL)
+}
+
 #' @rdname margotrs_scores
 #' @export
-margotrs_scores.margotrs_lmtp_survival_fit <- function(x, ...) {
-  stop(
-    "margotrs_scores() does not support discrete-time survival fits yet; use margotrs_effects(), margotrs_contrast(), or margotrs_eif() for survival objects",
-    call. = FALSE
+margotrs_scores.margotrs_lmtp_survival_fit <- function(
+  x,
+  estimand = c("cumulative_incidence", "survival", "event_free", "rmtl", "rmst"),
+  horizon = NULL,
+  arm = NULL,
+  ref = NULL,
+  allow_degraded = FALSE,
+  allow_trimmed = FALSE,
+  bin = NULL,
+  ...
+) {
+  .margotrs_reject_dots(...)
+  .margotrs_flag(allow_degraded, "allow_degraded")
+  .margotrs_flag(allow_trimmed, "allow_trimmed")
+  estimand <- match.arg(estimand)
+  if (identical(estimand, "survival") && isTRUE(x$has_competing)) {
+    stop("survival is unavailable with competing events; use estimand = 'event_free', 'cumulative_incidence', or 'rmtl'",
+         call. = FALSE)
+  }
+  if (identical(estimand, "rmst") && isTRUE(x$has_competing)) {
+    stop("rmst is unavailable when competing events are declared; use estimand = 'rmtl'", call. = FALSE)
+  }
+  is_linear <- estimand %in% c("rmtl", "rmst")
+  if (is_linear) {
+    if (!is.null(horizon)) {
+      stop("horizon applies only to cumulative_incidence, survival, or event_free; omit horizon for ", estimand,
+           call. = FALSE)
+    }
+    target_h <- NA_integer_
+  } else {
+    if (is.null(horizon)) {
+      target_h <- max(x$horizons)
+    } else {
+      if (length(horizon) != 1L || !.margotrs_integer_levels(horizon)) {
+        stop("horizon must be a single finite integer", call. = FALSE)
+      }
+      target_h <- as.integer(horizon)
+    }
+    if (!target_h %in% x$horizons) stop("horizon ", target_h, " not present in survival fit", call. = FALSE)
+  }
+  if (!is.null(ref) && is.character(ref) && length(ref) == 1L) ref <- margotrs_read(ref, bin = bin)
+  if (!is.null(ref) && !inherits(ref, "margotrs_lmtp_survival_fit")) {
+    stop("ref must be NULL, a margotrs_lmtp_survival_fit object, or a saved survival output directory", call. = FALSE)
+  }
+  if (!is.null(arm) && !is.null(ref)) {
+    stop("arm cannot be combined with ref", call. = FALSE)
+  }
+
+  paired_x <- identical(x$estimation_mode, "survival_paired")
+  outcome_label <- if (is_linear) estimand else sprintf("%s_h%d", estimand, target_h)
+  outcome_kind <- if (is_linear) "continuous" else "binary"
+  pol_name <- as.character(.margotrs_or(x$metadata$policy, if (paired_x) "shift" else "policy"))
+  ref_name <- as.character(.margotrs_or(x$metadata$reference, if (paired_x) "natural" else NA_character_))
+
+  mk_imeta <- function(ld, unavail, proj) {
+    eng_status <- if (length(unavail) > 0L) {
+      "unavailable"
+    } else if (isTRUE(ld$trim_binding_warning) || identical(proj$interval_status, "approximate_binding_trim")) {
+      "approximate_binding_trim"
+    } else {
+      as.character(.margotrs_or(proj$interval_status, "nominal"))
+    }
+    list(
+      trim = ld$trim, trim_scope = ld$trim_scope,
+      trim_binding_warning = ld$trim_binding_warning,
+      regularisation_status = ld$regularisation_status,
+      engine_interval_status = eng_status,
+      interval_unavailable_reasons = unavail,
+      degraded_exposure_laws = ld$degraded_exposure_laws,
+      degraded_nuisance_laws = ld$degraded_nuisance_laws
+    )
+  }
+
+  # Single-arm mode
+  if ((!paired_x && is.null(ref)) || !is.null(arm)) {
+    if (is.null(arm)) arm <- "policy"
+    if (!is.character(arm) || length(arm) != 1L || is.na(arm)) {
+      stop("arm must be a single character label", call. = FALSE)
+    }
+    if (paired_x) {
+      if (identical(arm, "shifted")) arm <- "shift"
+      arm <- match.arg(arm, c("shift", "natural"))
+    } else {
+      arm <- match.arg(arm, "policy")
+    }
+    ld <- .margotrs_load_survival_score_payload(x, allow_degraded, bin)
+    .margotrs_require_untrimmed(ld$trim, allow_trimmed, "extract")
+    tgt <- .margotrs_extract_survival_target(x, ld$proj, estimand, target_h)
+    arm_role <- if (identical(arm, "shift")) "shifted" else arm
+    arm_est <- tgt[[arm_role]]
+    if (is.null(arm_est)) stop("arm '", arm, "' missing from survival report", call. = FALSE)
+    raw_pt <- .margotrs_scalar_num(arm_est$point)
+    .margotrs_check_survival_cached_point(x, estimand, target_h, arm_role, raw_pt)
+    sc <- .margotrs_extract_named_num(arm_est$augmented_outcome, paste0(outcome_label, ".", arm, ".augmented_outcome"))
+    vals <- if (isTRUE(tgt$reflect)) 1.0 - sc$value else sc$value
+    pt <- if (isTRUE(tgt$reflect)) 1.0 - raw_pt else raw_pt
+    se <- .margotrs_scalar_num(arm_est$standard_error)
+    om <- .margotrs_extract_outer_membership(ld$proj$outer_membership, sc$id)
+    pol_lbl <- if (identical(arm, "natural")) ref_name else pol_name
+    pdesc <- ld$proj$policy_descriptions
+    pol_def <- if (!is.null(pdesc)) as.character(.margotrs_or(pdesc[[arm]], NA_character_)) else NA_character_
+    imeta <- mk_imeta(ld, tgt$unavail, ld$proj)
+    sig <- .margotrs_scalar_signature(list(
+      report = ld$report, outcome = outcome_label, arm = arm,
+      cohort_digest = ld$proj$cohort_digest, fold_digest = ld$proj$fold_digest,
+      trim = imeta$trim, trim_scope = imeta$trim_scope
+    ))
+    return(.margotrs_new_scores(
+      outcome_label, outcome_kind, "policy_mean", pol_lbl, NA_character_, arm,
+      sc$id, vals, NULL, NULL, om,
+      as.character(ld$proj$sampling_unit), as.integer(ld$proj$independent_units),
+      pt, se, "engine", pt, se, NA_real_, NA_real_,
+      imeta, FALSE, as.character(ld$proj$cohort_digest), as.character(ld$proj$fold_digest),
+      ld$cohort_design_digest, ld$report, NA_character_, sig,
+      policy_definition = pol_def, reference_definition = NA_character_
+    ))
+  }
+
+  # Paired stored contrast vs cross-fit survival contrast
+  la <- .margotrs_load_survival_score_payload(x, allow_degraded, bin)
+  pa <- la$proj
+  ta <- .margotrs_extract_survival_target(x, pa, estimand, target_h)
+  if (is.null(ref)) {
+    .margotrs_require_untrimmed(la$trim, allow_trimmed, "extract")
+    raw_pol_pt <- .margotrs_scalar_num(ta$shifted$point)
+    raw_ref_pt <- .margotrs_scalar_num(ta$natural$point)
+    .margotrs_check_survival_cached_point(x, estimand, target_h, "shifted", raw_pol_pt)
+    .margotrs_check_survival_cached_point(x, estimand, target_h, "natural", raw_ref_pt)
+    sb <- .margotrs_extract_named_num(ta$natural$augmented_outcome, paste0(outcome_label, ".natural.augmented_outcome"))
+    sa <- .margotrs_extract_named_num(ta$shifted$augmented_outcome, paste0(outcome_label, ".shifted.augmented_outcome"))
+    if (!identical(sb$id, sa$id)) stop("natural and shifted augmented_outcome participant identifiers do not match", call. = FALSE)
+    raw_diff <- sa$value - sb$value
+    if (!is.null(ta$contrast$augmented_outcome) && length(ta$contrast$augmented_outcome) > 0L) {
+      con <- .margotrs_extract_named_num(ta$contrast$augmented_outcome, paste0(outcome_label, ".contrast.augmented_outcome"))
+      if (!identical(con$id, sa$id)) stop("contrast augmented_outcome participant identifiers do not match arm scores", call. = FALSE)
+      if (max(abs(con$value - raw_diff)) > 1e-12 * max(1, max(abs(raw_diff)), max(abs(con$value)))) {
+        stop("stored contrast augmented_outcome disagrees with shifted - natural arm scores", call. = FALSE)
+      }
+    }
+    ctrl <- if (isTRUE(ta$reflect)) 1.0 - sb$value else sb$value
+    trt <- if (isTRUE(ta$reflect)) 1.0 - sa$value else sa$value
+    diff_score <- trt - ctrl
+    om <- .margotrs_extract_outer_membership(pa$outer_membership, sa$id)
+    imeta <- mk_imeta(la, ta$unavail, pa)
+    raw_con_pt <- .margotrs_scalar_num(ta$contrast$point)
+    marg_pt <- if (isTRUE(ta$reflect)) -raw_con_pt else raw_con_pt
+    marg_se <- .margotrs_scalar_num(ta$contrast$standard_error)
+    marg_src <- "engine"
+    pol_pt <- if (isTRUE(ta$reflect)) 1.0 - raw_pol_pt else raw_pol_pt
+    ref_pt <- if (isTRUE(ta$reflect)) 1.0 - raw_ref_pt else raw_ref_pt
+    pol_se <- .margotrs_scalar_num(ta$shifted$standard_error)
+    ref_se <- .margotrs_scalar_num(ta$natural$standard_error)
+    ref_lbl <- ref_name; ref_rep <- la$report; dd <- la$cohort_design_digest
+    pdesc <- pa$policy_descriptions
+    pol_def <- if (!is.null(pdesc)) as.character(.margotrs_or(pdesc$shift, NA_character_)) else NA_character_
+    ref_def <- if (!is.null(pdesc)) as.character(.margotrs_or(pdesc$natural, NA_character_)) else NA_character_
+  } else {
+    if (!identical(isTRUE(x$has_competing), isTRUE(ref$has_competing))) {
+      stop("cannot contrast survival scores with mismatched competing-event declarations", call. = FALSE)
+    }
+    if (!is_linear && !target_h %in% ref$horizons) {
+      stop("horizon ", target_h, " not present in reference survival fit", call. = FALSE)
+    }
+    lb <- .margotrs_load_survival_score_payload(ref, allow_degraded, bin)
+    pb <- lb$proj
+    if (!identical(as.character(pa$cohort_digest), as.character(pb$cohort_digest)) ||
+        !identical(as.character(pa$fold_digest), as.character(pb$fold_digest)) ||
+        !identical(as.character(pa$sampling_unit), as.character(pb$sampling_unit)) ||
+        !identical(as.integer(pa$independent_units), as.integer(pb$independent_units)) ||
+        !identical(la$trim, lb$trim) || !identical(la$trim_scope, lb$trim_scope)) {
+      stop("cannot contrast survival scores from different cohorts, folds, sampling units, or trim settings",
+           call. = FALSE)
+    }
+    if (is_linear && (!identical(as.integer(unlist(pa$horizons)), as.integer(unlist(pb$horizons))) ||
+                      !identical(as.numeric(unlist(pa$interval_widths)), as.numeric(unlist(pb$interval_widths))))) {
+      stop("cannot contrast restricted-time survival scores with different horizons or interval_widths", call. = FALSE)
+    }
+    if (!is.na(la$cohort_design_digest) && !is.na(lb$cohort_design_digest) &&
+        !identical(la$cohort_design_digest, lb$cohort_design_digest)) {
+      stop("cannot contrast survival scores with mismatched cohort weight/cluster designs", call. = FALSE)
+    }
+    .margotrs_require_untrimmed(la$trim, allow_trimmed, "extract")
+    tb <- .margotrs_extract_survival_target(ref, pb, estimand, target_h)
+    arm_a_role <- if (paired_x) "shifted" else "policy"
+    arm_b_role <- if (identical(pb$estimation_mode, "survival_paired")) "shifted" else "policy"
+    raw_pol_pt <- .margotrs_scalar_num(ta[[arm_a_role]]$point)
+    raw_ref_pt <- .margotrs_scalar_num(tb[[arm_b_role]]$point)
+    .margotrs_check_survival_cached_point(x, estimand, target_h, arm_a_role, raw_pol_pt)
+    .margotrs_check_survival_cached_point(ref, estimand, target_h, arm_b_role, raw_ref_pt)
+    sa <- .margotrs_extract_named_num(ta[[arm_a_role]]$augmented_outcome, paste0(outcome_label, ".", arm_a_role, ".augmented_outcome"))
+    sb <- .margotrs_extract_named_num(tb[[arm_b_role]]$augmented_outcome, paste0(outcome_label, ".", arm_b_role, ".augmented_outcome"))
+    if (!identical(sa$id, sb$id)) stop("participant identifiers do not match between policy and reference survival scores", call. = FALSE)
+    oma <- .margotrs_extract_outer_membership(pa$outer_membership, sa$id)
+    omb <- .margotrs_extract_outer_membership(pb$outer_membership, sb$id)
+    if (!is.null(oma) && !is.null(omb) && !identical(oma, omb)) {
+      stop("outer_membership fold assignments do not match between policy and reference survival fits", call. = FALSE)
+    }
+    om <- if (!is.null(oma)) oma else omb
+    unavail <- unique(c(ta$unavail, tb$unavail))
+    trim_bind <- isTRUE(la$trim_binding_warning) || isTRUE(lb$trim_binding_warning)
+    eng_status <- if (length(unavail) > 0L || identical(pa$interval_status, "unavailable") ||
+                      identical(pb$interval_status, "unavailable")) {
+      "unavailable"
+    } else if (trim_bind || identical(pa$interval_status, "approximate_binding_trim") ||
+               identical(pb$interval_status, "approximate_binding_trim")) {
+      "approximate_binding_trim"
+    } else "nominal"
+    imeta <- list(
+      trim = la$trim, trim_scope = la$trim_scope, trim_binding_warning = trim_bind,
+      regularisation_status = la$regularisation_status, engine_interval_status = eng_status,
+      interval_unavailable_reasons = unavail,
+      degraded_exposure_laws = la$degraded_exposure_laws + lb$degraded_exposure_laws,
+      degraded_nuisance_laws = la$degraded_nuisance_laws + lb$degraded_nuisance_laws
+    )
+    ctrl <- if (isTRUE(tb$reflect)) 1.0 - sb$value else sb$value
+    trt <- if (isTRUE(ta$reflect)) 1.0 - sa$value else sa$value
+    diff_score <- trt - ctrl
+    pol_pt <- if (isTRUE(ta$reflect)) 1.0 - raw_pol_pt else raw_pol_pt
+    ref_pt <- if (isTRUE(tb$reflect)) 1.0 - raw_ref_pt else raw_ref_pt
+    pol_se <- .margotrs_scalar_num(ta[[arm_a_role]]$standard_error)
+    ref_se <- .margotrs_scalar_num(tb[[arm_b_role]]$standard_error)
+    marg_pt <- if (is.finite(pol_pt) && is.finite(ref_pt)) pol_pt - ref_pt else NA_real_
+    marg_se <- NA_real_
+    marg_src <- "reconstructed_from_arms"
+    ref_lbl <- as.character(.margotrs_or(ref$metadata$policy, "reference"))
+    ref_rep <- lb$report
+    dd <- if (!is.na(la$cohort_design_digest)) la$cohort_design_digest else lb$cohort_design_digest
+    arm_a_key <- if (paired_x) "shift" else "policy"
+    arm_b_key <- if (identical(pb$estimation_mode, "survival_paired")) "shift" else "policy"
+    pol_def <- if (!is.null(pa$policy_descriptions)) as.character(.margotrs_or(pa$policy_descriptions[[arm_a_key]], NA_character_)) else NA_character_
+    ref_def <- if (!is.null(pb$policy_descriptions)) as.character(.margotrs_or(pb$policy_descriptions[[arm_b_key]], NA_character_)) else NA_character_
+  }
+
+  action_mat <- cbind(control = ctrl, treated = trt)
+  rownames(action_mat) <- sa$id
+  sig <- .margotrs_scalar_signature(list(
+    report = la$report, reference_report = ref_rep, outcome = outcome_label,
+    policy = pol_name, reference = ref_lbl,
+    cohort_digest = pa$cohort_digest, fold_digest = pa$fold_digest,
+    trim = imeta$trim, trim_scope = imeta$trim_scope
+  ))
+  .margotrs_new_scores(
+    outcome_label, outcome_kind, "difference", pol_name, ref_lbl, NA_character_,
+    sa$id, diff_score, action_mat, c(control = ref_lbl, treated = pol_name), om,
+    as.character(pa$sampling_unit), as.integer(pa$independent_units),
+    marg_pt, marg_se, marg_src, pol_pt, pol_se, ref_pt, ref_se,
+    imeta, FALSE, as.character(pa$cohort_digest), as.character(pa$fold_digest),
+    dd, la$report, ref_rep, sig,
+    policy_definition = pol_def, reference_definition = ref_def
   )
 }
 
@@ -495,6 +861,12 @@ print.margotrs_scores <- function(x, ...) {
     return(x)
   }
   if (is.character(x) && length(x) == 1L) x <- margotrs_read(x, bin = bin)
+  if (inherits(x, "margotrs_lmtp_survival_fit")) {
+    stop(
+      "for discrete-time survival fits, extract scores first with margotrs_scores(fit, estimand = ..., horizon = ...) and pass the resulting margotrs_scores object",
+      call. = FALSE
+    )
+  }
   if (!inherits(x, "margotrs_fit")) stop("x must be a margotrs_scores object, margotrs_fit object, or saved output directory", call. = FALSE)
   margotrs_scores(x, outcome = outcome, policy = policy, reference = reference, ref = ref, arm = arm,
                   allow_partial = allow_partial, allow_degraded = allow_degraded,

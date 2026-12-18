@@ -156,6 +156,27 @@ pub fn evaluate_survival_paired<'a>(
     retain_contributions: bool,
     retain_unit_d: bool,
 ) -> Result<SurvivalPairedHorizon<'a>> {
+    evaluate_survival_paired_with_scores(
+        spec,
+        rows,
+        inference,
+        retain_contributions,
+        retain_contributions,
+        retain_unit_d,
+    )
+}
+
+/// Evaluate paired cumulative incidence, additive contrast, risk ratio, and event-free ratio
+/// for one discrete-time survival horizon `h >= 1`, controlling audit and participant-score
+/// retention separately.
+pub fn evaluate_survival_paired_with_scores<'a>(
+    spec: Specification<'a>,
+    rows: &[SurvivalParticipant<'a>],
+    inference: InferenceRequest,
+    retain_audit: bool,
+    retain_scores: bool,
+    retain_unit_d: bool,
+) -> Result<SurvivalPairedHorizon<'a>> {
     if spec.shifted_arm.is_empty()
         || spec.natural_arm.is_empty()
         || spec.shifted_arm == spec.natural_arm
@@ -219,8 +240,8 @@ pub fn evaluate_survival_paired<'a>(
         scores,
         inference,
         true,
-        retain_contributions,
-        retain_contributions,
+        retain_audit,
+        retain_scores,
         retain_unit_d,
     )?;
     let event_free_ratio = cohort.risk_ratio(
@@ -244,6 +265,26 @@ pub fn evaluate_survival_single_arm<'a>(
     rows: &[SurvivalSingleArmParticipant<'a>],
     inference: InferenceRequest,
     retain_contributions: bool,
+    retain_unit_d: bool,
+) -> Result<SurvivalSingleArmHorizon<'a>> {
+    evaluate_survival_single_arm_with_scores(
+        spec,
+        rows,
+        inference,
+        retain_contributions,
+        retain_contributions,
+        retain_unit_d,
+    )
+}
+
+/// Evaluate single-arm cumulative incidence for one discrete-time survival horizon `h >= 1`,
+/// controlling audit and participant-score retention separately.
+pub fn evaluate_survival_single_arm_with_scores<'a>(
+    spec: SingleArmSpecification<'a>,
+    rows: &[SurvivalSingleArmParticipant<'a>],
+    inference: InferenceRequest,
+    retain_audit: bool,
+    retain_scores: bool,
     retain_unit_d: bool,
 ) -> Result<SurvivalSingleArmHorizon<'a>> {
     if spec.arm.is_empty() {
@@ -293,8 +334,8 @@ pub fn evaluate_survival_single_arm<'a>(
         Baseline::new(ids, spec.sampling_unit)?,
         scores,
         inference,
-        retain_contributions,
-        retain_contributions,
+        retain_audit,
+        retain_scores,
         retain_unit_d,
     )?;
     Ok(SurvivalSingleArmHorizon {
@@ -312,6 +353,31 @@ pub fn evaluate_linear_paired<'a>(
     natural_phi: &[f64],
     inference: InferenceRequest,
     retain_contributions: bool,
+    retain_unit_d: bool,
+) -> Result<PairedSdrEstimate<'a>> {
+    evaluate_linear_paired_with_scores(
+        spec,
+        units,
+        shifted_phi,
+        natural_phi,
+        inference,
+        retain_contributions,
+        retain_contributions,
+        retain_unit_d,
+    )
+}
+
+/// Evaluate a paired linear functional of participant augmented scores, controlling audit and
+/// participant-score retention separately.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_linear_paired_with_scores<'a>(
+    spec: Specification<'a>,
+    units: &[SurvivalBaselineUnit<'a>],
+    shifted_phi: &[f64],
+    natural_phi: &[f64],
+    inference: InferenceRequest,
+    retain_audit: bool,
+    retain_scores: bool,
     retain_unit_d: bool,
 ) -> Result<PairedSdrEstimate<'a>> {
     if units.len() != shifted_phi.len() || units.len() != natural_phi.len() {
@@ -343,8 +409,8 @@ pub fn evaluate_linear_paired<'a>(
         [s_scores, n_scores],
         inference,
         false,
-        retain_contributions,
-        retain_contributions,
+        retain_audit,
+        retain_scores,
         retain_unit_d,
     )
 }
@@ -356,6 +422,28 @@ pub fn evaluate_linear_single_arm<'a>(
     policy_phi: &[f64],
     inference: InferenceRequest,
     retain_contributions: bool,
+    retain_unit_d: bool,
+) -> Result<SingleArmSdrEstimate<'a>> {
+    evaluate_linear_single_arm_with_scores(
+        spec,
+        units,
+        policy_phi,
+        inference,
+        retain_contributions,
+        retain_contributions,
+        retain_unit_d,
+    )
+}
+
+/// Evaluate a single-arm linear functional of participant augmented scores (RMTL or RMST),
+/// controlling audit and participant-score retention separately.
+pub fn evaluate_linear_single_arm_with_scores<'a>(
+    spec: SingleArmSpecification<'a>,
+    units: &[SurvivalBaselineUnit<'a>],
+    policy_phi: &[f64],
+    inference: InferenceRequest,
+    retain_audit: bool,
+    retain_scores: bool,
     retain_unit_d: bool,
 ) -> Result<SingleArmSdrEstimate<'a>> {
     if units.len() != policy_phi.len() {
@@ -381,8 +469,8 @@ pub fn evaluate_linear_single_arm<'a>(
         Baseline::new(ids, spec.sampling_unit)?,
         scores,
         inference,
-        retain_contributions,
-        retain_contributions,
+        retain_audit,
+        retain_scores,
         retain_unit_d,
     )
 }

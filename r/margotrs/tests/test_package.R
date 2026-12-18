@@ -1353,8 +1353,132 @@ test_live_workflows <- function(root) {
     margotrs_eif(fit_surv_b, horizon = 2L, arm = "shift"),
     margotrs_eif(fit_surv_b, horizon = 2L, arm = "shifted")
   ))
-  # Survival fits must be rejected cleanly by margotrs_scores()
-  expect_error(margotrs_scores(fit_surv_b, outcome = "y"), "survival")
+  # Survival baseline policy heterogeneity: report_detail = "scores", all 5 estimands,
+  # cross-fit single-arm contrasts, competing-risks guards, and subgroups/curve/targeting/policy_value
+  expect_error(margotrs_scores(fit_surv_b, estimand = "cumulative_incidence", bin = bin), "absent or empty")
+  expect_error(margotrs_subgroups(fit_surv_b, df_s, group = "w", id = "id", cluster = "cl"), "margotrs_scores")
+
+  fit_surv_sc <- margotrs_lmtp_survival(
+    spec = spec_surv,
+    policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn,
+    folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_scores_paired"), report_detail = "scores",
+    bin = bin
+  )
+  fit_surv_sc_trim <- margotrs_lmtp_survival(
+    spec = spec_surv,
+    policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn,
+    folds = 2L, inner_folds = 2L, trim = 0.99, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_scores_trim"), report_detail = "scores",
+    bin = bin
+  )
+  expect_error(margotrs_scores(fit_surv_sc_trim, estimand = "cumulative_incidence", bin = bin), "refusing trimmed scores")
+  sc_surv_trim_ok <- margotrs_scores(fit_surv_sc_trim, estimand = "cumulative_incidence", allow_trimmed = TRUE, bin = bin)
+  stopifnot(inherits(sc_surv_trim_ok, "margotrs_scores"))
+
+  # Extract all survival estimands (cumulative_incidence, survival, rmtl, rmst) and verify exact duality
+  sc_ci2 <- margotrs_scores(fit_surv_sc, estimand = "cumulative_incidence", horizon = 2L, bin = bin)
+  sc_sv2 <- margotrs_scores(fit_surv_sc, estimand = "survival", horizon = 2L, bin = bin)
+  sc_rmtl <- margotrs_scores(fit_surv_sc, estimand = "rmtl", bin = bin)
+  sc_rmst <- margotrs_scores(fit_surv_sc, estimand = "rmst", bin = bin)
+  sc_ci2_arm <- margotrs_scores(fit_surv_sc, estimand = "cumulative_incidence", horizon = 2L, arm = "shift", bin = bin)
+  wt_aligned <- df_s$wt[match(sc_ci2$id, as.character(df_s$id))]
+  stopifnot(
+    inherits(sc_ci2, "margotrs_scores"),
+    identical(sc_ci2$outcome, "cumulative_incidence_h2"),
+    identical(sc_sv2$outcome, "survival_h2"),
+    identical(sc_rmtl$outcome, "rmtl"),
+    identical(sc_rmst$outcome, "rmst"),
+    identical(sc_ci2_arm$estimand, "policy_mean"),
+    is.null(sc_ci2_arm$action_scores),
+    max(abs(sc_sv2$score + sc_ci2$score)) < 1e-12,
+    max(abs(sc_sv2$action_scores - (1.0 - sc_ci2$action_scores))) < 1e-12,
+    max(abs(sc_rmst$score + sc_rmtl$score)) < 1e-12,
+    abs(stats::weighted.mean(sc_ci2$score, wt_aligned) - sc_ci2$marginal_point) < 1e-10,
+    abs(stats::weighted.mean(sc_rmst$score, wt_aligned) - sc_rmst$marginal_point) < 1e-10,
+    length(sc_ci2$outer_membership) == nrow(df_s)
+  )
+  expect_error(margotrs_scores(fit_surv_sc, estimand = "rmst", horizon = 2L, bin = bin), "omit horizon")
+  expect_error(margotrs_scores(fit_surv_sc, estimand = "cumulative_incidence", horizon = 1.5, bin = bin), "integer")
+  # EIF extraction also works on report_detail = "scores"
+  stopifnot(length(margotrs_eif(fit_surv_sc, horizon = 2L)) == length(unique(df_s$cl)))
+
+  # Downstream heterogeneity workflow on survival scores (subgroups, spline curve, targeting, policy_value)
+  df_s_het <- df_s
+  df_s_het$grp <- factor(ifelse(df_s_het$w < 0, "low", "high"), levels = c("low", "high"))
+  df_s_het$rank_score <- df_s_het$w
+  df_s_het$treat_rule <- df_s_het$w > 0
+  # Omitting weights must fail closed via cohort_design_digest
+  expect_error(margotrs_subgroups(sc_rmst, df_s_het, group = "grp", id = "id", cluster = "cl"), "cohort")
+  sg_surv <- margotrs_subgroups(sc_rmst, df_s_het, group = "grp", id = "id", weight = "wt", cluster = "cl")
+  cv_surv <- margotrs_curve(
+    sc_sv2, df_s_het, modifier = "w", at = seq(-1, 1, length.out = 5L),
+    basis = "linear", id = "id", weight = "wt", cluster = "cl"
+  )
+  tg_surv <- margotrs_targeting(sc_rmst, df_s_het, score = "rank_score", id = "id", weight = "wt", cluster = "cl")
+  pv_surv <- margotrs_policy_value(sc_rmst, df_s_het, assign = "treat_rule", id = "id", weight = "wt", cluster = "cl")
+  stopifnot(
+    inherits(sg_surv, "margotrs_subgroups"),
+    nrow(sg_surv$subgroups) == 2L,
+    all(is.finite(sg_surv$subgroups$se)),
+    sg_surv$reconciliation$point_gap < 1e-12,
+    sg_surv$reconciliation$se_gap < 1e-12,
+    inherits(cv_surv, "margotrs_curve"),
+    all(is.finite(cv_surv$grid$estimate)),
+    cv_surv$reconciliation$point_gap < 1e-12,
+    inherits(tg_surv, "margotrs_targeting"),
+    is.finite(tg_surv$qini$estimate),
+    tg_surv$reconciliation$point_gap < 1e-12,
+    inherits(pv_surv, "margotrs_policy_value"),
+    pv_surv$reconciliation$point_gap < 1e-12,
+    pv_surv$reconciliation$se_gap < 1e-12
+  )
+
+  # Single-arm survival scores and cross-fit survival contrast match paired survival scores
+  fit_surv_sa1 <- margotrs_lmtp_survival(
+    spec = spec_surv, policy = margotrs_lmtp_policy_static(1L), paired = FALSE,
+    learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_scores_sa1"), report_detail = "scores", bin = bin
+  )
+  fit_surv_sa0 <- margotrs_lmtp_survival(
+    spec = spec_surv, policy = margotrs_lmtp_policy_natural(), paired = FALSE,
+    learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_scores_sa0"), report_detail = "scores", bin = bin
+  )
+  fit_surv_sa0_h1 <- margotrs_lmtp_survival(
+    spec = spec_surv, policy = margotrs_lmtp_policy_natural(), paired = FALSE, horizons = 1L,
+    learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_scores_sa0_h1"), report_detail = "scores", bin = bin
+  )
+  expect_error(margotrs_scores(fit_surv_sa1, ref = fit_surv_sa0_h1, estimand = "rmtl", bin = bin), "horizons")
+  sc_surv_xfit <- margotrs_scores(fit_surv_sa1, ref = fit_surv_sa0, estimand = "rmtl", bin = bin)
+  sg_surv_xfit <- margotrs_subgroups(sc_surv_xfit, df_s_het, group = "grp", id = "id", weight = "wt", cluster = "cl")
+  stopifnot(
+    inherits(sc_surv_xfit, "margotrs_scores"),
+    identical(sc_surv_xfit$estimand, "difference"),
+    identical(sc_surv_xfit$marginal_source, "reconstructed_from_arms"),
+    max(abs(sc_surv_xfit$score - sc_rmtl$score)) < 1e-10,
+    sg_surv_xfit$reconciliation$policy_point_gap < 1e-12,
+    sg_surv_xfit$reconciliation$reference_point_gap < 1e-12
+  )
+
+  # Competing-risks survival scores: event_free and rmtl work; survival and rmst fail closed
+  fit_cr_sc <- margotrs_lmtp_survival(
+    spec = spec_cr, policy = margotrs_lmtp_policy_static(1L),
+    learners = fast_lrn, folds = 2L, inner_folds = 2L, trim = 1.0, seed = 42L, threads = 1L,
+    out_dir = file.path(root, "surv_cr_scores"), report_detail = "scores", bin = bin
+  )
+  sc_cr_ef <- margotrs_scores(fit_cr_sc, estimand = "event_free", horizon = 2L, bin = bin)
+  sc_cr_rmtl <- margotrs_scores(fit_cr_sc, estimand = "rmtl", bin = bin)
+  stopifnot(
+    identical(sc_cr_ef$outcome, "event_free_h2"),
+    identical(sc_cr_rmtl$outcome, "rmtl"),
+    abs(mean(sc_cr_ef$score) - sc_cr_ef$marginal_point) < 1e-10
+  )
+  expect_error(margotrs_scores(fit_cr_sc, estimand = "survival", bin = bin), "event_free")
+  expect_error(margotrs_scores(fit_cr_sc, estimand = "rmst", bin = bin), "rmtl")
 
   # Baseline policy heterogeneity: streaming scores, subgroups, curve projections, and guards
   set.seed(20261208L)

@@ -11,7 +11,17 @@ margotrs_scores(x, ...)
 
 \method{margotrs_scores}{character}(x, ..., bin = NULL)
 
-\method{margotrs_scores}{margotrs_lmtp_survival_fit}(x, ...)
+\method{margotrs_scores}{margotrs_lmtp_survival_fit}(
+  x,
+  estimand = c("cumulative_incidence", "survival", "event_free", "rmtl", "rmst"),
+  horizon = NULL,
+  arm = NULL,
+  ref = NULL,
+  allow_degraded = FALSE,
+  allow_trimmed = FALSE,
+  bin = NULL,
+  ...
+)
 
 \method{margotrs_scores}{margotrs_fit}(
   x,
@@ -42,11 +52,21 @@ unambiguous).}
 \item{reference}{Optional reference policy name for within-fit or cross-fit
 policy-vs-policy contrast scores.}
 
-\item{ref}{Optional reference \code{"margotrs_fit"} object (or directory path)
-for cross-fit policy-vs-policy contrast scores.}
+\item{ref}{Optional reference \code{"margotrs_fit"} or \code{"margotrs_lmtp_survival_fit"}
+object (or saved output directory) for cross-fit policy-vs-policy contrast scores.}
+
+\item{estimand}{For discrete-time survival fits (\code{"margotrs_lmtp_survival_fit"}),
+the target functional: \code{"cumulative_incidence"} (default), \code{"survival"},
+\code{"event_free"}, \code{"rmtl"}, or \code{"rmst"}.}
+
+\item{horizon}{For discrete-time survival horizon estimands
+(\code{"cumulative_incidence"}, \code{"survival"}, \code{"event_free"}), single integer
+horizon in \code{x$horizons} (defaults to \code{max(x$horizons)}). Must be \code{NULL}
+for \code{"rmtl"} and \code{"rmst"}.}
 
 \item{arm}{Optional single-arm selector (\code{"shift"}, \code{"natural"}, or
-\code{"policy"}). Cannot be combined with \code{reference} or \code{ref}.}
+\code{"policy"}; \code{"shifted"} is also accepted for survival fits). Cannot be
+combined with \code{reference} or \code{ref}.}
 
 \item{allow_partial}{Logical scalar (default \code{FALSE}).}
 
@@ -60,10 +80,10 @@ conditional target functional.}
 An object of class \code{"margotrs_scores"}.
 }
 \description{
-Streams only the requested outcome's unweighted participant-level
-\code{augmented_outcome} scores and \code{outer_membership} from a saved
-\code{report_detail = "scores"} or \code{report_detail = "full"} report via
-\verb{margot-rs inspect --format json --include-scores --outcome=<y>}.
+Streams unweighted participant-level \code{augmented_outcome} scores and
+\code{outer_membership} from a saved \code{report_detail = "scores"} or
+\code{report_detail = "full"} report via \verb{margot-rs inspect --format json --include-scores}
+(filtering to \verb{--outcome=<y>} for multi-outcome batches).
 }
 \details{
 For paired fits contrasted against their stored reference arm (or cross-fit

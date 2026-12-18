@@ -686,3 +686,124 @@ fn workspace_budget_bounds_reported_bytes_and_large_max_knots_2d_succeeds() {
         Err(Failure::InvalidDesign)
     ));
 }
+
+#[test]
+fn binary_logistic_is_bit_invariant_to_interleaved_zero_weight_rows_and_fallback_matches_gram() {
+    let (x_base, _, y_base, _) = step_dataset(140);
+    // Non-uniform positive IPW-style weights.
+    let w_base: Vec<f64> = (0..140)
+        .map(|i| 0.4 + 1.8 * (((i * 29 + 7) % 140) as f64 / 140.0))
+        .collect();
+
+    // Interleave zero-weight rows with extreme covariates/outcomes throughout the design.
+    let mut rows_ext = Vec::with_capacity(160);
+    let mut y_ext = Vec::with_capacity(160);
+    let mut w_ext = Vec::with_capacity(160);
+    for i in 0..140 {
+        if i % 7 == 0 {
+            rows_ext.push(vec![1e8 * (i as f64 + 1.0), -1e8, 1e7]);
+            y_ext.push(f64::from(u8::from(i % 2 == 0)));
+            w_ext.push(0.0);
+        }
+        rows_ext.push(x_base.row(i).to_vec());
+        y_ext.push(y_base[i]);
+        w_ext.push(w_base[i]);
+    }
+    let x_ext = make_design(rows_ext, &["x0", "x1", "x2"]);
+
+    let learner = WeightedHalLearner {
+        config: HalConfig {
+            max_degree: 2,
+            max_knots_1d: 8,
+            max_knots_2d: 3,
+            screen_features: 3,
+            max_2d_basis: 32,
+            min_support: 0.02,
+            l2_stabilizer: 1e-6,
+            n_lambda: 8,
+            lambda_min_ratio: 1e-2,
+        },
+    };
+    let controls = Controls {
+        penalty: 5e-3,
+        tolerance: 1e-8,
+        max_iterations: 400,
+        standardize: false,
+    };
+    let ratios = learner.config.ratio_grid().unwrap();
+    let base_fits: Vec<_> = learner
+        .auto_ratio_fits(
+            FitRequest::unchecked_for_benchmark(
+                "bin_base",
+                &ResponseKind::Binary,
+                &x_base,
+                &y_base,
+                &w_base,
+            )
+            .with_controls(controls),
+            &ratios,
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let ext_fits: Vec<_> = learner
+        .auto_ratio_fits(
+            FitRequest::unchecked_for_benchmark(
+                "bin_ext",
+                &ResponseKind::Binary,
+                &x_ext,
+                &y_ext,
+                &w_ext,
+            )
+            .with_controls(controls),
+            &ratios,
+        )
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+
+    assert_eq!(base_fits.len(), ratios.len());
+    for (mb, me) in base_fits.iter().zip(&ext_fits) {
+        assert!(mb.diagnostics.relative_gradient_norm <= controls.tolerance);
+        assert_eq!(
+            serde_json::to_string(&mb.hal_parameters().unwrap()).unwrap(),
+            serde_json::to_string(&me.hal_parameters().unwrap()).unwrap()
+        );
+        assert_eq!(predict_vec(mb, &x_base), predict_vec(me, &x_base));
+    }
+
+    // Tight workspace budget forces row-space fallback without exceeding budget; predictions
+    // and objective must still match the Gram-space fast path tightly.
+    let single_req = FitRequest::unchecked_for_benchmark(
+        "bin_single",
+        &ResponseKind::Binary,
+        &x_base,
+        &y_base,
+        &w_base,
+    )
+    .with_controls(Controls {
+        penalty: 1e-2,
+        tolerance: 1e-7,
+        max_iterations: 400,
+        standardize: false,
+    });
+    let gram_model = learner.fit(single_req).unwrap();
+    let tight_budget = gram_model.diagnostics.workspace_bound_bytes;
+    let fallback_model = learner
+        .fit(single_req.with_workspace_bytes(tight_budget))
+        .unwrap();
+    assert!(fallback_model.diagnostics.workspace_bound_bytes <= tight_budget);
+    assert!(fallback_model.diagnostics.relative_gradient_norm <= 1e-7);
+    assert!(
+        (gram_model.diagnostics.objective - fallback_model.diagnostics.objective).abs() < 1e-7,
+        "gram={} fallback={}",
+        gram_model.diagnostics.objective,
+        fallback_model.diagnostics.objective
+    );
+    for (p_g, p_f) in predict_vec(&gram_model, &x_base)
+        .into_iter()
+        .zip(predict_vec(&fallback_model, &x_base))
+    {
+        assert!((p_g - p_f).abs() < 1e-5, "p_g={p_g} p_f={p_f}");
+    }
+}

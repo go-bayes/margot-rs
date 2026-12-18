@@ -173,6 +173,8 @@ impl Learner for WeightedHalLearner {
 struct PreparedHal {
     binary: bool,
     w: Weights,
+    w_pos: Vec<f64>,
+    y_pos: Vec<f64>,
     uniform_w: Option<f64>,
     classes: Option<Classes>,
     y_anchor: f64,
@@ -191,21 +193,16 @@ impl WeightedHalLearner {
             ResponseKind::Categorical(_) => return Err(Failure::UnsupportedResponse),
         };
         let w = Weights::new(r.case_weights, r.features.rows())?;
-        let mut first_pos = None;
-        let mut is_uniform = true;
-        for &wi in &w.values {
-            if wi > 0.0 {
-                match first_pos {
-                    None => first_pos = Some(wi),
-                    Some(w0) if (wi - w0).abs() > 1e-15 * w0 => {
-                        is_uniform = false;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let uniform_w = is_uniform.then_some(first_pos.unwrap_or(0.0));
+        let n = r.features.rows();
+        let pos_rows: Vec<usize> = (0..n).filter(|&i| w.values[i] > 0.0).collect();
+        let w_pos: Vec<f64> = pos_rows.iter().map(|&i| w.values[i]).collect();
+        let y_pos: Vec<f64> = pos_rows.iter().map(|&i| r.response[i]).collect();
+        let uniform_w = w_pos.first().copied().and_then(|w0| {
+            w_pos
+                .iter()
+                .all(|&wi| (wi - w0).abs() <= 1e-15 * w0)
+                .then_some(w0)
+        });
         let classes = if binary {
             let cls = Classes::new(r, &w)?;
             if cls.observed_count() < 2 {
@@ -217,12 +214,14 @@ impl WeightedHalLearner {
             None
         };
         let (y_anchor, y_delta_mean, wr_init) =
-            initial_weighted_residuals(r, &w, binary, classes.as_ref())?;
-        let basis = HalBasis::build(r, &w, &wr_init, &self.config)?;
+            initial_weighted_residuals(r, &w, &w_pos, &y_pos, binary, classes.as_ref())?;
+        let basis = HalBasis::build(r, &pos_rows, &w_pos, uniform_w, &wr_init, &self.config)?;
         let lambda_max = basis.lambda_max(&wr_init);
         Ok(PreparedHal {
             binary,
             w,
+            w_pos,
+            y_pos,
             uniform_w,
             classes,
             y_anchor,
@@ -425,11 +424,11 @@ impl WeightedHalLearner {
         keep_last_only: bool,
         started: Instant,
     ) -> Result<Vec<FitOutcome>, Failure> {
-        let n = r.features.rows();
+        let n_pos = prep.w_pos.len();
         let output_models = if keep_last_only { 1 } else { penalties.len() };
         let base_bytes = prep
             .basis
-            .base_workspace_bytes(n, prep.binary, output_models);
+            .base_workspace_bytes(n_pos, prep.binary, output_models);
         if base_bytes > r.workspace_bytes {
             return Err(Failure::WorkspaceExceeded);
         }
@@ -437,6 +436,8 @@ impl WeightedHalLearner {
             solve_logistic_path(
                 r,
                 &prep.w,
+                &prep.w_pos,
+                &prep.y_pos,
                 prep.classes.as_ref().expect("binary classes"),
                 &mut prep.basis,
                 penalties,
@@ -450,6 +451,8 @@ impl WeightedHalLearner {
             solve_gaussian_path(
                 r,
                 &prep.w,
+                &prep.w_pos,
+                &prep.y_pos,
                 prep.uniform_w,
                 prep.y_anchor,
                 prep.y_delta_mean,
@@ -492,36 +495,27 @@ fn binary_null_intercept(cls: &Classes) -> Result<f64, Failure> {
 fn initial_weighted_residuals(
     r: &FitRequest<'_>,
     w: &Weights,
+    w_pos: &[f64],
+    y_pos: &[f64],
     binary: bool,
     classes: Option<&Classes>,
 ) -> Result<(f64, f64, Vec<f64>), Failure> {
-    let n = r.features.rows();
     if binary {
         let cls = classes.expect("binary classes");
         let intercept = binary_null_intercept(cls)?;
         let p0 = sigmoid(intercept);
-        let wr = (0..n)
-            .map(|i| {
-                let wi = w.values[i];
-                if wi > 0.0 {
-                    wi * (r.response[i] - p0)
-                } else {
-                    0.0
-                }
-            })
+        let wr = w_pos
+            .iter()
+            .zip(y_pos)
+            .map(|(&wi, &yi)| wi * (yi - p0))
             .collect();
         Ok((0.0, p0, wr))
     } else {
         let (y_anchor, y_delta_mean) = anchored_response_moments(r.response, w)?;
-        let wr = (0..n)
-            .map(|i| {
-                let wi = w.values[i];
-                if wi > 0.0 {
-                    wi * ((r.response[i] - y_anchor) - y_delta_mean)
-                } else {
-                    0.0
-                }
-            })
+        let wr = w_pos
+            .iter()
+            .zip(y_pos)
+            .map(|(&wi, &yi)| wi * ((yi - y_anchor) - y_delta_mean))
             .collect();
         Ok((y_anchor, y_delta_mean, wr))
     }
@@ -557,14 +551,176 @@ struct BasisColumn {
     indices: Option<Vec<u32>>,
 }
 
+#[inline]
+fn fill_nibble_lut(values: &[f64], out: &mut Vec<[f64; 16]>) {
+    let words = values.len().div_ceil(64);
+    let groups = words * 16;
+    out.clear();
+    out.reserve(groups);
+    let mut g_idx = 0usize;
+    let n = values.len();
+    while g_idx < groups {
+        let base = g_idx * 4;
+        if base >= n {
+            out.push([0.0; 16]);
+        } else {
+            let v0 = values[base];
+            let v1 = if base + 1 < n { values[base + 1] } else { 0.0 };
+            let v2 = if base + 2 < n { values[base + 2] } else { 0.0 };
+            let v3 = if base + 3 < n { values[base + 3] } else { 0.0 };
+            let s01 = v0 + v1;
+            let t0 = v2;
+            let t1 = v0 + v2;
+            let t2 = v1 + v2;
+            let t3 = s01 + v2;
+            out.push([
+                0.0,
+                v0,
+                v1,
+                s01,
+                t0,
+                t1,
+                t2,
+                t3,
+                v3,
+                v0 + v3,
+                v1 + v3,
+                s01 + v3,
+                t0 + v3,
+                t1 + v3,
+                t2 + v3,
+                t3 + v3,
+            ]);
+        }
+        g_idx += 1;
+    }
+}
+
+#[inline]
+fn dot_word_lut(m: u64, base_g: usize, lut: &[[f64; 16]]) -> f64 {
+    let mut s0 = 0.0;
+    let mut s1 = 0.0;
+    let l0 = m & 0xFFFF;
+    if l0 != 0 {
+        let g = &lut[base_g..base_g + 4];
+        s0 += g[0][(l0 & 0xF) as usize] + g[1][((l0 >> 4) & 0xF) as usize];
+        s1 += g[2][((l0 >> 8) & 0xF) as usize] + g[3][((l0 >> 12) & 0xF) as usize];
+    }
+    let l1 = (m >> 16) & 0xFFFF;
+    if l1 != 0 {
+        let g = &lut[base_g + 4..base_g + 8];
+        s0 += g[0][(l1 & 0xF) as usize] + g[1][((l1 >> 4) & 0xF) as usize];
+        s1 += g[2][((l1 >> 8) & 0xF) as usize] + g[3][((l1 >> 12) & 0xF) as usize];
+    }
+    let l2 = (m >> 32) & 0xFFFF;
+    if l2 != 0 {
+        let g = &lut[base_g + 8..base_g + 12];
+        s0 += g[0][(l2 & 0xF) as usize] + g[1][((l2 >> 4) & 0xF) as usize];
+        s1 += g[2][((l2 >> 8) & 0xF) as usize] + g[3][((l2 >> 12) & 0xF) as usize];
+    }
+    let l3 = m >> 48;
+    if l3 != 0 {
+        let g = &lut[base_g + 12..base_g + 16];
+        s0 += g[0][(l3 & 0xF) as usize] + g[1][((l3 >> 4) & 0xF) as usize];
+        s1 += g[2][((l3 >> 8) & 0xF) as usize] + g[3][((l3 >> 12) & 0xF) as usize];
+    }
+    s0 + s1
+}
+
+#[inline]
+fn dot_bitset_and_lut(a: &[u64], b: &[u64], lut: &[[f64; 16]], word_sums: &[f64]) -> f64 {
+    let words = a.len().min(b.len());
+    let mut sum = 0.0;
+    for w_idx in 0..words {
+        let m = a[w_idx] & b[w_idx];
+        if m == 0 {
+            continue;
+        }
+        if m == u64::MAX {
+            sum += word_sums[w_idx];
+            continue;
+        }
+        sum += dot_word_lut(m, w_idx << 4, lut);
+    }
+    sum
+}
+
+#[inline]
+fn fill_word_sums(values: &[f64], out: &mut Vec<f64>) {
+    let words = values.len().div_ceil(64);
+    out.clear();
+    out.reserve(words);
+    for chunk in values.chunks(64) {
+        let mut s0 = 0.0;
+        let mut s1 = 0.0;
+        let mut s2 = 0.0;
+        let mut s3 = 0.0;
+        let (quads, rem) = chunk.as_chunks::<4>();
+        for &[v0, v1, v2, v3] in quads {
+            s0 += v0;
+            s1 += v1;
+            s2 += v2;
+            s3 += v3;
+        }
+        for &v in rem {
+            s0 += v;
+        }
+        out.push((s0 + s1) + (s2 + s3));
+    }
+}
+
+#[inline]
+fn valid_word_mask(w_idx: usize, words: usize, n: usize) -> u64 {
+    if w_idx + 1 < words {
+        u64::MAX
+    } else {
+        let rem = n & 63;
+        if rem == 0 {
+            if n == 0 {
+                0
+            } else {
+                u64::MAX
+            }
+        } else {
+            (1u64 << rem) - 1
+        }
+    }
+}
+
+#[inline]
+fn axpy_sub(dst: &mut [f64], src: &[f64], scale: f64) {
+    let len = dst.len().min(src.len());
+    let (d_chunks, d_rem) = dst[..len].as_chunks_mut::<4>();
+    let (s_chunks, s_rem) = src[..len].as_chunks::<4>();
+    for (dc, sc) in d_chunks.iter_mut().zip(s_chunks) {
+        dc[0] -= sc[0] * scale;
+        dc[1] -= sc[1] * scale;
+        dc[2] -= sc[2] * scale;
+        dc[3] -= sc[3] * scale;
+    }
+    for (d, &s) in d_rem.iter_mut().zip(s_rem) {
+        *d -= s * scale;
+    }
+}
+
 impl BasisColumn {
     fn dot_slice(&self, values: &[f64]) -> f64 {
         if let Some(idx) = &self.indices {
-            let mut sum = 0.0;
-            for &i in idx {
-                sum += values[i as usize];
+            let mut s0 = 0.0;
+            let mut s1 = 0.0;
+            let mut s2 = 0.0;
+            let mut s3 = 0.0;
+            let (quads, rem) = idx.as_chunks::<4>();
+            for &[i0, i1, i2, i3] in quads {
+                s0 += values[i0 as usize];
+                s1 += values[i1 as usize];
+                s2 += values[i2 as usize];
+                s3 += values[i3 as usize];
             }
-            return sum;
+            for &i in rem {
+                s0 += values[i as usize];
+            }
+            return (s0 + s1) + (s2 + s3);
         }
         let mut sum = 0.0;
         for (w_idx, &word) in self.bits.iter().enumerate() {
@@ -574,6 +730,61 @@ impl BasisColumn {
                 let tz = m.trailing_zeros() as usize;
                 sum += values[base + tz];
                 m &= m - 1;
+            }
+        }
+        sum
+    }
+
+    fn dot_slice_with_lut(&self, lut: &[[f64; 16]], word_sums: &[f64]) -> f64 {
+        let mut sum = 0.0;
+        for (w_idx, (&word, &w_sum)) in self.bits.iter().zip(word_sums).enumerate() {
+            if word == 0 {
+                continue;
+            }
+            if word == u64::MAX {
+                sum += w_sum;
+                continue;
+            }
+            sum += dot_word_lut(word, w_idx << 4, lut);
+        }
+        sum
+    }
+
+    fn dot_slice_with_word_sums(&self, values: &[f64], word_sums: &[f64]) -> f64 {
+        let n = values.len();
+        if self.indices.is_some() && self.nnz.saturating_mul(2) <= n {
+            return self.dot_slice(values);
+        }
+        let words = self.bits.len();
+        let mut sum = 0.0;
+        for (w_idx, (&word, &w_sum)) in self.bits.iter().zip(word_sums).enumerate() {
+            if word == 0 {
+                continue;
+            }
+            let mask = valid_word_mask(w_idx, words, n);
+            if word == mask {
+                sum += w_sum;
+                continue;
+            }
+            let base = w_idx << 6;
+            let ones = word.count_ones();
+            let valid_ones = mask.count_ones();
+            if ones.saturating_mul(2) > valid_ones {
+                let mut inv = (!word) & mask;
+                let mut sub = 0.0;
+                while inv != 0 {
+                    let tz = inv.trailing_zeros() as usize;
+                    sub += values[base + tz];
+                    inv &= inv - 1;
+                }
+                sum += w_sum - sub;
+            } else {
+                let mut m = word;
+                while m != 0 {
+                    let tz = m.trailing_zeros() as usize;
+                    sum += values[base + tz];
+                    m &= m - 1;
+                }
             }
         }
         sum
@@ -639,14 +850,16 @@ impl HalBasis {
 
     fn build(
         r: &FitRequest<'_>,
-        w: &Weights,
+        pos_rows: &[usize],
+        w_pos: &[f64],
+        uniform_w: Option<f64>,
         wr_init: &[f64],
         cfg: &HalConfig,
     ) -> Result<Self, Failure> {
-        let n = r.features.rows();
+        let n_pos = pos_rows.len();
         let p = r.features.names().len();
-        let words = n.div_ceil(64);
-        if p == 0 || n == 0 {
+        let words = n_pos.div_ceil(64);
+        if p == 0 || n_pos == 0 {
             return Ok(Self {
                 cols: Vec::new(),
                 basis_1d_count: 0,
@@ -658,30 +871,29 @@ impl HalBasis {
 
         let bitset_col_bytes = words.saturating_mul(std::mem::size_of::<u64>());
         // Base overhead: positive-row index + gathered column + scratch vectors.
-        let mut live_bytes = n
+        let mut live_bytes = n_pos
             .saturating_mul(std::mem::size_of::<usize>())
-            .saturating_add(n.saturating_mul(std::mem::size_of::<f64>() * 3));
+            .saturating_add(n_pos.saturating_mul(std::mem::size_of::<f64>() * 3));
         if live_bytes > r.workspace_bytes {
             return Err(Failure::WorkspaceExceeded);
         }
         let mut build_peak_bytes = live_bytes;
 
-        let pos_rows: Vec<usize> = (0..n).filter(|&i| w.values[i] > 0.0).collect();
-        let w_total: f64 = pos_rows.iter().map(|&i| w.values[i]).sum();
+        let w_total: f64 = w_pos.iter().sum();
         let mut cols: Vec<BasisColumn> = Vec::new();
         let mut per_feature_1d: Vec<Vec<usize>> = vec![Vec::new(); p];
         let mut feature_scores = vec![0.0_f64; p];
 
-        let mut col_vals = vec![0.0_f64; n];
-        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(pos_rows.len());
+        let mut col_vals = vec![0.0_f64; n_pos];
+        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(n_pos);
 
         for j in 0..p {
             r.active()?;
             pairs.clear();
-            for &i in &pos_rows {
-                let v = r.features.row(i)[j];
-                col_vals[i] = v;
-                pairs.push((v, w.values[i]));
+            for (idx, (&orig_row, &wi)) in pos_rows.iter().zip(w_pos).enumerate() {
+                let v = r.features.row(orig_row)[j];
+                col_vals[idx] = v;
+                pairs.push((v, wi));
             }
             pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
 
@@ -731,10 +943,10 @@ impl HalBasis {
                 let mut bits = vec![0u64; words];
                 let mut w_sum = 0.0;
                 let mut nnz = 0usize;
-                for &i in &pos_rows {
-                    if col_vals[i] >= cut {
+                for (i, (&val, &wi)) in col_vals.iter().zip(w_pos).enumerate() {
+                    if val >= cut {
                         bits[i >> 6] |= 1u64 << (i & 63);
-                        w_sum += w.values[i];
+                        w_sum += wi;
                         nnz += 1;
                     }
                 }
@@ -830,13 +1042,6 @@ impl HalBasis {
             }
             build_peak_bytes = build_peak_bytes.max(screen_peak);
             let mut cands: Vec<Cand2D> = Vec::with_capacity(actual_pairs);
-            let uniform_w = {
-                let first = pos_rows.first().map(|&i| w.values[i]).unwrap_or(0.0);
-                pos_rows
-                    .iter()
-                    .all(|&i| (w.values[i] - first).abs() <= 1e-15 * first)
-                    .then_some(first)
-            };
             let min_sup_w = cfg.min_support * w_total;
             let max_sup_w = (1.0 - cfg.min_support) * w_total;
 
@@ -879,7 +1084,7 @@ impl HalBasis {
                                     while m != 0 {
                                         let tz = m.trailing_zeros() as usize;
                                         let row = base + tz;
-                                        ws += w.values[row];
+                                        ws += w_pos[row];
                                         wrs += wr_init[row];
                                         cnt += 1;
                                         m &= m - 1;
@@ -1061,22 +1266,109 @@ fn build_fitted_hal(
     }
 }
 
-fn dot_bitset_and(a: &[u64], b: &[u64], values: &[f64], uniform_w: Option<f64>) -> f64 {
-    if let Some(uw) = uniform_w {
-        let mut count = 0u64;
-        for (&wa, &wb) in a.iter().zip(b) {
-            count += u64::from((wa & wb).count_ones());
+#[inline]
+fn nested_subset_weight(a: &BasisColumn, b: &BasisColumn, wa: f64, wb: f64) -> Option<f64> {
+    match (a.feature_b, b.feature_b) {
+        (None, None) => {
+            if a.feature_a == b.feature_a {
+                Some(if a.cut_a >= b.cut_a { wa } else { wb })
+            } else {
+                None
+            }
         }
-        return count as f64 * uw;
+        (Some((fb, cb)), None) => {
+            if (b.feature_a == a.feature_a && a.cut_a >= b.cut_a)
+                || (b.feature_a == fb && cb >= b.cut_a)
+            {
+                Some(wa)
+            } else {
+                None
+            }
+        }
+        (None, Some((fb, cb))) => {
+            if (a.feature_a == b.feature_a && b.cut_a >= a.cut_a)
+                || (a.feature_a == fb && cb >= a.cut_a)
+            {
+                Some(wb)
+            } else {
+                None
+            }
+        }
+        (Some((fb1, cb1)), Some((fb2, cb2))) => {
+            if a.feature_a == b.feature_a && fb1 == fb2 {
+                if a.cut_a >= b.cut_a && cb1 >= cb2 {
+                    Some(wa)
+                } else if b.cut_a >= a.cut_a && cb2 >= cb1 {
+                    Some(wb)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
     }
+}
+
+fn dot_bitset_and(
+    a: &[u64],
+    b: &[u64],
+    values: &[f64],
+    word_sums: &[f64],
+    uniform_w: Option<f64>,
+) -> f64 {
+    if let Some(uw) = uniform_w {
+        let len = a.len().min(b.len());
+        let (ac, ar) = a[..len].as_chunks::<4>();
+        let (bc, br) = b[..len].as_chunks::<4>();
+        let mut c0 = 0u64;
+        let mut c1 = 0u64;
+        let mut c2 = 0u64;
+        let mut c3 = 0u64;
+        for (wa, wb) in ac.iter().zip(bc) {
+            c0 += u64::from((wa[0] & wb[0]).count_ones());
+            c1 += u64::from((wa[1] & wb[1]).count_ones());
+            c2 += u64::from((wa[2] & wb[2]).count_ones());
+            c3 += u64::from((wa[3] & wb[3]).count_ones());
+        }
+        for (&wa, &wb) in ar.iter().zip(br) {
+            c0 += u64::from((wa & wb).count_ones());
+        }
+        return (c0 + c1 + c2 + c3) as f64 * uw;
+    }
+    let n = values.len();
+    let words = a.len().min(b.len());
     let mut sum = 0.0;
-    for (w_idx, (&wa, &wb)) in a.iter().zip(b).enumerate() {
-        let mut m = wa & wb;
+    for w_idx in 0..words {
+        let m = a[w_idx] & b[w_idx];
+        if m == 0 {
+            continue;
+        }
+        let mask = valid_word_mask(w_idx, words, n);
+        let w_sum = word_sums[w_idx];
+        if m == mask {
+            sum += w_sum;
+            continue;
+        }
         let base = w_idx << 6;
-        while m != 0 {
-            let tz = m.trailing_zeros() as usize;
-            sum += values[base + tz];
-            m &= m - 1;
+        let ones = m.count_ones();
+        let valid_ones = mask.count_ones();
+        if ones.saturating_mul(2) > valid_ones {
+            let mut inv = (!m) & mask;
+            let mut sub = 0.0;
+            while inv != 0 {
+                let tz = inv.trailing_zeros() as usize;
+                sub += values[base + tz];
+                inv &= inv - 1;
+            }
+            sum += w_sum - sub;
+        } else {
+            let mut cur = m;
+            while cur != 0 {
+                let tz = cur.trailing_zeros() as usize;
+                sum += values[base + tz];
+                cur &= cur - 1;
+            }
         }
     }
     sum
@@ -1109,6 +1401,8 @@ impl ActiveGram {
         basis: &mut HalBasis,
         wr_orig: &[f64],
         weights: &[f64],
+        w_word_sums: &[f64],
+        w_lut: Option<&[[f64; 16]]>,
         uniform_w: Option<f64>,
         live_bytes: &mut usize,
     ) -> Result<(), Failure> {
@@ -1132,27 +1426,37 @@ impl ActiveGram {
 
         let c_a = basis.cols[k].dot_slice(wr_orig);
         let w_a = basis.cols[k].weight_sum;
-        let feat_a = basis.cols[k].feature_a;
-        let is_1d_a = basis.cols[k].feature_b.is_none();
         let mut row = Vec::with_capacity(a + 1);
         for (b, &kb) in self.cols.iter().enumerate() {
             if b & 63 == 63 {
                 r.active()?;
             }
-            // Exact O(1) overlap for nested 1D cuts on the same feature.
-            let g_ab = if is_1d_a
-                && basis.cols[kb].feature_b.is_none()
-                && basis.cols[kb].feature_a == feat_a
-            {
-                w_a.min(basis.cols[kb].weight_sum)
-            } else {
+            // Exact O(1) overlap for nested indicator cuts on shared features.
+            let g_ab = nested_subset_weight(
+                &basis.cols[k],
+                &basis.cols[kb],
+                w_a,
+                basis.cols[kb].weight_sum,
+            )
+            .unwrap_or_else(|| {
+                if uniform_w.is_none() {
+                    if let Some(lut) = w_lut {
+                        return dot_bitset_and_lut(
+                            &basis.cols[k].bits,
+                            &basis.cols[kb].bits,
+                            lut,
+                            w_word_sums,
+                        );
+                    }
+                }
                 dot_bitset_and(
                     &basis.cols[k].bits,
                     &basis.cols[kb].bits,
                     weights,
+                    w_word_sums,
                     uniform_w,
                 )
-            };
+            });
             row.push(g_ab);
             self.gram[b].push(g_ab);
         }
@@ -1169,6 +1473,8 @@ impl ActiveGram {
 fn solve_gaussian_path(
     r: &FitRequest<'_>,
     w: &Weights,
+    w_pos: &[f64],
+    y_pos: &[f64],
     uniform_w: Option<f64>,
     y_anchor: f64,
     y_delta_mean: f64,
@@ -1180,40 +1486,55 @@ fn solve_gaussian_path(
     keep_last_only: bool,
     started: Instant,
 ) -> Result<Vec<FitOutcome>, Failure> {
-    let n = r.features.rows();
     let m = basis.cols.len();
     let l2 = cfg.l2_stabilizer;
     let tol = r.controls.tolerance;
     let max_iter = r.controls.max_iterations;
 
-    let w_total: f64 = w.values.iter().sum();
-    let y_centered: Vec<f64> = (0..n)
-        .map(|i| {
-            if w.values[i] > 0.0 {
-                (r.response[i] - y_anchor) - y_delta_mean
-            } else {
-                0.0
-            }
-        })
+    let w_total: f64 = w_pos.iter().sum();
+    let y_centered: Vec<f64> = y_pos
+        .iter()
+        .map(|&yi| (yi - y_anchor) - y_delta_mean)
         .collect();
-    let wr_orig: Vec<f64> = (0..n).map(|i| w.values[i] * y_centered[i]).collect();
+    let wr_orig: Vec<f64> = w_pos
+        .iter()
+        .zip(&y_centered)
+        .map(|(&wi, &yc)| wi * yc)
+        .collect();
     let wr_orig_sum: f64 = wr_orig.iter().sum();
 
     let mut beta = vec![0.0; m];
     let mut intercept_delta = wr_orig_sum / w_total;
-    let mut residual: Vec<f64> = (0..n)
-        .map(|i| {
-            if w.values[i] > 0.0 {
-                y_centered[i] - intercept_delta
-            } else {
-                0.0
-            }
-        })
+    let mut residual: Vec<f64> = y_centered.iter().map(|&yc| yc - intercept_delta).collect();
+    let mut wr: Vec<f64> = w_pos
+        .iter()
+        .zip(&residual)
+        .map(|(&wi, &ri)| wi * ri)
         .collect();
-    let mut wr: Vec<f64> = (0..n).map(|i| w.values[i] * residual[i]).collect();
     let mut gram_cache = ActiveGram::new(m);
     let mut live_bytes = base_bytes;
     let mut g_act: Vec<f64> = Vec::new();
+    let mut w_word_sums: Vec<f64> = Vec::new();
+    fill_word_sums(w_pos, &mut w_word_sums);
+    let mut w_lut: Vec<[f64; 16]> = Vec::new();
+    let lut_bytes = basis
+        .words
+        .saturating_mul(16)
+        .saturating_mul(std::mem::size_of::<[f64; 16]>());
+    let use_w_lut =
+        uniform_w.is_none() && live_bytes.saturating_add(lut_bytes) <= r.workspace_bytes;
+    if use_w_lut {
+        fill_nibble_lut(w_pos, &mut w_lut);
+    }
+    let w_lut_opt = use_w_lut.then_some(w_lut.as_slice());
+    let mut wr_word_sums: Vec<f64> = Vec::new();
+    let mut wr_lut: Vec<[f64; 16]> = Vec::new();
+    let mut nz_init: Vec<(usize, f64)> = Vec::new();
+    let mut sub_gram: Vec<f64> = Vec::new();
+    let mut sub_g: Vec<f64> = Vec::new();
+    let mut sub_w: Vec<f64> = Vec::new();
+    let mut sub_beta: Vec<f64> = Vec::new();
+    let mut sub_snap: Vec<f64> = Vec::new();
     let mut outcomes = Vec::with_capacity(if keep_last_only { 1 } else { penalties.len() });
 
     for (p_idx, &lambda) in penalties.iter().enumerate() {
@@ -1223,7 +1544,7 @@ fn solve_gaussian_path(
             let loss = 0.5
                 * residual
                     .iter()
-                    .zip(&w.values)
+                    .zip(w_pos)
                     .map(|(&e, &wi)| wi * e * e)
                     .sum::<f64>();
             let wr_abs_sum: f64 = wr.iter().map(|v| v.abs()).sum();
@@ -1269,6 +1590,11 @@ fn solve_gaussian_path(
         // Gradually activate top-K violating inactive columns so ActiveGram stays compact.
         const MAX_ACTIVATE_PER_ITER: usize = 64;
         {
+            fill_word_sums(&wr, &mut wr_word_sums);
+            let use_wr_lut = live_bytes.saturating_add(lut_bytes) <= r.workspace_bytes;
+            if use_wr_lut {
+                fill_nibble_lut(&wr, &mut wr_lut);
+            }
             let mut initial_viol: Vec<(f64, usize)> = Vec::new();
             for (k, &bk) in beta.iter().enumerate() {
                 if !gram_cache.in_set[k] {
@@ -1278,12 +1604,19 @@ fn solve_gaussian_path(
                             k,
                             basis,
                             &wr_orig,
-                            &w.values,
+                            w_pos,
+                            &w_word_sums,
+                            w_lut_opt,
                             uniform_w,
                             &mut live_bytes,
                         )?;
                     } else {
-                        let v = basis.cols[k].dot_slice(&wr).abs() - lambda;
+                        let dot = if use_wr_lut {
+                            basis.cols[k].dot_slice_with_lut(&wr_lut, &wr_word_sums)
+                        } else {
+                            basis.cols[k].dot_slice_with_word_sums(&wr, &wr_word_sums)
+                        };
+                        let v = dot.abs() - lambda;
                         if v > 0.0 {
                             initial_viol.push((v, k));
                         }
@@ -1300,7 +1633,9 @@ fn solve_gaussian_path(
                     k,
                     basis,
                     &wr_orig,
-                    &w.values,
+                    w_pos,
+                    &w_word_sums,
+                    w_lut_opt,
                     uniform_w,
                     &mut live_bytes,
                 )?;
@@ -1314,26 +1649,21 @@ fn solve_gaussian_path(
             let active_n = gram_cache.cols.len();
             if active_n > 0 {
                 // Store g_act[a] = y_dot[a] - sum_b G[a][b] * beta[kb] (intercept factored out)
-                // so every coordinate update is a pure contiguous SIMD-friendly AXPY over g_row.
-                intercept_delta = (wr_orig_sum
-                    - gram_cache
-                        .cols
-                        .iter()
-                        .zip(&gram_cache.w_sum)
-                        .map(|(&kb, &wb)| wb * beta[kb])
-                        .sum::<f64>())
-                    / w_total;
-                g_act.resize(active_n, 0.0);
-                for (a, ga) in g_act.iter_mut().enumerate().take(active_n) {
-                    let g_row = &gram_cache.gram[a];
-                    let mut fit_dot = 0.0;
-                    for (b, &kb) in gram_cache.cols.iter().enumerate() {
-                        let bb = beta[kb];
-                        if bb != 0.0 {
-                            fit_dot += g_row[b] * bb;
-                        }
+                // using symmetric AXPY over nonzero coefficients only: O(nnz * active_n).
+                nz_init.clear();
+                let mut w_beta_dot = 0.0;
+                for (b, (&kb, &wb)) in gram_cache.cols.iter().zip(&gram_cache.w_sum).enumerate() {
+                    let bb = beta[kb];
+                    if bb != 0.0 {
+                        w_beta_dot += wb * bb;
+                        nz_init.push((b, bb));
                     }
-                    *ga = gram_cache.y_dot[a] - fit_dot;
+                }
+                intercept_delta = (wr_orig_sum - w_beta_dot) / w_total;
+                g_act.clear();
+                g_act.extend_from_slice(&gram_cache.y_dot[..active_n]);
+                for &(b, bb) in &nz_init {
+                    axpy_sub(&mut g_act[..active_n], &gram_cache.gram[b][..active_n], bb);
                 }
 
                 let inner_limit = (max_iter.saturating_mul(6)).clamp(300, 2400);
@@ -1369,10 +1699,7 @@ fn solve_gaussian_path(
                             let d_int = -(wa * delta) / w_total;
                             intercept_delta += d_int;
                             max_step = max_step.max(delta.abs()).max(d_int.abs());
-                            let g_row = &gram_cache.gram[a];
-                            for (ga, &gab) in g_act.iter_mut().zip(g_row) {
-                                *ga -= gab * delta;
-                            }
+                            axpy_sub(&mut g_act[..active_n], &gram_cache.gram[a][..active_n], delta);
                         }
                         if next_b != 0.0 {
                             nz_pos.push(a);
@@ -1383,8 +1710,98 @@ fn solve_gaussian_path(
                     if max_step <= tol * 0.02 * (1.0 + max_abs_beta) {
                         break;
                     }
-                    // Tight sub-sweeps over the nonzero subset only (Friedman-Hastie-Tibshirani).
-                    if !nz_pos.is_empty() && nz_pos.len() * 4 < active_n * 3 {
+                    // Tight sub-sweeps over the nonzero working subset in a contiguous L1 sub-Gram,
+                    // flushing only the net coefficient delta back to full g_act once at the end.
+                    const MAX_SUB_GRAM_DIM: usize = 512;
+                    let s = nz_pos.len();
+                    let sub_gram_bytes = s
+                        .saturating_mul(s)
+                        .saturating_mul(std::mem::size_of::<f64>());
+                    let w_lut_bytes = if use_w_lut { lut_bytes } else { 0 };
+                    let can_use_sub_gram = s > 0
+                        && s * 4 < active_n * 3
+                        && s <= MAX_SUB_GRAM_DIM
+                        && live_bytes
+                            .saturating_add(w_lut_bytes)
+                            .saturating_add(sub_gram_bytes)
+                            <= r.workspace_bytes;
+                    if can_use_sub_gram {
+                        sub_g.clear();
+                        sub_w.clear();
+                        sub_beta.clear();
+                        sub_snap.clear();
+                        sub_gram.clear();
+                        sub_gram.reserve(s * s);
+                        for &a in &nz_pos {
+                            let ka = gram_cache.cols[a];
+                            sub_g.push(g_act[a]);
+                            sub_w.push(gram_cache.w_sum[a]);
+                            let ba = beta[ka];
+                            sub_beta.push(ba);
+                            sub_snap.push(ba);
+                            let g_row = &gram_cache.gram[a];
+                            for &b in &nz_pos {
+                                sub_gram.push(g_row[b]);
+                            }
+                        }
+                        for _ in 0..24 {
+                            if sweep >= inner_limit {
+                                break;
+                            }
+                            if sweep & 63 == 63 {
+                                r.active()?;
+                            }
+                            let mut sub_step = 0.0_f64;
+                            let mut sub_max_b = intercept_delta.abs();
+                            for i in 0..s {
+                                let old_b = sub_beta[i];
+                                let wa = sub_w[i];
+                                let z = (sub_g[i] - wa * intercept_delta) + wa * old_b;
+                                let next_b = {
+                                    let st = soft_threshold(z, lambda);
+                                    if st == 0.0 {
+                                        0.0
+                                    } else {
+                                        st / (wa + l2)
+                                    }
+                                };
+                                let delta = next_b - old_b;
+                                if delta != 0.0 {
+                                    sub_beta[i] = next_b;
+                                    let d_int = -(wa * delta) / w_total;
+                                    intercept_delta += d_int;
+                                    sub_step = sub_step.max(delta.abs()).max(d_int.abs());
+                                    axpy_sub(
+                                        &mut sub_g[..s],
+                                        &sub_gram[i * s..(i + 1) * s],
+                                        delta,
+                                    );
+                                }
+                                sub_max_b = sub_max_b.max(next_b.abs());
+                            }
+                            sweep += 1;
+                            if sub_step <= tol * 0.02 * (1.0 + sub_max_b) {
+                                break;
+                            }
+                        }
+                        // Flush net deltas back to full g_act once, then restore exact sub_g on nz_pos.
+                        for (i, &a) in nz_pos.iter().enumerate() {
+                            let ka = gram_cache.cols[a];
+                            let new_b = sub_beta[i];
+                            beta[ka] = new_b;
+                            let net_delta = new_b - sub_snap[i];
+                            if net_delta != 0.0 {
+                                axpy_sub(
+                                    &mut g_act[..active_n],
+                                    &gram_cache.gram[a][..active_n],
+                                    net_delta,
+                                );
+                            }
+                        }
+                        for (i, &a) in nz_pos.iter().enumerate() {
+                            g_act[a] = sub_g[i];
+                        }
+                    } else if s > 0 && s * 4 < active_n * 3 {
                         for _ in 0..12 {
                             if sweep >= inner_limit {
                                 break;
@@ -1400,11 +1817,11 @@ fn solve_gaussian_path(
                                 let wa = gram_cache.w_sum[a];
                                 let z = (g_act[a] - wa * intercept_delta) + wa * old_b;
                                 let next_b = {
-                                    let s = soft_threshold(z, lambda);
-                                    if s == 0.0 {
+                                    let st = soft_threshold(z, lambda);
+                                    if st == 0.0 {
                                         0.0
                                     } else {
-                                        s / (wa + l2)
+                                        st / (wa + l2)
                                     }
                                 };
                                 let delta = next_b - old_b;
@@ -1413,10 +1830,11 @@ fn solve_gaussian_path(
                                     let d_int = -(wa * delta) / w_total;
                                     intercept_delta += d_int;
                                     sub_step = sub_step.max(delta.abs()).max(d_int.abs());
-                                    let g_row = &gram_cache.gram[a];
-                                    for (ga, &gab) in g_act.iter_mut().zip(g_row) {
-                                        *ga -= gab * delta;
-                                    }
+                                    axpy_sub(
+                                        &mut g_act[..active_n],
+                                        &gram_cache.gram[a][..active_n],
+                                        delta,
+                                    );
                                 }
                                 sub_max_b = sub_max_b.max(next_b.abs());
                             }
@@ -1438,12 +1856,8 @@ fn solve_gaussian_path(
                 .sum();
             intercept_delta = (wr_orig_sum - active_w_dot) / w_total;
 
-            for i in 0..n {
-                residual[i] = if w.values[i] > 0.0 {
-                    y_centered[i] - intercept_delta
-                } else {
-                    0.0
-                };
+            for (res, &yc) in residual.iter_mut().zip(&y_centered) {
+                *res = yc - intercept_delta;
             }
             for &ka in &gram_cache.cols {
                 let bk = beta[ka];
@@ -1454,10 +1868,15 @@ fn solve_gaussian_path(
                     }
                 }
             }
-            for i in 0..n {
-                wr[i] = w.values[i] * residual[i];
+            for ((wri, &wi), &ri) in wr.iter_mut().zip(w_pos).zip(&residual) {
+                *wri = wi * ri;
             }
 
+            fill_word_sums(&wr, &mut wr_word_sums);
+            let use_wr_lut = live_bytes.saturating_add(lut_bytes) <= r.workspace_bytes;
+            if use_wr_lut {
+                fill_nibble_lut(&wr, &mut wr_lut);
+            }
             let wr_abs_sum: f64 = wr.iter().map(|v| v.abs()).sum();
             let g0 = wr.iter().sum::<f64>().abs();
             let mut absolute = g0;
@@ -1473,7 +1892,11 @@ fn solve_gaussian_path(
                     if gram_cache.in_set[k] != included {
                         continue;
                     }
-                    let s = col.dot_slice(&wr);
+                    let s = if use_wr_lut {
+                        col.dot_slice_with_lut(&wr_lut, &wr_word_sums)
+                    } else {
+                        col.dot_slice_with_word_sums(&wr, &wr_word_sums)
+                    };
                     match coeff_kkt_violation(s, beta[k], lambda, l2, wr_abs_sum) {
                         Ok((violation, scale)) => {
                             absolute = absolute.max(violation);
@@ -1503,7 +1926,9 @@ fn solve_gaussian_path(
                     k,
                     basis,
                     &wr_orig,
-                    &w.values,
+                    w_pos,
+                    &w_word_sums,
+                    w_lut_opt,
                     uniform_w,
                     &mut live_bytes,
                 )?;
@@ -1513,7 +1938,7 @@ fn solve_gaussian_path(
                 let loss = 0.5
                     * residual
                         .iter()
-                        .zip(&w.values)
+                        .zip(w_pos)
                         .map(|(&e, &wi)| wi * e * e)
                         .sum::<f64>()
                     + lambda * beta.iter().map(|x| x.abs()).sum::<f64>()
@@ -1597,6 +2022,8 @@ fn logistic_objective(
 fn solve_logistic_path(
     r: &FitRequest<'_>,
     w: &Weights,
+    w_pos: &[f64],
+    y_pos: &[f64],
     classes: &Classes,
     basis: &mut HalBasis,
     penalties: &[f64],
@@ -1606,7 +2033,7 @@ fn solve_logistic_path(
     keep_last_only: bool,
     started: Instant,
 ) -> Result<Vec<FitOutcome>, Failure> {
-    let n = r.features.rows();
+    let n = w_pos.len();
     let m = basis.cols.len();
     let l2 = cfg.l2_stabilizer;
     let tol = r.controls.tolerance;
@@ -1626,8 +2053,29 @@ fn solve_logistic_path(
     let mut trial_beta = vec![0.0; m];
     let mut col_dot_g = vec![0.0; m];
     let mut col_h_diag: Vec<f64> = Vec::new();
+    let mut g_word_sums: Vec<f64> = Vec::new();
+    let mut h_word_sums: Vec<f64> = Vec::new();
+    let mut h_lut: Vec<[f64; 16]> = Vec::new();
+    let mut g_lut: Vec<[f64; 16]> = Vec::new();
+    let mut work_cols: Vec<usize> = Vec::new();
+    let mut gram_cols: Vec<usize> = Vec::new();
+    let mut h_gram_vec: Vec<f64> = Vec::new();
+    let mut gram_h_sum = 0.0_f64;
+    let mut work_h_diag: Vec<f64> = Vec::new();
+    let mut work_gram: Vec<f64> = Vec::new();
+    let mut work_r: Vec<f64> = Vec::new();
+    let mut work_b: Vec<f64> = Vec::new();
+    let mut work_init_b: Vec<f64> = Vec::new();
+    let mut work_nz: Vec<usize> = Vec::new();
     let mut live_bytes = base_bytes;
+    let lut_bytes = basis
+        .words
+        .saturating_mul(16)
+        .saturating_mul(std::mem::size_of::<[f64; 16]>());
     let mut outcomes = Vec::with_capacity(if keep_last_only { 1 } else { penalties.len() });
+
+    const MAX_LOGISTIC_ACTIVATE_PER_ITER: usize = 64;
+    const MAX_LOGISTIC_GRAM_DIM: usize = 1024;
 
     let reconstruct_eta =
         |eta: &mut [f64], intercept: f64, beta: &[f64], basis: &HalBasis, active_list: &[usize]| {
@@ -1647,15 +2095,13 @@ fn solve_logistic_path(
         r.active()?;
         let emit_this = !keep_last_only || p_idx + 1 == penalties.len();
         if m == 0 {
-            let loss = logistic_objective(r.response, &w.values, &eta, &beta, lambda, l2);
+            let loss = logistic_objective(y_pos, w_pos, &eta, &beta, lambda, l2);
             let mut g_sum = 0.0;
             let mut g_abs_sum = 0.0;
-            for ((&yi, &wi), &ei) in r.response.iter().zip(&w.values).zip(&eta) {
-                if wi > 0.0 {
-                    let gi = wi * (yi - sigmoid(ei));
-                    g_sum += gi;
-                    g_abs_sum += gi.abs();
-                }
+            for ((&yi, &wi), &ei) in y_pos.iter().zip(w_pos).zip(&eta) {
+                let gi = wi * (yi - sigmoid(ei));
+                g_sum += gi;
+                g_abs_sum += gi.abs();
             }
             let g0 = g_sum.abs();
             let rel = g0 / (1.0 + g_abs_sum);
@@ -1694,51 +2140,59 @@ fn solve_logistic_path(
         let snap_beta = beta.clone();
         let snap_eta = eta.clone();
 
-        // Seed active set with any newly violating columns for this lambda.
+        // Seed active set with nonzero support plus top-K newly violating columns for this lambda.
         {
-            let mut g_abs_sum = 0.0;
             for i in 0..n {
-                let wi = w.values[i];
-                if wi > 0.0 {
-                    let gi = wi * (r.response[i] - sigmoid(eta[i]));
-                    g_vec[i] = gi;
-                    g_abs_sum += gi.abs();
-                } else {
-                    g_vec[i] = 0.0;
+                g_vec[i] = w_pos[i] * (y_pos[i] - sigmoid(eta[i]));
+            }
+            fill_word_sums(&g_vec, &mut g_word_sums);
+            let mut initial_viol: Vec<(f64, usize)> = Vec::new();
+            for k in 0..m {
+                if !active[k] {
+                    if beta[k] != 0.0 {
+                        basis.cols[k].ensure_indices(&mut live_bytes, r.workspace_bytes)?;
+                        active[k] = true;
+                        active_list.push(k);
+                    } else {
+                        let v = basis.cols[k]
+                            .dot_slice_with_word_sums(&g_vec, &g_word_sums)
+                            .abs()
+                            - lambda;
+                        if v > 0.0 {
+                            initial_viol.push((v, k));
+                        }
+                    }
                 }
             }
-            let _ = g_abs_sum;
-            for k in 0..m {
-                if !active[k] && (beta[k] != 0.0 || basis.cols[k].dot_slice(&g_vec).abs() > lambda)
-                {
-                    basis.cols[k].ensure_indices(&mut live_bytes, r.workspace_bytes)?;
-                    active[k] = true;
-                    active_list.push(k);
-                }
+            if initial_viol.len() > MAX_LOGISTIC_ACTIVATE_PER_ITER {
+                initial_viol.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                initial_viol.truncate(MAX_LOGISTIC_ACTIVATE_PER_ITER);
+            }
+            for (_, k) in initial_viol {
+                basis.cols[k].ensure_indices(&mut live_bytes, r.workspace_bytes)?;
+                active[k] = true;
+                active_list.push(k);
             }
         }
 
         let mut step_result: Result<(usize, f64, f64, f64), Failure> = Err(Failure::DidNotConverge);
+        let mut gram_valid = false;
+        let mut gram_reuse_count = 0usize;
         for iter in 1..=max_iter {
             r.active()?;
             let mut g_abs_sum = 0.0;
             let mut g_sum = 0.0;
             let mut h_sum = 0.0;
             for i in 0..n {
-                let wi = w.values[i];
-                if wi > 0.0 {
-                    let p = sigmoid(eta[i]);
-                    let gi = wi * (r.response[i] - p);
-                    let hi = wi * (p * (1.0 - p)).max(1e-5);
-                    g_vec[i] = gi;
-                    h_vec[i] = hi;
-                    g_sum += gi;
-                    g_abs_sum += gi.abs();
-                    h_sum += hi;
-                } else {
-                    g_vec[i] = 0.0;
-                    h_vec[i] = 0.0;
-                }
+                let wi = w_pos[i];
+                let p = sigmoid(eta[i]);
+                let gi = wi * (y_pos[i] - p);
+                let hi = wi * (p * (1.0 - p)).max(1e-5);
+                g_vec[i] = gi;
+                h_vec[i] = hi;
+                g_sum += gi;
+                g_abs_sum += gi.abs();
+                h_sum += hi;
             }
 
             // Active-first KKT check: scan inactive columns only once the active set converges.
@@ -1746,8 +2200,18 @@ fn solve_logistic_path(
             let mut absolute = g0;
             let mut relative = g0 / (1.0 + g_abs_sum);
             let mut numeric_err = None;
+            let use_g_lut = active_list.len() >= 16
+                && live_bytes.saturating_add(lut_bytes) <= r.workspace_bytes;
+            if use_g_lut {
+                fill_word_sums(&g_vec, &mut g_word_sums);
+                fill_nibble_lut(&g_vec, &mut g_lut);
+            }
             for &k in &active_list {
-                let s = basis.cols[k].dot_slice(&g_vec);
+                let s = if use_g_lut {
+                    basis.cols[k].dot_slice_with_lut(&g_lut, &g_word_sums)
+                } else {
+                    basis.cols[k].dot_slice(&g_vec)
+                };
                 col_dot_g[k] = s;
                 match coeff_kkt_violation(s, beta[k], lambda, l2, g_abs_sum) {
                     Ok((violation, scale)) => {
@@ -1773,34 +2237,38 @@ fn solve_logistic_path(
                 g_sum = 0.0;
                 h_sum = 0.0;
                 for i in 0..n {
-                    let wi = w.values[i];
-                    if wi > 0.0 {
-                        let p = sigmoid(eta[i]);
-                        let gi = wi * (r.response[i] - p);
-                        let hi = wi * (p * (1.0 - p)).max(1e-5);
-                        g_vec[i] = gi;
-                        h_vec[i] = hi;
-                        g_sum += gi;
-                        g_abs_sum += gi.abs();
-                        h_sum += hi;
-                    } else {
-                        g_vec[i] = 0.0;
-                        h_vec[i] = 0.0;
-                    }
+                    let wi = w_pos[i];
+                    let p = sigmoid(eta[i]);
+                    let gi = wi * (y_pos[i] - p);
+                    let hi = wi * (p * (1.0 - p)).max(1e-5);
+                    g_vec[i] = gi;
+                    h_vec[i] = hi;
+                    g_sum += gi;
+                    g_abs_sum += gi.abs();
+                    h_sum += hi;
+                }
+                fill_word_sums(&g_vec, &mut g_word_sums);
+                let use_g_lut_full = live_bytes.saturating_add(lut_bytes) <= r.workspace_bytes;
+                if use_g_lut_full {
+                    fill_nibble_lut(&g_vec, &mut g_lut);
                 }
                 let g0_full = g_sum.abs();
                 absolute = g0_full;
                 relative = g0_full / (1.0 + g_abs_sum);
-                let mut to_activate = Vec::new();
+                let mut to_activate: Vec<(f64, usize)> = Vec::new();
                 for (k, col) in basis.cols.iter().enumerate() {
-                    let s = col.dot_slice(&g_vec);
+                    let s = if use_g_lut_full {
+                        col.dot_slice_with_lut(&g_lut, &g_word_sums)
+                    } else {
+                        col.dot_slice_with_word_sums(&g_vec, &g_word_sums)
+                    };
                     col_dot_g[k] = s;
                     match coeff_kkt_violation(s, beta[k], lambda, l2, g_abs_sum) {
                         Ok((violation, scale)) => {
                             absolute = absolute.max(violation);
                             relative = relative.max(violation / scale);
                             if !active[k] && violation > tol * scale {
-                                to_activate.push(k);
+                                to_activate.push((violation / scale, k));
                             }
                         }
                         Err(e) => {
@@ -1813,14 +2281,18 @@ fn solve_logistic_path(
                     step_result = Err(err);
                     break;
                 }
-                for k in to_activate {
+                if to_activate.len() > MAX_LOGISTIC_ACTIVATE_PER_ITER {
+                    to_activate.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    to_activate.truncate(MAX_LOGISTIC_ACTIVATE_PER_ITER);
+                }
+                for (_, k) in to_activate {
                     basis.cols[k].ensure_indices(&mut live_bytes, r.workspace_bytes)?;
                     active[k] = true;
                     active_list.push(k);
                 }
             }
 
-            let cur_obj = logistic_objective(r.response, &w.values, &eta, &beta, lambda, l2);
+            let cur_obj = logistic_objective(y_pos, w_pos, &eta, &beta, lambda, l2);
             if finite(&[cur_obj, absolute, relative]).is_err() {
                 step_result = Err(Failure::NumericalFailure);
                 break;
@@ -1830,71 +2302,286 @@ fn solve_logistic_path(
                 break;
             }
 
-            // Precompute column Hessian diagonals once for this proximal-Newton step.
-            col_h_diag.resize(active_list.len(), 0.0);
-            for (pos, &k) in active_list.iter().enumerate() {
-                let idx = basis.cols[k].indices.as_deref().expect("active indices");
-                let mut hk = 0.0;
-                for &i in idx {
-                    hk += h_vec[i as usize];
+            // Build compact working set for this proximal-Newton step: all nonzero
+            // coefficients plus top violating zero coordinates inside active_list.
+            work_cols.clear();
+            let mut work_viol: Vec<(f64, usize)> = Vec::new();
+            for &k in &active_list {
+                if beta[k] != 0.0 {
+                    work_cols.push(k);
+                } else {
+                    let v = col_dot_g[k].abs() - lambda;
+                    if v > 0.0 {
+                        work_viol.push((v, k));
+                    }
                 }
-                col_h_diag[pos] = hk;
+            }
+            if work_viol.len() > MAX_LOGISTIC_ACTIVATE_PER_ITER {
+                work_viol.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                work_viol.truncate(MAX_LOGISTIC_ACTIVATE_PER_ITER);
+            }
+            for (_, k) in work_viol {
+                work_cols.push(k);
             }
 
-            // Solve proximal-Newton quadratic subproblem on the active set via coordinate descent.
-            r_h.copy_from_slice(&g_vec);
-            d_beta.fill(0.0);
-            d_eta.fill(0.0);
-            let mut d0 = 0.0_f64;
+            let s = work_cols.len();
+            let gram_bytes = s
+                .saturating_mul(s)
+                .saturating_mul(std::mem::size_of::<f64>())
+                .saturating_add(n.saturating_mul(std::mem::size_of::<f64>()));
+            let use_gram = s > 0
+                && s <= MAX_LOGISTIC_GRAM_DIM
+                && live_bytes.saturating_add(gram_bytes) <= r.workspace_bytes;
 
-            for sweep in 0..16 {
-                if sweep & 3 == 3 {
-                    r.active()?;
+            let mut d0 = 0.0_f64;
+            let mut used_reused_gram = false;
+            if s == 0 {
+                d0 = g_sum / h_sum.max(1e-12);
+            } else if use_gram {
+                // Exact Gram-space proximal-Newton quadratic solver in L1/L2 cache.
+                // Reuse the cached Hessian-Gram matrix (exact chord-Newton) when the
+                // working set is unchanged and diagonal Hessian weights shifted by <= 25%,
+                // always paired with the exact current gradient and Armijo line search.
+                let can_reuse_gram = gram_valid
+                    && gram_reuse_count < 4
+                    && gram_cols == work_cols
+                    && h_vec
+                        .iter()
+                        .zip(&h_gram_vec)
+                        .all(|(&hn, &ho)| (hn - ho).abs() <= 0.25 * ho.max(1e-12));
+
+                work_r.clear();
+                work_b.clear();
+                work_init_b.clear();
+                for &k in &work_cols {
+                    work_r.push(col_dot_g[k]);
+                    let bk = beta[k];
+                    work_b.push(bk);
+                    work_init_b.push(bk);
                 }
-                let rhs0: f64 = r_h.iter().sum();
-                let step0 = rhs0 / h_sum.max(1e-12);
-                if step0 != 0.0 {
-                    d0 += step0;
-                    for i in 0..n {
-                        if h_vec[i] > 0.0 {
-                            d_eta[i] += step0;
-                            r_h[i] -= h_vec[i] * step0;
-                        }
+
+                if can_reuse_gram {
+                    gram_reuse_count += 1;
+                    used_reused_gram = true;
+                } else {
+                    fill_word_sums(&h_vec, &mut h_word_sums);
+                    let use_h_lut = live_bytes
+                        .saturating_add(gram_bytes)
+                        .saturating_add(lut_bytes)
+                        <= r.workspace_bytes;
+                    if use_h_lut {
+                        fill_nibble_lut(&h_vec, &mut h_lut);
                     }
-                }
-                let mut max_delta = step0.abs();
-                let mut max_abs_b = (intercept + d0).abs();
-                for (pos, &k) in active_list.iter().enumerate() {
-                    let idx = basis.cols[k].indices.as_deref().expect("active indices");
-                    let mut rh_k = 0.0;
-                    for &i in idx {
-                        rh_k += r_h[i as usize];
-                    }
-                    let h_k = col_h_diag[pos];
-                    let cur_b = beta[k] + d_beta[k];
-                    let z = rh_k + h_k * cur_b;
-                    let next_b = {
-                        let s = soft_threshold(z, lambda);
-                        if s == 0.0 {
-                            0.0
+                    work_h_diag.clear();
+                    for &k in &work_cols {
+                        let hk = if use_h_lut {
+                            basis.cols[k].dot_slice_with_lut(&h_lut, &h_word_sums)
                         } else {
-                            s / (h_k + l2).max(1e-12)
+                            basis.cols[k].dot_slice_with_word_sums(&h_vec, &h_word_sums)
+                        };
+                        work_h_diag.push(hk);
+                    }
+                    work_gram.resize(s * s, 0.0);
+                    for a in 0..s {
+                        if a & 31 == 31 {
+                            r.active()?;
                         }
-                    };
-                    let delta = next_b - cur_b;
-                    if delta != 0.0 {
-                        d_beta[k] += delta;
-                        max_delta = max_delta.max(delta.abs());
-                        for &i in idx {
-                            let ii = i as usize;
-                            d_eta[ii] += delta;
-                            r_h[ii] -= h_vec[ii] * delta;
+                        let ka = work_cols[a];
+                        let ha = work_h_diag[a];
+                        work_gram[a * s + a] = ha;
+                        let col_a = &basis.cols[ka];
+                        for b in (a + 1)..s {
+                            let kb = work_cols[b];
+                            let col_b = &basis.cols[kb];
+                            let hab = nested_subset_weight(col_a, col_b, ha, work_h_diag[b])
+                                .unwrap_or_else(|| {
+                                    if use_h_lut {
+                                        dot_bitset_and_lut(
+                                            &col_a.bits,
+                                            &col_b.bits,
+                                            &h_lut,
+                                            &h_word_sums,
+                                        )
+                                    } else {
+                                        dot_bitset_and(
+                                            &col_a.bits,
+                                            &col_b.bits,
+                                            &h_vec,
+                                            &h_word_sums,
+                                            None,
+                                        )
+                                    }
+                                });
+                            work_gram[a * s + b] = hab;
+                            work_gram[b * s + a] = hab;
                         }
                     }
-                    max_abs_b = max_abs_b.max(next_b.abs());
+                    gram_cols.clear();
+                    gram_cols.extend_from_slice(&work_cols);
+                    h_gram_vec.clear();
+                    h_gram_vec.extend_from_slice(&h_vec);
+                    gram_h_sum = h_sum;
+                    gram_valid = true;
+                    gram_reuse_count = 0;
                 }
-                if max_delta <= tol * 0.1 * (1.0 + max_abs_b) {
-                    break;
+
+                let inv_h_sum = 1.0 / gram_h_sum.max(1e-12);
+                d0 = g_sum * inv_h_sum;
+                let inner_tol = (relative * 0.01).clamp(tol * 0.02, 5e-4);
+                let inner_limit = 600usize;
+                let mut sweep = 0usize;
+                while sweep < inner_limit {
+                    if sweep & 63 == 63 {
+                        r.active()?;
+                    }
+                    let mut max_delta = 0.0_f64;
+                    let mut max_abs_b = (intercept + d0).abs();
+                    work_nz.clear();
+                    for a in 0..s {
+                        let cur_b = work_b[a];
+                        let ha = work_h_diag[a];
+                        let grad_a = work_r[a] - ha * d0;
+                        if cur_b == 0.0 && grad_a.abs() <= lambda {
+                            continue;
+                        }
+                        let z = grad_a + ha * cur_b;
+                        let next_b = {
+                            let st = soft_threshold(z, lambda);
+                            if st == 0.0 {
+                                0.0
+                            } else {
+                                st / (ha + l2).max(1e-12)
+                            }
+                        };
+                        let delta = next_b - cur_b;
+                        if delta != 0.0 {
+                            work_b[a] = next_b;
+                            let d_int = -(ha * delta) * inv_h_sum;
+                            d0 += d_int;
+                            max_delta = max_delta.max(delta.abs()).max(d_int.abs());
+                            axpy_sub(&mut work_r[..s], &work_gram[a * s..(a + 1) * s], delta);
+                        }
+                        if next_b != 0.0 {
+                            work_nz.push(a);
+                            max_abs_b = max_abs_b.max(next_b.abs());
+                        }
+                    }
+                    sweep += 1;
+                    if max_delta <= inner_tol * (1.0 + max_abs_b) {
+                        break;
+                    }
+                    if !work_nz.is_empty() && work_nz.len() * 4 < s * 3 {
+                        for _ in 0..12 {
+                            if sweep >= inner_limit {
+                                break;
+                            }
+                            let mut sub_delta = 0.0_f64;
+                            let mut sub_max_b = (intercept + d0).abs();
+                            for &a in &work_nz {
+                                let cur_b = work_b[a];
+                                let ha = work_h_diag[a];
+                                let z = (work_r[a] - ha * d0) + ha * cur_b;
+                                let next_b = {
+                                    let st = soft_threshold(z, lambda);
+                                    if st == 0.0 {
+                                        0.0
+                                    } else {
+                                        st / (ha + l2).max(1e-12)
+                                    }
+                                };
+                                let delta = next_b - cur_b;
+                                if delta != 0.0 {
+                                    work_b[a] = next_b;
+                                    let d_int = -(ha * delta) * inv_h_sum;
+                                    d0 += d_int;
+                                    sub_delta = sub_delta.max(delta.abs()).max(d_int.abs());
+                                    axpy_sub(
+                                        &mut work_r[..s],
+                                        &work_gram[a * s..(a + 1) * s],
+                                        delta,
+                                    );
+                                }
+                                sub_max_b = sub_max_b.max(next_b.abs());
+                            }
+                            sweep += 1;
+                            if sub_delta <= inner_tol * (1.0 + sub_max_b) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let mut h_db_dot = 0.0;
+                for (a, &k) in work_cols.iter().enumerate() {
+                    let db = work_b[a] - work_init_b[a];
+                    d_beta[k] = db;
+                    if db != 0.0 {
+                        h_db_dot += work_h_diag[a] * db;
+                    }
+                }
+                d0 = (g_sum - h_db_dot) * inv_h_sum;
+            } else {
+                gram_valid = false;
+                // Row-space fallback when working set exceeds Gram cap or workspace budget.
+                col_h_diag.resize(work_cols.len(), 0.0);
+                for (pos, &k) in work_cols.iter().enumerate() {
+                    col_h_diag[pos] = basis.cols[k].dot_slice(&h_vec);
+                }
+                r_h.copy_from_slice(&g_vec);
+                for &k in &work_cols {
+                    d_beta[k] = 0.0;
+                }
+                for sweep in 0..16 {
+                    if sweep & 3 == 3 {
+                        r.active()?;
+                    }
+                    let rhs0: f64 = r_h.iter().sum();
+                    let step0 = rhs0 / h_sum.max(1e-12);
+                    if step0 != 0.0 {
+                        d0 += step0;
+                        for (rh, &hi) in r_h.iter_mut().zip(&h_vec) {
+                            *rh -= hi * step0;
+                        }
+                    }
+                    let mut max_delta = step0.abs();
+                    let mut max_abs_b = (intercept + d0).abs();
+                    for (pos, &k) in work_cols.iter().enumerate() {
+                        let rh_k = basis.cols[k].dot_slice(&r_h);
+                        let h_k = col_h_diag[pos];
+                        let cur_b = beta[k] + d_beta[k];
+                        let z = rh_k + h_k * cur_b;
+                        let next_b = {
+                            let st = soft_threshold(z, lambda);
+                            if st == 0.0 {
+                                0.0
+                            } else {
+                                st / (h_k + l2).max(1e-12)
+                            }
+                        };
+                        let delta = next_b - cur_b;
+                        if delta != 0.0 {
+                            d_beta[k] += delta;
+                            max_delta = max_delta.max(delta.abs());
+                            let idx = basis.cols[k].indices.as_deref().expect("active indices");
+                            for &i in idx {
+                                let ii = i as usize;
+                                r_h[ii] -= h_vec[ii] * delta;
+                            }
+                        }
+                        max_abs_b = max_abs_b.max(next_b.abs());
+                    }
+                    if max_delta <= tol * 0.1 * (1.0 + max_abs_b) {
+                        break;
+                    }
+                }
+            }
+            d_eta.fill(d0);
+            for &k in &work_cols {
+                let db = d_beta[k];
+                if db != 0.0 {
+                    let idx = basis.cols[k].indices.as_deref().expect("active indices");
+                    for &i in idx {
+                        d_eta[i as usize] += db;
+                    }
                 }
             }
 
@@ -1902,7 +2589,7 @@ fn solve_logistic_path(
             let mut dir_smooth = -g_sum * d0;
             let mut l1_cur = 0.0;
             let mut l1_next = 0.0;
-            for &k in &active_list {
+            for &k in &work_cols {
                 let db = d_beta[k];
                 if db != 0.0 {
                     let gk = l2 * beta[k] - col_dot_g[k];
@@ -1915,27 +2602,40 @@ fn solve_logistic_path(
             let armijo_slope = if delta_q < 0.0 { 1e-4 * delta_q } else { 0.0 };
             let mut step = 1.0;
             let mut accepted = false;
+            trial_beta.copy_from_slice(&beta);
             for _ in 0..30 {
                 for i in 0..n {
                     trial_eta[i] = eta[i] + step * d_eta[i];
                 }
-                for k in 0..m {
+                for &k in &work_cols {
                     trial_beta[k] = beta[k] + step * d_beta[k];
                 }
                 let trial_obj =
-                    logistic_objective(r.response, &w.values, &trial_eta, &trial_beta, lambda, l2);
+                    logistic_objective(y_pos, w_pos, &trial_eta, &trial_beta, lambda, l2);
                 if trial_obj.is_finite()
                     && trial_obj <= cur_obj + step * armijo_slope + 1e-13 * cur_obj.abs().max(1.0)
                 {
                     intercept += step * d0;
                     eta.copy_from_slice(&trial_eta);
-                    beta.copy_from_slice(&trial_beta);
+                    for &k in &work_cols {
+                        beta[k] = trial_beta[k];
+                    }
+                    if step < 1.0 {
+                        gram_valid = false;
+                    }
                     accepted = true;
                     break;
                 }
                 step *= 0.5;
             }
+            for &k in &work_cols {
+                d_beta[k] = 0.0;
+            }
             if !accepted {
+                if used_reused_gram {
+                    gram_valid = false;
+                    continue;
+                }
                 step_result = Err(Failure::LineSearchStalled);
                 break;
             }
@@ -1980,4 +2680,153 @@ fn solve_logistic_path(
     }
 
     Ok(outcomes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn naive_dot_bits(bits: &[u64], values: &[f64]) -> f64 {
+        let mut sum = 0.0;
+        for (i, &v) in values.iter().enumerate() {
+            if (bits[i >> 6] >> (i & 63)) & 1 != 0 {
+                sum += v;
+            }
+        }
+        sum
+    }
+
+    fn naive_dot_and(a: &[u64], b: &[u64], values: &[f64]) -> f64 {
+        let mut sum = 0.0;
+        for (i, &v) in values.iter().enumerate() {
+            if ((a[i >> 6] & b[i >> 6]) >> (i & 63)) & 1 != 0 {
+                sum += v;
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn nibble_lut_word_sums_and_bitset_dots_match_naive_across_tail_lengths() {
+        for n in [0usize, 1, 3, 4, 5, 63, 64, 65, 127, 128, 129, 191, 192, 193] {
+            let words = n.div_ceil(64);
+            let values: Vec<f64> = (0..n)
+                .map(|i| ((i as f64) * 0.37).sin() + 0.1 * ((i % 7) as f64 - 3.0))
+                .collect();
+            let mut word_sums = Vec::new();
+            let mut lut = Vec::new();
+            fill_word_sums(&values, &mut word_sums);
+            fill_nibble_lut(&values, &mut lut);
+            assert_eq!(word_sums.len(), words);
+            assert_eq!(lut.len(), words * 16);
+
+            // Test empty, full, sparse, dense, and alternating patterns.
+            let patterns: Vec<Vec<u64>> = (0..6)
+                .map(|pat| {
+                    let mut bits = vec![0u64; words];
+                    for i in 0..n {
+                        let on = match pat {
+                            0 => false,
+                            1 => true,
+                            2 => i % 11 == 0,
+                            3 => i % 5 != 0,
+                            4 => i % 2 == 0,
+                            _ => ((i * 37 + 13) % 10) < 7,
+                        };
+                        if on {
+                            bits[i >> 6] |= 1u64 << (i & 63);
+                        }
+                    }
+                    bits
+                })
+                .collect();
+
+            for bits in &patterns {
+                let col = BasisColumn {
+                    feature_a: 0,
+                    cut_a: 0.0,
+                    feature_b: None,
+                    bits: bits.clone(),
+                    weight_sum: 0.0,
+                    nnz: bits.iter().map(|w| w.count_ones() as usize).sum(),
+                    indices: None,
+                };
+                let expected = naive_dot_bits(bits, &values);
+                let got_ws = col.dot_slice_with_word_sums(&values, &word_sums);
+                let got_lut = col.dot_slice_with_lut(&lut, &word_sums);
+                assert!(
+                    (got_ws - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+                    "n={n}: ws={got_ws} expected={expected}"
+                );
+                assert!(
+                    (got_lut - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+                    "n={n}: lut={got_lut} expected={expected}"
+                );
+            }
+
+            for a in &patterns {
+                for b in &patterns {
+                    let expected = naive_dot_and(a, b, &values);
+                    let got_and = dot_bitset_and(a, b, &values, &word_sums, None);
+                    let got_lut = dot_bitset_and_lut(a, b, &lut, &word_sums);
+                    assert!(
+                        (got_and - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+                        "n={n}: and={got_and} expected={expected}"
+                    );
+                    assert!(
+                        (got_lut - expected).abs() <= 1e-12 * (1.0 + expected.abs()),
+                        "n={n}: and_lut={got_lut} expected={expected}"
+                    );
+
+                    // Uniform-weight popcnt path.
+                    let uw = 0.25;
+                    let u_expected = naive_dot_and(a, b, &vec![uw; n]);
+                    let u_got = dot_bitset_and(a, b, &[], &[], Some(uw));
+                    assert!((u_got - u_expected).abs() <= 1e-12 * (1.0 + u_expected.abs()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn axpy_sub_and_nested_subset_weight_match_exact_identities() {
+        for len in [0usize, 1, 3, 4, 5, 7, 8, 17] {
+            let mut dst: Vec<f64> = (0..len).map(|i| 1.5 * i as f64 - 2.0).collect();
+            let src: Vec<f64> = (0..len).map(|i| -0.75 * i as f64 + 0.5).collect();
+            let scale = 1.25;
+            let expected: Vec<f64> = dst
+                .iter()
+                .zip(&src)
+                .map(|(&d, &s)| d - s * scale)
+                .collect();
+            axpy_sub(&mut dst, &src, scale);
+            assert_eq!(dst, expected);
+        }
+
+        let mk = |fa, ca, fb| BasisColumn {
+            feature_a: fa,
+            cut_a: ca,
+            feature_b: fb,
+            bits: Vec::new(),
+            weight_sum: 0.0,
+            nnz: 0,
+            indices: None,
+        };
+        let c1_low = mk(0, 0.2, None);
+        let c1_hi = mk(0, 0.7, None);
+        let c1_other = mk(1, 0.5, None);
+        let c2_a = mk(0, 0.7, Some((1, 0.5)));
+        let c2_b = mk(0, 0.4, Some((1, 0.3)));
+        let c2_cross = mk(0, 0.8, Some((1, 0.2)));
+
+        assert_eq!(nested_subset_weight(&c1_low, &c1_hi, 0.8, 0.3), Some(0.3));
+        assert_eq!(nested_subset_weight(&c1_hi, &c1_low, 0.3, 0.8), Some(0.3));
+        assert_eq!(nested_subset_weight(&c1_low, &c1_other, 0.8, 0.5), None);
+        assert_eq!(nested_subset_weight(&c2_a, &c1_low, 0.2, 0.8), Some(0.2));
+        assert_eq!(nested_subset_weight(&c1_other, &c2_a, 0.5, 0.2), Some(0.2));
+        assert_eq!(nested_subset_weight(&c2_b, &c1_hi, 0.4, 0.3), None);
+        assert_eq!(nested_subset_weight(&c2_a, &c2_b, 0.2, 0.4), Some(0.2));
+        assert_eq!(nested_subset_weight(&c2_b, &c2_a, 0.4, 0.2), Some(0.2));
+        assert_eq!(nested_subset_weight(&c2_a, &c2_cross, 0.2, 0.25), None);
+    }
 }

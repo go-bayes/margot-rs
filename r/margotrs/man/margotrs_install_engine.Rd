@@ -5,7 +5,7 @@
 \title{Download and verify a prebuilt \code{margot-rs} engine binary}
 \usage{
 margotrs_install_engine(
-  version = paste0("v", .margotrs_pkg_version()),
+  version = .margotrs_default_release_tag(),
   dest_dir = .margotrs_default_bin_dir(),
   target = NULL,
   repo = "go-bayes/margot-rs",
@@ -15,9 +15,9 @@ margotrs_install_engine(
 )
 }
 \arguments{
-\item{version}{Release tag to download (for example \code{"v0.9.1"}, or \code{"0.9.1"},
-which is normalised to \code{"v0.9.1"}). Defaults to the installed \code{margotrs}
-package version.}
+\item{version}{Release tag to download (for example \code{"v0.10.0"}, or
+\code{"0.10.0"}, which is normalised to \code{"v0.10.0"}). Defaults to the installed
+\code{margotrs} package's three-part release version.}
 
 \item{dest_dir}{Target directory for the installed executable. Defaults to
 \code{file.path(tools::R_user_dir("margotrs", "cache"), "bin")}.}

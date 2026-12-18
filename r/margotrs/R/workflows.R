@@ -879,16 +879,42 @@
     as.character(jsonlite::toJSON(obj, auto_unbox = TRUE, digits = NA, null = "null"))
   }
 
+  first_cohort_digest <- ""
+  first_fold_digest <- ""
+  for (pr in policy_runs) {
+    s <- pr$summary
+    if (!is.null(s$cohort_digest) && nzchar(as.character(s$cohort_digest))) {
+      first_cohort_digest <- as.character(s$cohort_digest)
+      first_fold_digest <- as.character(.margotrs_or(s$fold_digest, ""))
+      break
+    }
+    if (is.list(s$outcomes) && length(s$outcomes)) {
+      for (oc in s$outcomes) {
+        if (!is.null(oc$cohort_digest) && nzchar(as.character(oc$cohort_digest))) {
+          first_cohort_digest <- as.character(oc$cohort_digest)
+          first_fold_digest <- as.character(.margotrs_or(oc$fold_digest, ""))
+          break
+        }
+      }
+      if (nzchar(first_cohort_digest)) break
+    }
+  }
+
   metadata <- list(
+    contract_version = "1.0.0",
     run_id = run_id,
     engine_version = ver_info$engine_version,
     package_version = .margotrs_pkg_version(),
     estimation_mode = estimation_mode,
     waves = spec$waves,
     outer_folds = as.integer(folds),
+    inner_folds = as.integer(inner_folds),
+    learner_presets = learners$presets,
     n_participants = spec$n_participants,
     independent_units = spec$independent_units,
     sampling_unit = spec$sampling_unit,
+    cohort_digest = first_cohort_digest,
+    fold_digest = first_fold_digest,
     cohort_design_digest = .margotrs_cohort_design_digest(
       spec$participant_ids,
       if (!is.null(spec$weight)) spec$data[[spec$weight]] else NULL,
@@ -930,7 +956,7 @@
   )
 
   manifest <- list(
-    contract_version = "0.5.0",
+    contract_version = "1.0.0",
     run_id = run_id,
     kind = kind,
     estimation_mode = estimation_mode,
@@ -1017,15 +1043,19 @@
 #' \donttest{
 #' if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
 #'   df <- data.frame(
-#'     id = paste0("p", 1:20), w = seq(-1, 1, length.out = 20),
-#'     a1 = rep(0:1, 10), r2 = rep(1L, 20)
+#'     id = paste0("p", 1:40), w = seq(-1, 1, length.out = 40),
+#'     a1 = rep(0:1, 20), r2 = rep(c(1L, 1L, 1L, 1L, 0L), 8)
 #'   )
 #'   spec <- margotrs_lmtp_spec(df, id = "id", exposures = "a1",
 #'                              exposure_domain = 0:1, baseline = "w")
 #'   out <- tempfile("margotrs-pos-")
 #'   pos <- margotrs_lmtp_positivity(
 #'     spec, policies = list(treat = margotrs_lmtp_policy_static(1L)),
-#'     final_mask = "r2", learners = margotrs_lmtp_learners("linear"),
+#'     final_mask = "r2",
+#'     learners = margotrs_lmtp_learners(
+#'       "linear", exposure_preset = "exposure_linear",
+#'       observation_preset = "observation_linear"
+#'     ),
 #'     folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
 #'   )
 #'   print(pos)
@@ -1234,14 +1264,24 @@ margotrs_lmtp_positivity <- function(
 
   run_id <- .margotrs_new_run_id()
   metadata <- list(
+    contract_version = "1.0.0",
     run_id = run_id,
     engine_version = ver_info$engine_version,
     package_version = .margotrs_pkg_version(),
     waves = spec$waves,
     outer_folds = as.integer(folds),
+    inner_folds = as.integer(inner_folds),
+    learner_presets = learners$presets,
     n_participants = spec$n_participants,
     independent_units = spec$independent_units,
     sampling_unit = spec$sampling_unit,
+    cohort_digest = as.character(.margotrs_or(run$summary$cohort_digest, "")),
+    fold_digest = as.character(.margotrs_or(run$summary$fold_digest, "")),
+    cohort_design_digest = .margotrs_cohort_design_digest(
+      spec$participant_ids,
+      if (!is.null(spec$weight)) spec$data[[spec$weight]] else NULL,
+      spec$cluster_ids
+    ),
     policies = names(compiled_policies),
     exposure_type = .margotrs_or(spec$exposure_type, "discrete"),
     exposure_domain = as.integer(exposure_domain),
@@ -1257,7 +1297,7 @@ margotrs_lmtp_positivity <- function(
                              law_store_dir = law_store_dir, checkpoint_dir = checkpoint_dir))
   res <- .margotrs_assemble_positivity(run, metadata = metadata, paths = paths)
   .margotrs_write_manifest(list(
-    contract_version = "0.5.0",
+    contract_version = "1.0.0",
     run_id = run_id,
     kind = "lmtp_positivity",
     status = res$status$overall,
@@ -1337,8 +1377,9 @@ margotrs_lmtp_positivity <- function(
 #' \donttest{
 #' if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
 #'   df <- data.frame(
-#'     id = paste0("p", 1:20), w = seq(-1, 1, length.out = 20),
-#'     a1 = rep(0:1, 10), y = stats::rnorm(20)
+#'     id = paste0("p", 1:40), w = seq(-1, 1, length.out = 40),
+#'     a1 = rep(0:1, 20),
+#'     y = seq(-1, 1, length.out = 40) + rep(c(0, 0.5), 20)
 #'   )
 #'   spec <- margotrs_lmtp_spec(df, id = "id", exposures = "a1",
 #'                              exposure_domain = 0:1, baseline = "w")
@@ -1346,7 +1387,10 @@ margotrs_lmtp_positivity <- function(
 #'   fit <- margotrs_lmtp_paired(
 #'     spec, outcomes = "y", outcome_kinds = c(y = "continuous"),
 #'     policies = list(treat = margotrs_lmtp_policy_static(1L)),
-#'     learners = margotrs_lmtp_learners("linear"),
+#'     learners = margotrs_lmtp_learners(
+#'       "linear", exposure_preset = "exposure_linear",
+#'       observation = list(list(algorithm = "mean"))
+#'     ),
 #'     folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
 #'   )
 #'   margotrs_effects(fit)
@@ -1460,8 +1504,9 @@ margotrs_lmtp_paired <- function(
 #' \donttest{
 #' if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
 #'   df <- data.frame(
-#'     id = paste0("p", 1:20), w = seq(-1, 1, length.out = 20),
-#'     a1 = rep(0:1, 10), y = stats::rnorm(20)
+#'     id = paste0("p", 1:40), w = seq(-1, 1, length.out = 40),
+#'     a1 = rep(0:1, 20),
+#'     y = seq(-1, 1, length.out = 40) + rep(c(0, 0.5), 20)
 #'   )
 #'   spec <- margotrs_lmtp_spec(df, id = "id", exposures = "a1",
 #'                              exposure_domain = 0:1, baseline = "w")
@@ -1469,7 +1514,10 @@ margotrs_lmtp_paired <- function(
 #'   fit <- margotrs_lmtp_policy_mean(
 #'     spec, outcomes = "y", outcome_kinds = c(y = "continuous"),
 #'     policies = list(treat = margotrs_lmtp_policy_static(1L)),
-#'     learners = margotrs_lmtp_learners("linear"),
+#'     learners = margotrs_lmtp_learners(
+#'       "linear", exposure_preset = "exposure_linear",
+#'       observation = list(list(algorithm = "mean"))
+#'     ),
 #'     folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
 #'   )
 #'   margotrs_effects(fit)

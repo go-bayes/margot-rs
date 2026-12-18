@@ -31,6 +31,7 @@ margotrs_contrast(x, ...)
   scale = c("difference", "risk_ratio", "survival_ratio", "event_free_ratio"),
   horizon = NULL,
   allow_degraded = FALSE,
+  bin = NULL,
   ...
 )
 }

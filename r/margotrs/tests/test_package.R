@@ -565,6 +565,9 @@ test_live_workflows <- function(root) {
             nrow(partial_fit$status$failed_outcomes) == 1L,
             identical(partial_fit$status$failed_outcomes$outcome[[1L]], "y_bad"))
   expect_error(margotrs_effects(partial_fit), "allow_partial = TRUE")
+  expect_error(margotrs_eif(partial_fit, outcome = "y_ok", bin = bin), "allow_partial = TRUE")
+  eif_part_ok <- margotrs_eif(partial_fit, outcome = "y_ok", allow_partial = TRUE, bin = bin)
+  stopifnot(inherits(eif_part_ok, "margotrs_eif"), isTRUE(eif_part_ok$partial_batch))
   stopifnot(nrow(margotrs_effects(partial_fit, allow_partial = TRUE)) >= 2L)
 
   # 6. Degraded-law fail-fast default & allow_degraded override
@@ -1240,9 +1243,38 @@ test_live_workflows <- function(root) {
     is.finite(eif_s$point),
     is.finite(eif_s$std_error)
   )
+  # Verify unified v1.0.0 manifest.json contract on disk across all 4 workflows
+  check_manifest_v1 <- function(dir_path, expected_kind) {
+    m <- jsonlite::read_json(file.path(dir_path, "manifest.json"), simplifyVector = FALSE)
+    stopifnot(
+      identical(m$contract_version, "1.0.0"),
+      identical(m$kind, expected_kind),
+      !is.null(m$metadata$inner_folds),
+      is.character(m$metadata$cohort_digest) && nzchar(m$metadata$cohort_digest),
+      is.character(m$metadata$fold_digest) && nzchar(m$metadata$fold_digest),
+      is.character(m$metadata$cohort_design_digest) && nzchar(m$metadata$cohort_design_digest),
+      !is.null(m$metadata$learner_presets)
+    )
+  }
+  check_manifest_v1(file.path(root, "positivity"), "lmtp_positivity")
+  check_manifest_v1(file.path(root, "paired"), "lmtp_paired")
+  check_manifest_v1(file.path(root, "policy_mean"), "lmtp_policy_mean")
+  check_manifest_v1(surv_dir, "lmtp_survival")
+  stopifnot(
+    "unavailable_reasons" %in% names(fit_surv$estimates),
+    "unavailable_reasons" %in% names(fit_surv$restricted_time)
+  )
+  # Survival accessors fail closed on unexpected ... arguments
+  expect_error(margotrs_effects(fit_surv, outcome = "y"), "does not support")
+  expect_error(margotrs_contrast(fit_surv, ref = fit_surv), "does not support")
+  expect_error(margotrs_contrast(fit_surv, conf_level = 0.99), "does not support")
+  expect_error(margotrs_eif(fit_surv, horizon = 2L, estimand = "survival"), "does not support")
+  expect_error(margotrs_diagnostics(fit_surv, bogus = TRUE), "does not support")
+  # Character dispatch to survival margotrs_contrast() with bin = bin works cleanly
+  stopifnot(nrow(margotrs_contrast(surv_dir, scale = "difference", bin = bin)) == 2L)
   expect_error(margotrs_as_lmtp(fit_surv), "margotrs_eif")
-  expect_error(margotrs_as_lmtp_contrast(fit_surv), "not supported for survival")
-  expect_error(margotrs_stage_predictions(fit_surv), "not available for survival")
+  expect_error(margotrs_as_lmtp_contrast(fit_surv), "applies to LMTP fits")
+  expect_error(margotrs_stage_predictions(fit_surv), "not supported for discrete-time survival fits")
   expect_error(margotrs_contrast(fit_p, ref = fit_surv), "cannot contrast")
   if (requireNamespace("ife", quietly = TRUE)) {
     lmtp_s <- margotrs_as_lmtp(eif_s)
@@ -2794,7 +2826,7 @@ test_simultaneous_bands_and_plots <- function() {
   expect_error(margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), id = "id", weight = "w", cluster = "cl", band_draws = 100L, conf_level = 0.999), "too small")
   expect_error(margotrs_curve(sc, df, modifier = "v", at = c(-1, 1), id = "id", weight = "w", cluster = "cl", band_seed = 1e12), "band_seed")
 
-  # Basis-rescaling invariance (Sol P1): scaling one basis column by 1e7 leaves crit_value & rank invariant
+  # Basis-rescaling invariance: scaling one basis column by 1e7 leaves crit_value & rank invariant
   cv_unscaled <- margotrs_curve(
     sc, df, modifier = "v", at = seq(-1.5, 1.5, length.out = 11L),
     basis = function(v) cbind(intercept = rep(1.0, length(v)), lin = v),
@@ -2813,7 +2845,7 @@ test_simultaneous_bands_and_plots <- function() {
     max(abs(cv_unscaled$grid_vcov - cv_scaled$grid_vcov)) < 1e-12
   )
 
-  # Box-Muller normal RNG cache preservation (Sol P1): caller's next rnorm(1) is completely untouched
+  # Box-Muller normal RNG cache preservation: caller's next rnorm(1) is completely untouched
   old_rng <- RNGkind()
   on.exit(suppressWarnings(do.call(RNGkind, as.list(old_rng))), add = TRUE)
   RNGkind("Mersenne-Twister", "Box-Muller", "Rejection")
@@ -2828,7 +2860,7 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(identical(bm_actual, bm_expected))
   suppressWarnings(do.call(RNGkind, as.list(old_rng)))
 
-  # Positional backwards compatibility (Sol P2): allow_partial remains in its original positional slot
+  # Positional backwards compatibility: allow_partial remains in its original positional slot
   tg_pos <- margotrs_targeting(
     sc, df, "pred", seq(0.2, 1.0, by = 0.2), "outcome", NULL, NULL,
     "id", "w", "cl", NULL, NULL, "id", "w", "cl",
@@ -2837,7 +2869,7 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(inherits(tg_pos, "margotrs_targeting"))
 
   # Zero-variance Qini tier with positive TOC variance retains separate unavailable reasons
-  # and must NEVER emit a false singleton [est, est] band (Astra #1, Sol P3)
+  # and must NEVER emit a false singleton [est, est] band
   df_zv <- data.frame(
     id = paste0("z", 1:8),
     w = rep(1.0, 8L),
@@ -2856,9 +2888,9 @@ test_simultaneous_bands_and_plots <- function() {
     is.na(tg_zv$simultaneous_band$toc_unavailable_reasons)
   )
 
-  # High conf_level = 0.999 works out of the box with default band_draws = NULL (Fable #1),
+  # High conf_level = 0.999 works out of the box with default band_draws = NULL,
   # single-coordinate analytic quantile works even with small band_draws, tiny conf_level fails closed,
-  # extreme 1 - 2^-53 stays finite via Sidak fallback, and Sidak caps simulated crit_value (Astra #5, Fable #2)
+  # extreme 1 - 2^-53 stays finite via Sidak fallback, and Sidak caps simulated crit_value
   cv_999 <- margotrs_curve(sc, df, modifier = "v", at = c(-1, 0, 1), basis = "linear",
                            id = "id", weight = "w", cluster = "cl", conf_level = 0.999)
   sidak_3_999 <- stats::qnorm(-expm1(log1p(-0.001) / 3) / 2, lower.tail = FALSE)
@@ -2890,7 +2922,7 @@ test_simultaneous_bands_and_plots <- function() {
     identical(cv_ext$simultaneous_band$method, "sidak_tail_fallback")
   )
 
-  # Extreme outcome rescaling (1e-180) must preserve positive SE and rank (Astra #2)
+  # Extreme outcome rescaling (1e-180) must preserve positive SE and rank
   sc_tiny <- make_sc(df$id, y0 * 1e-180, y1 * 1e-180, df$w, cl = df$cl, sampling_unit = "cluster")
   cv_tiny <- margotrs_curve(sc_tiny, df, modifier = "v", at = c(-1, 0, 1), basis = "linear",
                             id = "id", weight = "w", cluster = "cl", band_draws = 2000L, band_seed = 5L)
@@ -2981,7 +3013,7 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(identical(graphics::par("mfrow"), mfrow_before))
   stopifnot(all(abs(graphics::par("mar") - mar_before) < 1e-12))
 
-  # Opus regression checks: isolated finite curve intervals, single-tier targeting, and policy_mean legend
+  # Regression checks: isolated finite curve intervals, single-tier targeting, and policy_mean legend
   cv_iso <- cv_ns
   keep_iso <- c(5L, 12L)
   cv_iso$grid$ci_low[-keep_iso] <- NA_real_

@@ -20,7 +20,8 @@ margotrs_eif(x, ...)
   allow_degraded = FALSE,
   bin = NULL,
   ...,
-  spec = NULL
+  spec = NULL,
+  allow_partial = FALSE
 )
 
 \method{margotrs_eif}{margotrs_lmtp_survival_fit}(
@@ -35,7 +36,8 @@ margotrs_eif(x, ...)
 \arguments{
 \item{x}{A \code{"margotrs_fit"} object or path to a saved output directory.}
 
-\item{...}{Additional arguments passed to methods.}
+\item{...}{Additional arguments passed to methods (unexpected arguments raise
+an error on survival fits).}
 
 \item{bin}{Optional path to the \code{margot-rs} executable.}
 
@@ -55,15 +57,19 @@ single-arm fits.}
 \item{spec}{Optional original cohort specification for ordinary LMTP fits.
 The fitted design digest must match. Clustered fits require unit-level influence values.}
 
+\item{allow_partial}{Logical scalar (default \code{FALSE}); set \code{TRUE} to allow
+extracting an EIF from a partial batch fit.}
+
 \item{horizon}{Optional single integer horizon for survival fits (defaults
 to the maximum fitted horizon).}
 }
 \value{
 A \code{"margotrs_eif"} list containing atomic \code{eif}, \code{id}, \code{weights},
 \code{point}, \code{std_error}, compatibility digests, and scalar \code{fit_signature}
-(plus \code{horizon} for survival fits). With \code{spec}, \code{baseline_mass} gives each
-independent unit's share of the baseline weight in \code{id} order. The inference
-\code{weights} remain unchanged.
+(plus \code{horizon} for survival fits, where \code{eif} is the unprojected
+cumulative-incidence influence function). With \code{spec}, \code{baseline_mass}
+gives each independent unit's share of the baseline weight in \code{id} order.
+The inference \code{weights} remain unchanged.
 }
 \description{
 Streams only the requested outcome from \code{report.json} via

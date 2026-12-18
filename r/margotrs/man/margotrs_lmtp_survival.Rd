@@ -110,10 +110,10 @@ requested horizons.
 \donttest{
 if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
   df <- data.frame(
-    id = paste0("s", 1:20), w = seq(-1, 1, length.out = 20),
-    a1 = rep(0:1, 10),
-    y1 = rep(c(0L, 0L, 0L, 1L), 5),
-    y2 = rep(c(0L, 1L, 0L, 1L), 5)
+    id = paste0("s", 1:40), w = seq(-1, 1, length.out = 40),
+    a1 = rep(0:1, 20),
+    y1 = rep(c(0L, 0L, 0L, 1L), 10),
+    y2 = rep(c(0L, 1L, 0L, 1L), 10)
   )
   spec <- margotrs_lmtp_survival_spec(
     df, id = "id", events = c("y1", "y2"),
@@ -122,7 +122,10 @@ if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) 
   out <- tempfile("margotrs-surv-")
   fit <- margotrs_lmtp_survival(
     spec, policy = margotrs_lmtp_policy_static(1L),
-    learners = margotrs_lmtp_learners("linear"),
+    learners = margotrs_lmtp_learners(
+      "linear", exposure_preset = "exposure_linear",
+      observation = list(list(algorithm = "mean"))
+    ),
     folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
   )
   margotrs_effects(fit)

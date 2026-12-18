@@ -135,8 +135,9 @@ diagnostics.
 \donttest{
 if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
   df <- data.frame(
-    id = paste0("p", 1:20), w = seq(-1, 1, length.out = 20),
-    a1 = rep(0:1, 10), y = stats::rnorm(20)
+    id = paste0("p", 1:40), w = seq(-1, 1, length.out = 40),
+    a1 = rep(0:1, 20),
+    y = seq(-1, 1, length.out = 40) + rep(c(0, 0.5), 20)
   )
   spec <- margotrs_lmtp_spec(df, id = "id", exposures = "a1",
                              exposure_domain = 0:1, baseline = "w")
@@ -144,7 +145,10 @@ if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) 
   fit <- margotrs_lmtp_paired(
     spec, outcomes = "y", outcome_kinds = c(y = "continuous"),
     policies = list(treat = margotrs_lmtp_policy_static(1L)),
-    learners = margotrs_lmtp_learners("linear"),
+    learners = margotrs_lmtp_learners(
+      "linear", exposure_preset = "exposure_linear",
+      observation = list(list(algorithm = "mean"))
+    ),
     folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
   )
   margotrs_effects(fit)

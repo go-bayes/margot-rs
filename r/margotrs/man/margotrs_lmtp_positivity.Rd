@@ -105,15 +105,19 @@ downstream estimation.
 \donttest{
 if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
   df <- data.frame(
-    id = paste0("p", 1:20), w = seq(-1, 1, length.out = 20),
-    a1 = rep(0:1, 10), r2 = rep(1L, 20)
+    id = paste0("p", 1:40), w = seq(-1, 1, length.out = 40),
+    a1 = rep(0:1, 20), r2 = rep(c(1L, 1L, 1L, 1L, 0L), 8)
   )
   spec <- margotrs_lmtp_spec(df, id = "id", exposures = "a1",
                              exposure_domain = 0:1, baseline = "w")
   out <- tempfile("margotrs-pos-")
   pos <- margotrs_lmtp_positivity(
     spec, policies = list(treat = margotrs_lmtp_policy_static(1L)),
-    final_mask = "r2", learners = margotrs_lmtp_learners("linear"),
+    final_mask = "r2",
+    learners = margotrs_lmtp_learners(
+      "linear", exposure_preset = "exposure_linear",
+      observation_preset = "observation_linear"
+    ),
     folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
   )
   print(pos)

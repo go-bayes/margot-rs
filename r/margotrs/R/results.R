@@ -197,9 +197,12 @@ margotrs_read <- function(path, bin = NULL) {
       has_competing = isTRUE(summary_rep$has_competing),
       trim = as.numeric(.margotrs_or(summary_rep$trim, NA_real_)),
       trim_scope = as.character(.margotrs_or(summary_rep$trim_scope, NA_character_)),
+      outer_folds = as.integer(.margotrs_or(summary_rep$outer_folds, NA_integer_)),
+      inner_folds = as.integer(.margotrs_or(summary_rep$inner_folds, NA_integer_)),
       folds = as.integer(.margotrs_or(summary_rep$outer_folds, NA_integer_)),
-      seed = as.integer(.margotrs_or(summary_rep$root_seed, NA_integer_)),
-      pkg_version = .margotrs_pkg_version()
+      seed = as.numeric(.margotrs_or(summary_rep$root_seed, NA_real_)),
+      engine_version = as.character(.margotrs_or(summary_rep$engine_version, NA_character_)),
+      package_version = .margotrs_pkg_version()
     )
     paths <- list(
       out_dir = dir_path,
@@ -446,14 +449,18 @@ margotrs_diagnostics.margotrs_positivity <- function(x, ...) {
 #'   `cluster_id` (only required for legacy `participant_d`-only cluster reports).
 #' @param allow_degraded Logical scalar (default `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable.
-#' @param ... Additional arguments passed to methods.
+#' @param ... Additional arguments passed to methods (unexpected arguments raise
+#'   an error on survival fits).
 #' @param spec Optional original cohort specification for ordinary LMTP fits.
 #'   The fitted design digest must match. Clustered fits require unit-level influence values.
+#' @param allow_partial Logical scalar (default `FALSE`); set `TRUE` to allow
+#'   extracting an EIF from a partial batch fit.
 #' @return A `"margotrs_eif"` list containing atomic `eif`, `id`, `weights`,
 #'   `point`, `std_error`, compatibility digests, and scalar `fit_signature`
-#'   (plus `horizon` for survival fits). With `spec`, `baseline_mass` gives each
-#'   independent unit's share of the baseline weight in `id` order. The inference
-#'   `weights` remain unchanged.
+#'   (plus `horizon` for survival fits, where `eif` is the unprojected
+#'   cumulative-incidence influence function). With `spec`, `baseline_mass`
+#'   gives each independent unit's share of the baseline weight in `id` order.
+#'   The inference `weights` remain unchanged.
 #' @examples
 #' \donttest{
 #' run_dir <- file.path(tempdir(), "margotrs-run")
@@ -529,8 +536,13 @@ margotrs_eif.character <- function(x, ..., bin = NULL) {
 #' @export
 margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
                                       cluster = NULL, allow_degraded = FALSE,
-                                      bin = NULL, ..., spec = NULL) {
+                                      bin = NULL, ..., spec = NULL,
+                                      allow_partial = FALSE) {
   .margotrs_flag(allow_degraded, "allow_degraded")
+  .margotrs_flag(allow_partial, "allow_partial")
+  if (identical(x$status$overall, "partial") && !allow_partial) {
+    stop("refusing EIF extraction from partial fit without allow_partial = TRUE", call. = FALSE)
+  }
   if (missing(outcome) || !is.character(outcome) || length(outcome) != 1L || is.na(outcome) || !nzchar(outcome)) {
     stop("supply a single outcome name", call. = FALSE)
   }
@@ -687,6 +699,7 @@ margotrs_eif.margotrs_fit <- function(x, outcome, policy = NULL, arm = NULL,
       fit_signature = sig,
       degraded_exposure_laws = as.integer(length(fit$degraded_exposure_laws)),
       degraded_nuisance_laws = as.integer(length(fit$degraded_nuisance_laws)),
+      partial_batch = identical(x$status$overall, "partial"),
       contrast_point = if (!is.null(fit$contrast)) as.numeric(fit$contrast$point) else NULL,
       contrast_se = if (!is.null(fit$contrast)) as.numeric(fit$contrast$standard_error) else NULL,
       risk_ratio_unavailable_reasons = if (!is.null(fit$risk_ratio)) as.character(unlist(fit$risk_ratio$interval_unavailable_reasons)) else character(0)
@@ -1020,8 +1033,8 @@ margotrs_contrast.margotrs_fit <- function(
         } else {
           # catch ONLY typed EIF/interval unavailability; let integrity, binary, and degraded-law errors propagate
           row_eif <- tryCatch({
-            ea <- margotrs_eif(x, outcome = y, policy = p, arm = "shift", allow_degraded = allow_degraded, bin = bin)
-            eb <- margotrs_eif(x, outcome = y, policy = p, arm = "natural", allow_degraded = allow_degraded, bin = bin)
+            ea <- margotrs_eif(x, outcome = y, policy = p, arm = "shift", allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
+            eb <- margotrs_eif(x, outcome = y, policy = p, arm = "natural", allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
             .margotrs_contrast_row_from_eifs(ea, eb, scale = "ratio", conf_level = conf_level)
           }, margotrs_eif_unavailable = function(e) {
             diff_row <- est_df[est_df$policy == p & est_df$outcome == y & est_df$estimand == "difference", , drop = FALSE]
@@ -1161,13 +1174,13 @@ margotrs_contrast.margotrs_fit <- function(
       ref_lbl <- if (ref_is_natural_label) as.character(ref_obj$metadata$reference) else resolved_ref_pol
       row_i <- if (scale == "ratio") {
         tryCatch({
-          ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
-          eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
+          ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
+          eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
           .margotrs_contrast_row_from_eifs(ea, eb, scale = scale, conf_level = conf_level)
         }, margotrs_eif_unavailable = function(e) make_eif_unavail_row(p, y, ref_lbl, conditionMessage(e)))
       } else {
-        ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
-        eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, bin = bin)
+        ea <- margotrs_eif(x, outcome = y, policy = p, arm = arm_x, cluster = cluster, allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
+        eb <- margotrs_eif(ref_obj, outcome = y, policy = resolved_ref_pol, arm = ref_arm, cluster = cluster, allow_degraded = allow_degraded, allow_partial = allow_partial, bin = bin)
         .margotrs_contrast_row_from_eifs(ea, eb, scale = scale, conf_level = conf_level)
       }
       parts[[length(parts) + 1L]] <- row_i

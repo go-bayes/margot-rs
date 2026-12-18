@@ -347,6 +347,10 @@ margotrs_prune_law_store <- function(law_store_dir, dry_run = TRUE, stale_builds
   stop("cannot verify SHA-256 checksum: no sha256sum, shasum, or openssl executable found on PATH", call. = FALSE)
 }
 
+.margotrs_default_release_tag <- function() {
+  paste0("v", sub("^([0-9]+\\.[0-9]+\\.[0-9]+)\\..*$", "\\1", .margotrs_pkg_version()))
+}
+
 #' Download and verify a prebuilt `margot-rs` engine binary
 #'
 #' Downloads the prebuilt `margot-rs` release archive and `SHA256SUMS.txt` from
@@ -357,9 +361,9 @@ margotrs_prune_law_store <- function(law_store_dir, dry_run = TRUE, stale_builds
 #' discovers automatically in future R sessions without setting
 #' `MARGOT_RS_BIN`). Requires no Rust toolchain.
 #'
-#' @param version Release tag to download (for example `"v0.9.1"`, or `"0.9.1"`,
-#'   which is normalised to `"v0.9.1"`). Defaults to the installed `margotrs`
-#'   package version.
+#' @param version Release tag to download (for example `"v0.10.0"`, or
+#'   `"0.10.0"`, which is normalised to `"v0.10.0"`). Defaults to the installed
+#'   `margotrs` package's three-part release version.
 #' @param dest_dir Target directory for the installed executable. Defaults to
 #'   `file.path(tools::R_user_dir("margotrs", "cache"), "bin")`.
 #' @param target Optional release target triple (`"aarch64-apple-darwin"`,
@@ -385,7 +389,7 @@ margotrs_prune_law_store <- function(law_store_dir, dry_run = TRUE, stale_builds
 #' }
 #' @export
 margotrs_install_engine <- function(
-  version = paste0("v", .margotrs_pkg_version()),
+  version = .margotrs_default_release_tag(),
   dest_dir = .margotrs_default_bin_dir(),
   target = NULL,
   repo = "go-bayes/margot-rs",

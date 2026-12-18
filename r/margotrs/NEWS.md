@@ -1,3 +1,13 @@
+# margotrs 0.10.0.9000 (v1.0.0 API Freeze Preparation)
+
+* **Breaking pre-`v1.0.0` API unifications:**
+  * **Default outcome learner preset:** `margotrs_lmtp_learners()` now defaults to `preset = "five_fam_xbart"` (matching empirical validation guidance).
+  * **Consistent workflow argument order:** `trim_scope` now immediately follows `trim` across all four workflow entry points (`margotrs_lmtp_positivity()`, `margotrs_lmtp_paired()`, `margotrs_lmtp_policy_mean()`, and `margotrs_lmtp_survival()`), and `final_mask` immediately follows `policies` in `margotrs_lmtp_positivity()`.
+  * **Unified survival output and EIF contracts:** Survival `estimates` and `restricted_time` tables now use `std_error`, `se_scale` (`"identity"` or `"log"`), `conf_level`, `ci_low`, `ci_high`, `interval_status`, and `unavailable_reasons` (replacing `se` and `log_se`). `margotrs_eif()` on `"margotrs_lmtp_survival_fit"` now streams via `margot-rs inspect --format json --include-eif` and returns a `"margotrs_eif"` S3 object (extracting the unprojected cumulative-incidence influence function) compatible with `margotrs_as_lmtp()`.
+  * **Fail-closed survival and partial-fit guards:** Survival S3 accessors (`margotrs_effects()`, `margotrs_contrast()`, `margotrs_diagnostics()`, `margotrs_eif()`) now reject unexpected `...` arguments (such as `ref`, `conf_level`, or `estimand`) instead of silently ignoring them. `margotrs_eif()` and `margotrs_as_lmtp()` now require `allow_partial = TRUE` on partial batch fits.
+  * **Engine version floor & manifest unification:** Minimum compatible engine version is now `margot-rs >= 0.10.0` (verified by `margotrs_version()$compatible`). All four workflows now stamp `contract_version = "1.0.0"` in `manifest.json` with consistent `inner_folds`, `cohort_digest`, `fold_digest`, `cohort_design_digest`, and `learner_presets` metadata, and survival accepts `seed` across `[0, 2^53 - 1]`.
+* **CRAN & r-universe packaging readiness:** Added runnable `@examples` across all 41 manual topics (offline constructors run directly; engine workflows guard on `margotrs_version()$compatible`), added `.Rbuildignore` and `cran-comments.md`, added the Díaz et al. (2023) DOI to `DESCRIPTION`, removed the unused symlink under `tests/fixtures/`, and normalised file permissions.
+
 # margotrs 0.10.0
 
 * **35 exports + 6 base-R S3 `plot()` methods (zero new external dependencies):**

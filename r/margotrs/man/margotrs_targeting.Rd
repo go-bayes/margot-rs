@@ -114,10 +114,11 @@ Must be named.}
 \item{direction}{\code{"higher"} (default: higher outcomes are beneficial) or
 \code{"lower"} (lower outcomes are beneficial, e.g. mortality or cumulative
 incidence; Qini and TOC are oriented so positive values indicate greater
-harm reduction in top-priority tiers, and when \code{score_scale = "outcome"},
-more negative predicted contrasts are prioritised first and numeric
-\code{cutpoints} are non-decreasing thresholds \code{score <= cutpoint}). Must be
-named.}
+harm reduction in top-priority tiers. When \code{score_scale = "outcome"}, more
+negative predicted contrasts are prioritised first and numeric \code{cutpoints}
+are non-decreasing thresholds \code{score <= cutpoint}; when
+\code{score_scale = "rank"}, rank scores remain higher = higher priority). Must
+be named.}
 
 \item{na_action}{\code{"fail"} (default) refuses missing \code{score} values; \code{"omit"}
 drops participants with missing (\code{NA}) \code{score} values after full-cohort
@@ -127,9 +128,12 @@ subpopulation. Must be named.}
 \value{
 An object of class \code{"margotrs_targeting"} containing \code{qini}, \code{toc},
 \code{simultaneous_band}, \code{calibration}, \code{mspe_reduction}, \code{marginal_leverage},
-\code{top_leverage_units}, \code{reconciliation}, and \code{metadata}. In \code{toc}, the
-columns \code{toc_max_unit_variance_share}, \code{toc_top_1pct_variance_share} and
-\code{toc_variance_n_eff} describe the targeting operator characteristic.
+\code{top_leverage_units} (\code{unit_id} holds participant or cluster identifiers
+and must not be published), \code{reconciliation}, and \code{metadata}. In \code{toc},
+the columns \code{toc_max_unit_variance_share}, \code{toc_top_1pct_variance_share}
+and \code{toc_variance_n_eff} describe the targeting operator characteristic;
+\code{toc_interval_status} and \code{qini_interval_status} report separate
+availability when only one ordinate has zero estimated standard error.
 The corresponding columns without the \code{toc_} prefix describe the Qini ordinate.
 }
 \description{

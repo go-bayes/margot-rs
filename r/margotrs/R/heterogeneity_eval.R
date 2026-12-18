@@ -340,9 +340,12 @@ print.margotrs_cluster_split <- function(x, ...) {
 #' @param assign Single column name in `data` containing fixed binary policy
 #'   assignments (`0`/`1`, `FALSE`/`TRUE`, or `"control"`/`"treated"`, with no
 #'   missing values).
-#' @param threshold Single finite numeric benefit threshold subtracted from the
-#'   treated reward before weighting (default `0`). Pass a frozen numeric value
-#'   (for example `dev_scores$marginal_point` or `ev$threshold$value`).
+#' @param threshold Single finite numeric benefit threshold in benefit units
+#'   (default `0`). Under `direction = "higher"`, `threshold` is subtracted from
+#'   the treated arm reward (`dev_scores$marginal_point` for a development-ATE
+#'   threshold); under `direction = "lower"`, positive `threshold` is the
+#'   minimum required risk/harm reduction and enters `values$net_value` as added
+#'   harm (`-dev_scores$marginal_point` for a development-ATE threshold).
 #' @param threshold_source Optional single non-empty character label recording
 #'   how `threshold` was specified (for example `"fixed"` or `"development_ate"`);
 #'   defaults to `"zero"` when `threshold == 0` and `"fixed"` otherwise.
@@ -371,11 +374,16 @@ print.margotrs_cluster_split <- function(x, ...) {
 #' @param direction `"higher"` (default: higher outcomes are beneficial) or
 #'   `"lower"` (lower outcomes are beneficial, e.g. mortality or cumulative
 #'   incidence; `values$gross_value` and `values$net_value` remain on the
-#'   outcome's natural scale while paired gains and `between_leaf_contrast` are
-#'   oriented so positive values favour the policy rule). Must be named.
+#'   outcome's natural scale with positive `threshold` entering `net_value` as
+#'   added harm, while paired gains and `between_leaf_contrast` are oriented in
+#'   benefit units so positive values favour the policy rule). Must be named.
 #' @return An object of class `"margotrs_policy_value"` containing `values`,
-#'   `comparisons`, `between_leaf_contrast`, `marginal_leverage`,
-#'   `top_leverage_units`, `reconciliation`, and `metadata`.
+#'   `comparisons`, `between_leaf_contrast` (cluster-sandwich estimate of
+#'   \eqn{E[B \mid \pi=1] - E[B \mid \pi=0]} in benefit units; tests leaf
+#'   heterogeneity, not whether the rule beats universal comparators),
+#'   `marginal_leverage`, `top_leverage_units` (`unit_id` holds participant or
+#'   cluster identifiers and must not be published), `reconciliation`, and
+#'   `metadata`.
 #' @examples
 #' \donttest{
 #' run_dir <- file.path(tempdir(), "margotrs-scores-run")
@@ -638,12 +646,7 @@ margotrs_policy_value.default <- function(
       )
     }
   }
-  top_lev_df <- if (length(top_lev_parts)) {
-    df_l <- do.call(rbind, top_lev_parts); rownames(df_l) <- NULL; df_l
-  } else {
-    data.frame(section = character(0), target = character(0), unit_id = character(0),
-               variance_share = numeric(0), stringsAsFactors = FALSE)
-  }
+  top_lev_df <- .margotrs_bind_top_leverage(top_lev_parts)
 
   marg_lev <- .margotrs_marginal_leverage(aligned, base_avail)
   delta_gap <- (est_cmp[[1L]] - est_cmp[[2L]]) - (theta_B - threshold)
@@ -709,18 +712,26 @@ print.margotrs_policy_value <- function(x, ...) {
       "  verified = ", x$reconciliation$input_verified, "\n", sep = "")
   print(x$values[, c("policy", "treated_share", "gross_value", "net_value", "std_error", "ci_low", "ci_high", "interval_status"), drop = FALSE],
         row.names = FALSE)
+  if (identical(m$direction, "lower")) {
+    cat("  (values on outcome scale, lower is better; gains are benefit-oriented, positive favours rule)\n")
+  }
   cat("\nPaired net-value gains:\n")
   print(x$comparisons[, c("comparison", "estimate", "std_error", "ci_low", "ci_high", "p_value", "max_unit_variance_share", "interval_status"), drop = FALSE],
         row.names = FALSE)
   blc <- x$between_leaf_contrast
   if (!is.null(blc) && nrow(blc) > 0L) {
+    unver_note <- if (identical(m$disjointness, "verified_ids_clusters")) {
+      ""
+    } else {
+      " (conditional on a fixed rule; not verified held-out)"
+    }
     cat("\nBetween-leaf contrast (treated_leaf - control_leaf): ",
         if (is.finite(blc$estimate[[1L]])) format(blc$estimate[[1L]], digits = 5L) else "NA",
         if (is.finite(blc$std_error[[1L]])) {
           paste0(" (SE ", format(blc$std_error[[1L]], digits = 4L),
                  ", p = ", format(blc$p_value[[1L]], digits = 4L), ")")
         } else "",
-        " [", blc$interval_status[[1L]], "]\n", sep = "")
+        " [", blc$interval_status[[1L]], "]", unver_note, "\n", sep = "")
   }
   invisible(x)
 }
@@ -841,19 +852,23 @@ print.margotrs_policy_value <- function(x, ...) {
 #' @param direction `"higher"` (default: higher outcomes are beneficial) or
 #'   `"lower"` (lower outcomes are beneficial, e.g. mortality or cumulative
 #'   incidence; Qini and TOC are oriented so positive values indicate greater
-#'   harm reduction in top-priority tiers, and when `score_scale = "outcome"`,
-#'   more negative predicted contrasts are prioritised first and numeric
-#'   `cutpoints` are non-decreasing thresholds `score <= cutpoint`). Must be
-#'   named.
+#'   harm reduction in top-priority tiers. When `score_scale = "outcome"`, more
+#'   negative predicted contrasts are prioritised first and numeric `cutpoints`
+#'   are non-decreasing thresholds `score <= cutpoint`; when
+#'   `score_scale = "rank"`, rank scores remain higher = higher priority). Must
+#'   be named.
 #' @param na_action `"fail"` (default) refuses missing `score` values; `"omit"`
 #'   drops participants with missing (`NA`) `score` values after full-cohort
 #'   reconciliation and evaluates targeting on the complete-score
 #'   subpopulation. Must be named.
 #' @return An object of class `"margotrs_targeting"` containing `qini`, `toc`,
 #'   `simultaneous_band`, `calibration`, `mspe_reduction`, `marginal_leverage`,
-#'   `top_leverage_units`, `reconciliation`, and `metadata`. In `toc`, the
-#'   columns `toc_max_unit_variance_share`, `toc_top_1pct_variance_share` and
-#'   `toc_variance_n_eff` describe the targeting operator characteristic.
+#'   `top_leverage_units` (`unit_id` holds participant or cluster identifiers
+#'   and must not be published), `reconciliation`, and `metadata`. In `toc`,
+#'   the columns `toc_max_unit_variance_share`, `toc_top_1pct_variance_share`
+#'   and `toc_variance_n_eff` describe the targeting operator characteristic;
+#'   `toc_interval_status` and `qini_interval_status` report separate
+#'   availability when only one ordinate has zero estimated standard error.
 #'   The corresponding columns without the `toc_` prefix describe the Qini ordinate.
 #' @examples
 #' \donttest{
@@ -959,7 +974,7 @@ margotrs_targeting.default <- function(
     if (!is.null(dev_data) && is.data.frame(dev_data) && score %in% names(dev_data)) {
       message(
         "margotrs_targeting(): cutpoints = NULL produces descriptive evaluation-quantile tiers; ",
-        "pass cutpoints = 'development' to compute fixed-cutpoint tier CIs and simultaneous bands from dev_data."
+        "pass cutpoints = 'development' to fix tier cutpoints at dev_data quantiles and obtain tier CIs and simultaneous bands."
       )
     }
     cut_source <- "evaluation_quantile"
@@ -1091,7 +1106,10 @@ margotrs_targeting.default <- function(
     a_ord <- rep.int(a_g, grp_len)
     G_ord <- rep.int(G_g, grp_len)
     phi_ord <- p_ord * (a_ord * y_ord + G_ord - 2.0 * psi_hat)
-    u_qini <- .margotrs_cluster_sum(phi_ord, cl_int[ord], g_units, n_obs)
+    # Restore original observation order before cluster aggregation so unit IDs align
+    phi_orig <- numeric(n_obs)
+    phi_orig[ord] <- phi_ord
+    u_qini <- .margotrs_cluster_sum(phi_orig, cl_int, g_units, n_obs)
     u_qini_mat <- matrix(u_qini, ncol = 1L)
 
     st_q <- .margotrs_het_status_vec(sc, g_units, base_available = base_avail)
@@ -1174,8 +1192,12 @@ margotrs_targeting.default <- function(
       qini_band_low = rep(NA_real_, m_q), qini_band_high = rep(NA_real_, m_q),
       interval_type = rep("descriptive_evaluation_quantile", m_q),
       interval_status = rep("unavailable", m_q),
+      toc_interval_status = rep("unavailable", m_q),
+      qini_interval_status = rep("unavailable", m_q),
       engine_interval_status = rep(sc$engine_interval_status, m_q),
       unavailable_reasons = rep("evaluation_quantile_cutpoints", m_q),
+      toc_unavailable_reasons = rep("evaluation_quantile_cutpoints", m_q),
+      qini_unavailable_reasons = rep("evaluation_quantile_cutpoints", m_q),
       toc_max_unit_variance_share = rep(NA_real_, m_q),
       max_unit_variance_share = rep(NA_real_, m_q),
       toc_top_1pct_variance_share = rep(NA_real_, m_q),
@@ -1240,14 +1262,15 @@ margotrs_targeting.default <- function(
         special_reason[[m]] <- "full_cohort_tier"
       } else {
         A <- as.numeric(in_tm)
-        mu_A <- sum(w_share[in_tm] * B[in_tm]) / p_m
-        toc_m <- mu_A - theta_B
+        # Compute toc_m from centred y so constant scores produce exact 0 without dust
+        toc_m <- sum(w_share[in_tm] * y[in_tm]) / p_m
+        mu_A <- theta_B + toc_m
         qini_m <- p_m * toc_m
         toc_out[[m]] <- toc_m
         qini_ord_out[[m]] <- qini_m
         active_cols <- c(active_cols, m)
         d_ba <- numeric(n_obs)
-        d_ba[in_tm] <- .margotrs_center_num(B[in_tm], mu_A)
+        d_ba[in_tm] <- .margotrs_center_num(y[in_tm], toc_m)
         psi_toc_list[[length(psi_toc_list) + 1L]] <- w_share * ((d_ba / p_m) - y)
         psi_qini_list[[length(psi_qini_list) + 1L]] <- w_share * .margotrs_center_num((A - p_m) * y, qini_m)
       }
@@ -1297,8 +1320,12 @@ margotrs_targeting.default <- function(
       qini_band_low = band_qo$band_low, qini_band_high = band_qo$band_high,
       interval_type = rep("pointwise_fixed_tier", m_q),
       interval_status = st_comb$status,
+      toc_interval_status = st_toc$status,
+      qini_interval_status = st_qo$status,
       engine_interval_status = rep(sc$engine_interval_status, m_q),
       unavailable_reasons = st_comb$reasons,
+      toc_unavailable_reasons = st_toc$reasons,
+      qini_unavailable_reasons = st_qo$reasons,
       # unprefixed shares retain their historical Qini meaning
       toc_max_unit_variance_share = lev_toc$max_unit_variance_share,
       max_unit_variance_share = lev_qo$max_unit_variance_share,
@@ -1478,14 +1505,19 @@ margotrs_targeting.default <- function(
       )
     }
   }
-  top_lev_df <- if (length(top_lev_parts)) {
-    df_l <- do.call(rbind, top_lev_parts); rownames(df_l) <- NULL; df_l
-  } else {
-    data.frame(section = character(0), target = character(0), unit_id = character(0),
-               variance_share = numeric(0), stringsAsFactors = FALSE)
-  }
+  top_lev_df <- .margotrs_bind_top_leverage(top_lev_parts)
 
-  marg_lev <- .margotrs_marginal_leverage(aligned, aligned$n_clusters >= 2L && !identical(sc$engine_interval_status, "unavailable"))
+  if (missing_n > 0L) {
+    u_marg_sub <- .margotrs_cluster_sum(w_share * .margotrs_center_num(S, theta_hat), cl_int, g_units, n_obs)
+    lev_m_sub <- .margotrs_leverage_mat(matrix(u_marg_sub, ncol = 1L), if (base_avail) g_units else 0L)
+    marg_lev <- list(
+      max_unit_variance_share = lev_m_sub$max_unit_variance_share[[1L]],
+      top_1pct_variance_share = lev_m_sub$top_1pct_variance_share[[1L]],
+      variance_n_eff = lev_m_sub$variance_n_eff[[1L]]
+    )
+  } else {
+    marg_lev <- .margotrs_marginal_leverage(aligned, base_avail)
+  }
 
   structure(
     list(

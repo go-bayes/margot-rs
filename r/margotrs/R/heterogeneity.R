@@ -369,28 +369,18 @@ margotrs_scores.character <- function(x, ..., bin = NULL) {
 }
 
 .margotrs_survival_policy_def <- function(fit, proj, arm_key) {
-  # Prefer canonical data-independent manifest policy definitions; avoid cohort-specific
-  # continuous-shift digest strings in report policy_descriptions (which differ across splits).
+  # Prefer canonical data-independent manifest policy definitions; legacy survival
+  # manifests without canonical definitions return NA so cross-version checks do not
+  # falsely reject identical policies.
   if (identical(arm_key, "natural")) {
     md <- fit$metadata$reference_definition
-    if (!is.null(md) && length(md) == 1L && !is.na(md) && nzchar(as.character(md))) {
-      return(as.character(md))
-    }
   } else {
     md <- fit$metadata$policy_definition
-    if (!is.null(md) && length(md) == 1L && !is.na(md) && nzchar(as.character(md))) {
-      return(as.character(md))
-    }
   }
-  pdesc <- proj$policy_descriptions
-  if (is.null(pdesc)) return(NA_character_)
-  raw <- pdesc[[arm_key]]
-  if (is.null(raw) || is.na(raw)) return(NA_character_)
-  raw_chr <- as.character(raw)
-  if (grepl("digest|participants|continuous_shift", raw_chr, ignore.case = TRUE)) {
-    return(NA_character_)
+  if (!is.null(md) && length(md) == 1L && !is.na(md) && nzchar(as.character(md))) {
+    return(as.character(md))
   }
-  raw_chr
+  NA_character_
 }
 
 #' @rdname margotrs_scores
@@ -1225,12 +1215,20 @@ print.margotrs_scores <- function(x, ...) {
   st
 }
 
+.margotrs_bind_top_leverage <- function(parts) {
+  if (!length(parts)) {
+    return(data.frame(
+      section = character(0), target = character(0), unit_id = character(0),
+      variance_share = numeric(0), stringsAsFactors = FALSE
+    ))
+  }
+  df <- do.call(rbind, parts)
+  rownames(df) <- NULL
+  df
+}
+
 .margotrs_top_leverage_units <- function(U_mat, cl_int, cluster_id, labels, section = NA_character_, top_n = 5L) {
-  empty_df <- data.frame(
-    section = character(0), target = character(0), unit_id = character(0),
-    variance_share = numeric(0), stringsAsFactors = FALSE
-  )
-  if (!is.matrix(U_mat) || !nrow(U_mat) || !ncol(U_mat)) return(empty_df)
+  if (!is.matrix(U_mat) || !nrow(U_mat) || !ncol(U_mat)) return(.margotrs_bind_top_leverage(list()))
   u_map <- cluster_id[!duplicated(cl_int)]
   u_keys <- cl_int[!duplicated(cl_int)]
   rn <- rownames(U_mat)
@@ -1262,13 +1260,10 @@ print.margotrs_scores <- function(x, ...) {
       )
     }
   }
-  if (!length(out)) return(empty_df)
-  df <- do.call(rbind, out)
-  rownames(df) <- NULL
-  df
+  .margotrs_bind_top_leverage(out)
 }
 
-.margotrs_subgroup_omnibus_test <- function(coef, vcov, sc, n_cl_g, base_avail) {
+.margotrs_subgroup_omnibus_test <- function(coef, U_scaled, g_units, sc, n_cl_g, base_avail) {
   k <- length(coef)
   null_label <- if (identical(sc$estimand, "policy_mean")) "equal_subgroup_policy_means" else "equal_subgroup_effects"
   make_unavail <- function(reason) {
@@ -1276,14 +1271,25 @@ print.margotrs_scores <- function(x, ...) {
          p_value = NA_real_, status = "unavailable", unavailable_reasons = reason)
   }
   min_cl <- if (length(n_cl_g)) min(n_cl_g) else 0L
-  if (!base_avail || min_cl < 2L) {
+  if (!base_avail || g_units < 2L || min_cl < 2L) {
     reasons <- unique(c(sc$interval_unavailable_reasons, if (min_cl < 2L) "causal_interval_unavailable_too_few_units"))
     return(make_unavail(if (length(reasons)) paste(reasons, collapse = "; ") else "engine_interval_unavailable"))
   }
   if (k < 2L) return(make_unavail("fewer_than_two_subgroups"))
   C_mat <- cbind(-1.0, diag(k - 1L))
   delta <- drop(C_mat %*% coef)
-  V_c <- C_mat %*% vcov %*% t(C_mat)
+  # Form restriction influences directly to prevent catastrophic cancellation in C V C'
+  U_c <- U_scaled %*% t(C_mat)
+  u_scale <- max(abs(U_scaled))
+  c_scale <- max(abs(coef))
+  ref_scale <- max(if (is.finite(u_scale)) u_scale else 0.0, if (is.finite(c_scale)) c_scale else 0.0)
+  for (j in seq_len(ncol(U_c))) {
+    col_mx <- max(abs(U_c[, j]))
+    if (!is.finite(col_mx) || (ref_scale > 0 && col_mx <= 1e-13 * ref_scale) || col_mx == 0) {
+      return(make_unavail("singular_restriction_covariance"))
+    }
+  }
+  V_c <- (g_units / (g_units - 1)) * crossprod(U_c)
   V_c <- 0.5 * (V_c + t(V_c))
   if (any(!is.finite(V_c))) return(make_unavail("non_finite_restriction_covariance"))
   eg <- eigen(V_c, symmetric = TRUE)
@@ -1690,8 +1696,12 @@ print.margotrs_scores <- function(x, ...) {
 #'   bands (default `1L`); caller RNG state and normal cache are untouched.
 #'   Must be named.
 #' @return An object of class `"margotrs_subgroups"` containing `groups`,
-#'   `contrasts`, `vcov`, `omnibus_test`, `simultaneous_band`,
-#'   `top_leverage_units`, `reconciliation`, and `metadata`.
+#'   `contrasts`, `vcov`, `omnibus_test` (asymptotic cluster-robust Wald
+#'   \eqn{\chi^2_{K-1}} test of equal subgroup effects, without small-sample
+#'   correction when few units appear in a subgroup), `simultaneous_band`,
+#'   `top_leverage_units` (top variance-contributing units per estimate;
+#'   `unit_id` holds participant or cluster identifiers and must not be
+#'   published), `reconciliation`, and `metadata`.
 #' @examples
 #' \donttest{
 #' run_dir <- file.path(tempdir(), "margotrs-scores-run")
@@ -1862,7 +1872,7 @@ margotrs_subgroups.default <- function(
   vcov_out <- proj$vcov
   if (!base_avail) vcov_out[, ] <- NA_real_ else if (any(n_cl_g < 2L)) { bad <- which(n_cl_g < 2L); vcov_out[bad, ] <- NA_real_; vcov_out[, bad] <- NA_real_ }
 
-  omnibus <- .margotrs_subgroup_omnibus_test(unname(proj$coef), proj$vcov, sc, n_cl_g, base_avail)
+  omnibus <- .margotrs_subgroup_omnibus_test(unname(proj$coef), proj$U_scaled, g_units, sc, n_cl_g, base_avail)
   top_lev_parts <- list()
   if (base_avail) {
     ok_g <- which(n_cl_g >= 2L)
@@ -1882,12 +1892,7 @@ margotrs_subgroups.default <- function(
       }
     }
   }
-  top_lev_df <- if (length(top_lev_parts)) {
-    df_l <- do.call(rbind, top_lev_parts); rownames(df_l) <- NULL; df_l
-  } else {
-    data.frame(section = character(0), target = character(0), unit_id = character(0),
-               variance_share = numeric(0), stringsAsFactors = FALSE)
-  }
+  top_lev_df <- .margotrs_bind_top_leverage(top_lev_parts)
 
   sim_band <- list(
     method = band_g$method,
@@ -2122,7 +2127,9 @@ print.margotrs_subgroups <- function(x, ...) {
 #'   subpopulation. Must be named.
 #' @return An object of class `"margotrs_curve"` containing `grid`, `grid_vcov`,
 #'   `contrasts`, `coefficients`, `vcov`, `constancy_test`, `simultaneous_band`,
-#'   `top_leverage_units`, `condition_number`, `reconciliation`, and `metadata`.
+#'   `top_leverage_units` (top variance-contributing units per grid point and
+#'   contrast; `unit_id` holds participant or cluster identifiers and must not
+#'   be published), `condition_number`, `reconciliation`, and `metadata`.
 #' @examples
 #' \donttest{
 #' run_dir <- file.path(tempdir(), "margotrs-scores-run")
@@ -2388,12 +2395,7 @@ margotrs_curve.default <- function(
       }
     }
   }
-  top_lev_df <- if (length(top_lev_parts)) {
-    df_l <- do.call(rbind, top_lev_parts); rownames(df_l) <- NULL; df_l
-  } else {
-    data.frame(section = character(0), target = character(0), unit_id = character(0),
-               variance_share = numeric(0), stringsAsFactors = FALSE)
-  }
+  top_lev_df <- .margotrs_bind_top_leverage(top_lev_parts)
 
   sim_band <- list(
     method = band_grid$method,

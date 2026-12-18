@@ -103,7 +103,9 @@ subpopulation. Must be named.}
 \value{
 An object of class \code{"margotrs_curve"} containing \code{grid}, \code{grid_vcov},
 \code{contrasts}, \code{coefficients}, \code{vcov}, \code{constancy_test}, \code{simultaneous_band},
-\code{top_leverage_units}, \code{condition_number}, \code{reconciliation}, and \code{metadata}.
+\code{top_leverage_units} (top variance-contributing units per grid point and
+contrast; \code{unit_id} holds participant or cluster identifiers and must not
+be published), \code{condition_number}, \code{reconciliation}, and \code{metadata}.
 }
 \description{
 Estimates the weighted least-squares projection of participant-level

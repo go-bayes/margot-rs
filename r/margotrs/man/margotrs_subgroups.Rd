@@ -86,8 +86,12 @@ Must be named.}
 }
 \value{
 An object of class \code{"margotrs_subgroups"} containing \code{groups},
-\code{contrasts}, \code{vcov}, \code{omnibus_test}, \code{simultaneous_band},
-\code{top_leverage_units}, \code{reconciliation}, and \code{metadata}.
+\code{contrasts}, \code{vcov}, \code{omnibus_test} (asymptotic cluster-robust Wald
+\eqn{\chi^2_{K-1}} test of equal subgroup effects, without small-sample
+correction when few units appear in a subgroup), \code{simultaneous_band},
+\code{top_leverage_units} (top variance-contributing units per estimate;
+\code{unit_id} holds participant or cluster identifiers and must not be
+published), \code{reconciliation}, and \code{metadata}.
 }
 \description{
 Computes weighted subgroup policy effects (or single-arm policy means) and

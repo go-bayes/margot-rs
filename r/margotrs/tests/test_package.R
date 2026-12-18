@@ -3386,11 +3386,13 @@ test_heterogeneity_v011_hardening <- function() {
     identical(pv_one$between_leaf_contrast$interval_status[[1L]], "unavailable"),
     identical(pv_one$between_leaf_contrast$unavailable_reasons[[1L]], "single_assigned_leaf")
   )
-  # Honest print label: unverified omits "held-out"; verified_ids_clusters includes "held-out"
-  pv_unv_txt <- paste(capture.output(print(pv_lo)), collapse = "\n")
-  stopifnot(!grepl("held-out", pv_unv_txt, fixed = TRUE),
+  # Honest print label: unverified omits "held-out" in header and flags between-leaf note
+  pv_unv_lines <- capture.output(print(pv_lo))
+  pv_unv_txt <- paste(pv_unv_lines, collapse = "\n")
+  stopifnot(!grepl("held-out", pv_unv_lines[[1L]], fixed = TRUE),
             grepl("direction = lower", pv_unv_txt, fixed = TRUE),
-            grepl("Between-leaf contrast", pv_unv_txt, fixed = TRUE))
+            grepl("values on outcome scale", pv_unv_txt, fixed = TRUE),
+            grepl("not verified held-out", pv_unv_txt, fixed = TRUE))
 
   # Build cluster-disjoint dev split for verified held-out checks & survival_meta guards
   dev_cl <- rep(sprintf("d%03d", seq_len(20L)), each = 3L)
@@ -3517,13 +3519,85 @@ test_heterogeneity_v011_hardening <- function() {
                           dev_id = "id", dev_weight = "w", dev_cluster = "cl"),
     "both be survival scores"
   )
-  # Legacy cohort-digest policy_descriptions falls back to NA_character_
+  # Legacy survival policy_descriptions always falls back to NA_character_ (no false JSON mismatch)
   spdef <- get(".margotrs_survival_policy_def", envir = asNamespace("margotrs"))
   fake_legacy_fit <- list(metadata = list())
-  fake_proj <- list(policy_descriptions = list(shift = "streamed_continuous_policy(cohort_digest=abc123, n=500)"))
-  stopifnot(is.na(spdef(fake_legacy_fit, fake_proj, "shift")))
+  fake_proj <- list(policy_descriptions = list(shift = "streamed_continuous_policy(cohort_digest=abc123, n=500)",
+                                               policy = "static(1)"))
+  stopifnot(is.na(spdef(fake_legacy_fit, fake_proj, "shift")),
+            is.na(spdef(fake_legacy_fit, fake_proj, "policy")))
   fake_new_fit <- list(metadata = list(policy_definition = "{\"type\":\"shift\",\"delta\":1}"))
   stopifnot(identical(spdef(fake_new_fit, fake_proj, "shift"), "{\"type\":\"shift\",\"delta\":1}"))
+
+  # 5b. Council regression tests:
+  # (a) Astra: omnibus cancellation under perfectly correlated cluster-level subgroup scores
+  g_can <- 31L
+  cl_can <- rep(sprintf("k%02d", seq_len(g_can)), each = 2L)
+  id_can <- sprintf("u%03d", seq_len(2L * g_can))
+  grp_can <- rep(c("a", "b"), times = g_can)
+  j_idx <- rep(seq_len(g_can), each = 2L)
+  s_can <- j_idx + ifelse(grp_can == "b", 1.0, 0.0)
+  sc_can <- mk_sc(id_can, rep(0.0, length(id_can)), s_can, rep(1.0, length(id_can)), cl = cl_can)
+  df_can <- data.frame(id = id_can, cl = cl_can, grp = grp_can, stringsAsFactors = FALSE)
+  sg_can <- margotrs_subgroups(sc_can, df_can, group = "grp", id = "id", cluster = "cl")
+  stopifnot(
+    identical(sg_can$contrasts$interval_status[[1L]], "unavailable"),
+    identical(sg_can$omnibus_test$status, "unavailable"),
+    identical(sg_can$omnibus_test$unavailable_reasons, "singular_restriction_covariance"),
+    is.na(sg_can$omnibus_test$statistic)
+  )
+
+  # (b) All 4 seats: Qini top_leverage_units attributes exact planted outlier (unclustered + clustered)
+  df_out <- df
+  phi1_out <- phi1
+  # Plant a huge score spike in participant p0030 (cluster c010), which is NOT first in score sort order
+  hit_row <- which(df_out$id == "p0030")
+  hit_cl <- df_out$cl[[hit_row]]
+  phi1_out[[hit_row]] <- phi1_out[[hit_row]] + 50.0
+  sc_out_cl <- mk_sc(ids, phi0, phi1_out, w, cl = cl)
+  tg_out_cl <- margotrs_targeting(sc_out_cl, df_out, score = "pred_harm", id = "id", weight = "w", cluster = "cl")
+  q_top_cl <- tg_out_cl$top_leverage_units[tg_out_cl$top_leverage_units$section == "qini", , drop = FALSE]
+  c_top_cl <- tg_out_cl$top_leverage_units[tg_out_cl$top_leverage_units$section == "calibration", , drop = FALSE]
+  stopifnot(identical(q_top_cl$unit_id[[1L]], hit_cl), identical(c_top_cl$unit_id[[1L]], hit_cl))
+  sc_out_id <- mk_sc(ids, phi0, phi1_out, w, cl = NULL)
+  tg_out_id <- margotrs_targeting(sc_out_id, df_out, score = "pred_harm", id = "id", weight = "w")
+  q_top_id <- tg_out_id$top_leverage_units[tg_out_id$top_leverage_units$section == "qini", , drop = FALSE]
+  stopifnot(identical(q_top_id$unit_id[[1L]], "p0030"))
+
+  # (c) Sol: constant B = 0.1 with random weights yields exact 0 TOC & Qini and unavailable interval
+  sc_c01 <- mk_sc(ids, rep(0.0, n), rep(0.1, n), w, cl = cl)
+  tg_c01 <- margotrs_targeting(sc_c01, df, score = "pred_harm", q = c(0.5, 1.0),
+                               cutpoints = c(-0.04, -Inf), id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    tg_c01$toc$toc[[1L]] == 0,
+    tg_c01$toc$qini_ordinate[[1L]] == 0,
+    identical(tg_c01$toc$toc_interval_status[[1L]], "unavailable"),
+    identical(tg_c01$toc$qini_interval_status[[1L]], "unavailable"),
+    is.na(tg_c01$toc$qini_ci_low[[1L]])
+  )
+
+  # (d) Astra: balanced binary indicator S == score -> valid TOC CI, unavailable zero-SE Qini CI
+  id8 <- sprintf("e%02d", 1:8)
+  b8 <- c(0, 0, 0, 0, 1, 1, 1, 1)
+  sc8 <- mk_sc(id8, rep(0.0, 8L), b8, rep(1.0, 8L), cl = NULL)
+  df8 <- data.frame(id = id8, s = b8, stringsAsFactors = FALSE)
+  tg8 <- margotrs_targeting(sc8, df8, score = "s", q = c(0.5, 1.0), cutpoints = c(1.0, -Inf), id = "id")
+  stopifnot(
+    !identical(tg8$toc$toc_interval_status[[1L]], "unavailable"),
+    is.finite(tg8$toc$toc_ci_low[[1L]]) && is.finite(tg8$toc$toc_ci_high[[1L]]),
+    identical(tg8$toc$qini_interval_status[[1L]], "unavailable"),
+    identical(tg8$toc$qini_unavailable_reasons[[1L]], "zero_standard_error"),
+    is.na(tg8$toc$qini_ci_low[[1L]])
+  )
+
+  # (e) Sol: complete-case marginal_leverage under na_action = "omit" excludes dropped outlier cluster
+  phi1_drop <- phi1
+  phi1_drop[[1L]] <- phi1_drop[[1L]] + 500.0   # row 1 is in cluster c001, dropped by df_na
+  sc_drop <- mk_sc(ids, phi0, phi1_drop, w, cl = cl)
+  df_na_chk <- df; df_na_chk$pred_harm[1:6] <- NA_real_
+  tg_drop_omit <- margotrs_targeting(sc_drop, df_na_chk, score = "pred_harm",
+                                     id = "id", weight = "w", cluster = "cl", na_action = "omit")
+  stopifnot(tg_drop_omit$marginal_leverage$max_unit_variance_share < 0.25)
 
   # 5. Sol #2: zero-SE pointwise intervals become unavailable with NA CI/p-value (never degenerate [x, x])
   sc_const <- mk_sc(ids, rep(1.0, n), rep(1.5, n), w, cl = cl)

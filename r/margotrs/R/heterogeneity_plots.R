@@ -3,15 +3,34 @@
 
 .margotrs_plot_palette <- function() {
   list(
-    primary = "#1f4e79",
-    accent = "#4a7fb5",
-    band_fill = grDevices::adjustcolor("#4a7fb5", alpha.f = 0.18),
-    ci_fill = grDevices::adjustcolor("#1f4e79", alpha.f = 0.22),
-    warn = "#c0392b",
-    ref = "#555555",
-    grid = "#e6e6e6",
-    muted = "#666666"
+    primary = "#111111",
+    secondary = "#555555",
+    accent = "#555555",
+    ci_fill = "#D9D9D9",
+    band_edge = "#555555",
+    warn = "#111111",
+    ref = "#777777",
+    muted = "#555555"
   )
+}
+
+# Draw outline-only confidence band boundaries over contiguous finite runs without bridging NAs.
+.margotrs_plot_band_outline <- function(x, lo, hi, col, lty = 3L, lwd = 1.0) {
+  ok <- is.finite(x) & is.finite(lo) & is.finite(hi)
+  if (!any(ok)) return(invisible(NULL))
+  r <- rle(ok)
+  ends <- cumsum(r$lengths)
+  starts <- ends - r$lengths + 1L
+  for (i in which(r$values)) {
+    idx <- starts[[i]]:ends[[i]]
+    if (length(idx) >= 2L) {
+      graphics::lines(x[idx], lo[idx], col = col, lty = lty, lwd = lwd)
+      graphics::lines(x[idx], hi[idx], col = col, lty = lty, lwd = lwd)
+    } else {
+      graphics::segments(x[idx], lo[idx], x[idx], hi[idx], col = col, lty = lty, lwd = lwd)
+    }
+  }
+  invisible(NULL)
 }
 
 # Draw shaded confidence ribbons over contiguous finite runs without bridging NAs;
@@ -165,29 +184,28 @@ plot.margotrs_curve <- function(
   if (is.null(xlab)) xlab <- m$modifier
   if (is.null(ylab)) ylab <- if (is_diff) "Projected policy contrast" else "Projected policy mean"
 
-  op <- graphics::par(mar = c(4.6, 4.6, 3.6, 1.5))
+  op <- graphics::par(mar = c(4.6, 4.6, 3.6, 1.5), tcl = -0.25)
   on.exit(graphics::par(op), add = TRUE)
 
   graphics::plot(
     xv, yv, type = "n", xlab = xlab, ylab = ylab, main = "", ylim = ylim,
     bty = "l", las = 1L, ...
   )
-  graphics::grid(col = pal$grid, lty = 1L)
 
   approx_vec <- .margotrs_is_approx(g$interval_status)
   has_approx_ci <- any(approx_vec & is.finite(g$ci_low) & is.finite(g$ci_high))
-  if (has_band) {
-    .margotrs_plot_ribbon(xv, g$band_low, g$band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6)
-  }
   if (has_ci) {
-    .margotrs_plot_ribbon(xv, g$ci_low, g$ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2,
+    .margotrs_plot_ribbon(xv, g$ci_low, g$ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 2.0,
                           approx = approx_vec, border_col = if (has_approx_ci) pal$primary else NULL, border_lty = 2L)
   }
+  if (has_band) {
+    .margotrs_plot_band_outline(xv, g$band_low, g$band_high, col = pal$band_edge, lty = 3L, lwd = 1.0)
+  }
 
-  if (is_diff && isTRUE(show_zero)) graphics::abline(h = 0, col = pal$ref, lty = 3L)
+  if (is_diff && isTRUE(show_zero)) graphics::abline(h = 0, col = pal$ref, lty = 1L, lwd = 0.6)
   show_m <- isTRUE(show_marginal) && is.finite(x$reconciliation$marginal_estimate)
   if (show_m) {
-    graphics::abline(h = x$reconciliation$marginal_estimate, col = pal$muted, lty = 2L)
+    graphics::abline(h = x$reconciliation$marginal_estimate, col = pal$secondary, lty = 2L, lwd = 0.9)
   }
   if (any(g$extrapolated) && length(x$reconciliation$modifier_range) == 2L) {
     mr <- x$reconciliation$modifier_range
@@ -196,17 +214,17 @@ plot.margotrs_curve <- function(
     } else {
       mr
     }
-    if (bounds[[1L]] <= bounds[[2L]]) {
-      graphics::abline(v = bounds, col = pal$warn, lty = 3L)
-    } else {
-      graphics::abline(v = unique(c(mr, m$boundary_knots)), col = pal$warn, lty = 3L)
-    }
+    b_ticks <- if (bounds[[1L]] <= bounds[[2L]]) bounds else unique(c(mr, m$boundary_knots))
+    graphics::rug(b_ticks, side = 1L, ticksize = 0.035, lwd = 1.2, col = pal$primary)
   }
 
-  graphics::lines(xv, yv, col = pal$primary, lwd = 2.0)
+  graphics::lines(xv, yv, col = pal$primary, lwd = 1.5)
   in_rng <- !g$extrapolated
-  if (any(in_rng)) graphics::points(xv[in_rng], yv[in_rng], pch = 19L, cex = 0.85, col = pal$primary)
-  if (any(g$extrapolated)) graphics::points(xv[g$extrapolated], yv[g$extrapolated], pch = 2L, cex = 0.9, col = pal$warn)
+  if (any(in_rng)) graphics::points(xv[in_rng], yv[in_rng], pch = 19L, cex = 0.80, col = pal$primary)
+  if (any(g$extrapolated)) {
+    graphics::points(xv[g$extrapolated], yv[g$extrapolated], pch = 24L, cex = 0.85,
+                     col = pal$primary, bg = "white")
+  }
 
   ct <- x$constancy_test
   sb <- x$simultaneous_band
@@ -235,7 +253,7 @@ plot.margotrs_curve <- function(
   if (has_band) {
     entries[[length(entries) + 1L]] <- list(
       lab = paste0(.margotrs_fmt_pct(sb$conf_level), " simultaneous grid band"),
-      col = pal$band_fill, lwd = 6.0, lty = 1L, pch = NA_integer_
+      col = pal$band_edge, lwd = 1.1, lty = 3L, pch = NA_integer_
     )
   }
   if (has_approx_ci) {
@@ -245,12 +263,12 @@ plot.margotrs_curve <- function(
   }
   if (show_m) {
     entries[[length(entries) + 1L]] <- list(
-      lab = marg_lab, col = pal$muted, lwd = 1.2, lty = 2L, pch = NA_integer_
+      lab = marg_lab, col = pal$secondary, lwd = 0.9, lty = 2L, pch = NA_integer_
     )
   }
   if (any(g$extrapolated)) {
     entries[[length(entries) + 1L]] <- list(
-      lab = "Extrapolated", col = pal$warn, lwd = NA_real_, lty = NA_integer_, pch = 2L
+      lab = "Extrapolated", col = pal$primary, lwd = NA_real_, lty = NA_integer_, pch = 24L
     )
   }
   graphics::legend(
@@ -260,7 +278,8 @@ plot.margotrs_curve <- function(
     lwd = vapply(entries, `[[`, numeric(1L), "lwd"),
     lty = vapply(entries, `[[`, integer(1L), "lty"),
     pch = vapply(entries, `[[`, integer(1L), "pch"),
-    bty = "n", cex = 0.78
+    pt.bg = rep("white", length(entries)),
+    bty = "n", cex = 0.76
   )
   invisible(x)
 }
@@ -339,54 +358,56 @@ plot.margotrs_subgroups <- function(
   }
 
   left_mar <- min(14, max(5.5, max(nchar(labels)) * 0.48 + 1.5))
-  op <- graphics::par(mar = c(4.6, left_mar, 3.6, 1.5))
+  op <- graphics::par(mar = c(4.6, left_mar, 3.6, 1.5), tcl = -0.25)
   on.exit(graphics::par(op), add = TRUE)
 
   graphics::plot(
     df$estimate, y_pos, type = "n", xlim = xlim, ylim = c(0.45, k + 1.15),
-    xlab = xlab, ylab = "", yaxt = "n", main = "", bty = "l", ...
+    xlab = xlab, ylab = "", yaxt = "n", main = "", bty = "n", ...
   )
-  graphics::grid(ny = NA, col = pal$grid, lty = 1L)
-  graphics::axis(2L, at = y_pos, labels = labels, las = 1L, cex.axis = 0.85)
+  graphics::axis(1L, lwd = 0.7, col = pal$primary)
+  graphics::axis(2L, at = y_pos, labels = labels, las = 1L, tick = FALSE, lwd = 0, cex.axis = 0.85)
 
-  if (show_0) graphics::abline(v = 0, col = pal$ref, lty = 3L)
-  if (show_m) graphics::abline(v = x$reconciliation$marginal_estimate, col = pal$muted, lty = 2L)
+  if (show_0) graphics::abline(v = 0, col = pal$ref, lty = 1L, lwd = 0.6)
+  if (show_m) graphics::abline(v = x$reconciliation$marginal_estimate, col = pal$secondary, lty = 2L, lwd = 0.9)
 
   is_approx <- .margotrs_is_approx(df$interval_status)
+  is_unavail <- !is.na(df$interval_status) & df$interval_status == "unavailable"
   has_approx <- any(is_approx & is.finite(df$ci_low) & is.finite(df$ci_high))
+  has_unavail <- any(is_unavail)
   if (has_band) {
     ok_b <- is.finite(df$band_low) & is.finite(df$band_high)
     if (any(ok_b)) {
       graphics::segments(df$band_low[ok_b], y_pos[ok_b], df$band_high[ok_b], y_pos[ok_b],
-                         col = pal$accent, lwd = 1.4)
-      cap <- 0.10
+                         col = pal$accent, lwd = 1.0)
+      cap <- 0.09
       graphics::segments(df$band_low[ok_b], y_pos[ok_b] - cap, df$band_low[ok_b], y_pos[ok_b] + cap,
-                         col = pal$accent, lwd = 1.2)
+                         col = pal$accent, lwd = 0.9)
       graphics::segments(df$band_high[ok_b], y_pos[ok_b] - cap, df$band_high[ok_b], y_pos[ok_b] + cap,
-                         col = pal$accent, lwd = 1.2)
+                         col = pal$accent, lwd = 0.9)
     }
   }
   if (has_ci) {
     ok_c <- is.finite(df$ci_low) & is.finite(df$ci_high)
     if (any(ok_c)) {
       graphics::segments(df$ci_low[ok_c], y_pos[ok_c], df$ci_high[ok_c], y_pos[ok_c],
-                         col = pal$primary, lwd = 3.0)
+                         col = pal$primary, lwd = 2.4)
     }
   }
-  pt_pch <- ifelse(is_approx, 21L, 19L)
+  pt_pch <- ifelse(is_unavail, 4L, ifelse(is_approx, 21L, 19L))
   pt_bg <- ifelse(is_approx, "white", pal$primary)
-  graphics::points(df$estimate, y_pos, pch = pt_pch, cex = 1.05, col = pal$primary, bg = pt_bg)
+  graphics::points(df$estimate, y_pos, pch = pt_pch, cex = 0.95, col = pal$primary, bg = pt_bg)
 
   leg_lab <- character(0); leg_col <- character(0); leg_lwd <- numeric(0)
   leg_lty <- integer(0); leg_pch <- integer(0); leg_bg <- character(0)
   if (has_ci) {
     leg_lab <- c(leg_lab, paste0(.margotrs_fmt_pct(df$conf_level[[1L]]), " pointwise CI"))
-    leg_col <- c(leg_col, pal$primary); leg_lwd <- c(leg_lwd, 3.0); leg_lty <- c(leg_lty, 1L)
+    leg_col <- c(leg_col, pal$primary); leg_lwd <- c(leg_lwd, 2.4); leg_lty <- c(leg_lty, 1L)
     leg_pch <- c(leg_pch, NA_integer_); leg_bg <- c(leg_bg, NA_character_)
   }
   if (has_band) {
     leg_lab <- c(leg_lab, paste0(.margotrs_fmt_pct(df$conf_level[[1L]]), " simultaneous band"))
-    leg_col <- c(leg_col, pal$accent); leg_lwd <- c(leg_lwd, 1.4); leg_lty <- c(leg_lty, 1L)
+    leg_col <- c(leg_col, pal$accent); leg_lwd <- c(leg_lwd, 1.0); leg_lty <- c(leg_lty, 1L)
     leg_pch <- c(leg_pch, NA_integer_); leg_bg <- c(leg_bg, NA_character_)
   }
   if (has_approx) {
@@ -394,16 +415,22 @@ plot.margotrs_subgroups <- function(
     leg_col <- c(leg_col, pal$primary); leg_lwd <- c(leg_lwd, NA_real_); leg_lty <- c(leg_lty, NA_integer_)
     leg_pch <- c(leg_pch, 21L); leg_bg <- c(leg_bg, "white")
   }
+  if (has_unavail) {
+    leg_lab <- c(leg_lab, "CI unavailable")
+    leg_col <- c(leg_col, pal$primary); leg_lwd <- c(leg_lwd, NA_real_); leg_lty <- c(leg_lty, NA_integer_)
+    leg_pch <- c(leg_pch, 4L); leg_bg <- c(leg_bg, NA_character_)
+  }
   if (show_m) {
     marg_lab <- if (identical(m$estimand, "difference")) "Marginal ATE" else "Marginal estimate"
     leg_lab <- c(leg_lab, marg_lab)
-    leg_col <- c(leg_col, pal$muted); leg_lwd <- c(leg_lwd, 1.2); leg_lty <- c(leg_lty, 2L)
+    leg_col <- c(leg_col, pal$secondary); leg_lwd <- c(leg_lwd, 0.9); leg_lty <- c(leg_lty, 2L)
     leg_pch <- c(leg_pch, NA_integer_); leg_bg <- c(leg_bg, NA_character_)
   }
   if (length(leg_lab)) {
     graphics::legend("top", legend = leg_lab, col = leg_col, lwd = leg_lwd,
                      lty = leg_lty, pch = leg_pch, pt.bg = leg_bg,
-                     ncol = min(2L, length(leg_lab)), bty = "n", cex = 0.72)
+                     ncol = min(2L, length(leg_lab)), bty = "o", bg = "white",
+                     box.col = NA, cex = 0.72)
   }
 
   ot <- x$omnibus_test
@@ -494,28 +521,27 @@ plot.margotrs_targeting <- function(
       ylab = if (is_lower) "TOC (excess harm reduction in top-q vs overall)" else "TOC (top-q contrast minus ATE)",
       main = "", bty = "l", las = 1L, ...
     )
-    graphics::grid(col = pal$grid, lty = 1L)
-    if (has_band) {
-      .margotrs_plot_ribbon(xv, td$toc_band_low, td$toc_band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6)
-    }
     if (has_ci) {
-      .margotrs_plot_ribbon(xv, td$toc_ci_low, td$toc_ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2,
+      .margotrs_plot_ribbon(xv, td$toc_ci_low, td$toc_ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 2.0,
                             approx = approx_toc_vec, border_col = if (has_approx_toc) pal$primary else NULL, border_lty = 2L)
     }
-    graphics::abline(h = 0, col = pal$ref, lty = 3L)
+    if (has_band) {
+      .margotrs_plot_band_outline(xv, td$toc_band_low, td$toc_band_high, col = pal$band_edge, lty = 3L, lwd = 1.0)
+    }
+    graphics::abline(h = 0, col = pal$ref, lty = 1L, lwd = 0.6)
     if (any(ok)) {
-      graphics::lines(xv[ok], td$toc[ok], col = pal$primary, lwd = 2.0)
-      graphics::points(xv[ok], td$toc[ok], pch = 19L, cex = 0.8, col = pal$primary)
+      graphics::lines(xv[ok], td$toc[ok], col = pal$primary, lwd = 1.5)
+      graphics::points(xv[ok], td$toc[ok], pch = 19L, cex = 0.78, col = pal$primary)
     }
     if (has_ci || has_band) {
       cl_lbl <- .margotrs_fmt_pct(sb$conf_level)
       ll <- c(if (has_ci) paste0(cl_lbl, " pointwise CI"),
               if (has_band) paste0(cl_lbl, " simultaneous band"),
               if (has_approx_toc) "Approx CI boundary")
-      lc <- c(if (has_ci) pal$ci_fill, if (has_band) pal$band_fill, if (has_approx_toc) pal$primary)
-      lw <- c(if (has_ci) 6.0, if (has_band) 6.0, if (has_approx_toc) 1.1)
-      lt <- c(if (has_ci) 1L, if (has_band) 1L, if (has_approx_toc) 2L)
-      graphics::legend("topright", legend = ll, col = lc, lwd = lw, lty = lt, bty = "n", cex = 0.74)
+      lc <- c(if (has_ci) pal$ci_fill, if (has_band) pal$band_edge, if (has_approx_toc) pal$primary)
+      lw <- c(if (has_ci) 6.0, if (has_band) 1.1, if (has_approx_toc) 1.1)
+      lt <- c(if (has_ci) 1L, if (has_band) 3L, if (has_approx_toc) 2L)
+      graphics::legend("topright", legend = ll, col = lc, lwd = lw, lty = lt, bty = "n", cex = 0.72)
     }
     ttl <- if (!is.null(panel_title)) panel_title else "Targeting Operator Characteristic (TOC)"
     sub <- if (identical(m$cutpoint_source, "evaluation_quantile")) {
@@ -546,28 +572,27 @@ plot.margotrs_targeting <- function(
       ylab = if (is_lower) "Qini ordinate (share * excess harm reduction)" else "Qini ordinate (treated share * TOC)",
       main = "", bty = "l", las = 1L, ...
     )
-    graphics::grid(col = pal$grid, lty = 1L)
-    if (has_band) {
-      .margotrs_plot_ribbon(xv, td$qini_band_low, td$qini_band_high, pal$band_fill, seg_col = pal$accent, seg_lwd = 1.6)
-    }
     if (has_ci) {
-      .margotrs_plot_ribbon(xv, td$qini_ci_low, td$qini_ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 3.2,
+      .margotrs_plot_ribbon(xv, td$qini_ci_low, td$qini_ci_high, pal$ci_fill, seg_col = pal$primary, seg_lwd = 2.0,
                             approx = approx_qo_vec, border_col = if (has_approx_qo) pal$primary else NULL, border_lty = 2L)
     }
-    graphics::abline(h = 0, col = pal$ref, lty = 3L)
+    if (has_band) {
+      .margotrs_plot_band_outline(xv, td$qini_band_low, td$qini_band_high, col = pal$band_edge, lty = 3L, lwd = 1.0)
+    }
+    graphics::abline(h = 0, col = pal$ref, lty = 1L, lwd = 0.6)
     if (any(ok)) {
-      graphics::lines(c(0, xv[ok]), c(0, td$qini_ordinate[ok]), col = pal$primary, lwd = 2.0)
-      graphics::points(xv[ok], td$qini_ordinate[ok], pch = 19L, cex = 0.8, col = pal$primary)
+      graphics::lines(c(0, xv[ok]), c(0, td$qini_ordinate[ok]), col = pal$primary, lwd = 1.5)
+      graphics::points(xv[ok], td$qini_ordinate[ok], pch = 19L, cex = 0.78, col = pal$primary)
     }
     if ((has_ci || has_band) && identical(which, "qini")) {
       cl_lbl <- .margotrs_fmt_pct(sb$conf_level)
       ll <- c(if (has_ci) paste0(cl_lbl, " pointwise CI"),
               if (has_band) paste0(cl_lbl, " simultaneous band"),
               if (has_approx_qo) "Approx CI boundary")
-      lc <- c(if (has_ci) pal$ci_fill, if (has_band) pal$band_fill, if (has_approx_qo) pal$primary)
-      lw <- c(if (has_ci) 6.0, if (has_band) 6.0, if (has_approx_qo) 1.1)
-      lt <- c(if (has_ci) 1L, if (has_band) 1L, if (has_approx_qo) 2L)
-      graphics::legend("topleft", legend = ll, col = lc, lwd = lw, lty = lt, bty = "n", cex = 0.74)
+      lc <- c(if (has_ci) pal$ci_fill, if (has_band) pal$band_edge, if (has_approx_qo) pal$primary)
+      lw <- c(if (has_ci) 6.0, if (has_band) 1.1, if (has_approx_qo) 1.1)
+      lt <- c(if (has_ci) 1L, if (has_band) 3L, if (has_approx_qo) 2L)
+      graphics::legend("topleft", legend = ll, col = lc, lwd = lw, lty = lt, bty = "n", cex = 0.72)
     }
     ttl <- if (!is.null(panel_title)) panel_title else "Qini Prioritisation Curve"
     sub_base <- paste0(
@@ -664,44 +689,45 @@ plot.margotrs_policy_value <- function(
   }
 
   left_mar <- min(15, max(9.5, max(nchar(cmp$comparison)) * 0.48 + 1.5))
-  op <- graphics::par(mar = c(4.6, left_mar, 4.4, 1.5))
+  op <- graphics::par(mar = c(4.6, left_mar, 4.4, 1.5), tcl = -0.25)
   on.exit(graphics::par(op), add = TRUE)
 
   graphics::plot(
     cmp$estimate, y_pos, type = "n", xlim = xlim, ylim = c(0.4, k + 0.7),
-    xlab = xlab, ylab = "", yaxt = "n", main = "", bty = "l", ...
+    xlab = xlab, ylab = "", yaxt = "n", main = "", bty = "n", ...
   )
-  graphics::grid(ny = NA, col = pal$grid, lty = 1L)
-  graphics::axis(2L, at = y_pos, labels = cmp$comparison, las = 1L, cex.axis = 0.85)
-  graphics::abline(v = 0, col = pal$ref, lty = 3L)
+  graphics::axis(1L, lwd = 0.7, col = pal$primary)
+  graphics::axis(2L, at = y_pos, labels = cmp$comparison, las = 1L, tick = FALSE, lwd = 0, cex.axis = 0.85)
+  graphics::abline(v = 0, col = pal$ref, lty = 1L, lwd = 0.6)
 
   is_approx <- .margotrs_is_approx(cmp$interval_status)
+  is_unavail <- !is.na(cmp$interval_status) & cmp$interval_status == "unavailable"
   ok_c <- is.finite(cmp$ci_low) & is.finite(cmp$ci_high)
   has_approx <- any(is_approx & ok_c)
   if (any(ok_c)) {
     graphics::segments(cmp$ci_low[ok_c], y_pos[ok_c], cmp$ci_high[ok_c], y_pos[ok_c],
-                       col = pal$primary, lwd = 2.8)
+                       col = pal$primary, lwd = 2.0)
   }
-  pt_pch <- ifelse(is_approx, 21L, 19L)
+  pt_pch <- ifelse(is_unavail, 4L, ifelse(is_approx, 21L, 19L))
   pt_bg <- ifelse(is_approx, "white", pal$primary)
-  graphics::points(cmp$estimate, y_pos, pch = pt_pch, cex = 1.15, col = pal$primary, bg = pt_bg)
+  graphics::points(cmp$estimate, y_pos, pch = pt_pch, cex = 1.05, col = pal$primary, bg = pt_bg)
 
   if (isTRUE(show_decomposition)) {
-    graphics::points(cmp$heterogeneity_component, y_pos + 0.18, pch = 18L, cex = 1.1, col = pal$accent)
-    graphics::points(cmp$threshold_gap_component, y_pos - 0.18, pch = 15L, cex = 0.9, col = pal$warn)
+    graphics::points(cmp$heterogeneity_component, y_pos + 0.18, pch = 18L, cex = 1.0, col = pal$secondary)
+    graphics::points(cmp$threshold_gap_component, y_pos - 0.18, pch = 22L, cex = 0.88, col = pal$secondary, bg = "white")
     leg_l <- c("Total gain (CI)", "Heterogeneity component", "Threshold-gap component",
                if (has_approx) "Approximate CI")
-    leg_c <- c(pal$primary, pal$accent, pal$warn, if (has_approx) pal$primary)
-    leg_p <- c(19L, 18L, 15L, if (has_approx) 21L)
-    leg_w <- c(2.4, NA_real_, NA_real_, if (has_approx) NA_real_)
-    leg_b <- c(pal$primary, NA_character_, NA_character_, if (has_approx) "white")
+    leg_c <- c(pal$primary, pal$secondary, pal$secondary, if (has_approx) pal$primary)
+    leg_p <- c(19L, 18L, 22L, if (has_approx) 21L)
+    leg_w <- c(2.0, NA_real_, NA_real_, if (has_approx) NA_real_)
+    leg_b <- c(pal$primary, NA_character_, "white", if (has_approx) "white")
     graphics::legend(
       "topright", legend = leg_l, col = leg_c, pch = leg_p, pt.bg = leg_b, lwd = leg_w,
-      bty = "n", cex = 0.76
+      bty = "n", cex = 0.74
     )
   } else if (has_approx) {
     graphics::legend("topright", legend = "Approximate CI", col = pal$primary, pch = 21L,
-                     pt.bg = "white", bty = "n", cex = 0.76)
+                     pt.bg = "white", bty = "n", cex = 0.74)
   }
 
   trt_share <- x$values$treated_share[x$values$policy == "rule"]

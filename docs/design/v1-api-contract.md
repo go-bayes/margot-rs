@@ -84,7 +84,7 @@ Every `margotrs` workflow writes an atomic `manifest.json` into `out_dir` as its
 - `contract_version`: `"1.0.0"`
 - `kind`: `"lmtp_positivity"`, `"lmtp_paired"`, `"lmtp_policy_mean"`, or `"lmtp_survival"`
 - `run_id`: unique run identifier verified on disk before lazy EIF or score reads
-- `metadata`: `engine_version`, `package_version`, `seed`, `outer_folds`, `inner_folds`, `learner_presets`, `trim`, `trim_scope`, `cohort_digest`, `fold_digest`, `cohort_design_digest`, and workflow-specific policy/horizon labels.
+- `metadata`: `engine_version`, `package_version`, `seed`, `outer_folds`, `inner_folds`, `learner_presets`, `trim`, `trim_scope`, `cohort_digest`, `fold_digest`, `cohort_design_digest`, and workflow-specific policy/horizon labels (including canonical data-independent `policy_definition` / `reference_definition` strings for both end-of-follow-up and survival fits).
 
 ---
 

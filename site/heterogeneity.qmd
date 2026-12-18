@@ -51,7 +51,7 @@ simulate_het_cohort <- function(n = 2400L, seed = 2026L) {
   l2_safe <- ifelse(r2 == 1L, l2, 0.0)
   p2 <- expit(-0.10 + 0.35 * l2_safe + 0.20 * (a1 - 1.5))
   a2 <- ifelse(r2 == 1L, rbinom(n, 3L, p2), NA_integer_)
-  r3 <- ifelse(r2 == 1L, rbinom(n, 1L, expit(2.2 - 0.20 * l2_safe)), NA_integer_)
+  r3 <- ifelse(r2 == 1L, rbinom(n, 1L, expit(2.2 - 0.20 * l2_safe)), 0L)
 
   # continuous outcome with nonlinear age_z and baseline_group moderation
   a2_safe <- ifelse(r2 == 1L, a2, 0L)
@@ -78,16 +78,16 @@ cohort <- simulate_het_cohort(n = 2400L, seed = 2026L)
 
 ## Part 1: Prespecified subgroups and continuous CATE curves
 
-Use a tree-capable outcome learner preset (`"trees_4fam"` or `"five_fam_xbart"`) so the stage outcome regressions can represent exposure-by-modifier interactions alongside the exposure and observation models. This enables double-robustness cancellation (Proposition 2 in the foundations document: nuisance estimation errors in the outcome regressions and in the exposure/censoring weights enter only as a product, so the conditional projection remains consistent when either side converges quickly). Set `report_detail = "scores"` to retain participant-level augmented outcomes in a compact JSON format. The demonstration below uses `trees_4fam` with linear exposure and observation models for speed; applied studies with nonlinear confounding should prefer `five_fam_xbart` with `exposure_nonlinear` and `observation_nonlinear`.
+Use a tree-capable outcome learner preset (`"five_fam_xbart"`, the default, or `"trees_4fam"`) with nonlinear exposure and observation models so the stage outcome regressions can represent exposure-by-modifier interactions alongside the exposure and observation laws. This enables double-robustness cancellation (Proposition 2 in the foundations document: nuisance estimation errors in the outcome regressions and in the exposure/censoring weights enter only as a product, so the conditional projection remains consistent when either side converges quickly). Set `report_detail = "scores"` to retain participant-level augmented outcomes in a compact JSON format.
 
 ```r
 out_root <- tempfile("margotrs-het-")
 dir.create(out_root, recursive = TRUE)
 
 lrn <- margotrs_lmtp_learners(
-  preset = "trees_4fam",
-  exposure_preset = "exposure_linear",
-  observation_preset = "observation_linear"
+  preset = "five_fam_xbart",
+  exposure_preset = "exposure_nonlinear",
+  observation_preset = "observation_nonlinear"
 )
 pol_shift <- margotrs_lmtp_policy_shift(delta = 1L)
 
@@ -110,12 +110,13 @@ fit_full <- margotrs_lmtp_paired(
   outcomes = "y",
   outcome_kinds = "continuous",
   policies = list(shift_up = pol_shift),
+  final_masks = "r3",
   learners = lrn,
-  folds = 4L,
-  inner_folds = 2L,
+  folds = 5L,
+  inner_folds = 3L,
   trim = 1.0,
   seed = 2026L,
-  threads = 4L,
+  threads = 10L,
   out_dir = file.path(out_root, "full_fit"),
   report_detail = "scores"
 )
@@ -125,7 +126,7 @@ sc_full <- margotrs_scores(fit_full, outcome = "y", policy = "shift_up")
 
 ### Prespecified discrete subgroups
 
-`margotrs_subgroups()` estimates the weighted longitudinal policy contrast inside each prespecified baseline stratum, computes pairwise (or custom) contrasts accounting for within-cluster cross-group covariance, and calibrates simultaneous Gaussian sup-$t$ confidence bands (`band_low`, `band_high`) across all active subgroup estimates and across all active contrasts.
+`margotrs_subgroups()` estimates the weighted longitudinal policy contrast inside each prespecified baseline stratum, computes an asymptotic cluster-robust omnibus Wald $\chi^2_{K-1}$ test of equal subgroup effects (`sg$omnibus_test`), computes pairwise (or custom) contrasts accounting for within-cluster cross-group covariance, and calibrates simultaneous Gaussian sup-$t$ confidence bands (`band_low`, `band_high`) across all active subgroup estimates and across all active contrasts.
 
 ```r
 sg <- margotrs_subgroups(
@@ -137,13 +138,13 @@ print(sg)
 plot(sg)
 ```
 
-In this cohort (`n = 2,400`, `600` clusters), the shift effect rises cleanly across baseline groups: `-0.005` (`SE = 0.073`) in `low`, `+0.047` (`SE = 0.085`) in `moderate`, and `+0.390` (`SE = 0.091`) in `high`. Both contrasts against `high` clear conventional and simultaneous thresholds (`high - low = +0.395`, `SE = 0.113`, $p = 0.0005$; `high - moderate = +0.343`, `SE = 0.126`, $p = 0.0067$; simultaneous sup-$t$ critical values `2.39` for groups and `2.38` for contrasts).
+In this cohort (`n = 2,400`, `600` clusters), the shift effect rises across baseline groups: `-0.027` (`SE = 0.076`) in `low`, `+0.046` (`SE = 0.080`) in `moderate`, and `+0.347` (`SE = 0.086`) in `high`. The joint omnibus test rejects equal subgroup effects ($\chi^2(2) = 11.98$, $p = 0.0025$), and both contrasts against `high` clear conventional and simultaneous thresholds (`high - low = +0.374`, `SE = 0.111`, $p = 0.0008$; `high - moderate = +0.301`, `SE = 0.119`, $p = 0.0112$; simultaneous sup-$t$ critical values `2.39` for groups and `2.38` for contrasts).
 
-![Diagnostic base-R forest plot of prespecified baseline subgroup estimates showing pointwise 95% Wald intervals, simultaneous 95% sup-t bands, zero reference line, and marginal ATE.](assets/fig_het_subgroups.png)
+![Diagnostic base-R monochrome forest plot of prespecified baseline subgroup estimates showing pointwise 95% Wald intervals, simultaneous 95% sup-t bands, zero reference line, and marginal ATE.](assets/fig_het_subgroups.png)
 
 ### Prespecified continuous CATE curves with simultaneous sup-$t$ bands
 
-`margotrs_curve()` projects the participant scores onto a prespecified finite-dimensional basis (`"linear"`, `"hinge"`, natural cubic spline `"ns"`, or a custom `function(v)`), with explicit prespecified `knots` and `boundary_knots`. Alongside pointwise Wald intervals (`ci_low`, `ci_high`), `margotrs_curve()` returns RNG-isolated simultaneous Gaussian sup-$t$ confidence bands (`band_low`, `band_high`), bounded above by the exact Šidák critical value and calibrated separately over the active evaluation grid `at` and over optional `contrasts`, plus a joint Wald constancy test.
+`margotrs_curve()` projects the participant scores onto a prespecified finite-dimensional basis (`"linear"`, `"hinge"`, natural cubic spline `"ns"`, or a custom `function(v)`), with explicit prespecified `knots` and `boundary_knots` (and optional `na_action = "omit"` when a baseline modifier contains missing values after full-cohort reconciliation). Alongside pointwise Wald intervals (`ci_low`, `ci_high`), `margotrs_curve()` returns RNG-isolated simultaneous Gaussian sup-$t$ confidence bands (`band_low`, `band_high`), bounded above by the exact Šidák critical value and calibrated separately over the active evaluation grid `at` and over optional `contrasts`, plus a joint Wald constancy test.
 
 ```r
 cv <- margotrs_curve(
@@ -164,13 +165,13 @@ cv$contrasts[, c("contrast", "estimate", "std_error", "ci_low", "ci_high", "band
 plot(cv)
 ```
 
-The joint constancy test strongly rejects a flat effect across `age_z` ($\chi^2(3) = 20.46$, $p = 0.00014$), with a simultaneous 95% sup-$t$ critical value of `2.717` across the 17 grid points (no wider than the Scheffé bound $\sqrt{\chi^2_{4, 0.95}} = 3.08$). The projected contrast between `age_z = +1` and `age_z = -1` is `+0.531` (`SE = 0.143`, 95% pointwise CI `[0.251, 0.812]`, 95% simultaneous band `[0.211, 0.852]`, $p = 0.00020$). Notice that `plot(cv)` also surfaces the maximum single-unit variance share in the subtitle (`max var share 57.3%` at the extreme untrimmed boundary), signalling immediately when closer support inspection is warranted.
+The joint constancy test rejects a flat effect across `age_z` ($\chi^2(3) = 22.37$, $p = 5.5 \times 10^{-5}$), with a simultaneous 95% sup-$t$ critical value of `2.718` across the 17 grid points (no wider than the Scheffé bound $\sqrt{\chi^2_{4, 0.95}} = 3.08$). The projected contrast between `age_z = +1` and `age_z = -1` is `+0.494` (`SE = 0.136`, 95% pointwise CI `[0.228, 0.761]`, 95% simultaneous band `[0.190, 0.799]`, $p = 0.00028$). Notice that `plot(cv)` also surfaces the maximum single-unit variance share in the subtitle (`max var share 55.3%` at the untrimmed boundary), signalling immediately when closer support inspection is warranted.
 
 ::: {.callout-tip title="What to do when max_unit_variance_share is high"}
-Whenever `max_unit_variance_share` exceeds roughly 10%, one cluster drives the uncertainty of a boundary point or subgroup. Before reporting the curve, inspect which clusters carry extreme scores (`head(data.frame(id = sc_full$id, score = sc_full$score)[order(-abs(sc_full$score)), ], 5)`), check whether the extreme weights come from boundary covariates (`age_z` near $\pm 2$), and run a sensitivity fit with `trim = 0.999` and `margotrs_scores(..., allow_trimmed = TRUE)` to verify whether the headline contrast (`+1` vs `-1`) holds once extreme inverse-probability weights are capped.
+Whenever `max_unit_variance_share` exceeds roughly 10%, one cluster drives the uncertainty of a boundary point or subgroup. Inspect `head(cv$top_leverage_units, 5)` (or `sg$top_leverage_units`, `tg$top_leverage_units`, `pv$top_leverage_units`) internally to locate the highest-leverage units—keeping `unit_id` strictly out of published outputs—check whether the extreme weights come from boundary covariates (`age_z` near $\pm 2$), and run a sensitivity fit with `trim = 0.999` and `margotrs_scores(..., allow_trimmed = TRUE)` to verify whether the headline contrast (`+1` vs `-1`) holds once extreme inverse-probability weights are capped.
 :::
 
-![Diagnostic base-R curve plot of the natural-spline projection across age_z showing nested 95% pointwise Wald CI and 95% simultaneous sup-t band, zero line, and marginal ATE.](assets/fig_het_curve.png)
+![Diagnostic base-R monochrome curve plot of the natural-spline projection across age_z showing a shaded 95% pointwise Wald CI, dotted 95% simultaneous sup-t band, zero line, and marginal ATE.](assets/fig_het_curve.png)
 
 ::: {.callout-note title="What simultaneous sup-t bands cover"}
 Each simultaneous sup-$t$ band covers its reported family — curve grid `at`, curve `contrasts`, subgroup estimates, subgroup `contrasts`, fixed-tier TOC ordinates, or fixed-tier Qini ordinates — jointly across active positive-SE coordinates at asymptotic level `conf_level` (up to $O(B^{-1/2})$ Monte Carlo error in `band_draws`, capped above by the exact Šidák critical value). The bands are calibrated separately within each family (and on the grid `at` rather than continuously between grid points), inherit the most conservative `interval_status` among active coordinates, and do not eliminate basis approximation bias or omitted-interaction nuisance bias.
@@ -207,12 +208,13 @@ fit_split <- function(dat, dir_name) {
     outcomes = "y",
     outcome_kinds = "continuous",
     policies = list(shift_up = pol_shift),
+    final_masks = "r3",
     learners = lrn,
-    folds = 4L,
-    inner_folds = 2L,
+    folds = 5L,
+    inner_folds = 3L,
     trim = 1.0,
     seed = 2026L,
-    threads = 4L,
+    threads = 10L,
     out_dir = file.path(out_root, dir_name),
     report_detail = "scores"
   )
@@ -253,16 +255,16 @@ plot(tg, main = "Held-out targeting evaluation (development cutpoints)")
 
 On the independent evaluation split (`n = 1,200`, `300` clusters, `disjointness = verified_ids_clusters`):
 
-- **Qini targeting area:** `+0.0743` (`SE = 0.0228`, $p = 0.0011$), demonstrating strong prioritisation over random allocation.
-- **BLP calibration slope:** `0.911` (`SE = 0.306`, test against $0$: $p_0 = 0.0029$; test against $1$: $p_1 = 0.770$), so the slope is positive and its 95% confidence interval (`[0.311, 1.510]`) includes 1.
-- **Held-out MSPE reduction (vs development ATE):** `+0.0887` (`SE = 0.0663`, $p = 0.181$).
-- **TOC simultaneous sup-$t$ band (`sup-t = 2.53`):** The entire 95% simultaneous band lies strictly above `0` from `q = 0.2` through `q = 0.8`.
+- **Qini targeting area:** `+0.0750` (`SE = 0.0234`, $p = 0.0013$), demonstrating prioritisation over random allocation.
+- **BLP calibration slope:** `0.852` (`SE = 0.315`, test against $0$: $p_0 = 0.0068$; test against $1$: $p_1 = 0.639$), so the slope is positive and its 95% confidence interval (`[0.235, 1.469]`) includes 1.
+- **Held-out MSPE reduction (vs development ATE):** `+0.0896` (`SE = 0.0805`, $p = 0.266$).
+- **TOC simultaneous sup-$t$ band (`sup-t = 2.55`):** The 95% simultaneous band lies strictly above `0` at `q = 0.1`, `0.4`, and `0.5`, while the pointwise 95% CI remains strictly positive across `q = 0.1` through `0.9`.
 
-![Two-panel base-R diagnostic plot from plot(tg) showing the TOC curve on the left and the Qini prioritisation curve on the right, each with nested 95% pointwise Wald CIs and 95% simultaneous sup-t bands.](assets/fig_het_targeting.png)
+![Two-panel base-R monochrome diagnostic plot from plot(tg) showing the TOC curve on the left and the Qini prioritisation curve on the right, each with shaded 95% pointwise Wald CIs and dotted 95% simultaneous sup-t bands.](assets/fig_het_targeting.png)
 
 ### Held-out policy value and the exact gain decomposition
 
-Suppose we turn the frozen predictor into a binary targeting rule `assign_dev_ate` that assigns the policy shift whenever predicted benefit exceeds the development-cohort average effect (`threshold = sc_dev$marginal_point`, `threshold_source = "development_ate"`). `margotrs_policy_value()` evaluates the rule's gross and net value against universal control and universal treatment, and decomposes both paired net-value gains identically into:
+Suppose we turn the frozen predictor into a binary targeting rule `assign_dev_ate` that assigns the policy shift whenever predicted benefit exceeds the development-cohort average effect (`threshold = sc_dev$marginal_point`, `threshold_source = "development_ate"`). `margotrs_policy_value()` evaluates the rule's gross and net value against universal control and universal treatment, reports the direct held-out between-leaf contrast (`pv$between_leaf_contrast`), and decomposes both paired net-value gains identically into:
 
 $$
 \widehat{\Delta}_{\mathrm{ctrl}} = \underbrace{\widehat{p}(1-\widehat{p})(\widehat{\theta}_1 - \widehat{\theta}_0)}_{\text{heterogeneity component}} + \underbrace{\widehat{p}(\widehat{\theta}_E - c)}_{\text{threshold-gap component}}, \qquad
@@ -281,38 +283,28 @@ pv <- margotrs_policy_value(
 print(pv)
 pv$comparisons[, c("comparison", "estimate", "heterogeneity_component",
                    "threshold_gap_component", "std_error", "p_value")]
+pv$between_leaf_contrast[, c("contrast", "estimate", "std_error", "ci_low", "ci_high", "p_value")]
 plot(pv)
-
-# Direct held-out test of between-leaf heterogeneity
-eval_df$rule_leaf <- factor(
-  ifelse(eval_df$assign_dev_ate == 1L, "treat", "holdout"),
-  levels = c("holdout", "treat")
-)
-sg_leaf <- margotrs_subgroups(
-  sc_eval, eval_df, group = "rule_leaf",
-  id = "pid", weight = "wt", cluster = "cluster_id"
-)
-sg_leaf$contrasts[, c("contrast", "estimate", "std_error", "ci_low", "ci_high", "p_value")]
 ```
 
 Notice what the decomposition reveals immediately:
 
 | Comparison | Total gain | Heterogeneity component | Threshold-gap component | SE | $p$-value |
 |---|---:|---:|---:|---:|---:|
-| `rule - universal_control` | `+0.0597` | `+0.0833` | `-0.0236` | `0.0436` | `0.171` |
-| `rule - universal_treated` | `+0.0988` | `+0.0833` | `+0.0155` | `0.0449` | `0.0278` |
+| `rule - universal_control` | `+0.0600` | `+0.0794` | `-0.0193` | `0.0466` | `0.197` |
+| `rule - universal_treated` | `+0.0915` | `+0.0794` | `+0.0121` | `0.0477` | `0.055` |
 
-Because the development threshold (`0.1564`) slightly exceeded the evaluation average effect (`0.1174`), the threshold gap pulled `rule - universal_control` down by `-0.0236` while lifting `rule - universal_treated` up by `+0.0155`. Meanwhile, the heterogeneity component (`+0.0833`) is identical in both comparisons, and the direct held-out between-leaf contrast from `margotrs_subgroups()` confirms genuine heterogeneity cleanly: `treat - holdout = +0.348` (`SE = 0.133`, 95% CI `[0.087, 0.609]`, $p = 0.0090$).
+Because the development threshold (`0.1356`) slightly exceeded the evaluation average effect (`0.1042`), the threshold gap pulled `rule - universal_control` down by `-0.0193` while lifting `rule - universal_treated` up by `+0.0121`. Meanwhile, the heterogeneity component (`+0.0794`) is identical in both comparisons, and the direct held-out between-leaf contrast (`pv$between_leaf_contrast`) confirms leaf heterogeneity: `treated_leaf - control_leaf = +0.335` (`SE = 0.144`, 95% CI `[0.052, 0.618]`, $p = 0.0201$).
 
-![Diagnostic base-R policy-value plot showing paired net-value gains with 95% CIs overlaid by the exact algebraic heterogeneity component (diamond) and threshold-gap component (square).](assets/fig_het_policy_value.png)
+![Diagnostic base-R monochrome policy-value plot showing paired net-value gains with 95% CIs overlaid by the exact algebraic heterogeneity component (filled diamond) and threshold-gap component (hollow square).](assets/fig_het_policy_value.png)
 
 ::: {.callout-tip title="Practical rule for development-ATE thresholds"}
-Setting a policy threshold near the development-cohort average effect is useful for *discovering* splits when treatment effects are mostly positive (where a zero threshold often produces trivial treat-all rules). However, under a homogeneous effect, sampling error in the development ATE creates nonzero threshold-gap gains of opposite sign against universal control and universal treatment. To verify whether a learned rule reflects genuine heterogeneity rather than threshold-gap noise, report **both** comparators alongside the gain decomposition, evaluate the held-out between-leaf contrast via `margotrs_subgroups()`, or require intersection-union useful targeting (both `rule - universal_control > 0` and `rule - universal_treated > 0`).
+Setting a policy threshold near the development-cohort average effect is useful for *discovering* splits when treatment effects are mostly positive (where a zero threshold often produces trivial treat-all rules). However, under a homogeneous effect, sampling error in the development ATE creates nonzero threshold-gap gains of opposite sign against universal control and universal treatment. To verify whether a learned rule reflects genuine heterogeneity rather than threshold-gap noise, report **both** comparators alongside the gain decomposition, inspect `pv$between_leaf_contrast`, or require intersection-union useful targeting (both `rule - universal_control > 0` and `rule - universal_treated > 0`).
 :::
 
 ## Checklist and current boundaries
 
-- **Trimming and degraded laws:** By default, `margotrs_scores()` refuses trimmed (`trim < 1`), partial, or degraded fits unless you opt in (`allow_trimmed = TRUE`, `allow_partial = TRUE`, `allow_degraded = TRUE`), and every downstream table propagates the `interval_status` (`"nominal_fitted_score"`, `"approximate_trimmed_scores"`, `"approximate_binding_trim"`, `"approximate_extrapolation"`, `"approximate_small_clusters"`, `"approximate_degraded_laws"`, or `"unavailable"`).
-- **Cluster leverage:** Inspect `max_unit_variance_share`, `top_1pct_variance_share`, and `variance_n_eff` (especially in multi-wave longitudinal fits where inverse-probability weights grow with the number of waves). The base-R `plot()` methods note in the subtitle whenever the largest cluster accounts for more than 10% of estimated variance.
-- **Survival fits:** Participant-level score extraction (`report_detail = "scores"` and `margotrs_scores()`) supports continuous and binary end-of-follow-up LMTP fits (`margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`) as well as discrete-time survival and competing-risks fits (`margotrs_lmtp_survival()`, via `estimand = "cumulative_incidence"`, `"survival"`, `"event_free"`, `"rmtl"`, or `"rmst"`). Survival scores always correspond to the unprojected horizon SDR functional even when `monotone_projection = TRUE` is used for marginal curves; see [Survival & Competing Risks](survival.qmd#baseline-policy-heterogeneity-for-survival-and-restricted-time).
-- **Lean dependencies:** All four S3 `plot()` methods (`plot.margotrs_subgroups()`, `plot.margotrs_curve()`, `plot.margotrs_targeting()`, `plot.margotrs_policy_value()`) use only base R `graphics` and `grDevices` and return `invisible(x)` while restoring `par()`.
+- **Trimming, degraded laws, and interval status:** By default, `margotrs_scores()` refuses trimmed (`trim < 1`), partial, or degraded fits unless you opt in (`allow_trimmed = TRUE`, `allow_partial = TRUE`, `allow_degraded = TRUE`), and every downstream table propagates `interval_status` (`"nominal_fitted_score"`, `"approximate_trimmed_scores"`, `"approximate_binding_trim"`, `"approximate_extrapolation"`, `"approximate_small_clusters"`, `"approximate_degraded_laws"`, or `"unavailable"`). The label `"nominal_fitted_score"` names the asymptotic target level under the stated regularity conditions rather than guaranteeing exact finite-sample coverage in every applied design; see the [heterogeneity calibration study](validation.qmd#heterogeneity-calibration-011) (which uses a separate synthetic design from the tutorial cohort above) for empirical coverage, null Type I error, and the in-sample negative control.
+- **Harm outcomes and survival fits:** Participant-level score extraction (`report_detail = "scores"` and `margotrs_scores()`) supports continuous and binary end-of-follow-up LMTP fits (`margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`) as well as discrete-time survival and competing-risks fits (`margotrs_lmtp_survival()`, via `estimand = "cumulative_incidence"`, `"survival"`, `"event_free"`, `"rmtl"`, or `"rmst"`). When lower outcomes are beneficial—such as mortality, cumulative incidence, or RMTL—pass `direction = "lower"` to `margotrs_policy_value()` (with benefit threshold `-dev_scores$marginal_point` for a development-ATE threshold) and `margotrs_targeting()`. Survival scores always correspond to the unprojected horizon SDR functional even when `monotone_projection = TRUE` is used for marginal curves; see [Survival & Competing Risks](survival.qmd#baseline-policy-heterogeneity-for-survival-and-restricted-time).
+- **Cluster leverage and privacy:** Inspect `max_unit_variance_share`, `top_1pct_variance_share`, `variance_n_eff`, and `top_leverage_units` (especially in multi-wave longitudinal fits where inverse-probability weights grow with the number of waves). Because `top_leverage_units$unit_id` records participant or cluster identifiers, use it for internal diagnostics only and never publish it.
+- **Lean dependencies:** All four heterogeneity `plot()` methods (`plot.margotrs_subgroups()`, `plot.margotrs_curve()`, `plot.margotrs_targeting()`, `plot.margotrs_policy_value()`) use only base R `graphics` and `grDevices` in a minimal monochrome style and return `invisible(x)` while restoring `par()`.

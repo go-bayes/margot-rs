@@ -39,7 +39,16 @@ Three design choices account for the speed and memory profile of `margot-rs`:
 
 ## Installation {#installation}
 
-Download a prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases), or build the `v0.9.1` Rust executable from the repository root (Rust 1.89 or later), then install the pure-R `margotrs` client (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later):
+Install the pure-R `margotrs` client (`NeedsCompilation: no`, requiring R 4.1 or later and `jsonlite` 1.8.0 or later), then download and SHA-256-verify the prebuilt release binary from [GitHub Releases](https://github.com/go-bayes/margot-rs/releases) directly in R (no Rust toolchain required):
+
+```r
+margotrs::margotrs_install_engine()
+margotrs::margotrs_version(include_source_digest = TRUE)
+```
+
+`margotrs_install_engine()` verifies the archive against `SHA256SUMS.txt`, runs `margot-rs --version`, and installs the executable into `tools::R_user_dir("margotrs", "cache")/bin`, where future R sessions discover it automatically without setting `MARGOT_RS_BIN`.
+
+Or build the `v0.9.1` Rust executable from source (Rust 1.89 or later):
 
 ```sh
 git clone --branch v0.9.1 --depth 1 https://github.com/go-bayes/margot-rs.git

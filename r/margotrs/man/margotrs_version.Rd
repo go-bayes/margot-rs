@@ -8,7 +8,9 @@ margotrs_version(bin = NULL, include_source_digest = FALSE)
 }
 \arguments{
 \item{bin}{Optional path to the \code{margot-rs} executable. Defaults to
-\code{Sys.getenv("MARGOT_RS_BIN")}, then \code{PATH}, then \verb{target/\{release,debug\}}.}
+\code{Sys.getenv("MARGOT_RS_BIN")}, then \code{PATH}, then the package cache
+\code{bin} directory (\code{tools::R_user_dir("margotrs", "cache")}), then
+\verb{target/\{release,debug\}}.}
 
 \item{include_source_digest}{If true, request the SHA-256 source digest from
 the engine. Older binaries without this capability raise an error.}

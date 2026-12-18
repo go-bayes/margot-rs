@@ -96,6 +96,7 @@ fn trace_chain(
     let opts = FitOptions {
         detail: ReportDetail::Full,
         threads: 1,
+        outer_workers: 1,
         budget: None,
         cancel: None,
         recursive_targets: false,

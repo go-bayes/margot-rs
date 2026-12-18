@@ -117,6 +117,27 @@ pub(super) fn solve(
         .then(|| initial_memory(r, w, &classes.mass, &theta, stdz.as_ref()))
         .transpose()?;
     let p_cov = r.features.names().len();
+    let active_rows: Vec<(usize, f64)> = w
+        .values
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &wi)| (wi > 0.0).then_some((i, wi)))
+        .collect();
+    // Pre-scale active rows once before Newton/L-BFGS iterations when within workspace budget.
+    let prescaled_bytes = active_rows
+        .len()
+        .checked_mul(p_cov)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<f64>()));
+    let prescaled: Option<Vec<f64>> = match (&stdz, prescaled_bytes) {
+        (Some(s), Some(bytes)) if p_cov > 0 && bytes <= r.workspace_bytes / 4 => {
+            let mut buf = vec![0.0; active_rows.len() * p_cov];
+            for (pos, &(i, _)) in active_rows.iter().enumerate() {
+                s.scale_row(r.features.row(i), &mut buf[pos * p_cov..(pos + 1) * p_cov]);
+            }
+            Some(buf)
+        }
+        _ => None,
+    };
     let mut solution = minimise(r, theta, memory, true, |params, dense| {
         let cuts = cutpoints(params, m)?;
         let gaps: Vec<_> = params[..m]
@@ -128,19 +149,20 @@ pub(super) fn solve(
         let mut scale = vec![0.0; d];
         let mut hess = vec![0.0; if dense { d * d } else { 0 }];
         let mut jac = vec![0.0; d];
-        let mut scaled = vec![0.0; if stdz.is_some() { p_cov } else { 0 }];
+        let mut scaled = vec![0.0; if stdz.is_some() && prescaled.is_none() { p_cov } else { 0 }];
         let mut loss = 0.0;
         let mut correction = 0.0;
-        for (i, &wi) in w.values.iter().enumerate().filter(|(_, v)| **v > 0.0) {
-            if i.is_multiple_of(256) {
+        for (pos, &(i, wi)) in active_rows.iter().enumerate() {
+            if pos.is_multiple_of(256) {
                 r.active()?;
             }
-            let raw = r.features.row(i);
-            let x = if let Some(s) = &stdz {
-                s.scale_row(raw, &mut scaled);
+            let x = if let Some(buf) = &prescaled {
+                &buf[pos * p_cov..(pos + 1) * p_cov]
+            } else if let Some(s) = &stdz {
+                s.scale_row(r.features.row(i), &mut scaled);
                 scaled.as_slice()
             } else {
-                raw
+                r.features.row(i)
             };
             let eta = inner(&params[m..], x);
             let c = classes.labels[i];
@@ -155,19 +177,39 @@ pub(super) fn solve(
                 let first = wi * sign * if z >= 0.0 { 1.0 } else { tail } / denom;
                 let second = wi * tail / (denom * denom);
                 jac[..=j].copy_from_slice(&gaps[..=j]);
-                jac[j + 1..m].fill(0.0);
                 for (a, &v) in jac[m..].iter_mut().zip(x) {
                     *a = -v;
                 }
-                for (a, &v) in jac.iter().enumerate() {
-                    grad[a] += first * v;
-                    scale[a] += (first * v).abs();
+                // Active cut Jacobian entries live strictly in 0..=j and m..d (j+1..m are identically zero).
+                for a in 0..=j {
+                    let v = jac[a];
+                    let fv = first * v;
+                    grad[a] += fv;
+                    scale[a] += fv.abs();
                     if dense {
-                        for (b, &u) in jac[..=a].iter().enumerate() {
-                            hess[a * d + b] += second * v * u;
+                        let sv = second * v;
+                        let row_off = a * d;
+                        for b in 0..=a {
+                            hess[row_off + b] += sv * jac[b];
                         }
-                        if a > 0 && a <= j {
-                            hess[a * d + a] += first * v;
+                        if a > 0 {
+                            hess[row_off + a] += fv;
+                        }
+                    }
+                }
+                for a in m..d {
+                    let v = jac[a];
+                    let fv = first * v;
+                    grad[a] += fv;
+                    scale[a] += fv.abs();
+                    if dense {
+                        let sv = second * v;
+                        let row_off = a * d;
+                        for b in 0..=j {
+                            hess[row_off + b] += sv * jac[b];
+                        }
+                        for b in m..=a {
+                            hess[row_off + b] += sv * jac[b];
                         }
                     }
                 }

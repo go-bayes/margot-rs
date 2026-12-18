@@ -3,11 +3,11 @@
 //! (both outer and nested inner folds), then runs backward SDR across requested horizons
 //! with strict outer/nested isolation.
 use crate::ensemble::{
-    degraded_exposure_laws, degraded_nuisance_laws, fit_with, map_ordered_budgeted,
+    degraded_exposure_laws, degraded_nuisance_laws, fit_with, map_ordered_with_worker_shares,
     DegradedExposureLaw, Ensemble, FitOptions, LearningRecord, Prepare, ThreadBudget, Views,
 };
 use crate::pipeline::{
-    ensemble_spec, predict, predict_continuous_shift, thread_budget, PipelineConfig,
+    ensemble_spec, predict, predict_continuous_shift, PipelineConfig,
 };
 use crate::{EngineError, Estimate, MultiWavePolicyImages, Result, RiskRatioEstimate};
 use margot_core::{
@@ -1534,73 +1534,80 @@ fn run_survival_core<const A: usize>(
     let t_a = cohort.exposure_waves();
     let max_h = *horizons.last().expect("nonempty horizons");
     let fold_count = usize::from(cfg.outer_folds);
-    let workers = cfg.max_threads.min(fold_count);
-    let budget = Arc::new(ThreadBudget::new(cfg.max_threads));
+    let workers = cfg.max_threads.min(fold_count).max(1);
+    let budget = (cfg.max_threads > 1).then(|| Arc::new(ThreadBudget::new(0)));
 
     // Fit outer + nested inner stage-one laws ONCE per outer fold, then run all requested horizons.
-    let fold_outputs = map_ordered_budgeted(
-        (0..cfg.outer_folds).collect(),
-        workers,
-        Some(budget.as_ref()),
-        |f| {
-            let part = folds.partition(f)?;
-            let path = format!("outer/{f}");
-            let threads = thread_budget(cfg.max_threads, workers, usize::from(f));
-            let fit_opts = FitOptions {
-                detail: cfg.report_detail,
-                threads,
-                budget: Some(Arc::clone(&budget)),
-                cancel: None,
-                recursive_targets: false,
-            };
-            let t_s1 = Instant::now();
-            let tree = build_nested_tree(
+    let run_fold = |f: u16, threads: usize, fold_budget: Option<Arc<ThreadBudget>>| {
+        let part = folds.partition(f)?;
+        let path = format!("outer/{f}");
+        let fit_opts = FitOptions {
+            detail: cfg.report_detail,
+            threads,
+            outer_workers: workers,
+            budget: fold_budget,
+            cancel: None,
+            recursive_targets: false,
+        };
+        let t_s1 = Instant::now();
+        let tree = build_nested_tree(
+            &part,
+            cohort,
+            &policies,
+            max_h,
+            effective_depth,
+            true,
+            0,
+            &path,
+            cfg,
+            &fit_opts,
+        )?;
+        let s1_secs = t_s1.elapsed().as_secs_f64();
+
+        let t_sdr = Instant::now();
+        let mut per_h_preds = Vec::with_capacity(horizons.len());
+        let mut all_learning = Vec::new();
+        collect_tree_learning(&tree, &mut all_learning);
+        for &h in horizons {
+            let h_depth = effective_depth.min(h.saturating_sub(1));
+            let (hp, _) = run_horizon_chain(
                 &part,
                 cohort,
                 &policies,
-                max_h,
-                effective_depth,
+                arms,
+                h,
+                h_depth,
                 true,
                 0,
                 &path,
+                &tree,
                 cfg,
                 &fit_opts,
             )?;
-            let s1_secs = t_s1.elapsed().as_secs_f64();
-
-            let t_sdr = Instant::now();
-            let mut per_h_preds = Vec::with_capacity(horizons.len());
-            let mut all_learning = Vec::new();
-            collect_tree_learning(&tree, &mut all_learning);
-            for &h in horizons {
-                let h_depth = effective_depth.min(h.saturating_sub(1));
-                let (hp, _) = run_horizon_chain(
-                    &part,
-                    cohort,
-                    &policies,
-                    arms,
-                    h,
-                    h_depth,
-                    true,
-                    0,
-                    &path,
-                    &tree,
-                    cfg,
-                    &fit_opts,
-                )?;
-                all_learning.extend(hp.learning);
-                per_h_preds.push((h, hp.predictions));
-            }
-            let sdr_secs = t_sdr.elapsed().as_secs_f64();
-            Ok::<_, EngineError>((
-                tree.stage_one.laws[1].clone(),
-                per_h_preds,
-                all_learning,
-                s1_secs,
-                sdr_secs,
-            ))
-        },
-    )?
+            all_learning.extend(hp.learning);
+            per_h_preds.push((h, hp.predictions));
+        }
+        let sdr_secs = t_sdr.elapsed().as_secs_f64();
+        Ok::<_, EngineError>((
+            tree.stage_one.laws[1].clone(),
+            per_h_preds,
+            all_learning,
+            s1_secs,
+            sdr_secs,
+        ))
+    };
+    let fold_outputs = if let Some(budget) = budget.as_ref() {
+        map_ordered_with_worker_shares(
+            (0..cfg.outer_folds).collect(),
+            cfg.max_threads,
+            budget,
+            |f, worker_share| run_fold(f, worker_share, Some(Arc::clone(budget))),
+        )?
+    } else {
+        (0..cfg.outer_folds)
+            .map(|f| run_fold(f, 1, None))
+            .collect()
+    }
     .into_iter()
     .collect::<Result<Vec<_>>>()?;
 

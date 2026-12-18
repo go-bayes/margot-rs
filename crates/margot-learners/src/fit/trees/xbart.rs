@@ -123,6 +123,7 @@ struct Scratch {
     recount_features: Vec<usize>,
     cuts: Vec<Cut>,
     suffix: Vec<Totals>,
+    block_gh: Vec<Totals>,
 }
 
 struct Sampler<'a> {
@@ -240,8 +241,13 @@ impl Sampler<'_> {
             return self.draw_leaf(tree, rows, total, fitted);
         }
         let mut hist = self.scratch.histograms.pop().unwrap_or_default();
-        self.bins
-            .histogram(rows, self.terms, self.request, &mut hist)?;
+        self.bins.histogram_with_scratch(
+            rows,
+            self.terms,
+            self.request,
+            &mut hist,
+            &mut self.scratch.block_gh,
+        )?;
         let node = self.grow_with_hist(tree, rows, &mut hist, total, fitted, 0, total.h)?;
         self.scratch.histograms.push(hist);
         Ok(node)
@@ -277,8 +283,13 @@ impl Sampler<'_> {
             (l, r)
         } else if left.len() <= right.len() {
             let mut small_hist = self.scratch.histograms.pop().unwrap_or_default();
-            self.bins
-                .histogram(left, self.terms, self.request, &mut small_hist)?;
+            self.bins.histogram_with_scratch(
+                left,
+                self.terms,
+                self.request,
+                &mut small_hist,
+                &mut self.scratch.block_gh,
+            )?;
             subtract_totals_per_feature(
                 hist,
                 &small_hist,
@@ -288,8 +299,14 @@ impl Sampler<'_> {
             );
             if !self.scratch.recount_features.is_empty() {
                 let recount = std::mem::take(&mut self.scratch.recount_features);
-                self.bins
-                    .histogram_features(right, &recount, self.terms, self.request, hist)?;
+                self.bins.histogram_features_with_scratch(
+                    right,
+                    &recount,
+                    self.terms,
+                    self.request,
+                    hist,
+                    &mut self.scratch.block_gh,
+                )?;
                 self.scratch.recount_features = recount;
             }
             let left_total = self.sum_rows(left);
@@ -317,8 +334,13 @@ impl Sampler<'_> {
             (l, r)
         } else {
             let mut small_hist = self.scratch.histograms.pop().unwrap_or_default();
-            self.bins
-                .histogram(right, self.terms, self.request, &mut small_hist)?;
+            self.bins.histogram_with_scratch(
+                right,
+                self.terms,
+                self.request,
+                &mut small_hist,
+                &mut self.scratch.block_gh,
+            )?;
             subtract_totals_per_feature(
                 hist,
                 &small_hist,
@@ -328,8 +350,14 @@ impl Sampler<'_> {
             );
             if !self.scratch.recount_features.is_empty() {
                 let recount = std::mem::take(&mut self.scratch.recount_features);
-                self.bins
-                    .histogram_features(left, &recount, self.terms, self.request, hist)?;
+                self.bins.histogram_features_with_scratch(
+                    left,
+                    &recount,
+                    self.terms,
+                    self.request,
+                    hist,
+                    &mut self.scratch.block_gh,
+                )?;
                 self.scratch.recount_features = recount;
             }
             let left_total = self.sum_rows(left);

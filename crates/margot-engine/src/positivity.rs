@@ -731,6 +731,7 @@ fn fit_positivity_task(
             FitOptions {
                 detail: config.report_detail,
                 threads,
+                outer_workers: 1,
                 budget: None,
                 cancel: None,
                 recursive_targets: false,

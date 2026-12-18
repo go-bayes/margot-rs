@@ -120,13 +120,13 @@ To benchmark every major workflow shipped through `v0.9.1` on identical syntheti
 | Discrete survival ($N = 2.5\text{k}, \tau = 4$, 5×3) | `873.9 s` · `6.58 GiB` | `30.9 s` (`0.23 GiB`) / `14.1 s` (`0.29 GiB`) | `14.6 s` (`0.24 GiB`) / `7.4 s` (`0.28 GiB`) | `28×–60×` / `62×–118×` | `28×–29×` / `23×–24×` | `-0.071 (0.045)` vs `-0.063 (0.052)` |
 | Nested clustered ($1\text{k}$ clusters × 4, 5×3) | `197.1 s` · `9.80 GiB` | `11.7 s` (`0.24 GiB`) / `6.2 s` (`0.29 GiB`) | `8.0 s` (`0.22 GiB`) / `4.6 s` (`0.28 GiB`) | `17×–25×` / `32×–43×` | `41×–44×` / `33×–35×` | `+0.318 (0.028)` vs `+0.321 (0.029)` |
 
-Across all seven regimes, `margotrs 0.9.1` and CRAN `lmtp 1.5.4` return closely aligned point estimates and standard errors while `margotrs` runs **10×–60× faster at matched 5 threads** (**20×–118× faster at 14 threads**) in **23×–52× less peak RAM**. The largest single-run gain appears in discrete-time survival (`62×–118×` faster at 14 threads), where `margot-rs` fits shared exposure and censoring trees once across all four horizons rather than refitting separate chains per horizon and arm.
+Across all seven regimes, `margotrs 0.9.1` and CRAN `lmtp 1.5.4` return broadly aligned point estimates, with `margotrs` reporting equal or wider standard errors across the seven synthetic regimes (reflecting different learner stacks), while `margotrs` runs **10×–60× faster at matched 5 threads** (**20×–118× faster at 14 threads**) in **23×–52× less peak RAM**. The largest single-run gain appears in discrete-time survival (`62×–118×` faster at 14 threads), where `margot-rs` fits shared exposure and censoring trees once across all four horizons rather than refitting separate chains per horizon and arm.
 
 ![Multi-regime wall time and peak RAM comparison: margotrs 0.9.1 (five_fam_xbart at 5 and 14 threads) versus CRAN lmtp 1.5.4 (5 workers) across seven LMTP regimes.](assets/fig_v091_vs_lmtp_regimes.png)
 
 ### Bit-identical throughput gains from `v0.9.0` to `v0.9.1`
 
-Compared head-to-head against `v0.9.0` on 10 threads, `v0.9.1` cuts wall time by **1.13×–1.39×** across tree, XBART, wide (`p = 250–500`), continuous, and multi-outcome workloads while fixing thread-budget oversubscription in `run-survival` (−9.9% CPU-seconds). Every workload and thread count (`1, 5, 7, 10`) produced byte-for-byte identical CSV estimates, standard errors, and weights:
+Compared head-to-head against `v0.9.0` on a 10-core Apple Silicon workstation (`arm64` macOS, 10 threads; recorded in `benchmarks/v0.9.1-vs-lmtp/results/v090_vs_v091.csv` and `results/thread_scaling.csv`), `v0.9.1` cuts wall time by **1.13×–1.39×** across tree, XBART, wide (`p = 250–500`), continuous, and multi-outcome workloads while fixing thread-budget oversubscription in `run-survival` (−9.9% CPU-seconds). Every workload and thread count (`1, 5, 7, 10`) produced byte-for-byte identical CSV estimates, standard errors, and weights:
 
 | Workload (10 threads, Apple Silicon arm64) | `v0.9.0` | `v0.9.1` | Speedup | CPU-s change | CSV parity |
 |:--|---:|---:|---:|---:|:--|
@@ -136,7 +136,7 @@ Compared head-to-head against `v0.9.0` on 10 threads, `v0.9.1` cuts wall time by
 | `W4` Multi-outcome ($M = 10$, 2 policies, $N = 5\text{k}$) | 104.56 s | **92.84 s** | **1.13×** | −6.7% | Bit-identical |
 | `W5` Continuous shift ($N = 10\text{k}, p = 50$, `five_fam_xbart`) | 30.54 s | **26.35 s** | **1.16×** | −1.3% | Bit-identical |
 | `W6` Survival ($N = 10\text{k}, \tau = 6$, 10-core host) | 25.19 s | **24.95 s** | **1.01×** | −9.9% | Bit-identical |
-| `W7` `six_fam_hal` ($N = 3\text{k}, p = 30$, 5×3) | 114.64 s | **110.60 s** | **1.04×** | −0.1% | Bit-identical |
+| `W7` `six_fam_hal` ($N = 3\text{k}, p = 30$, 5×3) | 114.64 s | **110.60 s** | **1.04×** | −0.0% | Bit-identical |
 | `W8` Wide stress ($N = 20\text{k}, p = 500$, 5×3) | 223.06 s | **192.96 s** | **1.16×** | −20.9% | Bit-identical |
 
 ![Bit-identical wall-time speedups from v0.9.0 to v0.9.1 across eight workloads (Panel A) and strong thread scaling from 1 to 10 threads on N = 2,000, p = 30, five_fam_xbart (Panel B).](assets/fig_v091_speedup.png)

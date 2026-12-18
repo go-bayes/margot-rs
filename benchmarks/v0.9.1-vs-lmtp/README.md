@@ -9,7 +9,7 @@ Reproducible multi-regime synthetic benchmark comparing `margotrs 0.9.1` (`margo
 5. **Discrete-time survival (`tau = 4` intervals, horizons `1:4`, `N = 2,500`, `p = 40`, 5×3 folds)**
 6. **Stacked / nested target-trial clustered LMTP (`1,000` clusters × 4 trials = `4,000` rows, `p = 50`, 5×3 folds)**
 
-Also records the `v0.9.0` → `v0.9.1` head-to-head bit-identical engine speedup table (`results/v090_vs_v091.csv`).
+Also records the `v0.9.0` → `v0.9.1` head-to-head bit-identical engine speedup table (`results/v090_vs_v091.csv`, 10-core Apple Silicon arm64) and strong thread-scaling parity table (`results/thread_scaling.csv`, 1, 5, 7, and 10 threads on `N = 2,000`, `p = 30`, `five_fam_xbart`).
 
 ## Contents
 

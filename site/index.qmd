@@ -191,4 +191,4 @@ Every call to `margotrs_lmtp_paired()`, `margotrs_lmtp_policy_mean()`, and `marg
 - **[Statistical Contract & Support Audits](methods-and-diagnostics.qmd):** causal and statistical estimands, SDR recursion, step-factor trimming scopes, honest interval labels, and reading `margotrs_diagnostics()`.
 - **[Technical Appendix: Validation & Performance](validation.qmd):** individual and joint interval coverage with version 0.9.0, earlier comparisons with R `lmtp`, and workstation throughput and memory benchmarks.
 - **[CLI, Schema v2 & R Reference](reference.qmd):** lookup tables for all CLI flags, exit codes, report detail tiers (`eif`, `scores`, `compact`, `full`), and all 34 exported `margotrs_*` R functions.
-- **[For coding agents](https://raw.githubusercontent.com/go-bayes/margot-rs/v0.9.0/skills/margot-rs/SKILL.md):** installable `SKILL.md` operating manual and plain-text [`llms.txt`](llms.txt) index.
+- **[For coding agents](https://raw.githubusercontent.com/go-bayes/margot-rs/v0.9.1/skills/margot-rs/SKILL.md):** installable `SKILL.md` operating manual and plain-text [`llms.txt`](llms.txt) index.

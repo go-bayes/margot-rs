@@ -196,20 +196,18 @@ if (file.exists(v091_path)) {
     ) +
     theme_pub()
 
-  tdf <- data.frame(
-    threads = c(1, 5, 7, 10),
-    wall_s = c(86.36, 17.74, 13.51, 9.79),
-    scaling = c(1.00, 86.36 / 17.74, 86.36 / 13.51, 86.36 / 9.79),
-    hjust_v = c(-0.15, -0.15, -0.15, 1.15),
-    vjust_v = c(1.30, 1.30, 1.30, -0.45)
-  )
+  thread_path <- file.path(script_dir, "results", "thread_scaling.csv")
+  tdf <- utils::read.csv(thread_path, stringsAsFactors = FALSE)
+  tdf$scaling <- tdf$wall_s[tdf$threads == 1L] / tdf$wall_s
+  tdf$hjust_v <- -0.15
+  tdf$vjust_v <- 1.30
   p_th <- ggplot(tdf, aes(x = threads, y = scaling)) +
     geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "#9CA3AF", linewidth = 0.6) +
     geom_line(colour = "#1D5B79", linewidth = 1.1) +
     geom_point(colour = "#1D5B79", size = 3.0) +
     geom_text(aes(label = sprintf("%.2fx (%.1fs)", scaling, wall_s), hjust = hjust_v, vjust = vjust_v),
               size = 2.9, colour = "#1F2937", fontface = "bold") +
-    scale_x_continuous(breaks = c(1, 5, 7, 10), limits = c(0.5, 11.4)) +
+    scale_x_continuous(breaks = c(1, 5, 7, 10), limits = c(0.5, 14.2)) +
     scale_y_continuous(breaks = c(1, 3, 5, 7, 10), limits = c(0, 11.0)) +
     labs(
       title = "B. Strong thread scaling (N = 2k, p = 30, XBART)",

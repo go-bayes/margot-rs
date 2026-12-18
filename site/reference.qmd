@@ -52,7 +52,7 @@ Batch exports prepend an `outcome` column sorted by name, and `timings.csv` adds
 
 Use `margot-rs --source-digest` or `margotrs_version(include_source_digest = TRUE)` to check the source of the installed engine. The digest identifies the Rust sources and build manifests. Use the archive checksum to verify a downloaded binary.
 
-## 4. Exported R functions (`margotrs 0.9.0`, 34 exports)
+## 4. Exported R functions (`margotrs 0.9.1`, 34 exports)
 
 | Group | Function | Role |
 |---|---|---|

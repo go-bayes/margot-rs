@@ -1203,14 +1203,16 @@ fn gini_gain_fixed<const K: usize>(
 fn gini_reset_fixed<const K: usize, M: ClassMass>(suffix: &mut [f64], bins: &[M]) {
     let mut acc = [0.0_f64; K];
     for (s_chunk, b_chunk) in suffix
-        .chunks_exact_mut(K)
-        .zip(bins.chunks_exact(K))
+        .as_chunks_mut::<K>()
+        .0
+        .iter_mut()
+        .zip(bins.as_chunks::<K>().0)
         .rev()
     {
         for c in 0..K {
             acc[c] += b_chunk[c].mass();
         }
-        s_chunk.copy_from_slice(&acc);
+        *s_chunk = acc;
     }
 }
 

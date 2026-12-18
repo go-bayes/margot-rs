@@ -3113,6 +3113,39 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(all(abs(graphics::par("mar") - mar_before) < 1e-12))
 }
 
+test_install_engine <- function() {
+  # Offline tests for margotrs_install_engine() helpers, SHA-256 verification, and guards
+  detect_fn <- get(".margotrs_detect_target", envir = asNamespace("margotrs"))
+  parse_fn <- get(".margotrs_parse_sha256sums", envir = asNamespace("margotrs"))
+  sha_fn <- get(".margotrs_sha256_file", envir = asNamespace("margotrs"))
+  stopifnot(
+    identical(detect_fn("Darwin", "arm64", "unix")$target, "aarch64-apple-darwin"),
+    identical(detect_fn("Darwin", "x86_64", "unix")$target, "x86_64-apple-darwin"),
+    identical(detect_fn("Linux", "x86_64", "unix")$target, "x86_64-unknown-linux-gnu"),
+    identical(detect_fn("Windows", "x86-64", "windows")$target, "x86_64-pc-windows-msvc")
+  )
+  expect_error(detect_fn("Linux", "riscv64", "unix"), "no prebuilt")
+  tmp_f <- tempfile("margot-sha-")
+  on.exit(unlink(tmp_f), add = TRUE)
+  writeBin(charToRaw("abc"), tmp_f)
+  got_sha <- sha_fn(tmp_f)
+  exp_sha <- "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+  stopifnot(identical(got_sha, exp_sha))
+  sums_lines <- c(
+    paste0(strrep("0", 64L), "  other-file.tar.gz"),
+    paste0(toupper(exp_sha), "  margot-rs-v0.9.1-aarch64-apple-darwin.tar.gz")
+  )
+  stopifnot(identical(parse_fn(sums_lines, "margot-rs-v0.9.1-aarch64-apple-darwin.tar.gz"), exp_sha))
+  expect_error(parse_fn(sums_lines, "missing.tar.gz"), "not found")
+  expect_error(margotrs_install_engine(version = "../bad"), "invalid release version")
+  expect_error(margotrs_install_engine(version = "v0.9.1\n"), "invalid release version")
+  expect_error(margotrs_install_engine(repo = "not a repo"), "owner/name")
+  expect_error(margotrs_install_engine(repo = "../margot-rs"), "owner/name")
+  expect_error(margotrs_install_engine(repo = "go-bayes/.."), "owner/name")
+  expect_error(margotrs_install_engine(repo = "./margot-rs"), "owner/name")
+  expect_error(margotrs_install_engine(target = "bogus-target"), "target must be")
+}
+
 run_all <- function() {
   root <- tempfile("margotrs-v050-")
   dir.create(root, recursive = TRUE)
@@ -3124,6 +3157,7 @@ run_all <- function() {
   test_heterogeneity_helpers()
   test_heterogeneity_stage2_offline()
   test_simultaneous_bands_and_plots()
+  test_install_engine()
   test_live_workflows(root)
   cat("All margotrs package tests passed.\n")
 }

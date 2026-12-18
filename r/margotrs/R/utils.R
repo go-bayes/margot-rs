@@ -3,8 +3,8 @@
 #' @importFrom jsonlite fromJSON read_json toJSON write_json
 #' @importFrom splines ns
 #' @importFrom stats pchisq pnorm qnorm quantile setNames var
-#' @importFrom tools md5sum
-#' @importFrom utils file_test head packageVersion read.csv
+#' @importFrom tools R_user_dir md5sum
+#' @importFrom utils download.file file_test head packageVersion read.csv untar unzip
 NULL
 
 # internal validation and path primitives

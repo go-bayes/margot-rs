@@ -1136,6 +1136,7 @@ impl Runner<'_> {
         FitOptions {
             detail: self.config.report_detail,
             threads: self.threads,
+            outer_workers: 1,
             budget: None,
             cancel: self.cancel.clone(),
             recursive_targets: false,

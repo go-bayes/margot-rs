@@ -340,7 +340,7 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
         (Method::Multinomial, ResponseKind::Categorical(domain)) => Some(domain.as_slice()),
         _ => None,
     };
-    let bound = admit_workspace(&r, bound, required_domain)?;
+    let mut bound = admit_workspace(&r, bound, required_domain)?;
     let weights = Weights::new(r.case_weights, n)?;
     let classes = Classes::new(&r, &weights)?;
     let missing = missing_classes(&classes.domain, &classes.counts);
@@ -379,7 +379,12 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
     let solver_classes = reduced_classes.as_ref().unwrap_or(&classes);
     let mut solution = match method {
         Method::Mean => mean(&r, &weights, &classes)?,
-        Method::Ordinal => ordinal::solve(&r, &weights, solver_classes, limited_memory)?,
+        Method::Ordinal => {
+            let (sol, extra_bytes) =
+                ordinal::solve(&r, &weights, solver_classes, limited_memory, bound)?;
+            bound = bound.saturating_add(extra_bytes);
+            sol
+        }
         Method::Elastic {
             alpha,
             standardize,

@@ -29,7 +29,11 @@ pub(super) fn log_positive(mut x: f64) -> f64 {
     f64::from(exponent) * LN2_HI + (2.0 * z * series + f64::from(exponent) * LN2_LO)
 }
 
+#[inline]
 fn exp_negative(x: f64) -> f64 {
+    if x == 0.0 {
+        return 1.0;
+    }
     if x < -746.0 {
         return 0.0;
     }
@@ -77,6 +81,7 @@ pub(super) fn log_loss(margin: f64, y: f64) -> f64 {
 }
 
 /// Normalise in domain order, preserving structural zeros and an exact unit sum.
+#[inline]
 pub(super) fn normalise(values: &mut [f64]) -> Result<f64, crate::Failure> {
     let total: f64 = values.iter().sum();
     if !(total > 0.0 && total.is_finite()) {
@@ -101,17 +106,21 @@ pub(super) fn normalise(values: &mut [f64]) -> Result<f64, crate::Failure> {
 // Work backwards from the required domain-order sum. Leave tails that round away
 // at the target untouched, and carry the correction back to a larger component.
 fn correct_unit_sum(values: &mut [f64]) {
+    let mut stack = [0.0_f64; 16];
+    let mut heap = Vec::new();
+    let prefixes: &mut [f64] = if values.len() <= stack.len() {
+        &mut stack[..values.len()]
+    } else {
+        heap.resize(values.len(), 0.0);
+        &mut heap
+    };
     let mut sum = 0.0;
-    let prefixes: Vec<_> = values
-        .iter()
-        .map(|&p| {
-            let before = sum;
-            sum += p;
-            before
-        })
-        .collect();
+    for (slot, &p) in prefixes.iter_mut().zip(values.iter()) {
+        *slot = sum;
+        sum += p;
+    }
     let mut target = 1.0;
-    for (p, prefix) in values.iter_mut().zip(prefixes).rev() {
+    for (p, &prefix) in values.iter_mut().zip(prefixes.iter()).rev() {
         let uncorrected = prefix + *p;
         if uncorrected == target {
             break;
@@ -151,6 +160,7 @@ fn rounding_preimage(target: f64, fixed: f64, other: f64) -> f64 {
 
 /// Softmax with the same fixed exponential as the binary link. Return sum(exp(F-max))
 /// separately so training log loss remains finite when a class probability underflows.
+#[inline]
 pub(super) fn softmax(margins: &[f64], probs: &mut [f64]) -> Result<f64, crate::Failure> {
     super::super::finite(margins)?;
     let max = margins.iter().copied().fold(f64::NEG_INFINITY, f64::max);

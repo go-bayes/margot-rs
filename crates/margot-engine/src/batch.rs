@@ -1649,6 +1649,7 @@ trait MultiWaveBatchDriver<const A: usize> {
         shared_terminal_obs: bool,
         law_store: Option<(&LawStore, &LawCohort)>,
         threads: usize,
+        outer_workers: usize,
         budget: Option<Arc<ThreadBudget>>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<OuterFoldOutput<A>>;
@@ -1773,6 +1774,7 @@ impl MultiWaveBatchDriver<2> for PairedBatchDriver {
         shared_terminal_obs: bool,
         law_store: Option<(&LawStore, &LawCohort)>,
         threads: usize,
+        outer_workers: usize,
         budget: Option<Arc<ThreadBudget>>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<OuterFoldOutput<2>> {
@@ -1787,6 +1789,7 @@ impl MultiWaveBatchDriver<2> for PairedBatchDriver {
             shared_terminal_obs,
             law_store,
             threads,
+            outer_workers,
             budget,
             cancel,
         )
@@ -1954,6 +1957,7 @@ impl MultiWaveBatchDriver<1> for SingleArmBatchDriver {
         shared_terminal_obs: bool,
         law_store: Option<(&LawStore, &LawCohort)>,
         threads: usize,
+        outer_workers: usize,
         budget: Option<Arc<ThreadBudget>>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<OuterFoldOutput<1>> {
@@ -1968,6 +1972,7 @@ impl MultiWaveBatchDriver<1> for SingleArmBatchDriver {
             shared_terminal_obs,
             law_store,
             threads,
+            outer_workers,
             budget,
             cancel,
         )
@@ -2934,7 +2939,7 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
             window.max(16)
         };
         let worker_count = max_threads.min(window.saturating_mul(outer_folds)).max(1);
-        let tail_budget = Arc::new(ThreadBudget::new(max_threads.saturating_sub(worker_count)));
+        let tail_budget = Arc::new(ThreadBudget::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         let sync = (
             Mutex::new(SchedState::<D::Config, A> {
@@ -2954,172 +2959,177 @@ fn run_multi_wave_batch_internal<const A: usize, D: MultiWaveBatchDriver<A>>(
             (0..total_rem).map(|_| None).collect();
 
         let mut abort_err: Option<EngineError> = None;
+        let run_worker = |worker_share: usize| {
+            let mut guard = WorkerGuard {
+                sync: &sync,
+                cancel: &cancel,
+                armed: true,
+            };
+            loop {
+                let (idx, f, active) = {
+                    let mut st = sync
+                        .0
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !st.aborted && st.job_queue.is_empty() && !st.all_admitted
+                    {
+                        st = sync
+                            .1
+                            .wait(st)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                    if st.aborted || st.job_queue.is_empty() {
+                        break;
+                    }
+                    let (idx, f) = st.job_queue.pop_front().unwrap();
+                    let active = st.slots[idx]
+                        .as_ref()
+                        .expect("active outcome slot")
+                        .clone();
+                    st.active_workers += 1;
+                    (idx, f, active)
+                };
+                let context = format!("{} fold {f}", active.name);
+                let res = run_maybe_isolated(isolate_panics, &context, || {
+                    #[cfg(test)]
+                    {
+                        if let Some(TestFault::WorkerFoldPanic { .. }) =
+                            take_test_fault(test_faults.as_ref(), |fault| {
+                                matches!(
+                                    fault,
+                                    TestFault::WorkerFoldPanic {
+                                        outcome,
+                                        fold
+                                    } if outcome == &active.name && *fold == f
+                                )
+                            })
+                        {
+                            panic!("injected worker fold panic");
+                        }
+                        if let Some(TestFault::HoldUntilCancelled {
+                            entered, ..
+                        }) = take_test_fault(test_faults.as_ref(), |fault| {
+                            matches!(
+                                fault,
+                                TestFault::HoldUntilCancelled {
+                                    outcome,
+                                    fold,
+                                    ..
+                                } if outcome == &active.name && *fold == f
+                            )
+                        }) {
+                            entered.store(true, Ordering::Release);
+                            let deadline =
+                                Instant::now() + std::time::Duration::from_secs(10);
+                            while !cancel.load(Ordering::Acquire)
+                                && Instant::now() < deadline
+                            {
+                                std::thread::sleep(
+                                    std::time::Duration::from_millis(2),
+                                );
+                            }
+                            return Err(EngineError::Cancelled);
+                        }
+                        if let Some(TestFault::WaitEnteredThenFatal {
+                            entered,
+                            ..
+                        }) = take_test_fault(test_faults.as_ref(), |fault| {
+                            matches!(
+                                fault,
+                                TestFault::WaitEnteredThenFatal {
+                                    outcome,
+                                    fold,
+                                    ..
+                                } if outcome == &active.name && *fold == f
+                            )
+                        }) {
+                            let deadline =
+                                Instant::now() + std::time::Duration::from_secs(5);
+                            while !entered.load(Ordering::Acquire)
+                                && Instant::now() < deadline
+                            {
+                                std::thread::sleep(
+                                    std::time::Duration::from_millis(2),
+                                );
+                            }
+                            return Err(EngineError::Checkpoint {
+                                component: format!("{} fold {f}", active.name),
+                                cause: "injected fatal checkpoint error".to_owned(),
+                            });
+                        }
+                        if let Some(TestFault::OutOfOrderFatal { .. }) =
+                            take_test_fault(test_faults.as_ref(), |fault| {
+                                matches!(
+                                    fault,
+                                    TestFault::OutOfOrderFatal {
+                                        outcome,
+                                        fold
+                                    } if outcome == &active.name && *fold == f
+                                )
+                            })
+                        {
+                            return Err(EngineError::Checkpoint {
+                                component: format!("{} fold {f}", active.name),
+                                cause: "injected fatal checkpoint error".to_owned(),
+                            });
+                        }
+                    }
+                    folds
+                        .for_cohort(&active.cohort)
+                        .map_err(EngineError::from)
+                        .and_then(|rebound| {
+                            D::run_outer_fold(
+                                &active.config,
+                                &active.cohort,
+                                &plan,
+                                &rebound,
+                                f,
+                                caches[usize::from(f)].as_ref(),
+                                Some(&terminal_obs_cache),
+                                Some(&active.final_obs_digest),
+                                active.shared_terminal_obs,
+                                law_store.as_ref().zip(active.law_cohort.as_ref()),
+                                worker_share,
+                                worker_count,
+                                Some(Arc::clone(&tail_budget)),
+                                Some(Arc::clone(&cancel)),
+                            )
+                        })
+                });
+                let mut st = sync
+                    .0
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                st.active_workers -= 1;
+                if let Err(ref err) = res {
+                    if is_fatal(err) {
+                        cancel.store(true, Ordering::Release);
+                        st.aborted = true;
+                    }
+                }
+                st.fold_results[idx][usize::from(f)] = Some(res);
+                st.folds_left[idx] -= 1;
+                if st.folds_left[idx] == 0 {
+                    st.ready_outcomes.push_back(idx);
+                }
+                sync.1.notify_all();
+            }
+            tail_budget.release(worker_share);
+            guard.armed = false;
+        };
+        let run_worker_ref = &run_worker;
         thread::scope(|scope| {
             let _coord_guard = CoordinatorGuard {
                 sync: &sync,
                 cancel: &cancel,
             };
             let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
+            for worker_idx in 0..worker_count {
+                let worker_share =
+                    crate::pipeline::thread_budget(max_threads.max(1), worker_count, worker_idx);
                 handles.push(
                     thread::Builder::new()
-                        .spawn_scoped(scope, || {
-                            let mut guard = WorkerGuard {
-                                sync: &sync,
-                                cancel: &cancel,
-                                armed: true,
-                            };
-                            loop {
-                                let (idx, f, active) = {
-                                    let mut st = sync
-                                        .0
-                                        .lock()
-                                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    while !st.aborted && st.job_queue.is_empty() && !st.all_admitted
-                                    {
-                                        st = sync
-                                            .1
-                                            .wait(st)
-                                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                    }
-                                    if st.aborted || st.job_queue.is_empty() {
-                                        break;
-                                    }
-                                    let (idx, f) = st.job_queue.pop_front().unwrap();
-                                    let active = st.slots[idx]
-                                        .as_ref()
-                                        .expect("active outcome slot")
-                                        .clone();
-                                    st.active_workers += 1;
-                                    (idx, f, active)
-                                };
-                                let context = format!("{} fold {f}", active.name);
-                                let res = run_maybe_isolated(isolate_panics, &context, || {
-                                    #[cfg(test)]
-                                    {
-                                        if let Some(TestFault::WorkerFoldPanic { .. }) =
-                                            take_test_fault(test_faults.as_ref(), |fault| {
-                                                matches!(
-                                                    fault,
-                                                    TestFault::WorkerFoldPanic {
-                                                        outcome,
-                                                        fold
-                                                    } if outcome == &active.name && *fold == f
-                                                )
-                                            })
-                                        {
-                                            panic!("injected worker fold panic");
-                                        }
-                                        if let Some(TestFault::HoldUntilCancelled {
-                                            entered, ..
-                                        }) = take_test_fault(test_faults.as_ref(), |fault| {
-                                            matches!(
-                                                fault,
-                                                TestFault::HoldUntilCancelled {
-                                                    outcome,
-                                                    fold,
-                                                    ..
-                                                } if outcome == &active.name && *fold == f
-                                            )
-                                        }) {
-                                            entered.store(true, Ordering::Release);
-                                            let deadline =
-                                                Instant::now() + std::time::Duration::from_secs(10);
-                                            while !cancel.load(Ordering::Acquire)
-                                                && Instant::now() < deadline
-                                            {
-                                                std::thread::sleep(
-                                                    std::time::Duration::from_millis(2),
-                                                );
-                                            }
-                                            return Err(EngineError::Cancelled);
-                                        }
-                                        if let Some(TestFault::WaitEnteredThenFatal {
-                                            entered,
-                                            ..
-                                        }) = take_test_fault(test_faults.as_ref(), |fault| {
-                                            matches!(
-                                                fault,
-                                                TestFault::WaitEnteredThenFatal {
-                                                    outcome,
-                                                    fold,
-                                                    ..
-                                                } if outcome == &active.name && *fold == f
-                                            )
-                                        }) {
-                                            let deadline =
-                                                Instant::now() + std::time::Duration::from_secs(5);
-                                            while !entered.load(Ordering::Acquire)
-                                                && Instant::now() < deadline
-                                            {
-                                                std::thread::sleep(
-                                                    std::time::Duration::from_millis(2),
-                                                );
-                                            }
-                                            return Err(EngineError::Checkpoint {
-                                                component: format!("{} fold {f}", active.name),
-                                                cause: "injected fatal checkpoint error".to_owned(),
-                                            });
-                                        }
-                                        if let Some(TestFault::OutOfOrderFatal { .. }) =
-                                            take_test_fault(test_faults.as_ref(), |fault| {
-                                                matches!(
-                                                    fault,
-                                                    TestFault::OutOfOrderFatal {
-                                                        outcome,
-                                                        fold
-                                                    } if outcome == &active.name && *fold == f
-                                                )
-                                            })
-                                        {
-                                            return Err(EngineError::Checkpoint {
-                                                component: format!("{} fold {f}", active.name),
-                                                cause: "injected fatal checkpoint error".to_owned(),
-                                            });
-                                        }
-                                    }
-                                    folds
-                                        .for_cohort(&active.cohort)
-                                        .map_err(EngineError::from)
-                                        .and_then(|rebound| {
-                                            D::run_outer_fold(
-                                                &active.config,
-                                                &active.cohort,
-                                                &plan,
-                                                &rebound,
-                                                f,
-                                                caches[usize::from(f)].as_ref(),
-                                                Some(&terminal_obs_cache),
-                                                Some(&active.final_obs_digest),
-                                                active.shared_terminal_obs,
-                                                law_store.as_ref().zip(active.law_cohort.as_ref()),
-                                                1,
-                                                Some(Arc::clone(&tail_budget)),
-                                                Some(Arc::clone(&cancel)),
-                                            )
-                                        })
-                                });
-                                let mut st = sync
-                                    .0
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                st.active_workers -= 1;
-                                if let Err(ref err) = res {
-                                    if is_fatal(err) {
-                                        cancel.store(true, Ordering::Release);
-                                        st.aborted = true;
-                                    }
-                                }
-                                st.fold_results[idx][usize::from(f)] = Some(res);
-                                st.folds_left[idx] -= 1;
-                                if st.folds_left[idx] == 0 {
-                                    st.ready_outcomes.push_back(idx);
-                                }
-                                sync.1.notify_all();
-                            }
-                            tail_budget.release(1);
-                            guard.armed = false;
-                        })
+                        .spawn_scoped(scope, move || run_worker_ref(worker_share))
                         .map_err(|e| {
                             EngineError::Invalid(format!("could not start batch worker: {e}"))
                         }),

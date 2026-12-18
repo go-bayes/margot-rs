@@ -58,6 +58,20 @@ impl Algorithm {
         }
     }
 
+    /// Relative scheduling cost for longest-processing-time-first dispatch in parallel
+    /// ensemble pools. Higher values start first so fast models backfill the tail.
+    pub(crate) fn scheduling_priority(self) -> u8 {
+        match self {
+            Self::Mean => 0,
+            Self::Ridge | Self::Logistic | Self::Multinomial | Self::ProportionalOdds => 1,
+            Self::Lasso { .. } | Self::ElasticNet { .. } => 2,
+            Self::HistGbm(_) => 3,
+            Self::Forest(_) => 4,
+            Self::Xbart(_) => 5,
+            Self::Hal(_) => 6,
+        }
+    }
+
     fn elastic(self) -> Option<WeightedElasticNetLearner> {
         match self {
             Self::Lasso { standardize } => Some(WeightedElasticNetLearner {
@@ -907,6 +921,7 @@ pub fn fit_ensemble(
         FitOptions {
             detail: ReportDetail::Full,
             threads: 1,
+            outer_workers: 1,
             budget: None,
             cancel: None,
             recursive_targets: false,
@@ -926,17 +941,21 @@ pub(crate) struct ThreadPermit<'a> {
     extra: AtomicUsize,
 }
 
-/// RAII guard lending a blocked worker's thread token back to the shared `ThreadBudget`
-/// while waiting on a single-flight cache lock. Uses signed `AtomicIsize` so reclaiming
-/// the token on wakeup can never leak or inflate total concurrency even if a borrower is
-/// still finishing a short job.
+/// RAII guard lending blocked or idle worker thread tokens back to the shared `ThreadBudget`.
+/// Uses signed `AtomicIsize` so reclaiming tokens on wakeup can never leak or inflate total
+/// concurrency even if a borrower is still finishing a short job.
 pub(crate) struct LentPermit<'a> {
     budget: &'a ThreadBudget,
+    count: usize,
 }
 
 impl Drop for LentPermit<'_> {
     fn drop(&mut self) {
-        self.budget.extra.fetch_sub(1, Ordering::AcqRel);
+        if self.count > 0 {
+            self.budget
+                .extra
+                .fetch_sub(self.count as isize, Ordering::AcqRel);
+        }
     }
 }
 
@@ -987,15 +1006,28 @@ impl ThreadBudget {
         self.extra.load(Ordering::Acquire).max(0) as usize
     }
 
+    pub(crate) fn is_in_debt(&self) -> bool {
+        self.extra.load(Ordering::Acquire) < 0
+    }
+
     pub(crate) fn release(&self, count: usize) {
         if count > 0 {
             self.extra.fetch_add(count as isize, Ordering::Release);
         }
     }
 
+    pub(crate) fn lend(&self, count: usize) -> LentPermit<'_> {
+        if count > 0 {
+            self.extra.fetch_add(count as isize, Ordering::Release);
+        }
+        LentPermit {
+            budget: self,
+            count,
+        }
+    }
+
     pub(crate) fn lend_one(&self) -> LentPermit<'_> {
-        self.extra.fetch_add(1, Ordering::Release);
-        LentPermit { budget: self }
+        self.lend(1)
     }
 
     pub(crate) fn acquire_up_to(&self, max_extra: usize) -> ThreadPermit<'_> {
@@ -1036,6 +1068,7 @@ impl ThreadBudget {
 pub(crate) struct FitOptions {
     pub detail: ReportDetail,
     pub threads: usize,
+    pub outer_workers: usize,
     pub budget: Option<Arc<ThreadBudget>>,
     pub cancel: Option<Arc<AtomicBool>>,
     pub recursive_targets: bool,
@@ -1453,41 +1486,60 @@ impl CandidateFit<'_> {
     }
 }
 
-/// Like `map_ordered`, but when a worker drains the queue and exits it releases
-/// its token into `tail_budget` so remaining active jobs can burst onto idle cores.
-pub(crate) fn map_ordered_with_tail_budget<J: Send, T: Send>(
+/// Like `map_ordered`, but assigns each outer worker its fair share of `total_threads`
+/// (summing to `total_threads`) and releases that full share into `tail_budget` as soon
+/// as the worker drains the queue so remaining workers can burst onto idle cores.
+pub(crate) fn map_ordered_with_worker_shares<J: Send, T: Send>(
     jobs: Vec<J>,
-    threads: usize,
+    total_threads: usize,
     tail_budget: &ThreadBudget,
-    run: impl Fn(J) -> T + Sync,
+    run: impl Fn(J, usize) -> T + Sync,
 ) -> Result<Vec<T>> {
-    let workers = threads.min(jobs.len());
+    let workers = total_threads.min(jobs.len()).max(1);
     if workers <= 1 {
-        return Ok(jobs.into_iter().map(run).collect());
+        let share = total_threads.max(1);
+        return Ok(jobs.into_iter().map(|job| run(job, share)).collect());
+    }
+    struct ReleaseOnDrop<'a> {
+        budget: &'a ThreadBudget,
+        share: usize,
+    }
+    impl Drop for ReleaseOnDrop<'_> {
+        fn drop(&mut self) {
+            self.budget.release(self.share);
+        }
     }
     let queue = Mutex::new(jobs.into_iter().enumerate().rev());
-    let work = || {
+    let work = |worker_idx: usize| {
+        let share = crate::pipeline::thread_budget(total_threads, workers, worker_idx);
+        let _release = ReleaseOnDrop {
+            budget: tail_budget,
+            share,
+        };
         let mut results = Vec::new();
         loop {
-            let job = queue.lock().unwrap().next();
+            let job = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next();
             let Some((i, job)) = job else { break };
-            results.push((i, run(job)));
+            results.push((i, run(job, share)));
         }
-        tail_budget.release(1);
         results
     };
+    let work_ref = &work;
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers - 1);
-        for _ in 1..workers {
+        for worker_idx in 1..workers {
             handles.push(
                 thread::Builder::new()
-                    .spawn_scoped(scope, work)
+                    .spawn_scoped(scope, move || work_ref(worker_idx))
                     .map_err(|e| {
                         EngineError::Invalid(format!("could not start fit worker: {e}"))
                     })?,
             );
         }
-        let mut results = work();
+        let mut results = work(0);
         for handle in handles {
             match handle.join() {
                 Ok(batch) => results.extend(batch),
@@ -1499,25 +1551,68 @@ pub(crate) fn map_ordered_with_tail_budget<J: Send, T: Send>(
     })
 }
 
-/// Like `map_ordered`, but acquires extra helper threads from `budget` and returns each
-/// helper's token as soon as that helper drains the queue instead of waiting for siblings.
+/// Like `map_ordered`, but acquires extra helper threads from `budget`, returns each
+/// borrowed helper's token as soon as it drains the queue (or cooperatively after its
+/// current job when `budget` is in debt from a reclaiming lender), and lends idle
+/// `base_threads` cores (unused slots, exited own helpers, and the caller while joining)
+/// to `budget` for the duration of the pool using signed-`AtomicIsize` reclaim accounting.
 pub(crate) fn map_ordered_budgeted<J: Send, T: Send>(
     jobs: Vec<J>,
     base_threads: usize,
     budget: Option<&ThreadBudget>,
     run: impl Fn(J) -> T + Sync,
 ) -> Result<Vec<T>> {
-    let needed = jobs.len().saturating_sub(base_threads);
+    let base = base_threads.max(1);
+    let needed = jobs.len().saturating_sub(base);
     let permit = budget.map(|b| b.acquire_up_to(needed));
     let extra = permit.as_ref().map_or(0, ThreadPermit::extra);
-    let workers = (base_threads + extra).min(jobs.len());
+    let workers = (base + extra).min(jobs.len());
     if workers <= 1 {
+        let unused_base = base.saturating_sub(workers.max(1));
+        let _lent = budget
+            .filter(|_| unused_base > 0)
+            .map(|b| b.lend(unused_base));
         return Ok(jobs.into_iter().map(run).collect());
     }
+    struct ScopeLender<'a> {
+        budget: &'a ThreadBudget,
+        lent: AtomicUsize,
+    }
+    impl<'a> ScopeLender<'a> {
+        fn new(budget: &'a ThreadBudget, initial: usize) -> Self {
+            if initial > 0 {
+                budget.extra.fetch_add(initial as isize, Ordering::Release);
+            }
+            Self {
+                budget,
+                lent: AtomicUsize::new(initial),
+            }
+        }
+        fn lend_one(&self) {
+            self.budget.extra.fetch_add(1, Ordering::Release);
+            self.lent.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+    impl Drop for ScopeLender<'_> {
+        fn drop(&mut self) {
+            let n = *self.lent.get_mut();
+            if n > 0 {
+                self.budget.extra.fetch_sub(n as isize, Ordering::AcqRel);
+            }
+        }
+    }
+    let helper_count = workers - 1;
+    let borrowed_helpers = extra.min(helper_count);
+    let own_helpers = helper_count - borrowed_helpers;
+    let unused_base = base.saturating_sub(1 + own_helpers);
+    let lender = budget.map(|b| ScopeLender::new(b, unused_base));
     let queue = Mutex::new(jobs.into_iter().enumerate().rev());
-    let run_loop = |release_on_exit: bool| {
+    let run_loop = |is_borrowed: bool, lend_on_exit: bool| {
         let mut results = Vec::new();
         loop {
+            if is_borrowed && budget.is_some_and(ThreadBudget::is_in_debt) {
+                break;
+            }
             let job = queue
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1525,29 +1620,31 @@ pub(crate) fn map_ordered_budgeted<J: Send, T: Send>(
             let Some((i, job)) = job else { break };
             results.push((i, run(job)));
         }
-        if release_on_exit {
+        if is_borrowed {
             if let Some(p) = &permit {
                 p.release_one();
+            }
+        } else if lend_on_exit {
+            if let Some(l) = &lender {
+                l.lend_one();
             }
         }
         results
     };
-    let helper_count = workers - 1;
-    let borrowed_helpers = extra.min(helper_count);
     let run_ref = &run_loop;
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(helper_count);
         for helper_idx in 0..helper_count {
-            let release_on_exit = helper_idx < borrowed_helpers;
+            let is_borrowed = helper_idx < borrowed_helpers;
             handles.push(
                 thread::Builder::new()
-                    .spawn_scoped(scope, move || run_ref(release_on_exit))
+                    .spawn_scoped(scope, move || run_ref(is_borrowed, !is_borrowed))
                     .map_err(|e| {
                         EngineError::Invalid(format!("could not start fit worker: {e}"))
                     })?,
             );
         }
-        let mut results = run_loop(false);
+        let mut results = run_loop(false, true);
         for handle in handles {
             match handle.join() {
                 Ok(batch) => results.extend(batch),
@@ -1713,24 +1810,33 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
         // Tuning may recursively prepare and record shared stage-one targets. Keep
         // those requests in candidate order before dispatching the independent fits.
         let mut prepared = Vec::with_capacity(jobs.len());
-        for (candidate, out) in jobs {
+        for (orig_pos, (candidate, out)) in jobs.iter_mut().enumerate() {
             let identity = format!("{}/candidate/{}", self.task, candidate.index);
             let controls = match candidate.controls(self, &identity, prepare, out) {
                 Err(e) if is_fatal_control_error(&e) => return Err(e),
                 result => result,
             };
-            prepared.push((*candidate, identity, controls));
+            prepared.push((orig_pos, *candidate, identity, controls));
         }
-        map_ordered_budgeted(
+        let n_jobs = prepared.len();
+        // Longest-processing-time-first: `map_ordered_budgeted` pops from the back (`.rev()`),
+        // so ascending priority launches heavier learners first while fast models backfill tails.
+        prepared.sort_by_key(|&(orig_pos, candidate, _, _)| {
+            (candidate.candidate.algorithm.scheduling_priority(), orig_pos)
+        });
+        let raw_results = map_ordered_budgeted(
             prepared,
             threads,
             budget,
-            |(candidate, identity, controls)| match controls {
-                Err(err) => FitResult {
-                    extra_fits: Vec::new(),
-                    tuning: None,
-                    outcome: Err(err),
-                },
+            |(orig_pos, candidate, identity, controls)| match controls {
+                Err(err) => (
+                    orig_pos,
+                    FitResult {
+                        extra_fits: Vec::new(),
+                        tuning: None,
+                        outcome: Err(err),
+                    },
+                ),
                 Ok((controls, selected_grid_idx, selected_ratios)) => {
                     if !self.recursive_targets && candidate.candidate.uses_auto_hal_path() {
                         let hal = candidate.candidate.algorithm.hal().expect("HAL candidate");
@@ -1739,11 +1845,14 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
                             let inputs = self.inputs()?;
                             finish(model, &inputs.digest)
                         });
-                        return FitResult {
-                            extra_fits: auto.fit_recs,
-                            tuning: auto.tuning,
-                            outcome,
-                        };
+                        return (
+                            orig_pos,
+                            FitResult {
+                                extra_fits: auto.fit_recs,
+                                tuning: auto.tuning,
+                                outcome,
+                            },
+                        );
                     }
                     let outcome = (|| -> Result<T> {
                         let inputs = self.inputs()?;
@@ -1777,14 +1886,25 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
                         })?;
                         finish(model, &inputs.digest)
                     })();
-                    FitResult {
-                        extra_fits: Vec::new(),
-                        tuning: None,
-                        outcome,
-                    }
+                    (
+                        orig_pos,
+                        FitResult {
+                            extra_fits: Vec::new(),
+                            tuning: None,
+                            outcome,
+                        },
+                    )
                 }
             },
-        )
+        )?;
+        let mut ordered: Vec<Option<FitResult<T>>> = (0..n_jobs).map(|_| None).collect();
+        for (orig_pos, res) in raw_results {
+            ordered[orig_pos] = Some(res);
+        }
+        Ok(ordered
+            .into_iter()
+            .map(|res| res.expect("matching candidate fit result"))
+            .collect())
     }
 }
 
@@ -2313,10 +2433,12 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
     let FitOptions {
         detail,
         threads,
+        outer_workers,
         budget,
         cancel,
         recursive_targets,
     } = options;
+    let outer_workers = outer_workers.max(1) as u64;
     let cancel_ref = cancel.as_deref();
     let splits = assign_nested_folds(part, spec.inner_folds, spec.root_seed, split_context)?;
     let candidates: Vec<_> = spec
@@ -2406,17 +2528,28 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                 prepared_folds.clear();
                 return Ok(());
             }
-            let mut flat_jobs = Vec::with_capacity(prepared_folds.len() * active_candidates.len());
+            let n_cands = active_candidates.len();
+            let mut flat_jobs = Vec::with_capacity(prepared_folds.len() * n_cands);
             for fold_idx in 0..prepared_folds.len() {
-                for &cand_idx in &active_candidates {
-                    flat_jobs.push((fold_idx, cand_idx));
+                for (cand_pos, &cand_idx) in active_candidates.iter().enumerate() {
+                    flat_jobs.push((fold_idx, cand_pos, cand_idx));
                 }
             }
+            // Longest-processing-time-first: `map_ordered_budgeted` pops from the back (`.rev()`),
+            // so ascending priority launches heavier candidates across all chunk folds first
+            // while fast GLMs/Mean backfill the tail. Replay below restores exact `(fold, cand)` order.
+            flat_jobs.sort_by_key(|&(fold_idx, cand_pos, cand_idx)| {
+                (
+                    candidates[cand_idx].candidate.algorithm.scheduling_priority(),
+                    fold_idx,
+                    cand_pos,
+                )
+            });
             let flat_results = map_ordered_budgeted(
                 flat_jobs,
                 threads,
                 budget.as_deref(),
-                |(fold_idx, cand_idx)| -> FlatOutcome {
+                |(fold_idx, cand_pos, cand_idx)| -> (usize, usize, FlatOutcome) {
                     let training = &trainings[fold_idx];
                     let pf = &prepared_folds[fold_idx];
                     let candidate = &candidates[cand_idx];
@@ -2425,14 +2558,16 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                         Ok(inputs) => inputs,
                         Err(err) => {
                             let e: EngineError = err.into();
-                            if is_fatal_control_error(&e) {
-                                return FlatOutcome::TaskErr(e);
-                            }
-                            return FlatOutcome::CandidateErr {
-                                fit_recs: Vec::new(),
-                                tuning: None,
-                                err: e,
+                            let out = if is_fatal_control_error(&e) {
+                                FlatOutcome::TaskErr(e)
+                            } else {
+                                FlatOutcome::CandidateErr {
+                                    fit_recs: Vec::new(),
+                                    tuning: None,
+                                    err: e,
+                                }
                             };
+                            return (fold_idx, cand_pos, out);
                         }
                     };
                     let (mut fit_recs, tuning, model) = if candidate.candidate.uses_auto_hal_path()
@@ -2447,13 +2582,19 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                         );
                         match auto.result {
                             Ok(m) => (auto.fit_recs, auto.tuning, m),
-                            Err(e) if is_fatal_control_error(&e) => return FlatOutcome::TaskErr(e),
+                            Err(e) if is_fatal_control_error(&e) => {
+                                return (fold_idx, cand_pos, FlatOutcome::TaskErr(e))
+                            }
                             Err(e) => {
-                                return FlatOutcome::CandidateErr {
-                                    fit_recs: auto.fit_recs,
-                                    tuning: auto.tuning,
-                                    err: e,
-                                }
+                                return (
+                                    fold_idx,
+                                    cand_pos,
+                                    FlatOutcome::CandidateErr {
+                                        fit_recs: auto.fit_recs,
+                                        tuning: auto.tuning,
+                                        err: e,
+                                    },
+                                )
                             }
                         }
                     } else {
@@ -2466,17 +2607,25 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                         match algorithm.fit(r, inputs.bins(algorithm)) {
                             Ok(m) => (Vec::new(), None, m),
                             Err(e) if e.failure == Failure::Cancelled => {
-                                return FlatOutcome::TaskErr(EngineError::Cancelled)
+                                return (
+                                    fold_idx,
+                                    cand_pos,
+                                    FlatOutcome::TaskErr(EngineError::Cancelled),
+                                )
                             }
                             Err(e) => {
-                                return FlatOutcome::CandidateErr {
-                                    fit_recs: Vec::new(),
-                                    tuning: None,
-                                    err: EngineError::Invalid(format!(
-                                        "{}: {}",
-                                        e.task_identity, e.failure
-                                    )),
-                                }
+                                return (
+                                    fold_idx,
+                                    cand_pos,
+                                    FlatOutcome::CandidateErr {
+                                        fit_recs: Vec::new(),
+                                        tuning: None,
+                                        err: EngineError::Invalid(format!(
+                                            "{}: {}",
+                                            e.task_identity, e.failure
+                                        )),
+                                    },
+                                )
                             }
                         }
                     };
@@ -2487,32 +2636,45 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                     for batch in prediction_batches(pf.scoring.predictors(), None) {
                         let valid = match batch {
                             Ok(v) => v,
-                            Err(e) => return FlatOutcome::TaskErr(e),
+                            Err(e) => return (fold_idx, cand_pos, FlatOutcome::TaskErr(e)),
                         };
                         if let Err(e) = append_predictions(&model, &valid, width, &mut preds) {
-                            if is_fatal_control_error(&e) {
-                                return FlatOutcome::TaskErr(e);
-                            }
-                            return FlatOutcome::CandidateErr {
-                                fit_recs,
-                                tuning,
-                                err: e,
+                            let out = if is_fatal_control_error(&e) {
+                                FlatOutcome::TaskErr(e)
+                            } else {
+                                FlatOutcome::CandidateErr {
+                                    fit_recs,
+                                    tuning,
+                                    err: e,
+                                }
                             };
+                            return (fold_idx, cand_pos, out);
                         }
                     }
                     if let Err(e) =
                         check_prediction_count(preds.len(), 0, pf.scoring.predictors().len(), width)
                     {
-                        return FlatOutcome::TaskErr(e);
+                        return (fold_idx, cand_pos, FlatOutcome::TaskErr(e));
                     }
-                    FlatOutcome::Ok {
-                        fit_recs,
-                        tuning,
-                        preds,
-                    }
+                    (
+                        fold_idx,
+                        cand_pos,
+                        FlatOutcome::Ok {
+                            fit_recs,
+                            tuning,
+                            preds,
+                        },
+                    )
                 },
             )?;
-            let mut iter = flat_results.into_iter();
+            let mut ordered: Vec<Option<FlatOutcome>> =
+                (0..prepared_folds.len() * n_cands).map(|_| None).collect();
+            for (fold_idx, cand_pos, out) in flat_results {
+                ordered[fold_idx * n_cands + cand_pos] = Some(out);
+            }
+            let mut iter = ordered
+                .into_iter()
+                .map(|out| out.expect("matching flat result"));
             for pf in prepared_folds.iter() {
                 for &cand_idx in &active_candidates {
                     let out = &mut records[cand_idx];
@@ -2584,9 +2746,9 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                 .saturating_mul(views.train.predictors().names().len().max(1) as u64)
                 .saturating_mul(10);
             let max_chunk_bytes = if views.train.is_paired_exposure() {
-                MAX_FLATTENED_PAIRED_INNER_BYTES
+                MAX_FLATTENED_PAIRED_INNER_BYTES / outer_workers
             } else {
-                MAX_FLATTENED_INNER_BYTES
+                MAX_FLATTENED_INNER_BYTES / outer_workers
             };
             if !prepared_folds.is_empty() && chunk_bytes.saturating_add(est_bytes) > max_chunk_bytes
             {
@@ -3060,6 +3222,7 @@ mod tests {
                 FitOptions {
                     detail: ReportDetail::Full,
                     threads,
+                    outer_workers: 1,
                     budget: None,
                     cancel: None,
                     recursive_targets: false,
@@ -3158,5 +3321,49 @@ mod tests {
         )
         .unwrap();
         assert_eq!(selected.weights(), [0.0, 1.0]);
+    }
+
+    #[test]
+    fn map_ordered_with_worker_shares_balances_and_releases_full_shares() {
+        for (n_jobs, total_threads) in [(5usize, 10usize), (5, 7), (5, 3), (1, 8), (0, 8)] {
+            let budget = ThreadBudget::new(0);
+            let out = map_ordered_with_worker_shares(
+                (0..n_jobs).collect(),
+                total_threads,
+                &budget,
+                |job, share| (job, share),
+            )
+            .unwrap();
+            assert_eq!(out.len(), n_jobs);
+            for (idx, &(job, share)) in out.iter().enumerate() {
+                assert_eq!(job, idx);
+                assert!(share >= 1);
+            }
+            if n_jobs > 1 && total_threads > 1 {
+                assert_eq!(budget.available(), total_threads);
+            } else {
+                assert_eq!(budget.available(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn map_ordered_budgeted_lends_idle_own_cores_and_reclaims_cleanly() {
+        let budget = ThreadBudget::new(0);
+        // Single job with base_threads = 3 should lend 2 unused cores inside the job
+        // and reclaim them cleanly on exit.
+        let seen = map_ordered_budgeted(vec![0usize], 3, Some(&budget), |_| budget.available())
+            .unwrap();
+        assert_eq!(seen, vec![2]);
+        assert_eq!(budget.available(), 0);
+
+        // Two jobs with base_threads = 4 should lend 2 unused cores immediately and reclaim all.
+        let out = map_ordered_budgeted(vec![10usize, 20], 4, Some(&budget), |x| {
+            assert!(budget.available() >= 2);
+            x * 2
+        })
+        .unwrap();
+        assert_eq!(out, vec![20, 40]);
+        assert_eq!(budget.available(), 0);
     }
 }

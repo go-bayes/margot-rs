@@ -5,7 +5,8 @@ use crate::checkpoint::{
 };
 use crate::ensemble::{
     degraded_exposure_laws, degraded_nuisance_laws, fallback_reason, fit_fixed_target, fit_with,
-    is_shared_observation_task, map_ordered_budgeted, map_ordered_with_tail_budget, penalty_losses,
+    is_shared_observation_task, map_ordered_budgeted, map_ordered_with_worker_shares,
+    penalty_losses,
     validation_metric, Candidate, CandidateRecord, Combiner, CompactFoldMap, CompactPredictionMap,
     DegradedExposureLaw, Ensemble, EnsembleCombination, EnsembleSpec, FailedPenalty, FitOptions,
     FitRecord, LearningRecord, PenaltySelection, ThreadBudget, Views,
@@ -3318,6 +3319,7 @@ fn run_outer_fold_arms<const A: usize>(
     shared_terminal_obs: bool,
     law_store: Option<(&LawStore, &LawCohort)>,
     threads: usize,
+    outer_workers: usize,
     budget: Option<Arc<ThreadBudget>>,
     cancel: Option<Arc<AtomicBool>>,
 ) -> Result<OuterFoldOutput<A>> {
@@ -3342,6 +3344,7 @@ fn run_outer_fold_arms<const A: usize>(
         options: FitOptions {
             detail: config.report_detail,
             threads,
+            outer_workers,
             budget,
             cancel,
             recursive_targets: false,
@@ -3392,13 +3395,7 @@ fn run_all_outer_folds<const A: usize>(
     let final_obs_digest = terminal_obs_cache.map(|_| cohort.final_observation_digest());
     let outer_folds = usize::from(config.outer_folds);
     let workers = config.max_threads.min(outer_folds).max(1);
-    let budget = if config.max_threads > 1 {
-        Some(Arc::new(ThreadBudget::new(
-            config.max_threads.saturating_sub(workers),
-        )))
-    } else {
-        None
-    };
+    let budget = (config.max_threads > 1).then(|| Arc::new(ThreadBudget::new(0)));
     let local_cancel = cancel.unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
     let is_fatal_fold_err = |err: &EngineError| {
         matches!(
@@ -3410,6 +3407,7 @@ fn run_all_outer_folds<const A: usize>(
     };
     let run_one_fold = |i: usize,
                         cache: &Option<FoldSharedCache>,
+                        fold_threads: usize,
                         fold_budget: Option<Arc<ThreadBudget>>|
      -> Result<OuterFoldOutput<A>> {
         let res = match catch_unwind(AssertUnwindSafe(|| {
@@ -3424,7 +3422,8 @@ fn run_all_outer_folds<const A: usize>(
                 final_obs_digest.as_deref(),
                 shared_terminal_obs,
                 store.zip(law_cohort.as_ref()),
-                1,
+                fold_threads,
+                workers,
                 fold_budget,
                 Some(Arc::clone(&local_cancel)),
             )
@@ -3452,17 +3451,19 @@ fn run_all_outer_folds<const A: usize>(
         res
     };
     let mut results = if let Some(budget) = budget.as_ref() {
-        map_ordered_with_tail_budget(
+        map_ordered_with_worker_shares(
             caches.iter().enumerate().collect(),
-            workers,
+            config.max_threads,
             budget,
-            |(i, cache)| run_one_fold(i, cache, Some(Arc::clone(budget))),
+            |(i, cache), worker_share| {
+                run_one_fold(i, cache, worker_share, Some(Arc::clone(budget)))
+            },
         )?
     } else {
         caches
             .iter()
             .enumerate()
-            .map(|(i, cache)| run_one_fold(i, cache, None))
+            .map(|(i, cache)| run_one_fold(i, cache, 1, None))
             .collect()
     };
     if let Some(idx) = results
@@ -3734,6 +3735,7 @@ impl MultiWaveRunConfig {
         shared_terminal_obs: bool,
         law_store: Option<(&LawStore, &LawCohort)>,
         threads: usize,
+        outer_workers: usize,
         budget: Option<Arc<ThreadBudget>>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<OuterFoldOutput<2>> {
@@ -3749,6 +3751,7 @@ impl MultiWaveRunConfig {
             shared_terminal_obs,
             law_store,
             threads,
+            outer_workers,
             budget,
             cancel,
         )
@@ -4027,6 +4030,7 @@ impl MultiWaveSingleArmRunConfig {
         shared_terminal_obs: bool,
         law_store: Option<(&LawStore, &LawCohort)>,
         threads: usize,
+        outer_workers: usize,
         budget: Option<Arc<ThreadBudget>>,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<OuterFoldOutput<1>> {
@@ -4042,6 +4046,7 @@ impl MultiWaveSingleArmRunConfig {
             shared_terminal_obs,
             law_store,
             threads,
+            outer_workers,
             budget,
             cancel,
         )

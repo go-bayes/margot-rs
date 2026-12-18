@@ -49,3 +49,14 @@ Draws the projected conditional effect or policy-mean curve from
 simultaneous Gaussian sup-t confidence bands, observed modifier range,
 extrapolated points, and the joint constancy test.
 }
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-scores-run")
+if (dir.exists(run_dir) && exists("baseline_df")) {
+  fit <- margotrs_read(run_dir)
+  cv <- margotrs_curve(fit, data = baseline_df, modifier = "age",
+                       outcome = "y", id = "id")
+  plot(cv)
+}
+}
+}

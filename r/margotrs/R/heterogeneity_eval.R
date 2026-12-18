@@ -191,6 +191,13 @@
 #' @return An object of class `"margotrs_cluster_split"` containing
 #'   participant-keyed `split` labels, row indices, participant IDs, and
 #'   disjoint cluster sets.
+#' @examples
+#' df <- data.frame(
+#'   id = paste0("p", 1:12),
+#'   cl = rep(paste0("c", 1:6), each = 2)
+#' )
+#' sp <- margotrs_split_clusters(df, id = "id", cluster = "cl", seed = 1L)
+#' print(sp)
 #' @export
 margotrs_split_clusters <- function(data, id = "id", cluster = NULL, prop = 0.5, seed = 1L) {
   if (!is.data.frame(data) || !nrow(data)) {
@@ -343,6 +350,17 @@ print.margotrs_cluster_split <- function(x, ...) {
 #' @param ... Reserved for S3 dispatch; unexpected arguments raise an error.
 #' @return An object of class `"margotrs_policy_value"` containing `values`,
 #'   `comparisons`, `marginal_leverage`, `reconciliation`, and `metadata`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-scores-run")
+#' if (dir.exists(run_dir) && exists("baseline_df")) {
+#'   fit <- margotrs_read(run_dir)
+#'   sc <- margotrs_scores(fit, outcome = "y")
+#'   pv <- margotrs_policy_value(sc, data = baseline_df,
+#'                               assign = "treat_rule", id = "id")
+#'   print(pv)
+#' }
+#' }
 #' @export
 margotrs_policy_value <- function(x, ...) UseMethod("margotrs_policy_value")
 
@@ -696,6 +714,17 @@ print.margotrs_policy_value <- function(x, ...) {
 #'   `toc_max_unit_variance_share`, `toc_top_1pct_variance_share` and
 #'   `toc_variance_n_eff` describe the targeting operator characteristic.
 #'   The corresponding columns without the `toc_` prefix describe the Qini ordinate.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-scores-run")
+#' if (dir.exists(run_dir) && exists("baseline_df")) {
+#'   fit <- margotrs_read(run_dir)
+#'   sc <- margotrs_scores(fit, outcome = "y")
+#'   tg <- margotrs_targeting(sc, data = baseline_df,
+#'                            score = "priority_score", id = "id")
+#'   print(tg)
+#' }
+#' }
 #' @export
 margotrs_targeting <- function(x, ...) UseMethod("margotrs_targeting")
 

@@ -48,3 +48,13 @@ agreement with Rust within \code{tol}, and returns an \code{"lmtp"} S3 object us
 with \code{lmtp::lmtp_contrast()}. Metadata attached under \code{attr(obj, "margotrs")}
 keeps a compact scalar \code{fit_signature} with no duplicated EIF vector.
 }
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-run")
+if (dir.exists(run_dir) && requireNamespace("ife", quietly = TRUE)) {
+  fit <- margotrs_read(run_dir)
+  obj <- margotrs_as_lmtp(fit, outcome = "y", arm = "shift")
+  print(obj)
+}
+}
+}

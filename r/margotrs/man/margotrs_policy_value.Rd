@@ -125,3 +125,15 @@ inference, predict actions on the evaluation covariates outside this
 function, map the recorded treatment column (\code{action_id == ev$threshold$treatment_column})
 into a binary column aligned by \code{id}, and pass \code{threshold = ev$threshold$value}.
 }
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-scores-run")
+if (dir.exists(run_dir) && exists("baseline_df")) {
+  fit <- margotrs_read(run_dir)
+  sc <- margotrs_scores(fit, outcome = "y")
+  pv <- margotrs_policy_value(sc, data = baseline_df,
+                              assign = "treat_rule", id = "id")
+  print(pv)
+}
+}
+}

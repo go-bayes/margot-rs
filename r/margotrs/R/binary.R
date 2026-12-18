@@ -1,6 +1,6 @@
 # binary discovery, version verification, subprocess execution and law-store pruning
 
-.margotrs_min_engine_version <- "0.9.0"
+.margotrs_min_engine_version <- "0.10.0"
 
 .margotrs_version_at_least <- function(actual, minimum) {
   no_build <- sub("\\+.*$", "", actual)
@@ -85,8 +85,9 @@
 
 #' Report package and engine versions
 #'
-#' Locates the `margot-rs` executable, runs `margot-rs --version`, verifies
-#' compatibility with this R package, and returns version metadata.
+#' Locates the `margot-rs` executable, runs `margot-rs --version`, checks
+#' whether the engine satisfies this package's minimum version floor
+#' (`compatible`), and returns version metadata.
 #'
 #' @param bin Optional path to the `margot-rs` executable. Defaults to
 #'   `Sys.getenv("MARGOT_RS_BIN")`, then `PATH`, then the package cache `bin`
@@ -95,15 +96,21 @@
 #' @param include_source_digest If true, request the SHA-256 source digest from
 #'   the engine. Older binaries without this capability raise an error.
 #' @return A named list with elements `package_version`, `engine_version`,
-#'   `schema_version`, `bin` and, when requested, `source_digest`.
+#'   `schema_version`, `compatible`, `bin` and, when requested, `source_digest`.
+#' @examples
+#' \donttest{
+#' tryCatch(margotrs_version(), error = function(e) message(conditionMessage(e)))
+#' }
 #' @export
 margotrs_version <- function(bin = NULL, include_source_digest = FALSE) {
+  .margotrs_flag(include_source_digest, "include_source_digest")
   bin_path <- .margotrs_locate_bin(bin = bin, check_version = FALSE)
   info <- .margotrs_query_version(bin_path)
   result <- list(
     package_version = .margotrs_pkg_version(),
     engine_version = info$engine_version,
     schema_version = info$schema_version,
+    compatible = .margotrs_version_at_least(info$engine_version, .margotrs_min_engine_version),
     bin = bin_path
   )
   if (isTRUE(include_source_digest)) {
@@ -203,6 +210,15 @@ margotrs_version <- function(bin = NULL, include_source_digest = FALSE) {
 #' @param allow_in_repo Logical scalar; allow directories inside a Git checkout.
 #' @param bin Optional path to the `margot-rs` executable.
 #' @return A list parsed from the `margot-rs prune-law-store` JSON report.
+#' @examples
+#' \donttest{
+#' if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
+#'   law_dir <- tempfile("margotrs-laws-")
+#'   dir.create(law_dir)
+#'   margotrs_prune_law_store(law_dir, dry_run = TRUE)
+#'   unlink(law_dir, recursive = TRUE)
+#' }
+#' }
 #' @export
 margotrs_prune_law_store <- function(law_store_dir, dry_run = TRUE, stale_builds = FALSE,
                                      allow_in_repo = FALSE, bin = NULL) {
@@ -359,6 +375,14 @@ margotrs_prune_law_store <- function(law_store_dir, dry_run = TRUE, stale_builds
 #' @param quiet Logical scalar; suppress download and installation messages
 #'   (default `FALSE`).
 #' @return Invisibly returns the normalised path to the installed executable.
+#' @examples
+#' \donttest{
+#' if (interactive()) {
+#'   dest <- tempfile("margotrs-bin-")
+#'   margotrs_install_engine(dest_dir = dest)
+#'   unlink(dest, recursive = TRUE)
+#' }
+#' }
 #' @export
 margotrs_install_engine <- function(
   version = paste0("v", .margotrs_pkg_version()),

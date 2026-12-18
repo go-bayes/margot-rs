@@ -32,3 +32,13 @@ Streams retained \code{stage_predictions} and \code{outer_membership} from a sav
 single-arm \code{report_detail = "full"} report built with
 \code{retain_stage_predictions = TRUE}.
 }
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-pm-full")
+if (dir.exists(run_dir)) {
+  fit <- margotrs_read(run_dir)
+  sp <- margotrs_stage_predictions(fit, outcome = "y")
+  names(sp)
+}
+}
+}

@@ -28,6 +28,15 @@
 #' @param allow_degraded Logical scalar (default `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable.
 #' @return An object of class `"lmtp"`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir) && requireNamespace("ife", quietly = TRUE)) {
+#'   fit <- margotrs_read(run_dir)
+#'   obj <- margotrs_as_lmtp(fit, outcome = "y", arm = "shift")
+#'   print(obj)
+#' }
+#' }
 #' @export
 margotrs_as_lmtp <- function(x, outcome = NULL, policy = NULL, arm = NULL,
                              cluster = NULL, verify_se = TRUE, tol = 1e-10,
@@ -36,6 +45,10 @@ margotrs_as_lmtp <- function(x, outcome = NULL, policy = NULL, arm = NULL,
   .margotrs_flag(allow_degraded, "allow_degraded")
   if (!is.numeric(tol) || length(tol) != 1L || !is.null(dim(tol)) || !is.finite(tol) || tol < 0) {
     stop("tol must be a single finite non-negative number", call. = FALSE)
+  }
+  if (inherits(x, "margotrs_lmtp_survival_fit")) {
+    stop("pass a survival margotrs_eif object from margotrs_eif(fit, horizon = ...) to margotrs_as_lmtp(), or use margotrs_effects() / margotrs_contrast() directly",
+         call. = FALSE)
   }
   if (!requireNamespace("ife", quietly = TRUE)) {
     stop("Package 'ife' is required for margotrs_as_lmtp(). Install 'ife' or use margotrs_contrast() with no external dependencies.",
@@ -122,6 +135,15 @@ margotrs_as_lmtp <- function(x, outcome = NULL, policy = NULL, arm = NULL,
 #' @param allow_partial,allow_degraded Logical override flags.
 #' @param bin Optional path to the `margot-rs` executable.
 #' @return An object of class `"lmtp_contrast"`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   obj <- margotrs_as_lmtp_contrast(fit, outcome = "y", scale = "difference")
+#'   print(obj)
+#' }
+#' }
 #' @export
 margotrs_as_lmtp_contrast <- function(
   x,
@@ -135,6 +157,10 @@ margotrs_as_lmtp_contrast <- function(
   allow_degraded = FALSE,
   bin = NULL
 ) {
+  if (inherits(x, "margotrs_lmtp_survival_fit") || inherits(ref, "margotrs_lmtp_survival_fit")) {
+    stop("margotrs_as_lmtp_contrast() applies to LMTP fits; use margotrs_contrast() directly on survival fits",
+         call. = FALSE)
+  }
   scale <- match.arg(scale)
   if (missing(outcome) || !is.character(outcome) || length(outcome) != 1L || is.na(outcome) || !nzchar(outcome)) {
     stop("supply a single outcome name for margotrs_as_lmtp_contrast()", call. = FALSE)

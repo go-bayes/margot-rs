@@ -44,17 +44,6 @@ margotrs_scores(x, ...)
 
 \item{bin}{Optional path to the \code{margot-rs} executable.}
 
-\item{outcome}{Single character outcome name.}
-
-\item{policy}{Optional policy name (defaults to the sole policy when
-unambiguous).}
-
-\item{reference}{Optional reference policy name for within-fit or cross-fit
-policy-vs-policy contrast scores.}
-
-\item{ref}{Optional reference \code{"margotrs_fit"} or \code{"margotrs_lmtp_survival_fit"}
-object (or saved output directory) for cross-fit policy-vs-policy contrast scores.}
-
 \item{estimand}{For discrete-time survival fits (\code{"margotrs_lmtp_survival_fit"}),
 the target functional: \code{"cumulative_incidence"} (default), \code{"survival"},
 \code{"event_free"}, \code{"rmtl"}, or \code{"rmst"}.}
@@ -68,13 +57,25 @@ for \code{"rmtl"} and \code{"rmst"}.}
 \code{"policy"}; \code{"shifted"} is also accepted for survival fits). Cannot be
 combined with \code{reference} or \code{ref}.}
 
-\item{allow_partial}{Logical scalar (default \code{FALSE}).}
+\item{ref}{Optional reference \code{"margotrs_fit"} or \code{"margotrs_lmtp_survival_fit"}
+object (or saved output directory) for cross-fit policy-vs-policy contrast
+scores.}
 
 \item{allow_degraded}{Logical scalar (default \code{FALSE}).}
 
 \item{allow_trimmed}{Logical scalar (default \code{FALSE}). Untrimmed scores
 (\code{trim = 1}) are required by default because trimming alters the
 conditional target functional.}
+
+\item{outcome}{Single character outcome name.}
+
+\item{policy}{Optional policy name (defaults to the sole policy when
+unambiguous).}
+
+\item{reference}{Optional reference policy name for within-fit or cross-fit
+policy-vs-policy contrast scores.}
+
+\item{allow_partial}{Logical scalar (default \code{FALSE}).}
 }
 \value{
 An object of class \code{"margotrs_scores"}.
@@ -82,8 +83,7 @@ An object of class \code{"margotrs_scores"}.
 \description{
 Streams unweighted participant-level \code{augmented_outcome} scores and
 \code{outer_membership} from a saved \code{report_detail = "scores"} or
-\code{report_detail = "full"} report via \verb{margot-rs inspect --format json --include-scores}
-(filtering to \verb{--outcome=<y>} for multi-outcome batches).
+\code{report_detail = "full"} report via \verb{margot-rs inspect --format json --include-scores} (filtering to \verb{--outcome=<y>} for multi-outcome batches).
 }
 \details{
 For paired fits contrasted against their stored reference arm (or cross-fit
@@ -104,4 +104,14 @@ and evaluation fits; splitting one cross-fitted cohort leaks evaluation
 outcomes into development nuisance models. For clustered evaluation cohorts,
 obtain cluster-robust leaf intervals via \code{\link[=margotrs_subgroups]{margotrs_subgroups()}} on the
 separate evaluation fit rather than independent-record intervals.
+}
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-scores-run")
+if (dir.exists(run_dir)) {
+  fit <- margotrs_read(run_dir)
+  sc <- margotrs_scores(fit, outcome = "y")
+  print(sc)
+}
+}
 }

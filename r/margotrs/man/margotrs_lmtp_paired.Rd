@@ -16,6 +16,7 @@ margotrs_lmtp_paired(
   folds = 10L,
   inner_folds = 5L,
   trim = 0.999,
+  trim_scope = "pooled_all",
   nesting_depth_limit = NULL,
   inference = c("interval_required", "point_allowed", "point_only"),
   request_risk_ratio = NULL,
@@ -33,8 +34,7 @@ margotrs_lmtp_paired(
   retain_input_json = FALSE,
   overwrite = FALSE,
   allow_in_repo = FALSE,
-  bin = NULL,
-  trim_scope = "pooled_all"
+  bin = NULL
 )
 }
 \arguments{
@@ -66,6 +66,12 @@ name, or uniquely named character vector of \verb{R_\{T+1\}} mask columns.}
 \item{folds, inner_folds}{Outer and inner cross-validation fold counts.}
 
 \item{trim}{Pooled inverse-probability weight cap quantile in \verb{(0, 1]}.}
+
+\item{trim_scope}{Quantile population for \code{trim}: \code{"pooled_all"} (default,
+all rows and occasions including structural zeros), \code{"pooled_positive"}
+(strictly positive step factors pooled across occasions), or
+\code{"per_occasion_positive"} (strictly positive step factors per occasion).
+Canonicalises to \code{"pooled_all"} when \code{trim = 1.0}.}
 
 \item{nesting_depth_limit}{Optional integer nesting depth limit in \verb{0..(T-1)}.}
 
@@ -104,12 +110,6 @@ flags (default \code{TRUE}).}
 \item{overwrite, allow_in_repo}{Directory safety guards.}
 
 \item{bin}{Optional path to the \code{margot-rs} executable.}
-
-\item{trim_scope}{Quantile population for \code{trim}: \code{"pooled_all"} (default,
-all rows and occasions including structural zeros), \code{"pooled_positive"}
-(strictly positive step factors pooled across occasions), or
-\code{"per_occasion_positive"} (strictly positive step factors per occasion).
-Canonicalises to \code{"pooled_all"} when \code{trim = 1.0}.}
 }
 \value{
 A lean disk-backed \code{"margotrs_fit"} (\code{"margotrs_lmtp_paired"})
@@ -130,4 +130,25 @@ default to \code{TRUE}, paired with \code{continue_on_outcome_error = TRUE} so
 outcome-specific degradation isolates cleanly while shared exposure or
 pre-terminal observation degradation aborts fatally with candidate
 diagnostics.
+}
+\examples{
+\donttest{
+if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
+  df <- data.frame(
+    id = paste0("p", 1:20), w = seq(-1, 1, length.out = 20),
+    a1 = rep(0:1, 10), y = stats::rnorm(20)
+  )
+  spec <- margotrs_lmtp_spec(df, id = "id", exposures = "a1",
+                             exposure_domain = 0:1, baseline = "w")
+  out <- tempfile("margotrs-paired-")
+  fit <- margotrs_lmtp_paired(
+    spec, outcomes = "y", outcome_kinds = c(y = "continuous"),
+    policies = list(treat = margotrs_lmtp_policy_static(1L)),
+    learners = margotrs_lmtp_learners("linear"),
+    folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
+  )
+  margotrs_effects(fit)
+  unlink(out, recursive = TRUE)
+}
+}
 }

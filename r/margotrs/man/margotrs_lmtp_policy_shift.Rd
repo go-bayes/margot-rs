@@ -20,3 +20,7 @@ Shifts each discrete exposure level by \code{delta}, clamped to the endpoints of
 \code{exposure_domain}. When \code{waves} is specified, unshifted occasions remain at
 the identity map.
 }
+\examples{
+margotrs_lmtp_policy_shift(1L)
+margotrs_lmtp_policy_shift(1L, waves = 2L)
+}

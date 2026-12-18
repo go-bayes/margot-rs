@@ -11,7 +11,16 @@
 #' @param path Path to a saved output directory (or `manifest.json` /
 #'   `report.json` file).
 #' @param bin Optional path to the `margot-rs` executable.
-#' @return A `"margotrs_fit"` or `"margotrs_positivity"` object.
+#' @return A `"margotrs_fit"`, `"margotrs_lmtp_survival_fit"`, or
+#'   `"margotrs_positivity"` object.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   print(fit)
+#' }
+#' }
 #' @export
 margotrs_read <- function(path, bin = NULL) {
   if (!is.character(path) || length(path) != 1L || is.na(path) || !nzchar(path)) {
@@ -267,15 +276,27 @@ margotrs_read <- function(path, bin = NULL) {
 #'
 #' @param x A `"margotrs_fit"` object or path to a saved output directory.
 #' @param estimand Optional character vector filter (`"policy_mean"`,
-#'   `"difference"`, `"risk_ratio"`, `"mean_ratio"`).
+#'   `"difference"`, `"risk_ratio"`, `"mean_ratio"`, or survival estimand names).
 #' @param policy Optional character vector filter on policy names.
 #' @param outcome Optional character vector filter on outcome names.
+#' @param horizon Optional integer vector filter on survival horizons.
 #' @param allow_partial Logical scalar (default `FALSE`).
 #' @param allow_degraded Logical scalar (default `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable (used when `x` is a
 #'   directory path).
 #' @param ... Additional arguments passed to methods.
-#' @return A 23-column tidy `data.frame` matching [margotrs_contrast()].
+#' @return A tidy `data.frame` of estimates, standard errors (`std_error`,
+#'   `se_scale`), confidence intervals (`conf_level`, `ci_low`, `ci_high`),
+#'   and `interval_status` (23 columns for ordinary LMTP fits; horizon-indexed
+#'   survival estimates for `"margotrs_lmtp_survival_fit"` objects).
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   margotrs_effects(fit, estimand = "difference")
+#' }
+#' }
 #' @export
 margotrs_effects <- function(x, ...) UseMethod("margotrs_effects")
 
@@ -330,6 +351,14 @@ margotrs_effects.margotrs_fit <- function(x, estimand = NULL, policy = NULL, out
 #'   directory path).
 #' @param ... Additional arguments passed to methods.
 #' @return A named list of diagnostic `data.frame`s.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   names(margotrs_diagnostics(fit))
+#' }
+#' }
 #' @export
 margotrs_diagnostics <- function(x, ...) UseMethod("margotrs_diagnostics")
 
@@ -408,8 +437,11 @@ margotrs_diagnostics.margotrs_positivity <- function(x, ...) {
 #' @param x A `"margotrs_fit"` object or path to a saved output directory.
 #' @param outcome Single character outcome name.
 #' @param policy Optional policy name (defaults to sole policy when unambiguous).
-#' @param arm Optional arm selector: `"shift"` / `"natural"` for paired fits,
-#'   `"policy"` for single-arm fits.
+#' @param arm Optional arm selector: `"shift"` / `"natural"` for paired fits
+#'   (or `"shifted"` / `"natural"` for paired survival fits), `"policy"` for
+#'   single-arm fits.
+#' @param horizon Optional single integer horizon for survival fits (defaults
+#'   to the maximum fitted horizon).
 #' @param cluster Optional named character vector mapping `participant_id` to
 #'   `cluster_id` (only required for legacy `participant_d`-only cluster reports).
 #' @param allow_degraded Logical scalar (default `FALSE`).
@@ -418,9 +450,19 @@ margotrs_diagnostics.margotrs_positivity <- function(x, ...) {
 #' @param spec Optional original cohort specification for ordinary LMTP fits.
 #'   The fitted design digest must match. Clustered fits require unit-level influence values.
 #' @return A `"margotrs_eif"` list containing atomic `eif`, `id`, `weights`,
-#'   `point`, `std_error`, compatibility digests, and scalar `fit_signature`.
-#'   With `spec`, `baseline_mass` gives each independent unit's share of the
-#'   baseline weight in `id` order. The inference `weights` remain unchanged.
+#'   `point`, `std_error`, compatibility digests, and scalar `fit_signature`
+#'   (plus `horizon` for survival fits). With `spec`, `baseline_mass` gives each
+#'   independent unit's share of the baseline weight in `id` order. The inference
+#'   `weights` remain unchanged.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   eif <- margotrs_eif(fit, outcome = "y", arm = "shift")
+#'   str(eif[c("outcome", "point", "std_error")])
+#' }
+#' }
 #' @export
 margotrs_eif <- function(x, ...) UseMethod("margotrs_eif")
 
@@ -834,21 +876,37 @@ print.margotrs_eif <- function(x, ...) {
 #' a time (`source = "eif"`). Unavailable ratio contrasts are recorded cleanly
 #' with `interval_status = "unavailable"` instead of raising an error.
 #'
-#' @param x A `"margotrs_fit"` object or saved output directory.
+#' @param x A `"margotrs_fit"` or `"margotrs_lmtp_survival_fit"` object, or
+#'   saved output directory.
 #' @param ref Optional reference `"margotrs_fit"` object (or directory) for
 #'   cross-fit contrasts.
-#' @param scale `"difference"` (default) or `"ratio"`.
+#' @param scale `"difference"` (default) or `"ratio"` for ordinary fits;
+#'   `"difference"`, `"risk_ratio"`, `"survival_ratio"`, or
+#'   `"event_free_ratio"` for paired survival fits.
 #' @param policy Optional policy name(s) in `x`.
 #' @param reference Optional reference policy name in `ref` (or in `x` when
 #'   `ref = NULL` for within-fit policy-vs-policy contrasts).
 #' @param outcome Optional character vector of outcome names (defaults to all
 #'   common outcomes).
+#' @param horizon Optional integer horizon filter for survival fits.
 #' @param conf_level Confidence level in `(0, 1)` (default `0.95`).
 #' @param allow_partial Logical scalar (default `FALSE`).
 #' @param allow_degraded Logical scalar (default `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable.
+#' @param cluster Optional participant-to-cluster mapping forwarded to
+#'   [margotrs_eif()] when contrasting legacy `participant_d`-only clustered
+#'   reports.
 #' @param ... Additional arguments passed to methods.
-#' @return A 23-column tidy `data.frame`.
+#' @return A tidy `data.frame` of causal contrasts with `estimate`, `std_error`,
+#'   `se_scale`, `conf_level`, `ci_low`, `ci_high`, and `interval_status`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-run")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   margotrs_contrast(fit, scale = "difference")
+#' }
+#' }
 #' @export
 margotrs_contrast <- function(x, ...) UseMethod("margotrs_contrast")
 
@@ -883,6 +941,9 @@ margotrs_contrast.margotrs_fit <- function(
   }
   if (!is.null(ref) && is.character(ref) && length(ref) == 1L) {
     ref <- margotrs_read(ref, bin = bin)
+  }
+  if (!is.null(ref) && inherits(ref, "margotrs_lmtp_survival_fit")) {
+    stop("cannot contrast an LMTP fit against a discrete-time survival fit", call. = FALSE)
   }
   if (!is.null(ref) && !inherits(ref, "margotrs_fit")) {
     stop("ref must be NULL, a margotrs_fit object, or a saved output directory", call. = FALSE)
@@ -1131,6 +1192,15 @@ margotrs_contrast.margotrs_fit <- function(
 #' @param ... Additional arguments passed to methods.
 #' @return A list with `stage_predictions` and `outer_membership` (or a named
 #'   list of such lists when `outcome = NULL` in a multi-outcome batch).
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-pm-full")
+#' if (dir.exists(run_dir)) {
+#'   fit <- margotrs_read(run_dir)
+#'   sp <- margotrs_stage_predictions(fit, outcome = "y")
+#'   names(sp)
+#' }
+#' }
 #' @export
 margotrs_stage_predictions <- function(x, ...) UseMethod("margotrs_stage_predictions")
 
@@ -1143,6 +1213,9 @@ margotrs_stage_predictions.character <- function(x, ..., bin = NULL) {
 #' @rdname margotrs_stage_predictions
 #' @export
 margotrs_stage_predictions.margotrs_fit <- function(x, outcome = NULL, policy = NULL, bin = NULL, ...) {
+  if (inherits(x, "margotrs_lmtp_survival_fit")) {
+    stop("margotrs_stage_predictions() is not supported for discrete-time survival fits", call. = FALSE)
+  }
   if (!is.null(outcome) && (!is.character(outcome) || length(outcome) != 1L || is.na(outcome) || !nzchar(outcome))) {
     stop("outcome must be NULL or a single nonempty character string", call. = FALSE)
   }

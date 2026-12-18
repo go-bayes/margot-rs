@@ -29,3 +29,6 @@ exposure with treated level \code{treated_level}:
 \item \code{delta == 1} is the identity policy.
 }
 }
+\examples{
+margotrs_lmtp_policy_risk_ratio_ipsi(treated_level = 1L, delta = 1.5)
+}

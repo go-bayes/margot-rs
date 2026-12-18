@@ -18,3 +18,6 @@ A \code{"margotrs_lmtp_policy"} object.
 Sets exposure to a single target integer \code{level} across all occasions (or on
 the selected \code{waves}, leaving other occasions at identity).
 }
+\examples{
+margotrs_lmtp_policy_static(1L)
+}

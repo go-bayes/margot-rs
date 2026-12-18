@@ -32,3 +32,13 @@ A list parsed from the \verb{margot-rs prune-law-store} JSON report.
 Wraps \verb{margot-rs prune-law-store} to inspect or remove unreferenced entries
 in a reusable nuisance law store directory. Defaults to \code{dry_run = TRUE}.
 }
+\examples{
+\donttest{
+if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
+  law_dir <- tempfile("margotrs-laws-")
+  dir.create(law_dir)
+  margotrs_prune_law_store(law_dir, dry_run = TRUE)
+  unlink(law_dir, recursive = TRUE)
+}
+}
+}

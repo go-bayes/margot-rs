@@ -38,3 +38,11 @@ Fit \code{margot-rs} separately on the development and evaluation subsets so
 evaluation outcomes never enter development nuisance fits, policy rules, or
 prioritisation models.
 }
+\examples{
+df <- data.frame(
+  id = paste0("p", 1:12),
+  cl = rep(paste0("c", 1:6), each = 2)
+)
+sp <- margotrs_split_clusters(df, id = "id", cluster = "cl", seed = 1L)
+print(sp)
+}

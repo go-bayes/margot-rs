@@ -30,3 +30,15 @@ gains (\code{rule - universal_control} and \code{rule - universal_treated}) from
 \code{\link[=margotrs_policy_value]{margotrs_policy_value()}}, optionally overlaying the exact algebraic
 \code{heterogeneity_component} and \code{threshold_gap_component} markers.
 }
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-scores-run")
+if (dir.exists(run_dir) && exists("baseline_df")) {
+  fit <- margotrs_read(run_dir)
+  pv <- margotrs_policy_value(fit, data = baseline_df,
+                              assign = "treat_rule",
+                              outcome = "y", id = "id")
+  plot(pv)
+}
+}
+}

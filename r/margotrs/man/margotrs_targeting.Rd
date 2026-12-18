@@ -152,3 +152,15 @@ Reading \code{qini}, \code{calibration}, \code{mspe_reduction}, and \code{margin
 side by side separates useful prioritisation from weak-support magnitude
 blow-up.
 }
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-scores-run")
+if (dir.exists(run_dir) && exists("baseline_df")) {
+  fit <- margotrs_read(run_dir)
+  sc <- margotrs_scores(fit, outcome = "y")
+  tg <- margotrs_targeting(sc, data = baseline_df,
+                           score = "priority_score", id = "id")
+  print(tg)
+}
+}
+}

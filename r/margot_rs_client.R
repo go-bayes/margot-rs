@@ -21,8 +21,10 @@ local({
     }
   }
   r_files <- c(
-    "utils.R", "binary.R", "learners.R", "policies.R", "spec.R",
-    "stream_json.R", "execute.R", "workflows.R", "results.R", "adapters.R"
+    "utils.R", "binary.R", "learners.R", "policies.R", "spec.R", "nested.R",
+    "stream_json.R", "execute.R", "workflows.R", "survival.R", "results.R",
+    "adapters.R", "heterogeneity.R", "heterogeneity_eval.R",
+    "heterogeneity_plots.R", "fit_plots.R"
   )
   sources <- file.path(script_dir, "margotrs", "R", r_files)
   if (!all(file.exists(sources))) {

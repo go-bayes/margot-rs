@@ -8,8 +8,8 @@ margotrs_version(bin = NULL, include_source_digest = FALSE)
 }
 \arguments{
 \item{bin}{Optional path to the \code{margot-rs} executable. Defaults to
-\code{Sys.getenv("MARGOT_RS_BIN")}, then \code{PATH}, then the package cache
-\code{bin} directory (\code{tools::R_user_dir("margotrs", "cache")}), then
+\code{Sys.getenv("MARGOT_RS_BIN")}, then \code{PATH}, then the package cache \code{bin}
+directory (\code{tools::R_user_dir("margotrs", "cache")}), then
 \verb{target/\{release,debug\}}.}
 
 \item{include_source_digest}{If true, request the SHA-256 source digest from
@@ -17,9 +17,15 @@ the engine. Older binaries without this capability raise an error.}
 }
 \value{
 A named list with elements \code{package_version}, \code{engine_version},
-\code{schema_version}, \code{bin} and, when requested, \code{source_digest}.
+\code{schema_version}, \code{compatible}, \code{bin} and, when requested, \code{source_digest}.
 }
 \description{
-Locates the \code{margot-rs} executable, runs \code{margot-rs --version}, verifies
-compatibility with this R package, and returns version metadata.
+Locates the \code{margot-rs} executable, runs \code{margot-rs --version}, checks
+whether the engine satisfies this package's minimum version floor
+(\code{compatible}), and returns version metadata.
+}
+\examples{
+\donttest{
+tryCatch(margotrs_version(), error = function(e) message(conditionMessage(e)))
+}
 }

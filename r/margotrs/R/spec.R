@@ -54,6 +54,21 @@
 #'   finite-domain integer exposures) or `"continuous"` (real-valued scalar
 #'   exposures estimated via paired binary density-ratio classification).
 #' @return An object of class `"margotrs_lmtp_spec"`.
+#' @examples
+#' df <- data.frame(
+#'   id = paste0("p", 1:8),
+#'   w = seq(-1, 1, length.out = 8),
+#'   a1 = c(0L, 1L, 0L, 1L, 0L, 1L, 0L, 1L),
+#'   a2 = c(1L, 1L, 0L, 0L, 1L, 0L, 1L, 0L),
+#'   l2 = seq(0.1, 0.8, length.out = 8),
+#'   r2 = rep(1L, 8)
+#' )
+#' spec <- margotrs_lmtp_spec(
+#'   data = df, id = "id", exposures = c("a1", "a2"),
+#'   exposure_domain = 0:1, baseline = "w",
+#'   time_varying = list("l2"), censoring = "r2"
+#' )
+#' print(spec)
 #' @export
 margotrs_lmtp_spec <- function(
   data,

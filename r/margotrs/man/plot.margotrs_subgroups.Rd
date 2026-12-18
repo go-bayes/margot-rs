@@ -49,3 +49,14 @@ Draws a horizontal dot-interval diagnostic plot of subgroup estimates or
 subgroup contrasts from \code{\link[=margotrs_subgroups]{margotrs_subgroups()}} in base R, showing pointwise
 Wald intervals and simultaneous sup-t bands.
 }
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-scores-run")
+if (dir.exists(run_dir) && exists("baseline_df")) {
+  fit <- margotrs_read(run_dir)
+  sg <- margotrs_subgroups(fit, data = baseline_df, group = "age_band",
+                           outcome = "y", id = "id")
+  plot(sg)
+}
+}
+}

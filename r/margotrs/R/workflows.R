@@ -438,7 +438,7 @@
   cls <- c("margotrs_fit", if (identical(estimation_mode, "single_arm")) "margotrs_lmtp_policy_mean" else "margotrs_lmtp_paired")
   structure(
     list(
-      contract_version = "0.5.0",
+      contract_version = "1.0.0",
       kind = kind,
       estimates = estimates_df,
       status = list(
@@ -510,7 +510,7 @@
 
   structure(
     list(
-      contract_version = "0.5.0",
+      contract_version = "1.0.0",
       kind = "lmtp_positivity",
       policies = pol_rows,
       status = list(
@@ -976,12 +976,23 @@
 #'
 #' @param spec A [margotrs_lmtp_spec()] object (must have exposures; not
 #'   censoring-only).
-#' @param policies Optional named list of [margotrs_lmtp_policy_shift()] /
-#'   `_static()` / `_map()` / `_kernel()` / `_risk_ratio_ipsi()` objects to
-#'   evaluate for support.
+#' @param policies Optional named list of discrete or continuous policy
+#'   constructors ([margotrs_lmtp_policy_shift()], `_static()`, `_map()`,
+#'   `_kernel()`, `_risk_ratio_ipsi()`, `_shift_continuous()`, `_threshold()`,
+#'   `_fn()`, `_natural()`) to evaluate for support.
+#' @param final_mask Optional outcome-free terminal wave-retention mask
+#'   (`R_{T+1}`): `NULL` (default), a single column name in `spec$data`, or a
+#'   logical / `0`/`1` vector of length `spec$n_participants` (monotone with
+#'   `spec$censoring`). Enables retention-adjusted positivity for `T = 1` and
+#'   full `q_1..q_T` retention adjustment for `T >= 2`.
 #' @param learners A [margotrs_lmtp_learners()] object.
 #' @param folds,inner_folds Outer and inner cross-validation fold counts.
 #' @param trim Optional preview cap quantile in `(0, 1]`.
+#' @param trim_scope Quantile population for `trim`: `"pooled_all"` (default,
+#'   all rows and occasions including structural zeros), `"pooled_positive"`
+#'   (strictly positive step factors pooled across occasions), or
+#'   `"per_occasion_positive"` (strictly positive step factors per occasion).
+#'   Ignored when `trim` is `NULL` or `1.0`.
 #' @param combiner Ensemble combiner: `"simplex"` or `"normalised_nnls"`.
 #' @param all_zero_policy Behaviour when all non-intercept candidates have zero
 #'   weight: `"fail"` or `"best_validation_loss"`.
@@ -1001,25 +1012,36 @@
 #'   `input.json` in `out_dir`.
 #' @param overwrite,allow_in_repo Standard directory safety guards.
 #' @param bin Optional path to the `margot-rs` executable.
-#' @param trim_scope Quantile population for `trim`: `"pooled_all"` (default,
-#'   all rows and occasions including structural zeros), `"pooled_positive"`
-#'   (strictly positive step factors pooled across occasions), or
-#'   `"per_occasion_positive"` (strictly positive step factors per occasion).
-#'   Ignored when `trim` is `NULL` or `1.0`.
-#' @param final_mask Optional outcome-free terminal wave-retention mask
-#'   (`R_{T+1}`): `NULL` (default), a single column name in `spec$data`, or a
-#'   logical / `0`/`1` vector of length `spec$n_participants` (monotone with
-#'   `spec$censoring`). Enables retention-adjusted positivity for `T = 1` and
-#'   full `q_1..q_T` retention adjustment for `T >= 2`.
 #' @return An object of class `"margotrs_positivity"`.
+#' @examples
+#' \donttest{
+#' if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
+#'   df <- data.frame(
+#'     id = paste0("p", 1:20), w = seq(-1, 1, length.out = 20),
+#'     a1 = rep(0:1, 10), r2 = rep(1L, 20)
+#'   )
+#'   spec <- margotrs_lmtp_spec(df, id = "id", exposures = "a1",
+#'                              exposure_domain = 0:1, baseline = "w")
+#'   out <- tempfile("margotrs-pos-")
+#'   pos <- margotrs_lmtp_positivity(
+#'     spec, policies = list(treat = margotrs_lmtp_policy_static(1L)),
+#'     final_mask = "r2", learners = margotrs_lmtp_learners("linear"),
+#'     folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
+#'   )
+#'   print(pos)
+#'   unlink(out, recursive = TRUE)
+#' }
+#' }
 #' @export
 margotrs_lmtp_positivity <- function(
   spec,
   policies = list(),
+  final_mask = NULL,
   learners = margotrs_lmtp_learners(),
   folds = 10L,
   inner_folds = 5L,
   trim = NULL,
+  trim_scope = "pooled_all",
   combiner = c("simplex", "normalised_nnls"),
   all_zero_policy = c("fail", "best_validation_loss"),
   seed,
@@ -1034,9 +1056,7 @@ margotrs_lmtp_positivity <- function(
   retain_input_json = FALSE,
   overwrite = FALSE,
   allow_in_repo = FALSE,
-  bin = NULL,
-  trim_scope = "pooled_all",
-  final_mask = NULL
+  bin = NULL
 ) {
   if (!inherits(spec, "margotrs_lmtp_spec")) stop("spec must be a margotrs_lmtp_spec object", call. = FALSE)
   if (!inherits(learners, "margotrs_lmtp_learners")) stop("learners must be a margotrs_lmtp_learners object", call. = FALSE)
@@ -1313,6 +1333,26 @@ margotrs_lmtp_positivity <- function(
 #'   Canonicalises to `"pooled_all"` when `trim = 1.0`.
 #' @return A lean disk-backed `"margotrs_fit"` (`"margotrs_lmtp_paired"`)
 #'   object.
+#' @examples
+#' \donttest{
+#' if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
+#'   df <- data.frame(
+#'     id = paste0("p", 1:20), w = seq(-1, 1, length.out = 20),
+#'     a1 = rep(0:1, 10), y = stats::rnorm(20)
+#'   )
+#'   spec <- margotrs_lmtp_spec(df, id = "id", exposures = "a1",
+#'                              exposure_domain = 0:1, baseline = "w")
+#'   out <- tempfile("margotrs-paired-")
+#'   fit <- margotrs_lmtp_paired(
+#'     spec, outcomes = "y", outcome_kinds = c(y = "continuous"),
+#'     policies = list(treat = margotrs_lmtp_policy_static(1L)),
+#'     learners = margotrs_lmtp_learners("linear"),
+#'     folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
+#'   )
+#'   margotrs_effects(fit)
+#'   unlink(out, recursive = TRUE)
+#' }
+#' }
 #' @export
 margotrs_lmtp_paired <- function(
   spec,
@@ -1326,6 +1366,7 @@ margotrs_lmtp_paired <- function(
   folds = 10L,
   inner_folds = 5L,
   trim = 0.999,
+  trim_scope = "pooled_all",
   nesting_depth_limit = NULL,
   inference = c("interval_required", "point_allowed", "point_only"),
   request_risk_ratio = NULL,
@@ -1343,8 +1384,7 @@ margotrs_lmtp_paired <- function(
   retain_input_json = FALSE,
   overwrite = FALSE,
   allow_in_repo = FALSE,
-  bin = NULL,
-  trim_scope = "pooled_all"
+  bin = NULL
 ) {
   ref_policy <- NULL
   ref_name <- "natural"
@@ -1416,6 +1456,26 @@ margotrs_lmtp_paired <- function(
 #'   `report_detail = "full"`.
 #' @return A lean disk-backed `"margotrs_fit"` (`"margotrs_lmtp_policy_mean"`)
 #'   object.
+#' @examples
+#' \donttest{
+#' if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
+#'   df <- data.frame(
+#'     id = paste0("p", 1:20), w = seq(-1, 1, length.out = 20),
+#'     a1 = rep(0:1, 10), y = stats::rnorm(20)
+#'   )
+#'   spec <- margotrs_lmtp_spec(df, id = "id", exposures = "a1",
+#'                              exposure_domain = 0:1, baseline = "w")
+#'   out <- tempfile("margotrs-pm-")
+#'   fit <- margotrs_lmtp_policy_mean(
+#'     spec, outcomes = "y", outcome_kinds = c(y = "continuous"),
+#'     policies = list(treat = margotrs_lmtp_policy_static(1L)),
+#'     learners = margotrs_lmtp_learners("linear"),
+#'     folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
+#'   )
+#'   margotrs_effects(fit)
+#'   unlink(out, recursive = TRUE)
+#' }
+#' }
 #' @export
 margotrs_lmtp_policy_mean <- function(
   spec,
@@ -1428,6 +1488,7 @@ margotrs_lmtp_policy_mean <- function(
   folds = 10L,
   inner_folds = 5L,
   trim = 0.999,
+  trim_scope = "pooled_all",
   nesting_depth_limit = NULL,
   inference = c("interval_required", "point_allowed", "point_only"),
   combiner = c("simplex", "normalised_nnls"),
@@ -1445,8 +1506,7 @@ margotrs_lmtp_policy_mean <- function(
   retain_input_json = FALSE,
   overwrite = FALSE,
   allow_in_repo = FALSE,
-  bin = NULL,
-  trim_scope = "pooled_all"
+  bin = NULL
 ) {
   .margotrs_run_lmtp_workflow(
     spec = spec,

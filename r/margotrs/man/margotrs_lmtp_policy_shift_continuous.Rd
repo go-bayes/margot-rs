@@ -38,8 +38,11 @@ A \code{"margotrs_lmtp_policy"} object.
 \description{
 Shifts a continuous exposure by \code{delta} on selected \code{waves} (or all
 occasions). By default (\code{boundary = "keep"}), a guarded shift is applied:
-observations whose shifted value would fall outside \code{[min, max]} retain
+observations whose shifted value would fall outside \verb{[min, max]} retain
 their natural exposure value, avoiding artificial singular boundary atoms.
 Set \code{boundary = "clamp"} only when natural boundary atoms exist or when
 paired with \code{allow_singular_shift = TRUE}.
+}
+\examples{
+margotrs_lmtp_policy_shift_continuous(delta = 0.5, max = 5.0)
 }

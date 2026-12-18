@@ -42,6 +42,23 @@
 #'   clusters.
 #' @param exposure_type `"discrete"` (default) or `"continuous"`.
 #' @return An object of class `"margotrs_lmtp_survival_spec"`.
+#' @examples
+#' df <- data.frame(
+#'   id = paste0("s", 1:8),
+#'   w = seq(-1, 1, length.out = 8),
+#'   a1 = rep(0:1, 4),
+#'   a2 = c(1L, 0L, 1L, 0L, NA_integer_, 1L, 0L, 1L),
+#'   y1 = c(0L, 0L, 0L, 0L, 1L, 0L, 0L, 0L),
+#'   y2 = c(0L, 1L, 0L, 0L, 1L, 0L, 1L, 0L),
+#'   r2 = rep(1L, 8),
+#'   r3 = c(1L, 1L, 1L, 1L, NA_integer_, 1L, 1L, 1L)
+#' )
+#' spec <- margotrs_lmtp_survival_spec(
+#'   data = df, id = "id", events = c("y1", "y2"),
+#'   exposures = c("a1", "a2"), exposure_domain = 0:1,
+#'   baseline = "w", censoring = c("r2", "r3")
+#' )
+#' print(spec)
 #' @export
 margotrs_lmtp_survival_spec <- function(
   data,
@@ -395,9 +412,10 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
   .margotrs_write_json(payload, path)
 }
 
-.margotrs_surv_row <- function(h, pol, ref, estimand, est, proj = NA_real_, se = NA_real_,
-                               log_se = NA_real_, ci_low = NA_real_, ci_high = NA_real_,
-                               oor = FALSE) {
+.margotrs_surv_row <- function(h, pol, ref, estimand, est, proj = NA_real_, std_error = NA_real_,
+                               se_scale = "identity", conf_level = 0.95,
+                               ci_low = NA_real_, ci_high = NA_real_,
+                               interval_status = "nominal", oor = FALSE) {
   data.frame(
     horizon = as.integer(h),
     policy = pol,
@@ -405,10 +423,12 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
     estimand = estimand,
     estimate = as.numeric(est),
     projected = as.numeric(proj),
-    se = as.numeric(se),
-    log_se = as.numeric(log_se),
+    std_error = as.numeric(std_error),
+    se_scale = as.character(se_scale),
+    conf_level = as.numeric(conf_level),
     ci_low = as.numeric(ci_low),
     ci_high = as.numeric(ci_high),
+    interval_status = as.character(interval_status),
     out_of_range = isTRUE(oor),
     stringsAsFactors = FALSE
   )
@@ -420,12 +440,24 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
   ef_label <- if (has_comp) "event_free" else "survival"
   rr_ef_label <- if (has_comp) "event_free_ratio" else "survival_ratio"
   num_or_na <- function(x) if (is.null(x)) NA_real_ else as.numeric(x)
+  base_int_status <- as.character(.margotrs_or(
+    report$interval_status,
+    if (isTRUE(report$trim_binding_warning)) "approximate_binding_trim" else "nominal"
+  ))
+  row_int_status <- function(ci_lo, ci_hi, unavail_reasons = NULL) {
+    if (length(unavail_reasons) > 0L || !is.finite(ci_lo) || !is.finite(ci_hi)) {
+      "unavailable"
+    } else {
+      base_int_status
+    }
+  }
 
   rows <- list()
   push <- function(df) rows[[length(rows) + 1L]] <<- df
   for (hr in report$horizon_results) {
     h <- as.integer(hr$horizon)
     oor <- isTRUE(hr$estimate_out_of_range)
+    hr_unavail <- hr$interval_unavailable_reasons
     if (paired) {
       for (item in list(
         list("cumulative_incidence_shifted", hr$shifted_ci, hr$projected_shifted_ci),
@@ -433,11 +465,13 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
         list("cumulative_incidence_difference", hr$contrast_ci, NULL)
       )) {
         e <- item[[2L]]; ci <- e$confidence_interval
+        lo <- if (is.null(ci)) NA_real_ else as.numeric(ci[[1L]])
+        hi <- if (is.null(ci)) NA_real_ else as.numeric(ci[[2L]])
         push(.margotrs_surv_row(
           h, policy_name, reference_name, item[[1L]], e$point, num_or_na(item[[3L]]),
-          se = num_or_na(e$standard_error),
-          ci_low = if (is.null(ci)) NA_real_ else ci[[1L]],
-          ci_high = if (is.null(ci)) NA_real_ else ci[[2L]], oor = oor
+          std_error = num_or_na(e$standard_error), se_scale = "identity",
+          ci_low = lo, ci_high = hi,
+          interval_status = row_int_status(lo, hi, hr_unavail), oor = oor
         ))
       }
       for (item in list(
@@ -450,7 +484,9 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
         hi <- if (is.null(ci)) NA_real_ else if (is_diff) -as.numeric(ci[[1L]]) else 1.0 - as.numeric(ci[[1L]])
         push(.margotrs_surv_row(
           h, policy_name, reference_name, item[[1L]], item[[2L]], num_or_na(item[[4L]]),
-          se = num_or_na(e$standard_error), ci_low = lo, ci_high = hi, oor = oor
+          std_error = num_or_na(e$standard_error), se_scale = "identity",
+          ci_low = lo, ci_high = hi,
+          interval_status = row_int_status(lo, hi, hr_unavail), oor = oor
         ))
       }
       for (item in list(
@@ -458,26 +494,33 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
         list(rr_ef_label, hr$event_free_ratio)
       )) {
         rr <- item[[2L]]; ci <- rr$confidence_interval
+        lo <- if (is.null(ci)) NA_real_ else as.numeric(ci[[1L]])
+        hi <- if (is.null(ci)) NA_real_ else as.numeric(ci[[2L]])
         push(.margotrs_surv_row(
           h, policy_name, reference_name, item[[1L]], num_or_na(rr$ratio),
-          se = NA_real_, log_se = num_or_na(rr$log_standard_error),
-          ci_low = if (is.null(ci)) NA_real_ else ci[[1L]],
-          ci_high = if (is.null(ci)) NA_real_ else ci[[2L]], oor = oor
+          std_error = num_or_na(rr$log_standard_error), se_scale = "log",
+          ci_low = lo, ci_high = hi,
+          interval_status = row_int_status(lo, hi, c(hr_unavail, rr$interval_unavailable_reasons)),
+          oor = oor
         ))
       }
     } else {
       e <- hr$policy_ci; ci <- e$confidence_interval
+      lo <- if (is.null(ci)) NA_real_ else as.numeric(ci[[1L]])
+      hi <- if (is.null(ci)) NA_real_ else as.numeric(ci[[2L]])
       push(.margotrs_surv_row(
         h, policy_name, NA_character_, "cumulative_incidence", e$point, num_or_na(hr$projected_policy_ci),
-        se = num_or_na(e$standard_error),
-        ci_low = if (is.null(ci)) NA_real_ else ci[[1L]],
-        ci_high = if (is.null(ci)) NA_real_ else ci[[2L]], oor = oor
+        std_error = num_or_na(e$standard_error), se_scale = "identity",
+        ci_low = lo, ci_high = hi,
+        interval_status = row_int_status(lo, hi, hr_unavail), oor = oor
       ))
+      lo_ef <- if (is.null(ci)) NA_real_ else 1.0 - as.numeric(ci[[2L]])
+      hi_ef <- if (is.null(ci)) NA_real_ else 1.0 - as.numeric(ci[[1L]])
       push(.margotrs_surv_row(
         h, policy_name, NA_character_, ef_label, hr$policy_event_free, num_or_na(hr$projected_policy_event_free),
-        se = num_or_na(e$standard_error),
-        ci_low = if (is.null(ci)) NA_real_ else 1.0 - as.numeric(ci[[2L]]),
-        ci_high = if (is.null(ci)) NA_real_ else 1.0 - as.numeric(ci[[1L]]), oor = oor
+        std_error = num_or_na(e$standard_error), se_scale = "identity",
+        ci_low = lo_ef, ci_high = hi_ef,
+        interval_status = row_int_status(lo_ef, hi_ef, hr_unavail), oor = oor
       ))
     }
   }
@@ -486,17 +529,23 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
 
   build_lin <- function(obj, prefix) {
     if (is.null(obj)) return(NULL)
+    lin_unavail <- obj$interval_unavailable_reasons
     mk <- function(nm, e, ref_val) {
       ci <- e$confidence_interval
+      lo <- if (is.null(ci)) NA_real_ else as.numeric(ci[[1L]])
+      hi <- if (is.null(ci)) NA_real_ else as.numeric(ci[[2L]])
       data.frame(
         summary = nm,
         convention = as.character(obj$convention),
         policy = policy_name,
         reference = ref_val,
         estimate = as.numeric(e$point),
-        se = num_or_na(e$standard_error),
-        ci_low = if (is.null(ci)) NA_real_ else as.numeric(ci[[1L]]),
-        ci_high = if (is.null(ci)) NA_real_ else as.numeric(ci[[2L]]),
+        std_error = num_or_na(e$standard_error),
+        se_scale = "identity",
+        conf_level = 0.95,
+        ci_low = lo,
+        ci_high = hi,
+        interval_status = row_int_status(lo, hi, lin_unavail),
         stringsAsFactors = FALSE
       )
     }
@@ -644,6 +693,29 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
 #'   and directory safety controls.
 #' @param bin Optional path to the `margot-rs` executable.
 #' @return A `"margotrs_lmtp_survival_fit"` object.
+#' @examples
+#' \donttest{
+#' if (isTRUE(tryCatch(margotrs_version()$compatible, error = function(e) FALSE))) {
+#'   df <- data.frame(
+#'     id = paste0("s", 1:20), w = seq(-1, 1, length.out = 20),
+#'     a1 = rep(0:1, 10),
+#'     y1 = rep(c(0L, 0L, 0L, 1L), 5),
+#'     y2 = rep(c(0L, 1L, 0L, 1L), 5)
+#'   )
+#'   spec <- margotrs_lmtp_survival_spec(
+#'     df, id = "id", events = c("y1", "y2"),
+#'     exposures = "a1", exposure_domain = 0:1, baseline = "w"
+#'   )
+#'   out <- tempfile("margotrs-surv-")
+#'   fit <- margotrs_lmtp_survival(
+#'     spec, policy = margotrs_lmtp_policy_static(1L),
+#'     learners = margotrs_lmtp_learners("linear"),
+#'     folds = 2L, inner_folds = 2L, seed = 42L, out_dir = out
+#'   )
+#'   margotrs_effects(fit)
+#'   unlink(out, recursive = TRUE)
+#' }
+#' }
 #' @export
 margotrs_lmtp_survival <- function(
   spec,
@@ -689,9 +761,10 @@ margotrs_lmtp_survival <- function(
   .margotrs_flag(retain_input_json, "retain_input_json")
   .margotrs_flag(overwrite, "overwrite")
   .margotrs_flag(allow_in_repo, "allow_in_repo")
-  .margotrs_count(folds, "folds", 2L)
-  .margotrs_count(inner_folds, "inner_folds", 2L)
-  .margotrs_count(seed, "seed", 1L)
+  .margotrs_count(folds, "folds", 2L, 65535L)
+  .margotrs_count(inner_folds, "inner_folds", 2L, 65535L)
+  if (missing(seed) || is.null(seed)) stop("supply seed explicitly", call. = FALSE)
+  .margotrs_count(seed, "seed", 0, 2^53 - 1)
   if (!is.null(threads)) .margotrs_count(threads, "threads", 1L)
   if (!is.numeric(trim) || length(trim) != 1L || !is.finite(trim) || trim <= 0 || trim > 1) {
     stop("trim must be in (0, 1]", call. = FALSE)
@@ -783,7 +856,7 @@ margotrs_lmtp_survival <- function(
     monotone_projection = monotone_projection,
     outer_folds = as.integer(folds),
     inner_folds = as.integer(inner_folds),
-    root_seed = as.integer(seed),
+    root_seed = seed,
     max_threads = as.integer(.margotrs_or(threads, 1L)),
     report_detail = report_detail,
     request_risk_ratio = TRUE,
@@ -842,7 +915,9 @@ margotrs_lmtp_survival <- function(
   }
 
   run_id <- .margotrs_new_run_id()
+  ver_info <- .margotrs_query_version(bin_path)
   metadata <- list(
+    contract_version = "1.0.0",
     run_id = run_id,
     report_md5 = report_md5,
     input_md5 = input_md5,
@@ -862,11 +937,20 @@ margotrs_lmtp_survival <- function(
     has_competing = !is.null(spec$competing),
     trim = trim,
     trim_scope = trim_scope,
+    outer_folds = as.integer(folds),
+    inner_folds = as.integer(inner_folds),
     folds = as.integer(folds),
-    seed = as.integer(seed),
-    pkg_version = .margotrs_pkg_version()
+    seed = seed,
+    engine_version = ver_info$engine_version,
+    package_version = .margotrs_pkg_version()
   )
-  manifest <- list(kind = "lmtp_survival", run_id = run_id, report = "report.json", metadata = metadata)
+  manifest <- list(
+    contract_version = "1.0.0",
+    kind = "lmtp_survival",
+    run_id = run_id,
+    report = "report.json",
+    metadata = metadata
+  )
   man_path <- file.path(out_dir, "manifest.json")
   staged_man <- file.path(out_dir, paste0(".manifest.json.tmp.", Sys.getpid()))
   on.exit(unlink(staged_man, expand = FALSE), add = TRUE)
@@ -1023,6 +1107,7 @@ margotrs_eif.margotrs_lmtp_survival_fit <- function(
   horizon = NULL,
   arm = NULL,
   allow_degraded = FALSE,
+  bin = NULL,
   ...
 ) {
   .margotrs_surv_check_degraded(x, allow_degraded)
@@ -1048,7 +1133,8 @@ margotrs_eif.margotrs_lmtp_survival_fit <- function(
   if (!target_h %in% x$horizons) stop("horizon ", target_h, " not present in survival fit", call. = FALSE)
   rpath <- .margotrs_verify_survival_report_fingerprint(x, unavailable_fn = .margotrs_eif_unavailable_error)
   fp <- x$diagnostics$fingerprint
-  rep_obj <- .margotrs_read_json(rpath)
+  bin_path <- .margotrs_locate_bin(bin = bin)
+  rep_obj <- .margotrs_inspect_projection(rpath, bin = bin_path, include_eif = TRUE)
   if (!is.null(fp$cohort_digest) && nzchar(fp$cohort_digest) &&
       !identical(as.character(.margotrs_or(rep_obj$cohort_digest, "")), fp$cohort_digest)) {
     stop("report.json on disk no longer matches this survival fit (cohort_digest changed)", call. = FALSE)
@@ -1090,8 +1176,74 @@ margotrs_eif.margotrs_lmtp_survival_fit <- function(
     .margotrs_eif_unavailable_error("unit_d is unavailable in this survival report (use report_detail = 'eif', 'scores', or 'full')")
   }
   vals <- as.numeric(unlist(ud, use.names = FALSE))
-  names(vals) <- names(ud)
-  vals
+  id_vec <- as.character(names(ud))
+  if (length(id_vec) != length(vals)) {
+    stop("survival unit_d in report.json is missing unit identifiers", call. = FALSE)
+  }
+  pol_label <- if (paired && identical(arm, "natural")) {
+    as.character(.margotrs_or(x$metadata$reference, "natural"))
+  } else {
+    as.character(.margotrs_or(x$metadata$policy, "policy"))
+  }
+  norm_rpath <- normalizePath(rpath, mustWork = TRUE)
+  trim_val <- as.numeric(.margotrs_or(rep_obj$trim, .margotrs_or(x$metadata$trim, 1.0)))
+  trim_sc <- .margotrs_normalise_trim_scope(
+    trim_val,
+    .margotrs_or(rep_obj$trim_scope, .margotrs_or(x$metadata$trim_scope, "per_occasion_positive"))
+  )
+  trim_bind <- isTRUE(rep_obj$trim_binding_warning) || isTRUE(x$diagnostics$trim_binding_warning)
+  int_st <- as.character(.margotrs_or(
+    rep_obj$interval_status,
+    .margotrs_or(x$diagnostics$interval_status, if (trim_bind) "approximate_binding_trim" else "nominal")
+  ))
+  samp_unit <- as.character(.margotrs_or(rep_obj$sampling_unit, "participant"))
+  indep_n <- as.integer(.margotrs_or(rep_obj$independent_units, length(vals)))
+  outcome_lbl <- paste0("cumulative_incidence_h", target_h)
+  sig <- .margotrs_scalar_signature(list(
+    report = norm_rpath,
+    horizon = target_h,
+    estimation_mode = x$estimation_mode,
+    cohort_digest = rep_obj$cohort_digest,
+    fold_digest = rep_obj$fold_digest,
+    sampling_unit = samp_unit,
+    trim = trim_val,
+    trim_scope = trim_sc
+  ))
+  structure(
+    list(
+      outcome = outcome_lbl,
+      horizon = target_h,
+      policy = pol_label,
+      source_policy = as.character(.margotrs_or(x$metadata$policy, "policy")),
+      report = norm_rpath,
+      arm = arm,
+      outcome_kind = "binary",
+      point = as.numeric(est_obj$point),
+      std_error = as.numeric(est_obj$standard_error),
+      eif = vals,
+      id = id_vec,
+      weights = rep(1.0, length(vals)),
+      representation = "unit_d",
+      sampling_unit = samp_unit,
+      independent_units = indep_n,
+      trim = trim_val,
+      trim_scope = trim_sc,
+      regularisation_status = as.character(.margotrs_or(rep_obj$regularisation_status, NA_character_)),
+      interval_status = int_st,
+      trim_binding_warning = trim_bind,
+      cohort_digest = as.character(.margotrs_or(rep_obj$cohort_digest, "")),
+      fold_digest = as.character(.margotrs_or(rep_obj$fold_digest, "")),
+      fit_signature = sig,
+      degraded_exposure_laws = as.integer(length(rep_obj$degraded_exposure_laws)),
+      degraded_nuisance_laws = as.integer(length(rep_obj$degraded_nuisance_laws)),
+      contrast_point = if (paired && !is.null(hr$contrast_ci)) as.numeric(hr$contrast_ci$point) else NULL,
+      contrast_se = if (paired && !is.null(hr$contrast_ci)) as.numeric(hr$contrast_ci$standard_error) else NULL,
+      risk_ratio_unavailable_reasons = if (paired && !is.null(hr$risk_ratio_ci)) {
+        as.character(unlist(hr$risk_ratio_ci$interval_unavailable_reasons))
+      } else character(0)
+    ),
+    class = "margotrs_eif"
+  )
 }
 
 #' @export

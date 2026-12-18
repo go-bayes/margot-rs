@@ -64,6 +64,18 @@
 #' @param exposure_type `"discrete"` (default) or `"continuous"`.
 #' @return A `"margotrs_lmtp_spec"` object with an additional `$nested` metadata
 #'   entry recording trial origin, weighting scheme, and target mixture weights.
+#' @examples
+#' df <- data.frame(
+#'   person = rep(paste0("u", 1:6), each = 2),
+#'   trial = rep(1:2, times = 6),
+#'   w = rep(seq(-1, 1, length.out = 6), each = 2),
+#'   a1 = rep(c(0L, 1L), 6)
+#' )
+#' spec <- margotrs_lmtp_nested_spec(
+#'   data = df, person = "person", trial = "trial",
+#'   exposures = "a1", exposure_domain = 0:1, baseline = "w"
+#' )
+#' print(spec)
 #' @export
 margotrs_lmtp_nested_spec <- function(
   data,

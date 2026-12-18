@@ -13,7 +13,8 @@ margotrs_read(path, bin = NULL)
 \item{bin}{Optional path to the \code{margot-rs} executable.}
 }
 \value{
-A \code{"margotrs_fit"} or \code{"margotrs_positivity"} object.
+A \code{"margotrs_fit"}, \code{"margotrs_lmtp_survival_fit"}, or
+\code{"margotrs_positivity"} object.
 }
 \description{
 Reopens a saved \code{\link[=margotrs_lmtp_paired]{margotrs_lmtp_paired()}}, \code{\link[=margotrs_lmtp_policy_mean]{margotrs_lmtp_policy_mean()}}, or
@@ -21,4 +22,13 @@ Reopens a saved \code{\link[=margotrs_lmtp_paired]{margotrs_lmtp_paired()}}, \co
 standalone \code{margot-rs} output directory containing \code{report.json}, into a
 lean disk-backed result object without loading influence functions into R
 memory.
+}
+\examples{
+\donttest{
+run_dir <- file.path(tempdir(), "margotrs-run")
+if (dir.exists(run_dir)) {
+  fit <- margotrs_read(run_dir)
+  print(fit)
+}
+}
 }

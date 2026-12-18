@@ -84,6 +84,16 @@
 #' @param ylim Optional length-2 numeric y-axis limits.
 #' @param ... Additional graphical arguments passed to [graphics::plot()].
 #' @return Invisibly returns `x`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-scores-run")
+#' if (dir.exists(run_dir) && exists("baseline_df")) {
+#'   fit <- margotrs_read(run_dir)
+#'   cv <- margotrs_curve(fit, data = baseline_df, modifier = "age",
+#'                        outcome = "y", id = "id")
+#'   plot(cv)
+#' }
+#' }
 #' @export
 plot.margotrs_curve <- function(
   x, show_band = TRUE, show_pointwise = TRUE, show_zero = TRUE,
@@ -226,6 +236,16 @@ plot.margotrs_curve <- function(
 #' @param xlim Optional length-2 numeric x-axis limits.
 #' @param ... Additional graphical arguments passed to [graphics::plot()].
 #' @return Invisibly returns `x`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-scores-run")
+#' if (dir.exists(run_dir) && exists("baseline_df")) {
+#'   fit <- margotrs_read(run_dir)
+#'   sg <- margotrs_subgroups(fit, data = baseline_df, group = "age_band",
+#'                            outcome = "y", id = "id")
+#'   plot(sg)
+#' }
+#' }
 #' @export
 plot.margotrs_subgroups <- function(
   x, which = c("groups", "contrasts"), show_band = TRUE, show_pointwise = TRUE,
@@ -355,6 +375,17 @@ plot.margotrs_subgroups <- function(
 #'   `which = "both"`).
 #' @param ... Additional graphical arguments passed to [graphics::plot()].
 #' @return Invisibly returns `x`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-scores-run")
+#' if (dir.exists(run_dir) && exists("baseline_df")) {
+#'   fit <- margotrs_read(run_dir)
+#'   tg <- margotrs_targeting(fit, data = baseline_df,
+#'                            score = "priority_score",
+#'                            outcome = "y", id = "id")
+#'   plot(tg)
+#' }
+#' }
 #' @export
 plot.margotrs_targeting <- function(
   x, which = c("both", "toc", "qini"), show_band = TRUE, show_pointwise = TRUE,
@@ -490,6 +521,17 @@ plot.margotrs_targeting <- function(
 #' @param xlim Optional length-2 numeric x-axis limits.
 #' @param ... Additional graphical arguments passed to [graphics::plot()].
 #' @return Invisibly returns `x`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-scores-run")
+#' if (dir.exists(run_dir) && exists("baseline_df")) {
+#'   fit <- margotrs_read(run_dir)
+#'   pv <- margotrs_policy_value(fit, data = baseline_df,
+#'                               assign = "treat_rule",
+#'                               outcome = "y", id = "id")
+#'   plot(pv)
+#' }
+#' }
 #' @export
 plot.margotrs_policy_value <- function(
   x, show_decomposition = TRUE, main = NULL, xlab = NULL, xlim = NULL, ...

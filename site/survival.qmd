@@ -313,7 +313,8 @@ surv_df$risk_tier <- factor(ifelse(surv_df$w1 < 0, "lower", "higher"), levels = 
 sg_rmst <- margotrs_subgroups(sc_rmst, surv_df, group = "risk_tier", id = "pid", weight = "wt", cluster = "cluster_id")
 cv_surv <- margotrs_curve(
   sc_surv4, surv_df, modifier = "w1", at = seq(-1.5, 1.5, length.out = 25L),
-  basis = "ns", df = 3L, id = "pid", weight = "wt", cluster = "cluster_id"
+  basis = "ns", knots = c(-0.5, 0.5), boundary_knots = c(-2.0, 2.0),
+  id = "pid", weight = "wt", cluster = "cluster_id"
 )
 plot(sg_rmst)
 plot(cv_surv)

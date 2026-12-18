@@ -1,3 +1,10 @@
+# margotrs 0.9.1
+
+* Paired with `margot-rs 0.9.1`, delivering 1.13×–1.39× bit-identical wall-time speedups across tree, XBART, ordinal, wide (`p = 250–500`), continuous, and multi-outcome workloads via reused scratch buffers, sparse tiny-node categorical splitting, fixed-`k` Gini scans, 1024-row tiled bounds-free histogram accumulation, fair per-worker thread shares with cooperative idle-core lending, and longest-processing-time-first dispatch.
+* Fixed thread-budget oversubscription in `margotrs_lmtp_survival()` (`run-survival`) while reducing survival CPU-seconds by ~10%.
+* Refreshed runnable web tutorials, clarifying figures, and multi-regime `v0.9.1` vs CRAN `lmtp 1.5.4` benchmarks.
+* Compatible with `margot-rs >= 0.9.0` (no wire-format or API breaking changes).
+
 # margotrs 0.9.0
 
 * The engine now stops when no observed outcome supports an assigned exposure path. For discrete exposures it also checks that training folds contain responses at the required exposure levels. A passing check cannot establish support for every history.

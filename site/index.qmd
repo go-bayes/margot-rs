@@ -22,9 +22,9 @@ Imagine three people measured across two waves (`a1`, `a2`) on a `0` to `3` scal
 |---|---|---|---|---|
 | Mia | `0`, `1` | `1`, `2` | `1` (observed) | `5.2` |
 | Sam | `2`, `3` | `3`, `3` | `1` (observed) | `6.8` |
-| Tui | `1`, left study | `2`, `NA` | `0` (lost to study) | `NA` |
+| Alice | `1`, left study | `2`, `NA` | `0` (lost to study) | `NA` |
 
-Notice two things. First, Sam is already at `3` in wave 2, so the shift leaves Sam at `3` rather than inventing an unobserved level `4`. Second, Tui stops responding after wave 1 (`r3 = 0`, `y = NA`). Rather than dropping Tui from the dataset, `margot-rs` keeps Tui in the table and adjusts for selective dropout using Tui's baseline and wave-1 characteristics.
+Notice two things. First, Sam is already at `3` in wave 2, so the shift leaves Sam at `3` rather than inventing an unobserved level `4`. Second, Alice stops responding after wave 1 (`r3 = 0`, `y = NA`). Rather than dropping Alice from the dataset, `margot-rs` keeps Alice in the table and adjusts for selective dropout using Alice's baseline and wave-1 characteristics.
 
 ![Observed versus shifted exposure distributions for a discrete shift of +1 clamped at the top level (Panel A) and a continuous shift of +0.5 keeping boundary observations unchanged (Panel B).](assets/fig_policy_shifts.png)
 

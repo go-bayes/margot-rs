@@ -3815,6 +3815,8 @@ test_policy_tree_evaluate_and_plots <- function() {
     nrow(ev0$leaves) == 1L,
     ev0$leaves$n[[1L]] == n,
     is.null(ev0$subgroups),
+    is.na(ev0$leaves$band_low[[1L]]),
+    identical(ev0$metadata$band_scope, "none"),
     abs(ev0$leaves$estimate[[1L]] - sc$marginal_point) < 1e-10
   )
 

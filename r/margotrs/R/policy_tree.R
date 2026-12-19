@@ -205,6 +205,14 @@
   )
 }
 
+.margotrs_extract_num_col <- function(data, v) {
+  col_v <- data[[v]]
+  if (!is.null(dim(col_v)) || is.factor(col_v) || is.character(col_v) || !is.atomic(col_v)) {
+    stop("splitting column '", v, "' must be a numeric vector (got ", paste(class(col_v), collapse = "/"), ")", call. = FALSE)
+  }
+  as.numeric(col_v)
+}
+
 .margotrs_route_policy_tree <- function(parsed, data) {
   if (!is.data.frame(data)) {
     stop("data must be a data.frame", call. = FALSE)
@@ -216,11 +224,7 @@
       stop("data is missing policy-tree splitting column(s): ", paste(miss_cols, collapse = ", "), call. = FALSE)
     }
     for (v in sv) {
-      col_v <- data[[v]]
-      if (is.factor(col_v) || is.character(col_v)) {
-        stop("splitting column '", v, "' must be numeric (got ", paste(class(col_v), collapse = "/"), ")", call. = FALSE)
-      }
-      num_v <- as.numeric(col_v)
+      num_v <- .margotrs_extract_num_col(data, v)
       n_bad <- sum(!is.finite(num_v))
       if (n_bad > 0L) {
         stop("splitting column '", v, "' contains ", n_bad, " missing or non-finite value(s)", call. = FALSE)
@@ -327,8 +331,8 @@
     conf_level = conf_level,
     ci_low = w$ci_low[[1L]],
     ci_high = w$ci_high[[1L]],
-    band_low = w$ci_low[[1L]],
-    band_high = w$ci_high[[1L]],
+    band_low = NA_real_,
+    band_high = NA_real_,
     p_value = w$p_value[[1L]],
     interval_type = "pointwise_subgroup",
     interval_status = st$status[[1L]],
@@ -1288,8 +1292,8 @@ print.margotrs_tree_eval <- function(x, ...) {
       stop("2D partition plot of an unevaluated tree requires data containing columns: ",
            paste(c(v1, v2), collapse = ", "), call. = FALSE)
     }
-    x1 <- as.numeric(data[[v1]])
-    x2 <- as.numeric(data[[v2]])
+    x1 <- .margotrs_extract_num_col(data, v1)
+    x2 <- .margotrs_extract_num_col(data, v2)
     wt <- rep(1 / length(x1), length(x1))
   }
 
@@ -1515,7 +1519,7 @@ print.margotrs_tree_eval <- function(x, ...) {
       if (is.null(data) || !is.data.frame(data) || !(v1 %in% names(data))) {
         stop("1D partition plot of an unevaluated tree requires data containing column '", v1, "'", call. = FALSE)
       }
-      x1 <- as.numeric(data[[v1]])
+      x1 <- .margotrs_extract_num_col(data, v1)
       wt <- rep(1 / length(x1), length(x1))
     }
     op <- graphics::par(mar = c(4.4, 4.4, 4.8, 1.2))
@@ -1534,9 +1538,11 @@ print.margotrs_tree_eval <- function(x, ...) {
     }
     s_txt <- if (has_eval) {
       m <- eval_obj$metadata
-      sprintf("Shaded band = %s pointwise CI  |  Dotted = simultaneous sup-t  |  %s",
-              .margotrs_fmt_pct(m$conf_level),
-              if (isTRUE(m$held_out_verified)) "disjointness verified" else "UNVERIFIED SPLIT")
+      has_b1d <- any(is.finite(leaves$band_low) & is.finite(leaves$band_high))
+      bits <- c(sprintf("Shaded band = %s pointwise CI", .margotrs_fmt_pct(m$conf_level)))
+      if (has_b1d) bits <- c(bits, "Dotted = simultaneous sup-t")
+      bits <- c(bits, if (isTRUE(m$held_out_verified)) "disjointness verified" else "UNVERIFIED SPLIT")
+      paste(bits, collapse = "  |  ")
     } else ""
     return(.margotrs_draw_1d_partition(v1, disp_v(v1), leaves, parsed$leaf_bounds, x1, wt,
                                        eval_obj = eval_obj, action_labels = action_labels,
@@ -1569,9 +1575,9 @@ print.margotrs_tree_eval <- function(x, ...) {
       stop("3-variable partition plot of an unevaluated tree requires data containing columns: ",
            paste(sv, collapse = ", "), call. = FALSE)
     }
-    xr <- as.numeric(data[[root_var]])
-    xl <- as.numeric(data[[v_left]])
-    xrr <- as.numeric(data[[v_right]])
+    xr <- .margotrs_extract_num_col(data, root_var)
+    xl <- .margotrs_extract_num_col(data, v_left)
+    xrr <- .margotrs_extract_num_col(data, v_right)
     wt <- rep(1 / length(xr), length(xr))
   }
 
@@ -1676,8 +1682,9 @@ plot.margotrs_tree_eval <- function(
   .margotrs_reject_dots(...)
   type <- match.arg(type)
   show_points <- match.arg(show_points)
-  if (!is.numeric(digits) || length(digits) != 1L || is.na(digits) || digits < 0) {
-    stop("digits must be a non-negative integer scalar", call. = FALSE)
+  if (!is.numeric(digits) || length(digits) != 1L || !is.finite(digits) ||
+      digits < 0 || digits > 10 || digits != as.integer(digits)) {
+    stop("digits must be a finite non-negative integer scalar (0..10)", call. = FALSE)
   }
   digits <- as.integer(digits)
 
@@ -1762,8 +1769,9 @@ margotrs_plot_policy_tree <- function(
       digits = digits, show_points = show_points, main = main
     ))
   }
-  if (!is.numeric(digits) || length(digits) != 1L || is.na(digits) || digits < 0) {
-    stop("digits must be a non-negative integer scalar", call. = FALSE)
+  if (!is.numeric(digits) || length(digits) != 1L || !is.finite(digits) ||
+      digits < 0 || digits > 10 || digits != as.integer(digits)) {
+    stop("digits must be a finite non-negative integer scalar (0..10)", call. = FALSE)
   }
   digits <- as.integer(digits)
   parsed <- .margotrs_parse_policy_tree(x, var_labels = var_labels,

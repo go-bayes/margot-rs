@@ -269,7 +269,7 @@ Before fitting or evaluating any targeting rule, choose the **threshold** $\phi$
 | Threshold $\phi$ | Practical question | Typical behaviour |
 |---|---|---|
 | Zero (`threshold = 0`, `threshold_source = "zero"`) | "Who has a positive expected benefit?" | Natural default when treatment may help some people and harm others. When almost everyone benefits, a zero threshold often produces a trivial treat-all rule. |
-| Development-cohort average effect (`threshold = sc_dev$marginal_point`, `threshold_source = "development_ate"`) | "Who benefits *more than average*?" | Useful for discovering splits when effects are broadly positive, because roughly half the population lies above the mean. Requires reporting **both** comparators (`rule - universal_control` and `rule - universal_treated`) alongside `between_leaf_contrast`, because sampling error in the development average creates opposite-signed threshold-gap terms. |
+| Development-cohort average effect (`threshold = sc_dev$marginal_point` when `direction = "higher"`, or `-sc_dev$marginal_point` when `direction = "lower"`; `threshold_source = "development_ate"`) | "Who benefits *more than average*?" | Useful for discovering splits when effects are broadly positive, because the threshold falls inside the range of estimated effects and gives the tree a contrast to split on. Requires reporting **both** comparators (`rule - universal_control` and `rule - universal_treated`) alongside `between_leaf_contrast`, because sampling error in the development average creates opposite-signed threshold-gap terms. |
 | Known cost-to-value ratio (`threshold = c / v`, `threshold_source = "cost"`) | "For whom does the expected gain exceed the cost of delivery?" | Directly matches a budget or harm threshold when a real per-person cost $c$ and outcome value $v$ are known in advance. |
 
 Suppose we turn the frozen predictor into a binary targeting rule `assign_dev_ate` that assigns the policy shift whenever predicted benefit exceeds the development-cohort average effect (`threshold = sc_dev$marginal_point`, `threshold_source = "development_ate"`). `margotrs_policy_value()` evaluates the rule's gross and net value against universal control and universal treatment, reports the direct held-out between-leaf contrast (`pv$between_leaf_contrast`), and decomposes both paired net-value gains identically into:
@@ -279,7 +279,7 @@ $$
 \widehat{\Delta}_{\mathrm{trt}} = \underbrace{\widehat{p}(1-\widehat{p})(\widehat{\theta}_1 - \widehat{\theta}_0)}_{\text{heterogeneity component}} - \underbrace{(1-\widehat{p})(\widehat{\theta}_E - c)}_{\text{threshold-gap component}},
 $$
 
-where $\widehat{p}$ is the weighted share of the evaluation cohort assigned to the shift, $\widehat{\theta}_1$ and $\widehat{\theta}_0$ are the held-out average policy contrasts inside the treated and control leaves, $\widehat{\theta}_E$ is the overall evaluation-cohort average effect, and $c$ is the fixed threshold (`threshold`, with $c = \phi$ when higher outcomes are better and $c = -\phi$ when `direction = "lower"`).
+where $\widehat{p}$ is the weighted share of the evaluation cohort assigned to the shift, $\widehat{\theta}_1$ and $\widehat{\theta}_0$ are the held-out average policy effects inside the treated and control leaves on the **benefit scale** (matching the raw contrast when `direction = "higher"`, and negated when `direction = "lower"`), $\widehat{\theta}_E$ is the overall evaluation-cohort average effect on that same benefit scale, and $c = \phi$ is the fixed benefit threshold (`threshold`) in both directions. (On the raw-scale leaf forest plot, the vertical decision boundary is drawn at $+\phi$ when `direction = "higher"` and $-\phi$ when `direction = "lower"`.)
 
 ```r
 pv <- margotrs_policy_value(
@@ -319,7 +319,7 @@ If you fit a shallow policy tree (depth 1 or 2) externally on the development sp
 Two practical conventions matter when fitting trees with `policytree`:
 
 1. **Multiply development rewards by baseline survey weights.** Because `policytree::policy_tree()` maximises the unweighted sum of column rewards across rows, multiplying the centred scores by `dev_train$wt` aligns the tree objective with the weighted target population. Pass `split.step = 1L` for exact split search and a sensible `min.node.size` (such as `50L`) so leaves remain populated on the evaluation split.
-2. **Start with depth 1; treat depth 2 as exploratory unless justified.** A depth-1 tree yields one split and two leaves, giving higher power and cleaner interpretation. A depth-2 tree can uncover interactions across two covariates without gating on depth-1 significance, but it splits the evaluation sample into four leaves and carries wider simultaneous intervals.
+2. **Fix the tree depth before opening the evaluation split.** A depth-1 tree yields one split and two leaves, giving higher power and a simpler rule; a depth-2 tree can capture an interaction between two covariates, at the cost of splitting the evaluation sample into four leaves with wider simultaneous intervals. Prespecify the depth in advance—or select it strictly inside the development split—and declare which tree is primary if you report both. Choosing depth after inspecting held-out $p$-values invalidates the evaluation intervals.
 
 ```r
 # Fit depth-1 and depth-2 trees strictly on the weighted development split

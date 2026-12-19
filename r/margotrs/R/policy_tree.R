@@ -387,11 +387,14 @@
 #' @param threshold Finite numeric per-unit treatment cost or benefit threshold
 #'   forwarded to [margotrs_policy_value()] (default `0`; negative values are
 #'   permitted, for example for harm-withholding thresholds or development-sample
-#'   average effects of opposite sign to `direction`).
+#'   average effects of opposite sign to `direction`). For a development-ATE
+#'   threshold pass `dev_scores$marginal_point` when `direction = "higher"` and
+#'   `-dev_scores$marginal_point` when `direction = "lower"`.
 #' @param threshold_source Optional single non-empty character label recording
 #'   how `threshold` was specified (for example `"fixed"` or
 #'   `"development_ate"`); forwarded to [margotrs_policy_value()] (defaults to
-#'   `"zero"` when `threshold == 0` and `"fixed"` otherwise).
+#'   `"zero"` when `threshold == 0` and `"fixed"` otherwise). Passed by name
+#'   after `...` to preserve positional compatibility with `direction`.
 #' @param direction Whether higher (`"higher"`, default) or lower (`"lower"`,
 #'   e.g. mortality or cumulative incidence) outcomes represent benefit. Leaf
 #'   estimates remain on the raw policy-minus-reference scale; policy-value
@@ -447,12 +450,11 @@
 margotrs_tree_evaluate <- function(
   x, tree, data, id = "id", weight = NULL, cluster = NULL,
   dev_scores = NULL, dev_data = NULL, dev_id = id, dev_weight = weight,
-  dev_cluster = cluster, threshold = 0, threshold_source = NULL,
-  direction = c("higher", "lower"),
+  dev_cluster = cluster, threshold = 0, direction = c("higher", "lower"),
   treated_action = NULL, outcome = NULL, policy = NULL, reference = NULL,
   ref = NULL, conf_level = 0.95, allow_partial = FALSE,
   allow_degraded = FALSE, allow_trimmed = FALSE, bin = NULL, ...,
-  band_draws = NULL, band_seed = 1L
+  threshold_source = NULL, band_draws = NULL, band_seed = 1L
 ) {
   .margotrs_reject_dots(...)
   direction <- match.arg(direction)

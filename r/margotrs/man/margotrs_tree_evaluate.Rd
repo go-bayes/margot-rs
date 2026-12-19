@@ -17,7 +17,6 @@ margotrs_tree_evaluate(
   dev_weight = weight,
   dev_cluster = cluster,
   threshold = 0,
-  threshold_source = NULL,
   direction = c("higher", "lower"),
   treated_action = NULL,
   outcome = NULL,
@@ -30,6 +29,7 @@ margotrs_tree_evaluate(
   allow_trimmed = FALSE,
   bin = NULL,
   ...,
+  threshold_source = NULL,
   band_draws = NULL,
   band_seed = 1L
 )
@@ -63,12 +63,9 @@ to \code{id}, \code{weight}, and \code{cluster}).}
 \item{threshold}{Finite numeric per-unit treatment cost or benefit threshold
 forwarded to \code{\link[=margotrs_policy_value]{margotrs_policy_value()}} (default \code{0}; negative values are
 permitted, for example for harm-withholding thresholds or development-sample
-average effects of opposite sign to \code{direction}).}
-
-\item{threshold_source}{Optional single non-empty character label recording
-how \code{threshold} was specified (for example \code{"fixed"} or
-\code{"development_ate"}); forwarded to \code{\link[=margotrs_policy_value]{margotrs_policy_value()}} (defaults to
-\code{"zero"} when \code{threshold == 0} and \code{"fixed"} otherwise).}
+average effects of opposite sign to \code{direction}). For a development-ATE
+threshold pass \code{dev_scores$marginal_point} when \code{direction = "higher"} and
+\code{-dev_scores$marginal_point} when \code{direction = "lower"}.}
 
 \item{direction}{Whether higher (\code{"higher"}, default) or lower (\code{"lower"},
 e.g. mortality or cumulative incidence) outcomes represent benefit. Leaf
@@ -91,6 +88,12 @@ to prevent silent sign flips.}
 forwarded when \code{x} is a fit object or report path.}
 
 \item{...}{Reserved; unexpected arguments raise an error.}
+
+\item{threshold_source}{Optional single non-empty character label recording
+how \code{threshold} was specified (for example \code{"fixed"} or
+\code{"development_ate"}); forwarded to \code{\link[=margotrs_policy_value]{margotrs_policy_value()}} (defaults to
+\code{"zero"} when \code{threshold == 0} and \code{"fixed"} otherwise). Passed by name
+after \code{...} to preserve positional compatibility with \code{direction}.}
 
 \item{band_draws}{Optional integer number of multiplier draws for
 simultaneous sup-t leaf confidence bands (default \code{NULL} uses 5,000).}

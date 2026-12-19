@@ -3894,6 +3894,15 @@ test_policy_tree_evaluate_and_plots <- function() {
     identical(ev_neg_lo$metadata$threshold_source, "fixed"),
     grepl("threshold = -0.10", sub_neg[[2L]], fixed = TRUE)
   )
+  # positional compatibility: 13th positional argument remains direction, not threshold_source
+  ev_pos_lo <- margotrs_tree_evaluate(
+    sc, t_d1, df, "id", "w", "cl", NULL, NULL, "id", "w", "cl", 0.05, "lower"
+  )
+  stopifnot(
+    identical(ev_pos_lo$metadata$direction, "lower"),
+    identical(ev_pos_lo$metadata$threshold_source, "fixed"),
+    abs(ev_pos_lo$metadata$decision_boundary - (-0.05)) < 1e-12
+  )
 
   # 7. Depth-2 3-variable tree + parity with policytree::predict() when installed
   t_3v <- list(

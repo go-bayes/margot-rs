@@ -17,6 +17,7 @@ margotrs_tree_evaluate(
   dev_weight = weight,
   dev_cluster = cluster,
   threshold = 0,
+  threshold_source = NULL,
   direction = c("higher", "lower"),
   treated_action = NULL,
   outcome = NULL,
@@ -59,8 +60,15 @@ fit/path) used to verify participant and cluster disjointness.}
 \item{dev_id, dev_weight, dev_cluster}{Column names in \code{dev_data} (defaulting
 to \code{id}, \code{weight}, and \code{cluster}).}
 
-\item{threshold}{Non-negative per-unit treatment cost or benefit threshold
-forwarded to \code{\link[=margotrs_policy_value]{margotrs_policy_value()}} (default \code{0}).}
+\item{threshold}{Finite numeric per-unit treatment cost or benefit threshold
+forwarded to \code{\link[=margotrs_policy_value]{margotrs_policy_value()}} (default \code{0}; negative values are
+permitted, for example for harm-withholding thresholds or development-sample
+average effects of opposite sign to \code{direction}).}
+
+\item{threshold_source}{Optional single non-empty character label recording
+how \code{threshold} was specified (for example \code{"fixed"} or
+\code{"development_ate"}); forwarded to \code{\link[=margotrs_policy_value]{margotrs_policy_value()}} (defaults to
+\code{"zero"} when \code{threshold == 0} and \code{"fixed"} otherwise).}
 
 \item{direction}{Whether higher (\code{"higher"}, default) or lower (\code{"lower"},
 e.g. mortality or cumulative incidence) outcomes represent benefit. Leaf

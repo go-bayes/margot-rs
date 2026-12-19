@@ -18,6 +18,7 @@ The package builds directly on the methodological foundations of Iván Díaz, Ni
 ![Observed versus shifted exposure distributions for discrete shift(+1) clamped at the top level (Panel A) and continuous shift(+0.5) with guarded boundary = "keep" (Panel B).](assets/fig_policy_shifts.png)
 
 ::: {.callout-tip title="Choose your starting point"}
+- **Preparing raw longitudinal data:** start with [Data Preparation](data-preparation.qmd) for eligibility, wide-table ordering, missingness indicators, dropout masking, and outcome separation before fitting.
 - **First longitudinal fit:** run the self-contained three-wave example below, then read [Applied R Workflow](r-workflow.qmd) for outcome-free positivity audits, continuous exposures, and nested target trials.
 - **Time-to-event outcomes or competing risks:** go straight to [Survival & Competing Risks](survival.qmd).
 - **Subgroup effects, CATE curves, and targeting:** fit with `report_detail = "scores"` and `trim = 1.0` (because `margotrs_scores()` refuses trimmed scores unless `allow_trimmed = TRUE`), then follow [Baseline Policy Heterogeneity](heterogeneity.qmd).

@@ -18,6 +18,8 @@ website:
         href: index.qmd
       - text: "Tutorials"
         menu:
+          - text: "Data Preparation"
+            href: data-preparation.qmd
           - text: "Applied R Workflow"
             href: r-workflow.qmd
           - text: "Survival & Competing Risks"
@@ -51,6 +53,7 @@ website:
       style: floating
       contents:
         - index.qmd
+        - data-preparation.qmd
         - r-workflow.qmd
         - survival.qmd
         - heterogeneity.qmd

@@ -3870,13 +3870,29 @@ test_policy_tree_evaluate_and_plots <- function() {
                                    treated_action = 2L)
   stopifnot(identical(ev_int$metadata$treated_action, "2"))
 
-  # 6. direction = "lower" + threshold preserves raw leaf estimates and negates decision boundary
+  # 6. direction = "lower", signed/negative thresholds, and threshold_source forwarding
   ev_low <- margotrs_tree_evaluate(sc, t_d1, df, id = "id", weight = "w", cluster = "cl",
-                                   direction = "lower", threshold = 0.05)
+                                   direction = "lower", threshold = 0.05,
+                                   threshold_source = "development_ate")
   stopifnot(
     identical(ev_low$metadata$direction, "lower"),
+    identical(ev_low$metadata$threshold_source, "development_ate"),
+    identical(ev_low$policy_value$metadata$threshold_source, "development_ate"),
     abs(ev_low$metadata$decision_boundary - (-0.05)) < 1e-12,
     all.equal(ev_low$leaves$estimate, ev1$leaves$estimate, tolerance = 1e-12) == TRUE
+  )
+  ev_neg_hi <- margotrs_tree_evaluate(sc, t_d1, df, id = "id", weight = "w", cluster = "cl",
+                                      direction = "higher", threshold = -0.10,
+                                      threshold_source = "harm_withholding")
+  ev_neg_lo <- margotrs_tree_evaluate(sc, t_d1, df, id = "id", weight = "w", cluster = "cl",
+                                      direction = "lower", threshold = -0.10)
+  sub_neg <- margotrs:::.margotrs_tree_subtitle_lines(ev_neg_hi, digits = 2L)
+  stopifnot(
+    abs(ev_neg_hi$metadata$decision_boundary - (-0.10)) < 1e-12,
+    abs(ev_neg_lo$metadata$decision_boundary - 0.10) < 1e-12,
+    identical(ev_neg_hi$metadata$threshold_source, "harm_withholding"),
+    identical(ev_neg_lo$metadata$threshold_source, "fixed"),
+    grepl("threshold = -0.10", sub_neg[[2L]], fixed = TRUE)
   )
 
   # 7. Depth-2 3-variable tree + parity with policytree::predict() when installed

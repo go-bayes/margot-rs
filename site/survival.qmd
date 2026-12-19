@@ -11,7 +11,7 @@ The engine fits exposure and interval-censoring models once per occasion and cro
 
 ## Wide-table layout and temporal ordering
 
-Each row in the input data frame represents one baseline participant followed across $\tau$ discrete intervals ($1 \le \tau \le 64$). Within every interval $t = 1, \dots, \tau$, variables follow the chronological order $L_t \to A_t \to R_{t+1} \to (Y_t, D_t)$, where:
+For general longitudinal cleaning rules (eligibility, baseline imputation, dummy coding, and dropout masking), start with [Data Preparation](data-preparation.qmd). Each row in a survival data frame represents one baseline participant followed across $\tau$ discrete intervals ($1 \le \tau \le 64$). Within every interval $t = 1, \dots, \tau$, variables follow the chronological order $L_t \to A_t \to R_{t+1} \to (Y_t, D_t)$, where:
 
 - $L_t$ denotes covariates measured before interval $t$ (`baseline` at $t = 1$ and `time_varying` at $t = 2, \dots, \tau$);
 - $A_t$ denotes exposure at interval $t$, supplied for the first $T_A$ intervals ($0 \le T_A \le \tau$; setting `exposures = NULL` gives a censoring-only survival analysis with $T_A = 0$);

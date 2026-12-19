@@ -264,12 +264,22 @@ On the independent evaluation split (`n = 1,200`, `300` clusters, `disjointness 
 
 ### Held-out policy value and the exact gain decomposition
 
+Before fitting or evaluating any targeting rule, choose the **threshold** $\phi$ that defines when the shift is worth assigning. Different thresholds ask different practical questions and produce different trees:
+
+| Threshold $\phi$ | Practical question | Typical behaviour |
+|---|---|---|
+| Zero (`threshold = 0`, `threshold_source = "zero"`) | "Who has a positive expected benefit?" | Natural default when treatment may help some people and harm others. When almost everyone benefits, a zero threshold often produces a trivial treat-all rule. |
+| Development-cohort average effect (`threshold = sc_dev$marginal_point` when `direction = "higher"`, or `-sc_dev$marginal_point` when `direction = "lower"`; `threshold_source = "development_ate"`) | "Who benefits *more than average*?" | Useful for discovering splits when effects are broadly positive, because the threshold falls inside the range of estimated effects and gives the tree a contrast to split on. Requires reporting **both** comparators (`rule - universal_control` and `rule - universal_treated`) alongside `between_leaf_contrast`, because sampling error in the development average creates opposite-signed threshold-gap terms. |
+| Known cost-to-value ratio (`threshold = c / v`, `threshold_source = "cost"`) | "For whom does the expected gain exceed the cost of delivery?" | Directly matches a budget or harm threshold when a real per-person cost $c$ and outcome value $v$ are known in advance. |
+
 Suppose we turn the frozen predictor into a binary targeting rule `assign_dev_ate` that assigns the policy shift whenever predicted benefit exceeds the development-cohort average effect (`threshold = sc_dev$marginal_point`, `threshold_source = "development_ate"`). `margotrs_policy_value()` evaluates the rule's gross and net value against universal control and universal treatment, reports the direct held-out between-leaf contrast (`pv$between_leaf_contrast`), and decomposes both paired net-value gains identically into:
 
 $$
 \widehat{\Delta}_{\mathrm{ctrl}} = \underbrace{\widehat{p}(1-\widehat{p})(\widehat{\theta}_1 - \widehat{\theta}_0)}_{\text{heterogeneity component}} + \underbrace{\widehat{p}(\widehat{\theta}_E - c)}_{\text{threshold-gap component}}, \qquad
-\widehat{\Delta}_{\mathrm{trt}} = \underbrace{\widehat{p}(1-\widehat{p})(\widehat{\theta}_1 - \widehat{\theta}_0)}_{\text{heterogeneity component}} - \underbrace{(1-\widehat{p})(\widehat{\theta}_E - c)}_{\text{threshold-gap component}}.
+\widehat{\Delta}_{\mathrm{trt}} = \underbrace{\widehat{p}(1-\widehat{p})(\widehat{\theta}_1 - \widehat{\theta}_0)}_{\text{heterogeneity component}} - \underbrace{(1-\widehat{p})(\widehat{\theta}_E - c)}_{\text{threshold-gap component}},
 $$
+
+where $\widehat{p}$ is the weighted share of the evaluation cohort assigned to the shift, $\widehat{\theta}_1$ and $\widehat{\theta}_0$ are the held-out average policy effects inside the treated and control leaves on the **benefit scale** (matching the raw contrast when `direction = "higher"`, and negated when `direction = "lower"`), $\widehat{\theta}_E$ is the overall evaluation-cohort average effect on that same benefit scale, and $c = \phi$ is the fixed benefit threshold (`threshold`) in both directions. (On the raw-scale leaf forest plot, the vertical decision boundary is drawn at $+\phi$ when `direction = "higher"` and $-\phi$ when `direction = "lower"`.)
 
 ```r
 pv <- margotrs_policy_value(
@@ -304,23 +314,39 @@ Setting a policy threshold near the development-cohort average effect is useful 
 
 ### Held-out policy-tree evaluation and monochrome plots
 
-If you fit a shallow policy tree (depth 1 or 2) externally on the development split—for example with `policytree::policy_tree()` applied to development-split doubly robust action scores—`margotrs_tree_evaluate()` routes the evaluation cohort with the exact left-inclusive split inequality (`x <= split_value` goes left, `x > split_value` goes right), composes `margotrs_subgroups()` for held-out leaf contrasts (retaining any empty leaves cleanly), and composes `margotrs_policy_value()` for whole-rule net-value gains and disjointness verification. `margotrs` never imports `policytree` and never plots development-sample training rewards.
+If you fit a shallow policy tree (depth 1 or 2) externally on the development split—for example with `policytree::policy_tree()` applied to **survey-weighted**, threshold-centred development-split doubly robust action scores—`margotrs_tree_evaluate()` assigns the evaluation cohort using the exact left-inclusive split inequality (`x <= split_value` goes left, `x > split_value` goes right), composes `margotrs_subgroups()` for held-out leaf contrasts (retaining any empty leaves cleanly), and composes `margotrs_policy_value()` for whole-rule net-value gains and disjointness verification. `margotrs` never imports `policytree` and never plots development-sample training rewards.
+
+Two practical conventions matter when fitting trees with `policytree`:
+
+1. **Multiply development rewards by baseline survey weights.** Because `policytree::policy_tree()` maximises the unweighted sum of column rewards across rows, multiplying the centred scores by `dev_train$wt` aligns the tree objective with the weighted target population. Pass `split.step = 1L` for exact split search and a sensible `min.node.size` (such as `50L`) so leaves remain populated on the evaluation split.
+2. **Fix the tree depth before opening the evaluation split.** A depth-1 tree yields one split and two leaves, giving higher power and a simpler rule; a depth-2 tree can capture an interaction between two covariates, at the cost of splitting the evaluation sample into four leaves with wider simultaneous intervals. Prespecify the depth in advance—or select it strictly inside the development split—and declare which tree is primary if you report both. Choosing depth after inspecting held-out $p$-values invalidates the evaluation intervals.
 
 ```r
-# Fit a depth-2 tree strictly on the development split (external policytree package)
+# Fit depth-1 and depth-2 trees strictly on the weighted development split
+phi <- sc_dev$marginal_point
 G_dev <- cbind(
   natural = rep(0, nrow(dev_train)),
-  shift_up = sc_dev$score - sc_dev$marginal_point
+  shift_up = dev_train$wt * (sc_dev$score - phi)
 )
-pt <- policytree::policy_tree(dev_train[, c("age_z", "grp_mod", "grp_high")], G_dev, depth = 2)
+X_dev <- dev_train[, c("age_z", "grp_mod", "grp_high")]
 
-# Evaluate the frozen tree on the independent evaluation split
-tree_ev <- margotrs_tree_evaluate(
-  sc_eval, pt, eval_df,
+pt1 <- policytree::policy_tree(X_dev, G_dev, depth = 1L, split.step = 1L, min.node.size = 50L)
+pt2 <- policytree::policy_tree(X_dev, G_dev, depth = 2L, split.step = 1L, min.node.size = 50L)
+
+# Evaluate each frozen tree on the independent evaluation split
+tree_ev1 <- margotrs_tree_evaluate(
+  sc_eval, pt1, eval_df,
   id = "pid", weight = "wt", cluster = "cluster_id",
   dev_scores = sc_dev, dev_data = dev_df,
-  threshold = sc_dev$marginal_point
+  threshold = phi, threshold_source = "development_ate"
 )
+tree_ev <- margotrs_tree_evaluate(
+  sc_eval, pt2, eval_df,
+  id = "pid", weight = "wt", cluster = "cluster_id",
+  dev_scores = sc_dev, dev_data = dev_df,
+  threshold = phi, threshold_source = "development_ate"
+)
+print(tree_ev1)
 print(tree_ev)
 
 vl <- c(age_z = "Age (SD)", grp_mod = "Moderate group", grp_high = "High group")
@@ -329,11 +355,17 @@ plot(tree_ev, type = "tree", var_labels = vl, action_labels = al)
 plot(tree_ev, type = "partition", var_labels = vl, action_labels = al, show_points = "none")
 ```
 
-On the independent evaluation split (`n = 1,200`, `300` clusters, `disjointness = verified_ids_clusters`, `threshold = 0.1356`), the depth-2 tree splits on `grp_mod` and `age_z` into four populated leaves (`n = 119, 583, 274, 224`), all with `nominal_fitted_score` inference and a significant leaf equal-effects omnibus test ($\chi^2(3) = 11.56$, $p = 0.0091$):
+On the independent evaluation split (`n = 1,200`, `300` clusters, `disjointness = verified_ids_clusters`, `threshold = 0.1356 [development_ate]`):
 
-- **Treated leaves (`shift_up`):** `grp_mod <= 0 & age_z > -0.99` (`51%`, `+0.19`, 95% CI `[0.01, 0.37]`) and `grp_mod > 0 & age_z > 0.11` (`21%`, `+0.28`, 95% CI `[0.14, 0.42]`).
-- **Control leaves (`natural`):** `grp_mod <= 0 & age_z <= -0.99` (`8%`, `-0.37`, 95% CI `[-0.79, 0.04]`) and `grp_mod > 0 & age_z <= 0.11` (`21%`, `-0.10`, 95% CI `[-0.52, 0.32]`).
-- **Whole-rule net-value gains:** `+0.058` vs universal control ($p = 0.224$) and `+0.090` vs universal treated ($p = 0.054$).
+- **Depth-1 tree (`tree_ev1`):** splits once on `age_z <= -0.63` (`n = 322`, `23%`, contrast `-0.25`, 95% CI `[-0.55, 0.05]`, assigned `natural`) versus `age_z > -0.63` (`n = 878`, `77%`, contrast `+0.21`, 95% CI `[0.06, 0.35]`, assigned `shift_up`). The leaf equal-effects test rejects equal effects ($\chi^2(1) = 7.28$, $p = 0.0070$), with whole-rule net-value gains of `+0.055` ($p = 0.336$) vs universal control and `+0.087` ($p = 0.013$) vs universal treated.
+- **Depth-2 tree (`tree_ev`, plotted below):** splits on `grp_mod` and `age_z` into four populated leaves (`n = 119, 583, 274, 224`), all with `nominal_fitted_score` inference and a significant leaf equal-effects omnibus test ($\chi^2(3) = 11.56$, $p = 0.0091$):
+  - **Treated leaves (`shift_up`):** `grp_mod <= 0 & age_z > -0.99` (`51%`, `+0.19`, 95% CI `[0.01, 0.37]`) and `grp_mod > 0 & age_z > 0.11` (`21%`, `+0.28`, 95% CI `[0.14, 0.42]`).
+  - **Control leaves (`natural`):** `grp_mod <= 0 & age_z <= -0.99` (`8%`, `-0.37`, 95% CI `[-0.79, 0.04]`) and `grp_mod > 0 & age_z <= 0.11` (`21%`, `-0.10`, 95% CI `[-0.52, 0.32]`).
+  - **Whole-rule net-value gains:** `+0.058` vs universal control ($p = 0.224$) and `+0.090` vs universal treated ($p = 0.054$).
+
+::: {.callout-note title="Tree splitters identify who benefits, not why"}
+A covariate chosen as a split (here `age_z` or `grp_mod`) predicts which subgroup experiences a larger treatment effect given the candidate covariates you offered to the tree. It does **not** establish a causal interaction with that covariate: intervening to change a splitting variable would not necessarily change the treatment effect, and offering a different set of baseline covariates can select different splitters.
+:::
 
 ![Monochrome base-R policy-tree plot from plot(tree_ev, type = "tree") joining a left-to-right orthogonal dendrogram (branch width proportional to held-out share) directly to an aligned leaf forest plot with pointwise and simultaneous sup-t confidence intervals.](assets/fig_het_policy_tree.png)
 

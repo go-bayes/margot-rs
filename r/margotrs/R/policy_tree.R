@@ -384,8 +384,17 @@
 #'   `dev_scores` for disjointness checks.
 #' @param dev_id,dev_weight,dev_cluster Column names in `dev_data` (defaulting
 #'   to `id`, `weight`, and `cluster`).
-#' @param threshold Non-negative per-unit treatment cost or benefit threshold
-#'   forwarded to [margotrs_policy_value()] (default `0`).
+#' @param threshold Finite numeric per-unit treatment cost or benefit threshold
+#'   forwarded to [margotrs_policy_value()] (default `0`; negative values are
+#'   permitted, for example for harm-withholding thresholds or development-sample
+#'   average effects of opposite sign to `direction`). For a development-ATE
+#'   threshold pass `dev_scores$marginal_point` when `direction = "higher"` and
+#'   `-dev_scores$marginal_point` when `direction = "lower"`.
+#' @param threshold_source Optional single non-empty character label recording
+#'   how `threshold` was specified (for example `"fixed"` or
+#'   `"development_ate"`); forwarded to [margotrs_policy_value()] (defaults to
+#'   `"zero"` when `threshold == 0` and `"fixed"` otherwise). Passed by name
+#'   after `...` to preserve positional compatibility with `direction`.
 #' @param direction Whether higher (`"higher"`, default) or lower (`"lower"`,
 #'   e.g. mortality or cumulative incidence) outcomes represent benefit. Leaf
 #'   estimates remain on the raw policy-minus-reference scale; policy-value
@@ -445,7 +454,7 @@ margotrs_tree_evaluate <- function(
   treated_action = NULL, outcome = NULL, policy = NULL, reference = NULL,
   ref = NULL, conf_level = 0.95, allow_partial = FALSE,
   allow_degraded = FALSE, allow_trimmed = FALSE, bin = NULL, ...,
-  band_draws = NULL, band_seed = 1L
+  threshold_source = NULL, band_draws = NULL, band_seed = 1L
 ) {
   .margotrs_reject_dots(...)
   direction <- match.arg(direction)
@@ -454,8 +463,14 @@ margotrs_tree_evaluate <- function(
   .margotrs_flag(allow_trimmed, "allow_trimmed")
   .margotrs_check_conf_level(conf_level)
   .margotrs_check_band_args(band_draws, band_seed, conf_level, check_tail = FALSE)
-  if (!is.numeric(threshold) || length(threshold) != 1L || !is.finite(threshold) || threshold < 0) {
-    stop("threshold must be a finite non-negative numeric scalar", call. = FALSE)
+  if (!is.numeric(threshold) || length(threshold) != 1L || !is.null(dim(threshold)) || !is.finite(threshold)) {
+    stop("threshold must be a single finite numeric scalar", call. = FALSE)
+  }
+  threshold <- as.numeric(threshold)
+  if (!is.null(threshold_source) &&
+      (!is.character(threshold_source) || length(threshold_source) != 1L ||
+       is.na(threshold_source) || !nzchar(threshold_source))) {
+    stop("threshold_source must be NULL or a single non-empty character string", call. = FALSE)
   }
 
   sc <- .margotrs_resolve_scores_arg(
@@ -496,7 +511,8 @@ margotrs_tree_evaluate <- function(
     sc, eval_df, assign = assign_col, id = id, weight = weight, cluster = cluster,
     dev_scores = dev_scores, dev_data = dev_data, dev_id = dev_id,
     dev_weight = dev_weight, dev_cluster = dev_cluster,
-    threshold = threshold, direction = direction,
+    threshold = threshold, threshold_source = threshold_source,
+    direction = direction,
     conf_level = conf_level, allow_partial = allow_partial,
     allow_degraded = allow_degraded, allow_trimmed = allow_trimmed, bin = bin
   )
@@ -593,8 +609,9 @@ margotrs_tree_evaluate <- function(
     reference = sc$reference,
     estimand = sc$estimand,
     direction = direction,
-    threshold = as.numeric(threshold),
-    decision_boundary = if (identical(direction, "lower")) -as.numeric(threshold) else as.numeric(threshold),
+    threshold = threshold,
+    threshold_source = pv$metadata$threshold_source,
+    decision_boundary = if (identical(direction, "lower")) -threshold else threshold,
     treated_action = treated_nm,
     control_action = control_nm,
     conf_level = conf_level,
@@ -637,8 +654,9 @@ margotrs_tree_evaluate <- function(
 print.margotrs_tree_eval <- function(x, ...) {
   m <- x$metadata
   hdr_prefix <- if (isTRUE(m$held_out_verified)) "margotrs held-out policy tree" else "margotrs policy tree"
-  cat(sprintf("%s (%s vs %s / %s, depth = %d, direction = %s, threshold = %g)\n",
-              hdr_prefix, m$policy, m$reference, m$outcome, m$tree_depth, m$direction, m$threshold))
+  cat(sprintf("%s (%s vs %s / %s, depth = %d, direction = %s, threshold = %g [%s])\n",
+              hdr_prefix, m$policy, m$reference, m$outcome, m$tree_depth, m$direction,
+              m$threshold, m$threshold_source))
   cat(sprintf("  n = %d  units = %d (%s)  disjointness = %s  treated_action = %s\n",
               m$n, m$n_units, m$sampling_unit, m$disjointness, m$treated_action))
   if (!is.na(m$dev_n)) {
@@ -784,7 +802,7 @@ print.margotrs_tree_eval <- function(x, ...) {
   if (identical(m$direction, "lower")) {
     parts2 <- c(parts2, "benefit = lower outcome")
   }
-  if (m$threshold > 0) {
+  if (m$threshold != 0) {
     parts2 <- c(parts2, sprintf("threshold = %.*f", digits, m$threshold))
   }
   line2 <- paste(parts2, collapse = "  |  ")

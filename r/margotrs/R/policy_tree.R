@@ -574,6 +574,14 @@ margotrs_tree_evaluate <- function(
     dev_n <- as.integer(length(dev_scores$id))
   }
 
+  n_banded <- sum(is.finite(leaves_out$band_low) & is.finite(leaves_out$band_high))
+  band_scope_str <- if (n_banded == 0L) {
+    "none"
+  } else if (n_banded == n_leaves) {
+    "all_leaves"
+  } else {
+    "active_leaves_only"
+  }
   disj_status <- pv$metadata$disjointness
   meta <- list(
     outcome = sc$outcome,
@@ -598,8 +606,8 @@ margotrs_tree_evaluate <- function(
     n_leaves = as.integer(n_leaves),
     n_populated_leaves = as.integer(length(pop_levels)),
     n_empty_leaves = as.integer(n_leaves - length(pop_levels)),
-    band_scope = if (length(pop_levels) < n_leaves) "populated_leaves_only" else "all_leaves",
-    band_critical_value = if (!is.null(sg)) sg$metadata$band_critical_value else NA_real_,
+    band_scope = band_scope_str,
+    band_critical_value = if (!is.null(sg) && !is.null(sg$simultaneous_band)) sg$simultaneous_band$groups_crit_value else NA_real_,
     omnibus_test = if (!is.null(sg)) sg$omnibus_test else NULL
   )
 
@@ -724,6 +732,19 @@ print.margotrs_tree_eval <- function(x, ...) {
   d_map
 }
 
+.margotrs_fmt_signed <- function(val, digits = 2L) {
+  d <- as.integer(digits)
+  v <- if (is.finite(val) && abs(val) < 0.5 * (10^(-d))) 0.0 else val
+  sprintf("%+.*f", d, v)
+}
+
+.margotrs_fit_cex <- function(txt, max_in, base_cex, min_cex = 0.52) {
+  if (!nzchar(txt) || !is.finite(max_in) || max_in <= 0) return(base_cex)
+  w <- graphics::strwidth(txt, units = "inches", cex = base_cex)
+  if (!is.finite(w) || w <= max_in) return(base_cex)
+  max(min_cex, base_cex * (max_in / w) * 0.97)
+}
+
 .margotrs_tree_subtitle_lines <- function(eval_obj, digits = 2L) {
   m <- eval_obj$metadata
   pv <- eval_obj$policy_value
@@ -738,11 +759,19 @@ print.margotrs_tree_eval <- function(x, ...) {
   fmt_gain <- function(cmp_name, label) {
     row <- comp[comp$comparison == cmp_name, , drop = FALSE]
     if (!nrow(row) || !is.finite(row$estimate[[1L]])) return(NULL)
-    est <- row$estimate[[1L]]
+    est_s <- .margotrs_fmt_signed(row$estimate[[1L]], digits = digits)
     if (is.finite(row$ci_low[[1L]]) && is.finite(row$ci_high[[1L]])) {
-      sprintf("%s %+.2f [%+.2f, %+.2f]", label, est, row$ci_low[[1L]], row$ci_high[[1L]])
+      sprintf("%s %s [%s, %s]", label, est_s,
+              .margotrs_fmt_signed(row$ci_low[[1L]], digits = digits),
+              .margotrs_fmt_signed(row$ci_high[[1L]], digits = digits))
     } else {
-      sprintf("%s %+.2f (no disagreement)", label, est)
+      rsn <- if ("unavailable_reasons" %in% names(row)) as.character(row$unavailable_reasons[[1L]]) else NA_character_
+      tag <- if (!is.na(rsn) && grepl("no_observed_assignment_disagreement", rsn, fixed = TRUE)) {
+        "no disagreement"
+      } else {
+        "CI unavailable"
+      }
+      sprintf("%s %s (%s)", label, est_s, tag)
     }
   }
   g_ctl <- fmt_gain("rule - universal_control", "Net gain vs control:")
@@ -834,9 +863,10 @@ print.margotrs_tree_eval <- function(x, ...) {
       for_x1 <- 0.96
       col1_x <- col2_x <- col3_x <- NA_real_
     } else {
+      ci_hdr <- sprintf("est [%s CI]", .margotrs_fmt_pct(eval_obj$metadata$conf_level))
       w_c1 <- max(graphics::strwidth(c("Action", act_texts), units = "inches", cex = cex_lbl, font = 2L), na.rm = TRUE) / pin_w
       w_c2 <- max(graphics::strwidth(c("n (share)", n_texts), units = "inches", cex = cex_lbl, font = 2L), na.rm = TRUE) / pin_w
-      w_c3 <- max(graphics::strwidth(c("est [95% CI]", est_texts), units = "inches", cex = cex_lbl, font = 2L), na.rm = TRUE) / pin_w
+      w_c3 <- max(graphics::strwidth(c(ci_hdr, est_texts), units = "inches", cex = cex_lbl, font = 2L), na.rm = TRUE) / pin_w
       col_gap <- 0.018
       txt_frac <- min(0.42, w_c1 + w_c2 + w_c3 + 2 * col_gap + 0.01)
 
@@ -848,7 +878,9 @@ print.margotrs_tree_eval <- function(x, ...) {
       raw_tree_frac <- sum(arm_fracs)
       max_tree_frac <- max(0.28, 0.99 - txt_frac - 0.17 - 0.05)
       if (raw_tree_frac > max_tree_frac) {
-        arm_fracs <- arm_fracs * (max_tree_frac / raw_tree_frac)
+        shrink_r <- max_tree_frac / raw_tree_frac
+        arm_fracs <- arm_fracs * shrink_r
+        cex_edge <- max(0.52, cex_edge * shrink_r)
       }
       tree_x0 <- 0.02
       depth_xs <- if (depth == 0L) tree_x0 + arm_fracs else c(tree_x0, tree_x0 + cumsum(arm_fracs))
@@ -939,8 +971,7 @@ print.margotrs_tree_eval <- function(x, ...) {
               leaves$band_low, leaves$band_high)
     vals <- vals[is.finite(vals)]
     xr <- if (length(vals)) range(vals) else c(-0.5, 0.5)
-    pad <- max(0.05, 0.10 * diff(xr))
-    if (diff(xr) == 0) pad <- 0.5
+    pad <- if (diff(xr) == 0) 0.5 else 0.10 * diff(xr)
     xlim_f <- c(xr[[1L]] - pad, xr[[2L]] + pad)
     map_x <- function(v) for_x0 + ((v - xlim_f[[1L]]) / diff(xlim_f)) * (for_x1 - for_x0)
 
@@ -1017,16 +1048,17 @@ print.margotrs_tree_eval <- function(x, ...) {
       hdr_y <- n_leaves + 0.48
       graphics::text(col1_x, hdr_y, labels = "Action", adj = c(0, 0.5), cex = cex_lbl * 0.90, col = pal$muted)
       graphics::text(col2_x, hdr_y, labels = "n (share)", adj = c(0, 0.5), cex = cex_lbl * 0.90, col = pal$muted)
-      graphics::text(col3_x, hdr_y, labels = "est [95% CI]", adj = c(0, 0.5), cex = cex_lbl * 0.90, col = pal$muted)
+      graphics::text(col3_x, hdr_y, labels = ci_hdr, adj = c(0, 0.5), cex = cex_lbl * 0.90, col = pal$muted)
     }
 
-    # Compact bottom key encoding treated shading + interval symbols
+    # Compact bottom key encoding treated shading + interval symbols (auto-fitted to device width)
     key_bits <- c("Shaded row = treated leaf", "Thick = pointwise CI")
     if (has_band) key_bits <- c(key_bits, "Capped = simultaneous sup-t")
     if (any(approx_vec)) key_bits <- c(key_bits, "Hollow = approx CI")
     if (any(leaves$interval_status == "unavailable" & leaves$n > 0L)) key_bits <- c(key_bits, "x = unavail")
-    graphics::mtext(paste(key_bits, collapse = "  |  "), side = 1, line = 3.2, adj = 0,
-                    cex = 0.72, col = pal$muted)
+    key_txt <- paste(key_bits, collapse = "  |  ")
+    key_cex <- .margotrs_fit_cex(key_txt, pin_w, 0.72)
+    graphics::mtext(key_txt, side = 1, line = 3.2, adj = 0, cex = key_cex, col = pal$muted)
 
     title_txt <- if (!is.null(main)) {
       main
@@ -1036,12 +1068,15 @@ print.margotrs_tree_eval <- function(x, ...) {
       sprintf("Policy tree: %s vs %s (%s)", m$policy, m$reference, m$outcome)
     }
     subs <- .margotrs_tree_subtitle_lines(eval_obj, digits = digits)
-    graphics::mtext(title_txt, side = 3, line = 2.8, adj = 0, font = 2, cex = 0.98, col = pal$primary)
-    graphics::mtext(subs[[1L]], side = 3, line = 1.65, adj = 0, cex = 0.76,
+    graphics::mtext(title_txt, side = 3, line = 2.8, adj = 0, font = 2,
+                    cex = .margotrs_fit_cex(title_txt, pin_w, 0.98), col = pal$primary)
+    graphics::mtext(subs[[1L]], side = 3, line = 1.65, adj = 0,
+                    cex = .margotrs_fit_cex(subs[[1L]], pin_w, 0.76),
                     font = if (isTRUE(m$held_out_verified)) 1L else 2L,
                     col = if (isTRUE(m$held_out_verified)) pal$muted else pal$primary)
     if (nzchar(subs[[2L]])) {
-      graphics::mtext(subs[[2L]], side = 3, line = 0.65, adj = 0, cex = 0.74, col = pal$muted)
+      graphics::mtext(subs[[2L]], side = 3, line = 0.65, adj = 0,
+                      cex = .margotrs_fit_cex(subs[[2L]], pin_w, 0.74), col = pal$muted)
     }
   } else {
     # Rules-only schematic (no estimates, never training rewards)
@@ -1088,8 +1123,7 @@ print.margotrs_tree_eval <- function(x, ...) {
   }
   all_x <- c(xq, cuts)
   xr <- range(all_x[is.finite(all_x)])
-  xpad <- max(0.05, 0.08 * diff(xr))
-  if (diff(xr) == 0) xpad <- 1.0
+  xpad <- if (diff(xr) == 0) 1.0 else 0.08 * diff(xr)
   xlim <- c(xr[[1L]] - xpad, xr[[2L]] + xpad)
 
   # Build ordered interval geometry for each leaf
@@ -1110,8 +1144,7 @@ print.margotrs_tree_eval <- function(x, ...) {
       ylim <- ylim_override
     } else {
       yr <- if (length(y_all)) range(y_all) else c(-0.5, 0.5)
-      ypad <- max(0.08, 0.14 * diff(yr))
-      if (diff(yr) == 0) ypad <- 0.5
+      ypad <- if (diff(yr) == 0) 0.5 else 0.14 * diff(yr)
       ylim <- c(yr[[1L]] - ypad, yr[[2L]] + ypad)
     }
     # Reserve bottom strip below data region for the action bar + rug
@@ -1269,10 +1302,10 @@ print.margotrs_tree_eval <- function(x, ...) {
   r2 <- range(c(q2, cuts2)[is.finite(c(q2, cuts2))])
   span1 <- if (diff(r1) == 0) 1.0 else diff(r1)
   span2 <- if (diff(r2) == 0) 1.0 else diff(r2)
-  p1_lo <- if (length(cuts1) && any(abs(cuts1 - r1[[1L]]) <= 0.08 * span1)) 0.65 * span1 else max(0.05, 0.08 * span1)
-  p1_hi <- if (length(cuts1) && any(abs(cuts1 - r1[[2L]]) <= 0.08 * span1)) 0.65 * span1 else max(0.05, 0.08 * span1)
-  p2_lo <- if (length(cuts2) && any(abs(cuts2 - r2[[1L]]) <= 0.08 * span2)) 0.65 * span2 else max(0.05, 0.08 * span2)
-  p2_hi <- if (length(cuts2) && any(abs(cuts2 - r2[[2L]]) <= 0.08 * span2)) 0.65 * span2 else max(0.05, 0.08 * span2)
+  p1_lo <- if (length(cuts1) && any(abs(cuts1 - r1[[1L]]) <= 0.08 * span1)) 0.65 * span1 else 0.08 * span1
+  p1_hi <- if (length(cuts1) && any(abs(cuts1 - r1[[2L]]) <= 0.08 * span1)) 0.65 * span1 else 0.08 * span1
+  p2_lo <- if (length(cuts2) && any(abs(cuts2 - r2[[1L]]) <= 0.08 * span2)) 0.65 * span2 else 0.08 * span2
+  p2_hi <- if (length(cuts2) && any(abs(cuts2 - r2[[2L]]) <= 0.08 * span2)) 0.65 * span2 else 0.08 * span2
   xlim <- c(r1[[1L]] - p1_lo, r1[[2L]] + p1_hi)
   ylim <- c(r2[[1L]] - p2_lo, r2[[2L]] + p2_hi)
 
@@ -1501,7 +1534,8 @@ print.margotrs_tree_eval <- function(x, ...) {
     }
     s_txt <- if (has_eval) {
       m <- eval_obj$metadata
-      sprintf("Shaded band = 95%% pointwise CI  |  Dotted = simultaneous sup-t  |  %s",
+      sprintf("Shaded band = %s pointwise CI  |  Dotted = simultaneous sup-t  |  %s",
+              .margotrs_fmt_pct(m$conf_level),
               if (isTRUE(m$held_out_verified)) "disjointness verified" else "UNVERIFIED SPLIT")
     } else ""
     return(.margotrs_draw_1d_partition(v1, disp_v(v1), leaves, parsed$leaf_bounds, x1, wt,
@@ -1555,7 +1589,7 @@ print.margotrs_tree_eval <- function(x, ...) {
                leaves$band_low, leaves$band_high)
     y_all <- y_all[is.finite(y_all)]
     yr <- if (length(y_all)) range(y_all) else c(-0.5, 0.5)
-    ypad <- max(0.08, 0.14 * diff(yr)); if (diff(yr) == 0) ypad <- 0.5
+    ypad <- if (diff(yr) == 0) 0.5 else 0.14 * diff(yr)
     ylim_shared <- c(yr[[1L]] - ypad, yr[[2L]] + ypad)
   }
 

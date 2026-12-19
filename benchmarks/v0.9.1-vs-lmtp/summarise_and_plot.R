@@ -184,7 +184,7 @@ fig1 <- (p_wall + p_ram) +
   plot_layout(guides = "collect", widths = c(1.15, 1.0)) +
   plot_annotation(
     title = "Workstation wall time and peak RAM: margotrs 0.9.1 alongside CRAN lmtp 1.5.4",
-    subtitle = "Paired SDR contrasts on synthetic cohorts (one timed run per cell, different learner stacks; Apple Silicon arm64, R 4.6.2); labels show 14-thread to 5-worker ratios.",
+    subtitle = "Paired SDR contrasts on synthetic cohorts (one timed run per cell, different learner stacks; Apple Silicon arm64, R 4.6.2); labels show 5-worker lmtp to 14-thread margotrs ratios.",
     theme = theme(
       plot.title = element_text(face = "bold", size = 12.2, colour = "#111111"),
       plot.subtitle = element_text(size = 9.2, colour = "#555555"),

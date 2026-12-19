@@ -302,9 +302,48 @@ Because the development threshold (`0.1356`) slightly exceeded the evaluation av
 Setting a policy threshold near the development-cohort average effect is useful for *discovering* splits when treatment effects are mostly positive (where a zero threshold often produces trivial treat-all rules). However, under a homogeneous effect, sampling error in the development ATE creates nonzero threshold-gap gains of opposite sign against universal control and universal treatment. To verify whether a learned rule reflects genuine heterogeneity rather than threshold-gap noise, report **both** comparators alongside the gain decomposition, inspect `pv$between_leaf_contrast`, or require intersection-union useful targeting (both `rule - universal_control > 0` and `rule - universal_treated > 0`).
 :::
 
+### Held-out policy-tree evaluation and monochrome plots
+
+If you fit a shallow policy tree (depth 1 or 2) externally on the development split—for example with `policytree::policy_tree()` applied to development-split doubly robust action scores—`margotrs_tree_evaluate()` routes the evaluation cohort with the exact left-inclusive split inequality (`x <= split_value` goes left, `x > split_value` goes right), composes `margotrs_subgroups()` for held-out leaf contrasts (retaining any empty leaves cleanly), and composes `margotrs_policy_value()` for whole-rule net-value gains and disjointness verification. `margotrs` never imports `policytree` and never plots development-sample training rewards.
+
+```r
+# Fit a depth-2 tree strictly on the development split (external policytree package)
+G_dev <- cbind(
+  natural = rep(0, nrow(dev_train)),
+  shift_up = sc_dev$score - sc_dev$marginal_point
+)
+pt <- policytree::policy_tree(dev_train[, c("age_z", "grp_mod", "grp_high")], G_dev, depth = 2)
+
+# Evaluate the frozen tree on the independent evaluation split
+tree_ev <- margotrs_tree_evaluate(
+  sc_eval, pt, eval_df,
+  id = "pid", weight = "wt", cluster = "cluster_id",
+  dev_scores = sc_dev, dev_data = dev_df,
+  threshold = sc_dev$marginal_point
+)
+print(tree_ev)
+
+vl <- c(age_z = "Age (SD)", grp_mod = "Moderate group", grp_high = "High group")
+al <- c(natural = "Natural", shift_up = "Shift (+1)")
+plot(tree_ev, type = "tree", var_labels = vl, action_labels = al)
+plot(tree_ev, type = "partition", var_labels = vl, action_labels = al, show_points = "none")
+```
+
+On the independent evaluation split (`n = 1,200`, `300` clusters, `disjointness = verified_ids_clusters`, `threshold = 0.1356`), the depth-2 tree splits on `grp_mod` and `age_z` into four populated leaves (`n = 119, 583, 274, 224`), all with `nominal_fitted_score` inference and a significant leaf equal-effects omnibus test ($\chi^2(3) = 11.56$, $p = 0.0091$):
+
+- **Treated leaves (`shift_up`):** `grp_mod <= 0 & age_z > -0.99` (`51%`, `+0.19`, 95% CI `[0.01, 0.37]`) and `grp_mod > 0 & age_z > 0.11` (`21%`, `+0.28`, 95% CI `[0.14, 0.42]`).
+- **Control leaves (`natural`):** `grp_mod <= 0 & age_z <= -0.99` (`8%`, `-0.37`, 95% CI `[-0.79, 0.04]`) and `grp_mod > 0 & age_z <= 0.11` (`21%`, `-0.10`, 95% CI `[-0.52, 0.32]`).
+- **Whole-rule net-value gains:** `+0.058` vs universal control ($p = 0.224$) and `+0.090` vs universal treated ($p = 0.054$).
+
+![Monochrome base-R policy-tree plot from plot(tree_ev, type = "tree") joining a left-to-right orthogonal dendrogram (branch width proportional to held-out share) directly to an aligned leaf forest plot with pointwise and simultaneous sup-t confidence intervals.](assets/fig_het_policy_tree.png)
+
+![Monochrome base-R two-dimensional policy partition from plot(tree_ev, type = "partition") showing shaded treated regions, white control regions, parent-clipped split boundaries, and held-out leaf contrasts with sample shares.](assets/fig_het_policy_partition.png)
+
+`plot(tree_ev, type = "partition")` adapts automatically to the tree's distinct splitting covariates: a 1D step function with an action strip below the axis (1 variable), a 2D flat-grey/white rectangle partition with optional dots or binned density squares (2 variables), or two conditional 1D step panels sharing a common y-axis (3 variables). Passing a raw `policy_tree` object directly to `margotrs_plot_policy_tree()` draws a rules-only schematic without estimates.
+
 ## Checklist and current boundaries
 
 - **Trimming, degraded laws, and interval status:** By default, `margotrs_scores()` refuses trimmed (`trim < 1`), partial, or degraded fits unless you opt in (`allow_trimmed = TRUE`, `allow_partial = TRUE`, `allow_degraded = TRUE`), and every downstream table propagates `interval_status` (`"nominal_fitted_score"`, `"approximate_trimmed_scores"`, `"approximate_binding_trim"`, `"approximate_extrapolation"`, `"approximate_small_clusters"`, `"approximate_degraded_laws"`, or `"unavailable"`). The label `"nominal_fitted_score"` names the asymptotic target level under the stated regularity conditions rather than guaranteeing exact finite-sample coverage in every applied design; see the [heterogeneity calibration study](validation.qmd#heterogeneity-calibration-011) (which uses a separate synthetic design from the tutorial cohort above) for empirical coverage, null Type I error, and the in-sample negative control.
 - **Harm outcomes and survival fits:** Participant-level score extraction (`report_detail = "scores"` and `margotrs_scores()`) supports continuous and binary end-of-follow-up LMTP fits (`margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`) as well as discrete-time survival and competing-risks fits (`margotrs_lmtp_survival()`, via `estimand = "cumulative_incidence"`, `"survival"`, `"event_free"`, `"rmtl"`, or `"rmst"`). When lower outcomes are beneficial—such as mortality, cumulative incidence, or RMTL—pass `direction = "lower"` to `margotrs_policy_value()` (with benefit threshold `-dev_scores$marginal_point` for a development-ATE threshold) and `margotrs_targeting()`. Survival scores always correspond to the unprojected horizon SDR functional even when `monotone_projection = TRUE` is used for marginal curves; see [Survival & Competing Risks](survival.qmd#baseline-policy-heterogeneity-for-survival-and-restricted-time).
 - **Cluster leverage and privacy:** Inspect `max_unit_variance_share`, `top_1pct_variance_share`, `variance_n_eff`, and `top_leverage_units` (especially in multi-wave longitudinal fits where inverse-probability weights grow with the number of waves). Because `top_leverage_units$unit_id` records participant or cluster identifiers, use it for internal diagnostics only and never publish it.
-- **Lean dependencies:** All four heterogeneity `plot()` methods (`plot.margotrs_subgroups()`, `plot.margotrs_curve()`, `plot.margotrs_targeting()`, `plot.margotrs_policy_value()`) use only base R `graphics` and `grDevices` in a minimal monochrome style and return `invisible(x)` while restoring `par()`.
+- **Lean dependencies:** All five heterogeneity `plot()` methods (`plot.margotrs_subgroups()`, `plot.margotrs_curve()`, `plot.margotrs_targeting()`, `plot.margotrs_policy_value()`, and `plot.margotrs_tree_eval()` / `margotrs_plot_policy_tree()`) use only base R `graphics` and `grDevices` in a minimal monochrome style and return `invisible(x)` while restoring `par()`.

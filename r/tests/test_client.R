@@ -154,5 +154,40 @@ test_ipsi_parity <- function() {
   cat("Multi-seed lmtp IPSI comparisons passed for both shift directions.\n")
 }
 
+test_policy_tree_native_parity <- function() {
+  if (!requireNamespace("policytree", quietly = TRUE)) {
+    message("Skipping native policytree parity check because policytree is unavailable.")
+    return(invisible(NULL))
+  }
+  set.seed(4201L)
+  n <- 160L
+  df <- data.frame(
+    id = sprintf("pt%04d", seq_len(n)),
+    x1 = stats::rnorm(n),
+    x2 = stats::rnorm(n),
+    x3 = stats::rnorm(n),
+    stringsAsFactors = FALSE
+  )
+  G <- cbind(natural = rep(0, n), shift_up = ifelse(df$x1 > 0 & df$x2 > -0.2, 0.5, -0.2) + stats::rnorm(n, 0, 0.3))
+  for (d in c(1L, 2L)) {
+    pt <- policytree::policy_tree(df[, c("x1", "x2", "x3")], G, depth = d)
+    parsed <- .margotrs_parse_policy_tree(pt)
+    routed <- .margotrs_route_policy_tree(parsed, df)
+    native <- as.character(pt$action.names[stats::predict(pt, df[, pt$columns, drop = FALSE])])
+    stopifnot(identical(routed$action, native))
+    # Exact split-value boundary parity (x == split_value routes left)
+    rv <- pt$columns[[pt$nodes[[1L]]$split_variable]]
+    sv <- pt$nodes[[1L]]$split_value
+    df_eq <- df[1:3, , drop = FALSE]
+    df_eq[[rv]] <- c(sv - 1e-8, sv, sv + 1e-8)
+    stopifnot(identical(
+      .margotrs_route_policy_tree(parsed, df_eq)$action,
+      as.character(pt$action.names[stats::predict(pt, df_eq[, pt$columns, drop = FALSE])])
+    ))
+  }
+  cat("Native policytree depth-1 and depth-2 routing parity passed.\n")
+}
+
 test_fixture_parity()
 test_ipsi_parity()
+test_policy_tree_native_parity()

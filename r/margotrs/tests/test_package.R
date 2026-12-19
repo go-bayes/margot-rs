@@ -3836,7 +3836,25 @@ test_policy_tree_evaluate_and_plots <- function() {
     ev_ae$leaves$n[[3L]] == 0L,
     identical(ev_ae$leaves$interval_status[[3L]], "unavailable"),
     identical(ev_ae$leaves$unavailable_reasons[[3L]], "empty_leaf"),
-    identical(ev_ae$metadata$band_scope, "populated_leaves_only")
+    identical(ev_ae$metadata$band_scope, "active_leaves_only"),
+    is.finite(ev_ae$metadata$band_critical_value) && ev_ae$metadata$band_critical_value > 1.96
+  )
+
+  # 4b. Band critical value, custom conf_level = 0.90, and unavailable CI caption (not "no disagreement")
+  ev_90 <- margotrs_tree_evaluate(sc, t_d1, df, id = "id", weight = "w", cluster = "cl", conf_level = 0.90)
+  stopifnot(
+    identical(ev_90$metadata$band_scope, "all_leaves"),
+    is.finite(ev_90$metadata$band_critical_value),
+    all(ev_90$leaves$conf_level == 0.90)
+  )
+  ev_unav <- ev1
+  ev_unav$policy_value$comparisons$ci_low <- NA_real_
+  ev_unav$policy_value$comparisons$ci_high <- NA_real_
+  ev_unav$policy_value$comparisons$unavailable_reasons <- "engine_interval_unavailable"
+  sub_unav <- margotrs:::.margotrs_tree_subtitle_lines(ev_unav, digits = 3L)
+  stopifnot(
+    grepl("CI unavailable", sub_unav[[2L]], fixed = TRUE),
+    !grepl("no disagreement", sub_unav[[2L]], fixed = TRUE)
   )
 
   # 5. Integer action.names requires explicit treated_action (prevents silent inversion)
@@ -3876,14 +3894,9 @@ test_policy_tree_evaluate_and_plots <- function() {
   ev_3v <- margotrs_tree_evaluate(sc, t_3v, df, id = "id", weight = "w", cluster = "cl")
   stopifnot(identical(ev_3v$metadata$split_vars, c("x1", "x3", "x2")))
 
-  if (requireNamespace("policytree", quietly = TRUE)) {
-    G <- cbind(natural = rep(0, n), shift_up = sc$score)
-    pt_nat <- policytree::policy_tree(df[, c("x1", "x2", "x3")], G, depth = 2)
-    ev_nat <- margotrs_tree_evaluate(sc, pt_nat, df, id = "id", weight = "w", cluster = "cl")
-    p_nat <- pt_nat$action.names[stats::predict(pt_nat, df[, pt_nat$columns, drop = FALSE])]
-    rt_nat <- margotrs:::.margotrs_route_policy_tree(ev_nat$tree, df)
-    stopifnot(identical(as.character(p_nat), as.character(rt_nat$action)))
-  }
+  # Small-scale (risk-difference) scores render cleanly without padding squash
+  sc_small <- mk_sc(ids, phi0 * 0.02, phi1 * 0.02, w, cl)
+  ev_small <- margotrs_tree_evaluate(sc_small, t_d1, df, id = "id", weight = "w", cluster = "cl")
 
   # 8. Validation errors (depth > 2, >2 actions, missing/non-finite covariate, cycle)
   t_d3 <- list(
@@ -3921,12 +3934,21 @@ test_policy_tree_evaluate_and_plots <- function() {
     identical(plot(ev_ae, type = "partition", show_points = "none"), ev_ae),
     identical(plot(ev_3v, type = "tree"), ev_3v),
     identical(plot(ev_3v, type = "partition"), ev_3v),
+    identical(plot(ev_90, type = "tree"), ev_90),
+    identical(plot(ev_small, type = "tree"), ev_small),
+    identical(plot(ev_small, type = "partition"), ev_small),
     identical(margotrs_plot_policy_tree(ev_low, type = "tree"), ev_low),
     identical(margotrs_plot_policy_tree(t_d1, type = "tree"), t_d1),
     identical(margotrs_plot_policy_tree(t_d1, type = "partition", data = df), t_d1),
     identical(margotrs_plot_policy_tree(t_asym_empty, type = "partition", data = df), t_asym_empty)
   )
   expect_error(plot(ev_3v, type = "both"), "3-variable")
+
+  # Narrow single-column device renders cleanly without error
+  pdf_nar <- tempfile("margotrs-policy-tree-narrow-", fileext = ".pdf")
+  grDevices::pdf(pdf_nar, width = 3.8, height = 4.5)
+  on.exit({ grDevices::dev.off(); unlink(pdf_nar) }, add = TRUE)
+  stopifnot(identical(plot(ev_low, type = "tree"), ev_low))
 }
 
 run_all <- function() {

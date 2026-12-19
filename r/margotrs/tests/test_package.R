@@ -3507,6 +3507,16 @@ test_heterogeneity_v011_hardening <- function() {
                           dev_id = "id", dev_weight = "w", dev_cluster = "cl"),
     "interval_widths"
   )
+  # Tiny mismatched interval_widths (e.g. 1e-15 vs 1e-13) are also rejected exactly
+  sm_tiny_a <- list(estimand = "rmtl", horizon = NA_integer_, horizons = 1L, interval_widths = 1e-15, has_competing = FALSE)
+  sm_tiny_b <- list(estimand = "rmtl", horizon = NA_integer_, horizons = 1L, interval_widths = 1e-13, has_competing = FALSE)
+  expect_error(
+    margotrs_policy_value(mk_sc(ids, phi0, phi1, w, cl = cl, outcome = "rmtl", surv_meta = sm_tiny_a),
+                          df, assign = "assign", id = "id", weight = "w", cluster = "cl",
+                          dev_scores = mk_sc(dev_ids, dev_phi0, dev_phi1, dev_w, cl = dev_cl, outcome = "rmtl", surv_meta = sm_tiny_b),
+                          dev_data = dev_df, dev_id = "id", dev_weight = "w", dev_cluster = "cl"),
+    "interval_widths"
+  )
   expect_error(
     margotrs_policy_value(sc_surv_e, df, assign = "assign", id = "id", weight = "w", cluster = "cl",
                           dev_scores = sc_surv_d_es, dev_data = dev_df,

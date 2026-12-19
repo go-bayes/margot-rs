@@ -78,8 +78,7 @@
       }
       if (dm$estimand %in% c("rmst", "rmtl")) {
         if (!identical(as.integer(dm$horizons), as.integer(em$horizons)) ||
-            length(dm$interval_widths) != length(em$interval_widths) ||
-            (length(dm$interval_widths) > 0L && max(abs(dm$interval_widths - em$interval_widths)) > 1e-12)) {
+            !identical(as.numeric(dm$interval_widths), as.numeric(em$interval_widths))) {
           stop("dev_scores survival horizons or interval_widths do not match evaluation scores", call. = FALSE)
         }
       }

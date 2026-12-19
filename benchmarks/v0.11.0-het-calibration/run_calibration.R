@@ -693,8 +693,20 @@ run_one_survival <- function(rep_idx, truth_rmst, truth_cif4, pop_cf) {
 }
 
 # --- Summary helpers ---
+normalize_worker_result <- function(r) {
+  if (is.list(r) && !inherits(r, "try-error") && !is.null(r$ok)) return(r)
+  msg <- if (inherits(r, "try-error")) {
+    paste(as.character(r), collapse = " ")
+  } else if (is.null(r)) {
+    "worker returned NULL"
+  } else {
+    paste("unexpected worker result:", paste(class(r), collapse = "/"))
+  }
+  list(ok = FALSE, error = msg)
+}
+
 rate_row <- function(regime, metric, vec_logical, n_attempted, n_failed, status_vec = NULL,
-                     bias = NA_real_, emp_sd = NA_real_, mean_se = NA_real_) {
+                     bias = NA_real_, emp_sd = NA_real_, mean_se = NA_real_, pooled = FALSE) {
   valid <- vec_logical[!is.na(vec_logical)]
   n_eval <- length(valid)
   k_hit <- sum(valid)
@@ -710,8 +722,8 @@ rate_row <- function(regime, metric, vec_logical, n_attempted, n_failed, status_
     n_unavailable = as.integer(n_unav),
     n_approximate = as.integer(n_approx),
     rate = w[["rate"]],
-    wilson_low = w[["lo"]],
-    wilson_high = w[["hi"]],
+    wilson_low = if (isTRUE(pooled)) NA_real_ else w[["lo"]],
+    wilson_high = if (isTRUE(pooled)) NA_real_ else w[["hi"]],
     bias = bias,
     emp_sd = emp_sd,
     mean_se = mean_se,
@@ -721,12 +733,13 @@ rate_row <- function(regime, metric, vec_logical, n_attempted, n_failed, status_
 }
 
 summarise_two_wave <- function(res_list, regime_name, truth, is_null) {
+  res_list <- lapply(res_list, normalize_worker_result)
   n_att <- length(res_list)
   ok_idx <- vapply(res_list, function(r) isTRUE(r$ok), logical(1L))
   n_fail <- sum(!ok_idx)
   ok <- res_list[ok_idx]
   if (!length(ok)) {
-    errs <- unique(vapply(res_list[!ok_idx], function(r) as.character(r$error), character(1L)))
+    errs <- unique(vapply(res_list[!ok_idx], function(r) paste(as.character(r$error), collapse = " "), character(1L)))
     stop("all replicates failed in ", regime_name, ": ", paste(utils::head(errs, 3L), collapse = " | "), call. = FALSE)
   }
 
@@ -747,16 +760,16 @@ summarise_two_wave <- function(res_list, regime_name, truth, is_null) {
     rate_row(regime_name, "subgroups_pointwise_ci95_mean", as.logical(sg_pt), n_att * 4L, n_fail * 4L,
              status_vec = as.character(get_mat("sg_status")),
              bias = mean(sweep(sg_est, 2L, truth$subgroups, "-")),
-             emp_sd = mean(apply(sg_est, 2L, stats::sd)), mean_se = mean(sg_se)),
+             emp_sd = mean(apply(sg_est, 2L, stats::sd)), mean_se = mean(sg_se), pooled = TRUE),
     rate_row(regime_name, "subgroups_simultaneous_supt95_cov", get_lgl("sg_sim_cov"), n_att, n_fail),
-    rate_row(regime_name, "subgroups_contrasts_pointwise_ci95_mean", as.logical(sg_con_pt), n_att * 6L, n_fail * 6L),
+    rate_row(regime_name, "subgroups_contrasts_pointwise_ci95_mean", as.logical(sg_con_pt), n_att * 6L, n_fail * 6L, pooled = TRUE),
     rate_row(regime_name, "subgroups_contrasts_supt95_cov", get_lgl("sg_con_sim_cov"), n_att, n_fail),
     rate_row(regime_name, if (is_null) "subgroups_omnibus_type1_p05" else "subgroups_omnibus_power_p05",
              get_num("sg_omnibus_p") < 0.05, n_att, n_fail, status_vec = get_chr("sg_omnibus_status")),
     rate_row(regime_name, "curve_ns_pointwise_ci95_mean", as.logical(cv_pt), n_att * length(V_GRID), n_fail * length(V_GRID),
              status_vec = as.character(get_mat("cv_status")),
              bias = mean(sweep(cv_est, 2L, truth$curve, "-")),
-             emp_sd = mean(apply(cv_est, 2L, stats::sd)), mean_se = mean(cv_se)),
+             emp_sd = mean(apply(cv_est, 2L, stats::sd)), mean_se = mean(cv_se), pooled = TRUE),
     rate_row(regime_name, "curve_ns_simultaneous_supt95_cov", get_lgl("cv_sim_cov"), n_att, n_fail),
     rate_row(regime_name, if (is_null) "curve_ns_constancy_type1_p05" else "curve_ns_constancy_power_p05",
              get_num("cv_const_p") < 0.05, n_att, n_fail, status_vec = get_chr("cv_const_status")),
@@ -775,10 +788,10 @@ summarise_two_wave <- function(res_list, regime_name, truth, is_null) {
     rate_row(regime_name, if (is_null) "heldout_blp_type1_p05" else "heldout_blp_power_p05",
              get_num("blp_p0") < 0.05, n_att, n_fail, status_vec = get_chr("blp_status")),
     rate_row(regime_name, "heldout_toc_fixed_pointwise_ci95_mean", as.logical(toc_pt), n_att * 3L, n_fail * 3L,
-             status_vec = as.character(get_mat("toc_status"))),
+             status_vec = as.character(get_mat("toc_status")), pooled = TRUE),
     rate_row(regime_name, "heldout_toc_fixed_supt95_cov", get_lgl("toc_sim_cov"), n_att, n_fail),
     rate_row(regime_name, "heldout_qini_ord_fixed_pointwise_ci95_mean", as.logical(qo_pt), n_att * 3L, n_fail * 3L,
-             status_vec = as.character(get_mat("qo_status"))),
+             status_vec = as.character(get_mat("qo_status")), pooled = TRUE),
     rate_row(regime_name, "heldout_qini_ord_fixed_supt95_cov", get_lgl("qo_sim_cov"), n_att, n_fail),
     rate_row(regime_name, "heldout_policy_net_value_ci95_cov", get_lgl("pv_net_cov"), n_att, n_fail,
              bias = mean(get_num("pv_net_est") - get_num("pv_net_truth"), na.rm = TRUE),
@@ -807,12 +820,13 @@ summarise_two_wave <- function(res_list, regime_name, truth, is_null) {
 }
 
 summarise_survival <- function(res_list, truth_rmst, truth_cif4) {
+  res_list <- lapply(res_list, normalize_worker_result)
   n_att <- length(res_list)
   ok_idx <- vapply(res_list, function(r) isTRUE(r$ok), logical(1L))
   n_fail <- sum(!ok_idx)
   ok <- res_list[ok_idx]
   if (!length(ok)) {
-    errs <- unique(vapply(res_list[!ok_idx], function(r) as.character(r$error), character(1L)))
+    errs <- unique(vapply(res_list[!ok_idx], function(r) paste(as.character(r$error), collapse = " "), character(1L)))
     stop("all replicates failed in survival regime: ", paste(utils::head(errs, 3L), collapse = " | "), call. = FALSE)
   }
 
@@ -830,25 +844,25 @@ summarise_survival <- function(res_list, truth_rmst, truth_cif4) {
     rate_row("survival_tau4_rmst", "subgroups_pointwise_ci95_mean", as.logical(get_mat("rmst_sg_pt_cov")), n_att * 4L, n_fail * 4L,
              status_vec = as.character(get_mat("rmst_sg_status")),
              bias = mean(sweep(r_sg_est, 2L, truth_rmst$subgroups, "-")),
-             emp_sd = mean(apply(r_sg_est, 2L, stats::sd)), mean_se = mean(r_sg_se)),
+             emp_sd = mean(apply(r_sg_est, 2L, stats::sd)), mean_se = mean(r_sg_se), pooled = TRUE),
     rate_row("survival_tau4_rmst", "subgroups_simultaneous_supt95_cov", get_lgl("rmst_sg_sim_cov"), n_att, n_fail),
     rate_row("survival_tau4_rmst", "subgroups_omnibus_power_p05", get_num("rmst_omni_p") < 0.05, n_att, n_fail),
     rate_row("survival_tau4_rmst", "curve_ns_pointwise_ci95_mean", as.logical(get_mat("rmst_cv_pt_cov")), n_att * length(V_GRID), n_fail * length(V_GRID),
              status_vec = as.character(get_mat("rmst_cv_status")),
              bias = mean(sweep(r_cv_est, 2L, truth_rmst$curve, "-")),
-             emp_sd = mean(apply(r_cv_est, 2L, stats::sd)), mean_se = mean(r_cv_se)),
+             emp_sd = mean(apply(r_cv_est, 2L, stats::sd)), mean_se = mean(r_cv_se), pooled = TRUE),
     rate_row("survival_tau4_rmst", "curve_ns_simultaneous_supt95_cov", get_lgl("rmst_cv_sim_cov"), n_att, n_fail),
     rate_row("survival_tau4_rmst", "curve_ns_constancy_power_p05", get_num("rmst_const_p") < 0.05, n_att, n_fail),
     rate_row("survival_tau4_cif4", "subgroups_pointwise_ci95_mean", as.logical(get_mat("cif_sg_pt_cov")), n_att * 4L, n_fail * 4L,
              status_vec = as.character(get_mat("cif_sg_status")),
              bias = mean(sweep(c_sg_est, 2L, truth_cif4$subgroups, "-")),
-             emp_sd = mean(apply(c_sg_est, 2L, stats::sd)), mean_se = mean(c_sg_se)),
+             emp_sd = mean(apply(c_sg_est, 2L, stats::sd)), mean_se = mean(c_sg_se), pooled = TRUE),
     rate_row("survival_tau4_cif4", "subgroups_simultaneous_supt95_cov", get_lgl("cif_sg_sim_cov"), n_att, n_fail),
     rate_row("survival_tau4_cif4", "subgroups_omnibus_power_p05", get_num("cif_omni_p") < 0.05, n_att, n_fail),
     rate_row("survival_tau4_cif4", "curve_ns_pointwise_ci95_mean", as.logical(get_mat("cif_cv_pt_cov")), n_att * length(V_GRID), n_fail * length(V_GRID),
              status_vec = as.character(get_mat("cif_cv_status")),
              bias = mean(sweep(c_cv_est, 2L, truth_cif4$curve, "-")),
-             emp_sd = mean(apply(c_cv_est, 2L, stats::sd)), mean_se = mean(c_cv_se)),
+             emp_sd = mean(apply(c_cv_est, 2L, stats::sd)), mean_se = mean(c_cv_se), pooled = TRUE),
     rate_row("survival_tau4_cif4", "curve_ns_simultaneous_supt95_cov", get_lgl("cif_cv_sim_cov"), n_att, n_fail),
     rate_row("survival_tau4_cif4", "curve_ns_constancy_power_p05", get_num("cif_const_p") < 0.05, n_att, n_fail),
     rate_row("survival_tau4_cif4", "heldout_lower_qini_ci95_cov", get_lgl("cif_qini_cov"), n_att, n_fail,

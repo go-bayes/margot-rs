@@ -752,7 +752,7 @@ print.margotrs_tree_eval <- function(x, ...) {
     parts2 <- c(parts2, "benefit = lower outcome")
   }
   if (m$threshold > 0) {
-    parts2 <- c(parts2, sprintf("threshold = %g", m$threshold))
+    parts2 <- c(parts2, sprintf("threshold = %.*f", digits, m$threshold))
   }
   line2 <- paste(parts2, collapse = "  |  ")
   c(line1, line2)
@@ -1267,20 +1267,27 @@ print.margotrs_tree_eval <- function(x, ...) {
   q2 <- .margotrs_wquant(x2, wt, c(0.01, 0.99))
   r1 <- range(c(q1, cuts1)[is.finite(c(q1, cuts1))])
   r2 <- range(c(q2, cuts2)[is.finite(c(q2, cuts2))])
-  p1 <- max(0.05, 0.08 * diff(r1)); if (diff(r1) == 0) p1 <- 1
-  p2 <- max(0.05, 0.08 * diff(r2)); if (diff(r2) == 0) p2 <- 1
-  xlim <- c(r1[[1L]] - p1, r1[[2L]] + p1)
-  ylim <- c(r2[[1L]] - p2, r2[[2L]] + p2)
+  span1 <- if (diff(r1) == 0) 1.0 else diff(r1)
+  span2 <- if (diff(r2) == 0) 1.0 else diff(r2)
+  p1_lo <- if (length(cuts1) && any(abs(cuts1 - r1[[1L]]) <= 0.08 * span1)) 0.65 * span1 else max(0.05, 0.08 * span1)
+  p1_hi <- if (length(cuts1) && any(abs(cuts1 - r1[[2L]]) <= 0.08 * span1)) 0.65 * span1 else max(0.05, 0.08 * span1)
+  p2_lo <- if (length(cuts2) && any(abs(cuts2 - r2[[1L]]) <= 0.08 * span2)) 0.65 * span2 else max(0.05, 0.08 * span2)
+  p2_hi <- if (length(cuts2) && any(abs(cuts2 - r2[[2L]]) <= 0.08 * span2)) 0.65 * span2 else max(0.05, 0.08 * span2)
+  xlim <- c(r1[[1L]] - p1_lo, r1[[2L]] + p1_hi)
+  ylim <- c(r2[[1L]] - p2_lo, r2[[2L]] + p2_hi)
 
-  op <- graphics::par(mar = c(4.6, 4.4, 4.2, 3.2))
+  op <- graphics::par(mar = c(5.4, 4.4, 4.2, 3.2))
   on.exit(graphics::par(op), add = TRUE)
 
   graphics::plot(NA, xlim = xlim, ylim = ylim,
-                 xlab = disp_v(v1), ylab = disp_v(v2),
+                 xlab = "", ylab = disp_v(v2),
                  bty = "n", xaxt = "n", yaxt = "n", las = 1)
-  t1 <- pretty(xlim, n = 5L)
+  graphics::mtext(disp_v(v1), side = 1, line = 2.6, cex = 0.95, col = pal$primary)
+  u_x1 <- sort(unique(x1[is.finite(x1)]))
+  u_x2 <- sort(unique(x2[is.finite(x2)]))
+  t1 <- if (length(u_x1) <= 4L) u_x1 else pretty(xlim, n = 5L)
   t1 <- t1[t1 >= xlim[[1L]] & t1 <= xlim[[2L]]]
-  t2 <- pretty(ylim, n = 5L)
+  t2 <- if (length(u_x2) <= 4L) u_x2 else pretty(ylim, n = 5L)
   t2 <- t2[t2 >= ylim[[1L]] & t2 <= ylim[[2L]]]
   graphics::axis(1, at = t1, col = pal$primary, col.ticks = pal$primary, tcl = -0.25)
   graphics::axis(2, at = t2, las = 1, col = pal$primary, col.ticks = pal$primary, tcl = -0.25)
@@ -1445,7 +1452,7 @@ print.margotrs_tree_eval <- function(x, ...) {
                   font = if (has_eval && !isTRUE(eval_obj$metadata$held_out_verified)) 2L else 1L,
                   col = if (has_eval && !isTRUE(eval_obj$metadata$held_out_verified)) pal$primary else pal$muted)
   if (length(overflow_notes)) {
-    graphics::mtext(paste(overflow_notes, collapse = "   "), side = 1, line = 3.4, adj = 0,
+    graphics::mtext(paste(overflow_notes, collapse = "   "), side = 1, line = 4.1, adj = 0,
                     cex = 0.68, col = pal$muted)
   }
   invisible(NULL)

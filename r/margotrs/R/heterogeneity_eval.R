@@ -64,6 +64,25 @@
     if (!identical(dev_sc$outcome_kind, eval_sc$outcome_kind)) {
       stop("dev_scores outcome_kind does not match evaluation scores", call. = FALSE)
     }
+    if (!identical(is.null(dev_sc$survival_meta), is.null(eval_sc$survival_meta))) {
+      stop("dev_scores and evaluation scores must both be survival scores or both be non-survival scores", call. = FALSE)
+    }
+    if (!is.null(dev_sc$survival_meta)) {
+      dm <- dev_sc$survival_meta
+      em <- eval_sc$survival_meta
+      if (!identical(dm$estimand, em$estimand) ||
+          !identical(dm$horizon, em$horizon) ||
+          !identical(isTRUE(dm$has_competing), isTRUE(em$has_competing))) {
+        stop("dev_scores survival estimand, horizon, or competing-risks design does not match evaluation scores",
+             call. = FALSE)
+      }
+      if (dm$estimand %in% c("rmst", "rmtl")) {
+        if (!identical(as.integer(dm$horizons), as.integer(em$horizons)) ||
+            !identical(as.numeric(dm$interval_widths), as.numeric(em$interval_widths))) {
+          stop("dev_scores survival horizons or interval_widths do not match evaluation scores", call. = FALSE)
+        }
+      }
+    }
     if (!is.null(dev_sc$policy_definition) && !is.null(eval_sc$policy_definition) &&
         !is.na(dev_sc$policy_definition) && !is.na(eval_sc$policy_definition) &&
         !identical(dev_sc$policy_definition, eval_sc$policy_definition)) {
@@ -320,9 +339,12 @@ print.margotrs_cluster_split <- function(x, ...) {
 #' @param assign Single column name in `data` containing fixed binary policy
 #'   assignments (`0`/`1`, `FALSE`/`TRUE`, or `"control"`/`"treated"`, with no
 #'   missing values).
-#' @param threshold Single finite numeric benefit threshold subtracted from the
-#'   treated reward before weighting (default `0`). Pass a frozen numeric value
-#'   (for example `dev_scores$marginal_point` or `ev$threshold$value`).
+#' @param threshold Single finite numeric benefit threshold in benefit units
+#'   (default `0`). Under `direction = "higher"`, `threshold` is subtracted from
+#'   the treated arm reward (`dev_scores$marginal_point` for a development-ATE
+#'   threshold); under `direction = "lower"`, positive `threshold` is the
+#'   minimum required risk/harm reduction and enters `values$net_value` as added
+#'   harm (`-dev_scores$marginal_point` for a development-ATE threshold).
 #' @param threshold_source Optional single non-empty character label recording
 #'   how `threshold` was specified (for example `"fixed"` or `"development_ate"`);
 #'   defaults to `"zero"` when `threshold == 0` and `"fixed"` otherwise.
@@ -348,8 +370,19 @@ print.margotrs_cluster_split <- function(x, ...) {
 #'   (all default `FALSE`).
 #' @param bin Optional path to the `margot-rs` executable.
 #' @param ... Reserved for S3 dispatch; unexpected arguments raise an error.
+#' @param direction `"higher"` (default: higher outcomes are beneficial) or
+#'   `"lower"` (lower outcomes are beneficial, e.g. mortality or cumulative
+#'   incidence; `values$gross_value` and `values$net_value` remain on the
+#'   outcome's natural scale with positive `threshold` entering `net_value` as
+#'   added harm, while paired gains and `between_leaf_contrast` are oriented in
+#'   benefit units so positive values favour the policy rule). Must be named.
 #' @return An object of class `"margotrs_policy_value"` containing `values`,
-#'   `comparisons`, `marginal_leverage`, `reconciliation`, and `metadata`.
+#'   `comparisons`, `between_leaf_contrast` (cluster-sandwich estimate of
+#'   \eqn{E[B \mid \pi=1] - E[B \mid \pi=0]} in benefit units; tests leaf
+#'   heterogeneity, not whether the rule beats universal comparators),
+#'   `marginal_leverage`, `top_leverage_units` (`unit_id` holds participant or
+#'   cluster identifiers and must not be published), `reconciliation`, and
+#'   `metadata`.
 #' @examples
 #' \donttest{
 #' run_dir <- file.path(tempdir(), "margotrs-scores-run")
@@ -379,9 +412,12 @@ margotrs_policy_value.default <- function(
   dev_id = id, dev_weight = weight, dev_cluster = cluster,
   outcome = NULL, policy = NULL, reference = NULL, ref = NULL,
   conf_level = 0.95, allow_partial = FALSE, allow_degraded = FALSE,
-  allow_trimmed = FALSE, bin = NULL, ...
+  allow_trimmed = FALSE, bin = NULL, ...,
+  direction = c("higher", "lower")
 ) {
   .margotrs_reject_dots(...)
+  direction <- match.arg(direction)
+  s_dir <- if (identical(direction, "higher")) 1.0 else -1.0
   .margotrs_flag(allow_partial, "allow_partial")
   .margotrs_flag(allow_degraded, "allow_degraded")
   .margotrs_flag(allow_trimmed, "allow_trimmed")
@@ -427,11 +463,12 @@ margotrs_policy_value.default <- function(
   phi_ctrl <- sc$action_scores[, "control"]
   phi_trt <- sc$action_scores[, "treated"]
   S <- sc$score
+  B <- s_dir * S
 
   gamma_rule_gross <- phi_ctrl + pi_vec * S
-  gamma_rule_net <- phi_ctrl + pi_vec * (S - threshold)
+  gamma_rule_net <- phi_ctrl + pi_vec * (S - s_dir * threshold)
   gamma_ctrl_net <- phi_ctrl
-  gamma_trt_net <- phi_trt - threshold
+  gamma_trt_net <- phi_trt - s_dir * threshold
 
   n_trt <- as.integer(sum(pi_vec == 1))
   n_ctrl <- as.integer(n_obs - n_trt)
@@ -451,13 +488,14 @@ margotrs_policy_value.default <- function(
     sum(w_share * gamma_trt_net)
   )
   U_vals <- cbind(
-    .margotrs_cluster_sum(w_share * (gamma_rule_net - net_vals[[1L]]), cl_int, g_units, n_obs),
-    .margotrs_cluster_sum(w_share * (gamma_ctrl_net - net_vals[[2L]]), cl_int, g_units, n_obs),
-    .margotrs_cluster_sum(w_share * (gamma_trt_net - net_vals[[3L]]), cl_int, g_units, n_obs)
+    .margotrs_cluster_sum(w_share * .margotrs_center_num(gamma_rule_net, net_vals[[1L]]), cl_int, g_units, n_obs),
+    .margotrs_cluster_sum(w_share * .margotrs_center_num(gamma_ctrl_net, net_vals[[2L]]), cl_int, g_units, n_obs),
+    .margotrs_cluster_sum(w_share * .margotrs_center_num(gamma_trt_net, net_vals[[3L]]), cl_int, g_units, n_obs)
   )
   st_v <- .margotrs_het_status_vec(sc, rep(g_units, 3L), base_available = base_avail)
   lev_v <- .margotrs_leverage_mat(U_vals, rep(if (base_avail) g_units else 0L, 3L))
   w_v <- .margotrs_wald_vec(net_vals, U_vals, g_units, z, st_v$available, omit_p_value = TRUE)
+  st_v <- .margotrs_apply_zero_se(st_v, w_v)
 
   values_df <- data.frame(
     policy = c("rule", "universal_control", "universal_treated"),
@@ -483,21 +521,22 @@ margotrs_policy_value.default <- function(
     stringsAsFactors = FALSE
   )
 
-  # Paired net-value gains over universal control and universal treated
-  D_ctrl <- pi_vec * (S - threshold)
-  D_trt <- (pi_vec - 1.0) * (S - threshold)
+  # Paired net-value gains over universal control and universal treated (benefit orientation)
+  D_ctrl <- pi_vec * (B - threshold)
+  D_trt <- (pi_vec - 1.0) * (B - threshold)
   est_cmp <- c(sum(w_share * D_ctrl), sum(w_share * D_trt))
   ident_cmp <- c(n_trt == 0L, n_ctrl == 0L)
   act_cl <- c(n_cl_trt, n_cl_ctrl)
   theta_eval <- aligned$reconciliation$marginal_estimate
-  theta_1 <- if (n_trt > 0L) sum(w_share * pi_vec * S) / share_trt else NA_real_
-  theta_0 <- if (n_ctrl > 0L) sum(w_share * (1.0 - pi_vec) * S) / (1.0 - share_trt) else NA_real_
-  assigned_contrast <- if (n_trt > 0L && n_ctrl > 0L) theta_1 - theta_0 else NA_real_
+  theta_B <- s_dir * theta_eval
+  theta_B1 <- if (n_trt > 0L) sum(w_share * pi_vec * B) / share_trt else NA_real_
+  theta_B0 <- if (n_ctrl > 0L) sum(w_share * (1.0 - pi_vec) * B) / (1.0 - share_trt) else NA_real_
+  assigned_contrast <- if (n_trt > 0L && n_ctrl > 0L) theta_B1 - theta_B0 else NA_real_
   het_comp <- if (n_trt > 0L && n_ctrl > 0L) share_trt * (1.0 - share_trt) * assigned_contrast else 0.0
-  thresh_gap_comp <- c(share_trt * (theta_eval - threshold), -(1.0 - share_trt) * (theta_eval - threshold))
+  thresh_gap_comp <- c(share_trt * (theta_B - threshold), -(1.0 - share_trt) * (theta_B - threshold))
   U_cmp <- cbind(
-    .margotrs_cluster_sum(w_share * (D_ctrl - est_cmp[[1L]]), cl_int, g_units, n_obs),
-    .margotrs_cluster_sum(w_share * (D_trt - est_cmp[[2L]]), cl_int, g_units, n_obs)
+    .margotrs_cluster_sum(w_share * .margotrs_center_num(D_ctrl, est_cmp[[1L]]), cl_int, g_units, n_obs),
+    .margotrs_cluster_sum(w_share * .margotrs_center_num(D_trt, est_cmp[[2L]]), cl_int, g_units, n_obs)
   )
   st_c <- .margotrs_het_status_vec(sc, act_cl, base_available = base_avail)
   for (j in 1:2) {
@@ -510,6 +549,7 @@ margotrs_policy_value.default <- function(
   }
   lev_c <- .margotrs_leverage_mat(U_cmp, ifelse(st_c$available, g_units, 0L))
   w_c <- .margotrs_wald_vec(est_cmp, U_cmp, g_units, z, st_c$available, omit_p_value = FALSE)
+  st_c <- .margotrs_apply_zero_se(st_c, w_c)
 
   comparisons_df <- data.frame(
     comparison = c("rule - universal_control", "rule - universal_treated"),
@@ -535,15 +575,89 @@ margotrs_policy_value.default <- function(
     stringsAsFactors = FALSE
   )
 
+  # Direct cluster-sandwich between-leaf contrast: E[B | pi=1] - E[B | pi=0]
+  min_cl_leaf <- as.integer(min(n_cl_trt, n_cl_ctrl))
+  U_leaf <- NULL
+  if (n_trt > 0L && n_ctrl > 0L) {
+    d_b1 <- .margotrs_center_num(B[pi_vec == 1], theta_B1)
+    d_b0 <- .margotrs_center_num(B[pi_vec == 0], theta_B0)
+    u_leaf_i <- numeric(n_obs)
+    u_leaf_i[pi_vec == 1] <- (w_share[pi_vec == 1] / share_trt) * d_b1
+    u_leaf_i[pi_vec == 0] <- -(w_share[pi_vec == 0] / (1.0 - share_trt)) * d_b0
+    U_leaf <- matrix(.margotrs_cluster_sum(u_leaf_i, cl_int, g_units, n_obs), ncol = 1L)
+    st_leaf <- .margotrs_het_status_vec(sc, min_cl_leaf, base_available = base_avail)
+    lev_leaf <- .margotrs_leverage_mat(U_leaf, if (st_leaf$available[[1L]]) g_units else 0L)
+    w_leaf <- .margotrs_wald_vec(assigned_contrast, U_leaf, g_units, z, st_leaf$available, omit_p_value = FALSE)
+    st_leaf <- .margotrs_apply_zero_se(st_leaf, w_leaf)
+    between_leaf_df <- data.frame(
+      contrast = "treated_leaf - control_leaf",
+      estimate = assigned_contrast,
+      std_error = w_leaf$se[[1L]],
+      conf_level = conf_level,
+      ci_low = w_leaf$ci_low[[1L]],
+      ci_high = w_leaf$ci_high[[1L]],
+      p_value = w_leaf$p_value[[1L]],
+      n_treated = n_trt,
+      n_control = n_ctrl,
+      min_clusters = min_cl_leaf,
+      interval_type = "pointwise_between_leaf_contrast",
+      interval_status = st_leaf$status[[1L]],
+      engine_interval_status = sc$engine_interval_status,
+      unavailable_reasons = st_leaf$reasons[[1L]],
+      max_unit_variance_share = lev_leaf$max_unit_variance_share[[1L]],
+      top_1pct_variance_share = lev_leaf$top_1pct_variance_share[[1L]],
+      variance_n_eff = lev_leaf$variance_n_eff[[1L]],
+      trim = sc$trim,
+      trim_scope = sc$trim_scope,
+      stringsAsFactors = FALSE
+    )
+  } else {
+    between_leaf_df <- data.frame(
+      contrast = "treated_leaf - control_leaf",
+      estimate = NA_real_, std_error = NA_real_, conf_level = conf_level,
+      ci_low = NA_real_, ci_high = NA_real_, p_value = NA_real_,
+      n_treated = n_trt, n_control = n_ctrl, min_clusters = min_cl_leaf,
+      interval_type = "pointwise_between_leaf_contrast",
+      interval_status = "unavailable",
+      engine_interval_status = sc$engine_interval_status,
+      unavailable_reasons = "single_assigned_leaf",
+      max_unit_variance_share = NA_real_, top_1pct_variance_share = NA_real_,
+      variance_n_eff = NA_real_, trim = sc$trim, trim_scope = sc$trim_scope,
+      stringsAsFactors = FALSE
+    )
+  }
+
+  top_lev_parts <- list()
+  if (base_avail) {
+    top_lev_parts[[length(top_lev_parts) + 1L]] <- .margotrs_top_leverage_units(
+      U_vals[, 1L, drop = FALSE], cl_int, aligned$cluster_id, "rule", section = "values"
+    )
+    ok_cmp <- which(st_c$available)
+    if (length(ok_cmp)) {
+      top_lev_parts[[length(top_lev_parts) + 1L]] <- .margotrs_top_leverage_units(
+        U_cmp[, ok_cmp, drop = FALSE], cl_int, aligned$cluster_id,
+        comparisons_df$comparison[ok_cmp], section = "comparisons"
+      )
+    }
+    if (!is.null(U_leaf) && !identical(between_leaf_df$interval_status[[1L]], "unavailable")) {
+      top_lev_parts[[length(top_lev_parts) + 1L]] <- .margotrs_top_leverage_units(
+        U_leaf, cl_int, aligned$cluster_id, "treated_leaf - control_leaf", section = "between_leaf_contrast"
+      )
+    }
+  }
+  top_lev_df <- .margotrs_bind_top_leverage(top_lev_parts)
+
   marg_lev <- .margotrs_marginal_leverage(aligned, base_avail)
-  delta_gap <- (est_cmp[[1L]] - est_cmp[[2L]]) - (theta_eval - threshold)
+  delta_gap <- (est_cmp[[1L]] - est_cmp[[2L]]) - (theta_B - threshold)
   decomp_max_gap <- max(abs(est_cmp - (rep(het_comp, 2L) + thresh_gap_comp)))
 
   structure(
     list(
       values = values_df,
       comparisons = comparisons_df,
+      between_leaf_contrast = between_leaf_df,
       marginal_leverage = marg_lev,
+      top_leverage_units = top_lev_df,
       reconciliation = c(aligned$reconciliation, list(
         delta_ctrl_minus_delta_trt_gap = delta_gap,
         assigned_contrast = assigned_contrast,
@@ -560,6 +674,7 @@ margotrs_policy_value.default <- function(
         policy = sc$policy,
         reference = sc$reference,
         assign = assign,
+        direction = direction,
         threshold = threshold,
         threshold_source = threshold_source,
         conditioning = "fixed_policy_rule_and_threshold",
@@ -582,16 +697,41 @@ margotrs_policy_value.default <- function(
 #' @export
 print.margotrs_policy_value <- function(x, ...) {
   m <- x$metadata
-  cat("margotrs held-out policy value (", m$policy, " vs ", m$reference,
-      " / ", m$outcome, ", assign = ", m$assign, ", threshold = ", format(m$threshold, digits = 4L), ")\n", sep = "")
+  hdr <- if (identical(m$disjointness, "verified_ids_clusters")) {
+    "margotrs held-out policy value"
+  } else {
+    "margotrs policy value"
+  }
+  dir_txt <- if (identical(m$direction, "lower")) ", direction = lower" else ""
+  cat(hdr, " (", m$policy, " vs ", m$reference,
+      " / ", m$outcome, ", assign = ", m$assign,
+      ", threshold = ", format(m$threshold, digits = 4L), dir_txt, ")\n", sep = "")
   cat("  n = ", x$reconciliation$n_participants, "  units = ", x$reconciliation$independent_units,
       " (", x$reconciliation$sampling_unit, ")  disjointness = ", m$disjointness,
       "  verified = ", x$reconciliation$input_verified, "\n", sep = "")
   print(x$values[, c("policy", "treated_share", "gross_value", "net_value", "std_error", "ci_low", "ci_high", "interval_status"), drop = FALSE],
         row.names = FALSE)
+  if (identical(m$direction, "lower")) {
+    cat("  (values on outcome scale, lower is better; gains are benefit-oriented, positive favours rule)\n")
+  }
   cat("\nPaired net-value gains:\n")
   print(x$comparisons[, c("comparison", "estimate", "std_error", "ci_low", "ci_high", "p_value", "max_unit_variance_share", "interval_status"), drop = FALSE],
         row.names = FALSE)
+  blc <- x$between_leaf_contrast
+  if (!is.null(blc) && nrow(blc) > 0L) {
+    unver_note <- if (identical(m$disjointness, "verified_ids_clusters")) {
+      ""
+    } else {
+      " (conditional on a fixed rule; not verified held-out)"
+    }
+    cat("\nBetween-leaf contrast (treated_leaf - control_leaf): ",
+        if (is.finite(blc$estimate[[1L]])) format(blc$estimate[[1L]], digits = 5L) else "NA",
+        if (is.finite(blc$std_error[[1L]])) {
+          paste0(" (SE ", format(blc$std_error[[1L]], digits = 4L),
+                 ", p = ", format(blc$p_value[[1L]], digits = 4L), ")")
+        } else "",
+        " [", blc$interval_status[[1L]], "]", unver_note, "\n", sep = "")
+  }
   invisible(x)
 }
 
@@ -708,11 +848,26 @@ print.margotrs_policy_value <- function(x, ...) {
 #' @param band_seed Deterministic 32-bit integer seed for simultaneous sup-t
 #'   bands (default `1L`); caller RNG state and normal cache are untouched.
 #'   Must be named.
+#' @param direction `"higher"` (default: higher outcomes are beneficial) or
+#'   `"lower"` (lower outcomes are beneficial, e.g. mortality or cumulative
+#'   incidence; Qini and TOC are oriented so positive values indicate greater
+#'   harm reduction in top-priority tiers. When `score_scale = "outcome"`, more
+#'   negative predicted contrasts are prioritised first and numeric `cutpoints`
+#'   are non-decreasing thresholds `score <= cutpoint`; when
+#'   `score_scale = "rank"`, rank scores remain higher = higher priority). Must
+#'   be named.
+#' @param na_action `"fail"` (default) refuses missing `score` values; `"omit"`
+#'   drops participants with missing (`NA`) `score` values after full-cohort
+#'   reconciliation and evaluates targeting on the complete-score
+#'   subpopulation. Must be named.
 #' @return An object of class `"margotrs_targeting"` containing `qini`, `toc`,
 #'   `simultaneous_band`, `calibration`, `mspe_reduction`, `marginal_leverage`,
-#'   `reconciliation`, and `metadata`. In `toc`, the columns
-#'   `toc_max_unit_variance_share`, `toc_top_1pct_variance_share` and
-#'   `toc_variance_n_eff` describe the targeting operator characteristic.
+#'   `top_leverage_units` (`unit_id` holds participant or cluster identifiers
+#'   and must not be published), `reconciliation`, and `metadata`. In `toc`,
+#'   the columns `toc_max_unit_variance_share`, `toc_top_1pct_variance_share`
+#'   and `toc_variance_n_eff` describe the targeting operator characteristic;
+#'   `toc_interval_status` and `qini_interval_status` report separate
+#'   availability when only one ordinate has zero estimated standard error.
 #'   The corresponding columns without the `toc_` prefix describe the Qini ordinate.
 #' @examples
 #' \donttest{
@@ -746,10 +901,16 @@ margotrs_targeting.default <- function(
   outcome = NULL, policy = NULL, reference = NULL, ref = NULL,
   conf_level = 0.95, allow_partial = FALSE, allow_degraded = FALSE,
   allow_trimmed = FALSE, bin = NULL, ...,
-  band_draws = NULL, band_seed = 1L
+  band_draws = NULL, band_seed = 1L,
+  direction = c("higher", "lower"), na_action = c("fail", "omit")
 ) {
   .margotrs_reject_dots(...)
   score_scale <- match.arg(score_scale)
+  direction <- match.arg(direction)
+  na_action <- match.arg(na_action)
+  s_dir <- if (identical(direction, "higher")) 1.0 else -1.0
+  is_outcome_scale <- identical(score_scale, "outcome")
+  flip_score <- is_outcome_scale && identical(direction, "lower")
   .margotrs_flag(allow_partial, "allow_partial")
   .margotrs_flag(allow_degraded, "allow_degraded")
   .margotrs_flag(allow_trimmed, "allow_trimmed")
@@ -784,11 +945,20 @@ margotrs_targeting.default <- function(
     sc, data, id = id, weight = weight, cluster = cluster,
     target_col = score, target_label = "score", reconcile_arms = FALSE
   )
-  s <- aligned$target
-  if (!is.numeric(s) || !is.null(dim(s)) || any(!is.finite(s))) {
-    stop("score column '", score, "' must contain finite numeric values without NA", call. = FALSE)
+  s_raw <- aligned$target
+  if (!is.numeric(s_raw) || !is.null(dim(s_raw))) {
+    stop("score column '", score, "' must be a numeric vector", call. = FALSE)
   }
-  s <- as.numeric(s)
+  if (any(is.nan(s_raw) | is.infinite(s_raw))) {
+    stop("score column '", score, "' must not contain NaN or infinite values", call. = FALSE)
+  }
+  is_na_s <- is.na(s_raw)
+  missing_n <- as.integer(sum(is_na_s))
+  missing_w_share <- if (missing_n > 0L) sum(aligned$w_share[is_na_s]) else 0.0
+  if (missing_n > 0L && identical(na_action, "fail")) {
+    stop("score column '", score, "' contains ", missing_n,
+         " missing value(s); resolve missingness or set na_action = 'omit'", call. = FALSE)
+  }
 
   disj <- .margotrs_verify_dev_disjoint(
     sc, aligned, dev_scores = dev_scores, dev_data = dev_data,
@@ -798,40 +968,102 @@ margotrs_targeting.default <- function(
     allow_trimmed = allow_trimmed, bin = bin
   )
 
-  # Resolve cutpoint specification
+  # Resolve cutpoint specification (internal priority scale: higher s_pri = higher priority)
   if (is.null(cutpoints)) {
+    if (!is.null(dev_data) && is.data.frame(dev_data) && score %in% names(dev_data)) {
+      message(
+        "margotrs_targeting(): cutpoints = NULL produces descriptive evaluation-quantile tiers; ",
+        "pass cutpoints = 'development' to fix tier cutpoints at dev_data quantiles and obtain tier CIs and simultaneous bands."
+      )
+    }
     cut_source <- "evaluation_quantile"
-    fixed_cuts <- NULL
+    fixed_cuts_pri <- NULL
+    report_cuts <- NULL
   } else if (identical(cutpoints, "development")) {
     if (is.null(dev_data)) {
       stop("cutpoints = 'development' requires dev_data containing score column '", score, "'", call. = FALSE)
     }
     .margotrs_col(dev_data, score, "score")
-    s_dev <- if (is.null(disj$dev_row_idx)) dev_data[[score]] else dev_data[[score]][disj$dev_row_idx]
-    fixed_cuts <- .margotrs_dev_weighted_cutpoints(s_dev, disj$dev_weight, q)
+    s_dev_raw <- if (is.null(disj$dev_row_idx)) dev_data[[score]] else dev_data[[score]][disj$dev_row_idx]
+    w_dev_raw <- disj$dev_weight
+    if (!is.numeric(s_dev_raw) || !is.null(dim(s_dev_raw)) || !length(s_dev_raw) ||
+        any(is.nan(s_dev_raw) | is.infinite(s_dev_raw))) {
+      stop("development score column must contain nonempty finite numeric values", call. = FALSE)
+    }
+    if (anyNA(s_dev_raw)) {
+      if (identical(na_action, "fail")) {
+        stop("development score column '", score, "' contains missing value(s); resolve missingness or set na_action = 'omit'", call. = FALSE)
+      }
+      keep_dev <- !is.na(s_dev_raw)
+      if (!any(keep_dev)) stop("development score column has no non-missing values", call. = FALSE)
+      s_dev_use <- as.numeric(s_dev_raw[keep_dev])
+      w_dev_use <- w_dev_raw[keep_dev]
+    } else {
+      s_dev_use <- as.numeric(s_dev_raw)
+      w_dev_use <- w_dev_raw
+    }
+    s_dev_pri <- if (flip_score) -s_dev_use else s_dev_use
+    fixed_cuts_pri <- .margotrs_dev_weighted_cutpoints(s_dev_pri, w_dev_use, q)
+    report_cuts <- if (flip_score) -fixed_cuts_pri else fixed_cuts_pri
     cut_source <- "development_quantile"
   } else if (is.numeric(cutpoints) && is.null(dim(cutpoints)) && length(cutpoints) == length(q)) {
-    if (anyNA(cutpoints) || any(is.infinite(cutpoints) & cutpoints > 0)) {
-      stop("numeric cutpoints must not contain NA or +Inf", call. = FALSE)
+    if (flip_score) {
+      if (anyNA(cutpoints) || any(is.infinite(cutpoints) & cutpoints < 0)) {
+        stop("numeric cutpoints with direction = 'lower' and score_scale = 'outcome' must not contain NA or -Inf", call. = FALSE)
+      }
+      if (length(cutpoints) > 1L && any(cutpoints[-1L] < cutpoints[-length(cutpoints)])) {
+        stop("numeric cutpoints with direction = 'lower' and score_scale = 'outcome' must be non-decreasing as q increases", call. = FALSE)
+      }
+      report_cuts <- as.numeric(cutpoints)
+      fixed_cuts_pri <- -report_cuts
+    } else {
+      if (anyNA(cutpoints) || any(is.infinite(cutpoints) & cutpoints > 0)) {
+        stop("numeric cutpoints must not contain NA or +Inf", call. = FALSE)
+      }
+      if (length(cutpoints) > 1L && any(cutpoints[-1L] > cutpoints[-length(cutpoints)])) {
+        stop("numeric cutpoints must be non-increasing as q increases", call. = FALSE)
+      }
+      report_cuts <- as.numeric(cutpoints)
+      fixed_cuts_pri <- report_cuts
     }
-    if (length(cutpoints) > 1L && any(cutpoints[-1L] > cutpoints[-length(cutpoints)])) {
-      stop("numeric cutpoints must be non-increasing as q increases", call. = FALSE)
-    }
-    fixed_cuts <- as.numeric(cutpoints)
     cut_source <- "fixed"
   } else {
     stop("cutpoints must be NULL, 'development', or a numeric vector of length length(q)", call. = FALSE)
   }
 
-  n_obs <- length(sc$id)
-  S <- sc$score
-  w_share <- aligned$w_share
-  cl_int <- aligned$cluster
-  g_units <- aligned$n_clusters
+  n_full <- length(sc$id)
+  if (missing_n > 0L) {
+    keep <- !is_na_s
+    if (sum(keep) < 2L) {
+      stop("score column '", score, "' has fewer than two non-missing observations after omitting NAs", call. = FALSE)
+    }
+    s_orig <- as.numeric(s_raw[keep])
+    S <- sc$score[keep]
+    w_share <- aligned$w_share[keep]
+    w_share <- w_share / sum(w_share)
+    cl_id_use <- aligned$cluster_id[keep]
+    u_cl_use <- unique(cl_id_use)
+    cl_int <- match(cl_id_use, u_cl_use)
+    g_units <- as.integer(length(u_cl_use))
+    n_obs <- length(S)
+    theta_hat <- sum(w_share * S)
+  } else {
+    s_orig <- as.numeric(s_raw)
+    S <- sc$score
+    w_share <- aligned$w_share
+    cl_id_use <- aligned$cluster_id
+    cl_int <- aligned$cluster
+    g_units <- aligned$n_clusters
+    n_obs <- n_full
+    theta_hat <- aligned$reconciliation$marginal_estimate
+  }
+
+  s <- if (flip_score) -s_orig else s_orig
+  B <- s_dir * S
+  theta_B <- sum(w_share * B)
   z <- stats::qnorm((1 - conf_level) / 2, lower.tail = FALSE)
   base_avail <- g_units >= 2L && !identical(sc$engine_interval_status, "unavailable")
-  theta_hat <- aligned$reconciliation$marginal_estimate
-  y <- S - theta_hat
+  y <- .margotrs_center_num(B, theta_B)
 
   # 1. Weighted tie-safe Qini targeting area (O(N log N) sorted tie blocks)
   ord <- order(s)
@@ -849,6 +1081,7 @@ margotrs_targeting.default <- function(
   py_g <- cpy[grp_end] - c(0.0, cpy[grp_end[-k_dist]])
   s_g <- s_ord[grp_end]
 
+  u_qini_mat <- NULL
   if (k_dist < 2L) {
     qini_df <- data.frame(
       estimate = 0.0, std_error = NA_real_, conf_level = conf_level,
@@ -872,11 +1105,16 @@ margotrs_targeting.default <- function(
     a_ord <- rep.int(a_g, grp_len)
     G_ord <- rep.int(G_g, grp_len)
     phi_ord <- p_ord * (a_ord * y_ord + G_ord - 2.0 * psi_hat)
-    u_qini <- .margotrs_cluster_sum(phi_ord, cl_int[ord], g_units, n_obs)
+    # Restore original observation order before cluster aggregation so unit IDs align
+    phi_orig <- numeric(n_obs)
+    phi_orig[ord] <- phi_ord
+    u_qini <- .margotrs_cluster_sum(phi_orig, cl_int, g_units, n_obs)
+    u_qini_mat <- matrix(u_qini, ncol = 1L)
 
     st_q <- .margotrs_het_status_vec(sc, g_units, base_available = base_avail)
-    lev_q <- .margotrs_leverage_mat(matrix(u_qini, ncol = 1L), if (st_q$available[[1L]]) g_units else 0L)
-    w_q <- .margotrs_wald_vec(psi_hat, matrix(u_qini, ncol = 1L), g_units, z, st_q$available, omit_p_value = FALSE)
+    lev_q <- .margotrs_leverage_mat(u_qini_mat, if (st_q$available[[1L]]) g_units else 0L)
+    w_q <- .margotrs_wald_vec(psi_hat, u_qini_mat, g_units, z, st_q$available, omit_p_value = FALSE)
+    st_q <- .margotrs_apply_zero_se(st_q, w_q)
 
     qini_df <- data.frame(
       estimate = psi_hat, std_error = w_q$se[[1L]], conf_level = conf_level,
@@ -902,7 +1140,7 @@ margotrs_targeting.default <- function(
   cl_min_s[rev(cl_ord)] <- rev(s_ord)
 
   m_q <- length(q)
-  if (is.null(fixed_cuts)) {
+  if (is.null(fixed_cuts_pri)) {
     # Descriptive evaluation-quantile curve with exact fractional boundary weight allocation
     p_desc <- rev(p_g)
     py_desc <- rev(py_g)
@@ -941,8 +1179,9 @@ margotrs_targeting.default <- function(
         n_cl_out[[m]] <- as.integer(sum(cl_max_s >= cut_out[[m]]))
       }
     }
+    cut_report <- if (flip_score) -cut_out else cut_out
     toc_df <- data.frame(
-      q = q, cutpoint = cut_out, cutpoint_source = rep(cut_source, m_q),
+      q = q, cutpoint = cut_report, cutpoint_source = rep(cut_source, m_q),
       treated_share = share_out, n_treated = n_trt_out, n_treated_clusters = n_cl_out,
       toc = toc_out, toc_std_error = rep(NA_real_, m_q),
       toc_ci_low = rep(NA_real_, m_q), toc_ci_high = rep(NA_real_, m_q),
@@ -952,8 +1191,12 @@ margotrs_targeting.default <- function(
       qini_band_low = rep(NA_real_, m_q), qini_band_high = rep(NA_real_, m_q),
       interval_type = rep("descriptive_evaluation_quantile", m_q),
       interval_status = rep("unavailable", m_q),
+      toc_interval_status = rep("unavailable", m_q),
+      qini_interval_status = rep("unavailable", m_q),
       engine_interval_status = rep(sc$engine_interval_status, m_q),
       unavailable_reasons = rep("evaluation_quantile_cutpoints", m_q),
+      toc_unavailable_reasons = rep("evaluation_quantile_cutpoints", m_q),
+      qini_unavailable_reasons = rep("evaluation_quantile_cutpoints", m_q),
       toc_max_unit_variance_share = rep(NA_real_, m_q),
       max_unit_variance_share = rep(NA_real_, m_q),
       toc_top_1pct_variance_share = rep(NA_real_, m_q),
@@ -987,7 +1230,7 @@ margotrs_targeting.default <- function(
     psi_qini_list <- list()
 
     for (m in seq_len(m_q)) {
-      tm <- fixed_cuts[[m]]
+      tm <- fixed_cuts_pri[[m]]
       if (is.infinite(tm) && tm < 0) {
         n_trt_out[[m]] <- as.integer(n_obs)
         share_out[[m]] <- 1.0
@@ -1018,14 +1261,17 @@ margotrs_targeting.default <- function(
         special_reason[[m]] <- "full_cohort_tier"
       } else {
         A <- as.numeric(in_tm)
-        mu_A <- sum(w_share[in_tm] * S[in_tm]) / p_m
-        toc_m <- mu_A - theta_hat
+        # Compute toc_m from centred y so constant scores produce exact 0 without dust
+        toc_m <- sum(w_share[in_tm] * y[in_tm]) / p_m
+        mu_A <- theta_B + toc_m
         qini_m <- p_m * toc_m
         toc_out[[m]] <- toc_m
         qini_ord_out[[m]] <- qini_m
         active_cols <- c(active_cols, m)
-        psi_toc_list[[length(psi_toc_list) + 1L]] <- w_share * ((A / p_m) * (S - mu_A) - y)
-        psi_qini_list[[length(psi_qini_list) + 1L]] <- w_share * ((A - p_m) * y - qini_m)
+        d_ba <- numeric(n_obs)
+        d_ba[in_tm] <- .margotrs_center_num(y[in_tm], toc_m)
+        psi_toc_list[[length(psi_toc_list) + 1L]] <- w_share * ((d_ba / p_m) - y)
+        psi_qini_list[[length(psi_qini_list) + 1L]] <- w_share * .margotrs_center_num((A - p_m) * y, qini_m)
       }
     }
     if (length(active_cols) > 0L) {
@@ -1046,21 +1292,24 @@ margotrs_targeting.default <- function(
     }
     w_toc <- .margotrs_wald_vec(toc_out, U_toc_mat, g_units, z, st_t$available, omit_p_value = TRUE)
     w_qo <- .margotrs_wald_vec(qini_ord_out, U_qini_mat, g_units, z, st_t$available, omit_p_value = TRUE)
-    lev_toc <- .margotrs_leverage_mat(U_toc_mat, ifelse(st_t$available, g_units, 0L))
-    lev_qo <- .margotrs_leverage_mat(U_qini_mat, ifelse(st_t$available, g_units, 0L))
+    st_toc <- .margotrs_apply_zero_se(st_t, w_toc)
+    st_qo <- .margotrs_apply_zero_se(st_t, w_qo)
+    st_comb <- .margotrs_apply_zero_se(st_t, list(zero_se = w_toc$zero_se | w_qo$zero_se))
+    lev_toc <- .margotrs_leverage_mat(U_toc_mat, ifelse(st_toc$available, g_units, 0L))
+    lev_qo <- .margotrs_leverage_mat(U_qini_mat, ifelse(st_qo$available, g_units, 0L))
     band_toc <- .margotrs_sup_t_band(
-      toc_out, w_toc$se, st_t$available, st_t$status, conf_level,
+      toc_out, w_toc$se, st_toc$available, st_toc$status, conf_level,
       band_draws = band_draws, band_seed = band_seed, U_mat = U_toc_mat,
-      reasons = st_t$reasons
+      reasons = st_toc$reasons
     )
     band_qo <- .margotrs_sup_t_band(
-      qini_ord_out, w_qo$se, st_t$available, st_t$status, conf_level,
+      qini_ord_out, w_qo$se, st_qo$available, st_qo$status, conf_level,
       band_draws = band_draws, band_seed = band_seed, U_mat = U_qini_mat,
-      reasons = st_t$reasons
+      reasons = st_qo$reasons
     )
 
     toc_df <- data.frame(
-      q = q, cutpoint = fixed_cuts, cutpoint_source = rep(cut_source, m_q),
+      q = q, cutpoint = report_cuts, cutpoint_source = rep(cut_source, m_q),
       treated_share = share_out, n_treated = n_trt_out, n_treated_clusters = n_cl_out,
       toc = toc_out, toc_std_error = w_toc$se,
       toc_ci_low = w_toc$ci_low, toc_ci_high = w_toc$ci_high,
@@ -1069,9 +1318,13 @@ margotrs_targeting.default <- function(
       qini_ci_low = w_qo$ci_low, qini_ci_high = w_qo$ci_high,
       qini_band_low = band_qo$band_low, qini_band_high = band_qo$band_high,
       interval_type = rep("pointwise_fixed_tier", m_q),
-      interval_status = st_t$status,
+      interval_status = st_comb$status,
+      toc_interval_status = st_toc$status,
+      qini_interval_status = st_qo$status,
       engine_interval_status = rep(sc$engine_interval_status, m_q),
-      unavailable_reasons = st_t$reasons,
+      unavailable_reasons = st_comb$reasons,
+      toc_unavailable_reasons = st_toc$reasons,
+      qini_unavailable_reasons = st_qo$reasons,
       # unprefixed shares retain their historical Qini meaning
       toc_max_unit_variance_share = lev_toc$max_unit_variance_share,
       max_unit_variance_share = lev_qo$max_unit_variance_share,
@@ -1095,15 +1348,15 @@ margotrs_targeting.default <- function(
   }
 
   # 3. BLP calibration slope (invariant to constant shift; never uses sample-centred intercept SE)
+  s_mean_orig <- sum(w_share * s_orig)
   s_mean <- sum(w_share * s)
   s_cent <- s - s_mean
   s_var <- sum(w_share * s_cent * s_cent)
-  is_outcome_scale <- identical(score_scale, "outcome")
 
   mpe_est <- NA_real_; mpe_se <- NA_real_; mpe_lo <- NA_real_; mpe_hi <- NA_real_
   if (is_outcome_scale) {
-    mpe_est <- theta_hat - s_mean
-    u_mpe <- .margotrs_cluster_sum(w_share * ((S - s) - mpe_est), cl_int, g_units, n_obs)
+    mpe_est <- theta_hat - s_mean_orig
+    u_mpe <- .margotrs_cluster_sum(w_share * .margotrs_center_num(S - s_orig, mpe_est), cl_int, g_units, n_obs)
     st_mpe <- .margotrs_het_status_vec(sc, g_units, base_available = base_avail)
     w_mpe <- .margotrs_wald_vec(mpe_est, matrix(u_mpe, ncol = 1L), g_units, z, st_mpe$available, omit_p_value = TRUE)
     mpe_se <- w_mpe$se[[1L]]; mpe_lo <- w_mpe$ci_low[[1L]]; mpe_hi <- w_mpe$ci_high[[1L]]
@@ -1113,6 +1366,7 @@ margotrs_targeting.default <- function(
   p_zero <- NA_real_; p_one <- NA_real_
   cal_status <- "unavailable"; cal_reason <- NA_character_
   cal_lev <- list(max_unit_variance_share = NA_real_, top_1pct_variance_share = NA_real_, variance_n_eff = NA_real_)
+  u_slope_mat <- NULL
 
   if (k_dist < 2L || !is.finite(s_var) || s_var <= 0) {
     cal_reason <- "constant_priority_score"
@@ -1120,27 +1374,24 @@ margotrs_targeting.default <- function(
     sd_s <- sqrt(s_var)
     B_blp <- cbind(intercept = rep(1.0, n_obs), score = s_cent / sd_s)
     proj_blp <- tryCatch(
-      .margotrs_cluster_project(B_blp, S, aligned$weight, cl_int),
+      .margotrs_cluster_project(B_blp, B, w_share, cl_int),
       error = function(e) NULL
     )
     if (is.null(proj_blp)) {
       cal_reason <- "ill_conditioned_score_design"
     } else {
       slope_est <- unname(proj_blp$coef[["score"]]) / sd_s
-      u_slope <- matrix(proj_blp$U_scaled[, 2L] / sd_s, ncol = 1L)
+      u_slope_mat <- matrix(proj_blp$U_scaled[, 2L] / sd_s, ncol = 1L)
       st_s <- .margotrs_het_status_vec(sc, g_units, base_available = base_avail)
+      w_s <- .margotrs_wald_vec(slope_est, u_slope_mat, g_units, z, st_s$available, omit_p_value = FALSE)
+      st_s <- .margotrs_apply_zero_se(st_s, w_s)
       cal_status <- st_s$status[[1L]]; cal_reason <- st_s$reasons[[1L]]
-      w_s <- .margotrs_wald_vec(slope_est, u_slope, g_units, z, st_s$available, omit_p_value = FALSE)
       slope_se <- w_s$se[[1L]]; slope_lo <- w_s$ci_low[[1L]]; slope_hi <- w_s$ci_high[[1L]]
       p_zero <- w_s$p_value[[1L]]
-      if (is_outcome_scale && isTRUE(st_s$available[[1L]])) {
-        p_one <- if (slope_se == 0) {
-          if (slope_est == 1.0) 1.0 else 0.0
-        } else {
-          2 * stats::pnorm(abs(slope_est - 1.0) / slope_se, lower.tail = FALSE)
-        }
+      if (is_outcome_scale && isTRUE(st_s$available[[1L]]) && is.finite(slope_se) && slope_se > 0) {
+        p_one <- 2 * stats::pnorm(abs(slope_est - 1.0) / slope_se, lower.tail = FALSE)
       }
-      lev_s <- .margotrs_leverage_mat(u_slope, if (st_s$available[[1L]]) g_units else 0L)
+      lev_s <- .margotrs_leverage_mat(u_slope_mat, if (st_s$available[[1L]]) g_units else 0L)
       cal_lev <- list(
         max_unit_variance_share = lev_s$max_unit_variance_share[[1L]],
         top_1pct_variance_share = lev_s$top_1pct_variance_share[[1L]],
@@ -1154,8 +1405,8 @@ margotrs_targeting.default <- function(
     slope_ci_low = slope_lo, slope_ci_high = slope_hi,
     p_value_zero = p_zero, p_value_one = p_one,
     marginal_ate = theta_hat,
-    marginal_ate_std_error = if (base_avail) aligned$reconciliation$marginal_se else NA_real_,
-    score_mean = s_mean, score_variance = s_var,
+    marginal_ate_std_error = if (base_avail && missing_n == 0L) aligned$reconciliation$marginal_se else NA_real_,
+    score_mean = s_mean_orig, score_variance = s_var,
     mean_prediction_error = mpe_est, mpe_std_error = mpe_se,
     mpe_ci_low = mpe_lo, mpe_ci_high = mpe_hi,
     interval_type = "pointwise_blp_slope", interval_status = cal_status,
@@ -1169,6 +1420,7 @@ margotrs_targeting.default <- function(
   )
 
   # 4. Held-out weighted MSPE reduction vs constant predictor (positive favours score)
+  u_mspe_mat <- NULL
   if (is_outcome_scale) {
     if (!is.null(reference_constant)) {
       ref_c0 <- reference_constant
@@ -1180,8 +1432,8 @@ margotrs_targeting.default <- function(
       ref_c0 <- theta_hat
       ref_source <- "evaluation_ate"
     }
-    D_mspe <- (s - ref_c0) * (2.0 * S - s - ref_c0)
-    if (all(s == ref_c0)) {
+    D_mspe <- (s_orig - ref_c0) * (2.0 * S - s_orig - ref_c0)
+    if (all(s_orig == ref_c0)) {
       mspe_df <- data.frame(
         estimate = 0.0, std_error = NA_real_, conf_level = conf_level,
         ci_low = NA_real_, ci_high = NA_real_, p_value = NA_real_,
@@ -1193,7 +1445,7 @@ margotrs_targeting.default <- function(
         variance_n_eff = NA_real_, trim = sc$trim, trim_scope = sc$trim_scope,
         stringsAsFactors = FALSE
       )
-    } else if (identical(ref_source, "evaluation_ate") && all(s == s[[1L]])) {
+    } else if (identical(ref_source, "evaluation_ate") && all(s_orig == s_orig[[1L]])) {
       # For a constant predictor s == k against the estimated evaluation ATE,
       # MSPE_red(theta_hat) = -(theta_hat - k)^2 has vanishing first-order IF at k == theta.
       est_m <- sum(w_share * D_mspe)
@@ -1210,10 +1462,11 @@ margotrs_targeting.default <- function(
       )
     } else {
       est_m <- sum(w_share * D_mspe)
-      u_m <- matrix(.margotrs_cluster_sum(w_share * (D_mspe - est_m), cl_int, g_units, n_obs), ncol = 1L)
+      u_mspe_mat <- matrix(.margotrs_cluster_sum(w_share * .margotrs_center_num(D_mspe, est_m), cl_int, g_units, n_obs), ncol = 1L)
       st_m <- .margotrs_het_status_vec(sc, g_units, base_available = base_avail)
-      lev_m <- .margotrs_leverage_mat(u_m, if (st_m$available[[1L]]) g_units else 0L)
-      w_m <- .margotrs_wald_vec(est_m, u_m, g_units, z, st_m$available, omit_p_value = FALSE)
+      lev_m <- .margotrs_leverage_mat(u_mspe_mat, if (st_m$available[[1L]]) g_units else 0L)
+      w_m <- .margotrs_wald_vec(est_m, u_mspe_mat, g_units, z, st_m$available, omit_p_value = FALSE)
+      st_m <- .margotrs_apply_zero_se(st_m, w_m)
       mspe_df <- data.frame(
         estimate = est_m, std_error = w_m$se[[1L]], conf_level = conf_level,
         ci_low = w_m$ci_low[[1L]], ci_high = w_m$ci_high[[1L]], p_value = w_m$p_value[[1L]],
@@ -1233,7 +1486,37 @@ margotrs_targeting.default <- function(
     mspe_df <- NULL
   }
 
-  marg_lev <- .margotrs_marginal_leverage(aligned, base_avail)
+  top_lev_parts <- list()
+  if (base_avail) {
+    if (!is.null(u_qini_mat) && !identical(qini_df$interval_status[[1L]], "unavailable")) {
+      top_lev_parts[[length(top_lev_parts) + 1L]] <- .margotrs_top_leverage_units(
+        u_qini_mat, cl_int, cl_id_use, "qini", section = "qini"
+      )
+    }
+    if (!is.null(u_slope_mat) && !identical(cal_status, "unavailable")) {
+      top_lev_parts[[length(top_lev_parts) + 1L]] <- .margotrs_top_leverage_units(
+        u_slope_mat, cl_int, cl_id_use, "blp_slope", section = "calibration"
+      )
+    }
+    if (!is.null(u_mspe_mat) && !is.null(mspe_df) && !identical(mspe_df$interval_status[[1L]], "unavailable")) {
+      top_lev_parts[[length(top_lev_parts) + 1L]] <- .margotrs_top_leverage_units(
+        u_mspe_mat, cl_int, cl_id_use, "mspe_reduction", section = "mspe_reduction"
+      )
+    }
+  }
+  top_lev_df <- .margotrs_bind_top_leverage(top_lev_parts)
+
+  if (missing_n > 0L) {
+    u_marg_sub <- .margotrs_cluster_sum(w_share * .margotrs_center_num(S, theta_hat), cl_int, g_units, n_obs)
+    lev_m_sub <- .margotrs_leverage_mat(matrix(u_marg_sub, ncol = 1L), if (base_avail) g_units else 0L)
+    marg_lev <- list(
+      max_unit_variance_share = lev_m_sub$max_unit_variance_share[[1L]],
+      top_1pct_variance_share = lev_m_sub$top_1pct_variance_share[[1L]],
+      variance_n_eff = lev_m_sub$variance_n_eff[[1L]]
+    )
+  } else {
+    marg_lev <- .margotrs_marginal_leverage(aligned, base_avail)
+  }
 
   structure(
     list(
@@ -1243,10 +1526,16 @@ margotrs_targeting.default <- function(
       calibration = calibration_df,
       mspe_reduction = mspe_df,
       marginal_leverage = marg_lev,
+      top_leverage_units = top_lev_df,
       reconciliation = c(aligned$reconciliation, list(
-        n_participants = as.integer(n_obs),
-        independent_units = as.integer(g_units),
-        sampling_unit = sc$sampling_unit
+        n_participants = as.integer(n_full),
+        n_complete = as.integer(n_obs),
+        independent_units = as.integer(aligned$n_clusters),
+        complete_units = as.integer(g_units),
+        complete_marginal_estimate = theta_hat,
+        sampling_unit = sc$sampling_unit,
+        missing_score_n = missing_n,
+        missing_score_weight_share = missing_w_share
       )),
       metadata = list(
         outcome = sc$outcome,
@@ -1256,9 +1545,11 @@ margotrs_targeting.default <- function(
         reference = sc$reference,
         score = score,
         score_scale = score_scale,
+        direction = direction,
+        na_action = na_action,
         cutpoint_source = cut_source,
         reference_source = ref_source,
-        conditioning = if (is.null(fixed_cuts)) "fixed_priority_score" else "fixed_priority_score_and_cutpoints",
+        conditioning = if (is.null(fixed_cuts_pri)) "fixed_priority_score" else "fixed_priority_score_and_cutpoints",
         disjointness = disj$disjointness,
         trim = sc$trim,
         trim_scope = sc$trim_scope,
@@ -1278,11 +1569,21 @@ margotrs_targeting.default <- function(
 #' @export
 print.margotrs_targeting <- function(x, ...) {
   m <- x$metadata
-  cat("margotrs held-out targeting evaluation (", m$policy, " vs ", m$reference,
-      " / ", m$outcome, " by ", m$score, ", scale = ", m$score_scale, ")\n", sep = "")
+  hdr <- if (identical(m$disjointness, "verified_ids_clusters")) {
+    "margotrs held-out targeting evaluation"
+  } else {
+    "margotrs targeting evaluation"
+  }
+  dir_txt <- if (identical(m$direction, "lower")) ", direction = lower" else ""
+  cat(hdr, " (", m$policy, " vs ", m$reference,
+      " / ", m$outcome, " by ", m$score, ", scale = ", m$score_scale, dir_txt, ")\n", sep = "")
+  miss_txt <- if (!is.null(x$reconciliation$missing_score_n) && x$reconciliation$missing_score_n > 0L) {
+    paste0("  omitted_na = ", x$reconciliation$missing_score_n,
+           " (complete n = ", x$reconciliation$n_complete, ", units = ", x$reconciliation$complete_units, ")")
+  } else ""
   cat("  n = ", x$reconciliation$n_participants, "  units = ", x$reconciliation$independent_units,
       " (", x$reconciliation$sampling_unit, ")  disjointness = ", m$disjointness,
-      "  cutpoints = ", m$cutpoint_source, "\n", sep = "")
+      "  cutpoints = ", m$cutpoint_source, miss_txt, "\n", sep = "")
   q1 <- x$qini
   cat("  Qini area: ", format(q1$estimate, digits = 5L),
       if (is.finite(q1$std_error)) paste0(" (SE ", format(q1$std_error, digits = 4L), ", p = ", format(q1$p_value, digits = 4L), ")") else "",

@@ -1,26 +1,31 @@
 # Base-R diagnostic plot methods for LMTP and discrete-time survival fit objects.
-# Uses only base graphics and grDevices (zero third-party plotting dependencies).
+# Uses only base graphics and grDevices (zero third-party plotting dependencies)
+# in a unified minimal monochrome (Tufte) visual grammar shared with heterogeneity plots.
 
-.margotrs_fit_palette <- function(n) {
-  rep_len(c("#1f4e79", "#2a9d8f", "#c0392b", "#d97706", "#6b4c9a", "#3d5a80"), n)
+.margotrs_fit_inks <- function(n) {
+  rep_len(c("#111111", "#444444", "#111111", "#444444", "#111111", "#444444"), n)
 }
 
 .margotrs_plot_caption <- function(notes, pal) {
   if (length(notes)) {
-    graphics::mtext(paste(notes, collapse = " | "), side = 3L, line = 0.35, cex = 0.78, col = pal$muted)
+    graphics::mtext(paste(notes, collapse = " | "), side = 3L, line = 0.35, cex = 0.76, col = pal$muted)
   }
   invisible(NULL)
 }
 
 .margotrs_draw_ci_point <- function(est, lo, hi, y, col, pch = 19L, ci_avail = TRUE,
-                                    show_ci = TRUE, approx = FALSE, lwd = 2.2, cex = 1.1) {
+                                    show_ci = TRUE, approx = FALSE, lwd = 1.8, cex = 1.0) {
   if (isTRUE(ci_avail)) {
     if (isTRUE(show_ci)) {
       graphics::segments(lo, y, hi, y, col = col, lwd = lwd, lty = if (isTRUE(approx)) 2L else 1L)
     }
-    graphics::points(est, y, pch = pch, col = col, cex = cex)
+    if (isTRUE(approx)) {
+      graphics::points(est, y, pch = 21L, col = col, bg = "white", cex = cex)
+    } else {
+      graphics::points(est, y, pch = pch, col = col, cex = cex)
+    }
   } else {
-    graphics::points(est, y, pch = 1L, col = col, cex = cex, lwd = 1.6)
+    graphics::points(est, y, pch = 4L, col = col, cex = cex, lwd = 1.3)
   }
   invisible(NULL)
 }
@@ -34,14 +39,13 @@
   if (hi <= lo) c(0.0, 1.0) else c(lo, hi)
 }
 
-.margotrs_draw_curve_ribbon <- function(x, lo, hi, fill_col, line_col, approx = FALSE) {
-  .margotrs_plot_ribbon(x, lo, hi, col = fill_col, seg_col = line_col)
-  if (isTRUE(approx)) {
-    ok <- is.finite(x) & is.finite(lo) & is.finite(hi)
-    if (sum(ok) >= 2L) {
-      graphics::lines(x[ok], lo[ok], col = line_col, lty = 2L, lwd = 0.9)
-      graphics::lines(x[ok], hi[ok], col = line_col, lty = 2L, lwd = 0.9)
-    }
+.margotrs_draw_curve_ribbon <- function(x, lo, hi, fill_col, line_col, approx = FALSE, outline_only = FALSE) {
+  if (isTRUE(outline_only)) {
+    .margotrs_plot_band_outline(x, lo, hi, col = line_col, lty = if (isTRUE(approx)) 2L else 3L, lwd = 0.9)
+  } else {
+    .margotrs_plot_ribbon(x, lo, hi, col = fill_col, seg_col = line_col, seg_lwd = 1.8,
+                          approx = if (isTRUE(approx)) rep(TRUE, length(x)) else NULL,
+                          border_col = if (isTRUE(approx)) line_col else NULL, border_lty = 2L)
   }
   invisible(NULL)
 }
@@ -133,9 +137,9 @@ plot.margotrs_fit <- function(
 
   n_out <- length(outcomes)
   n_pol <- length(pols)
-  cols <- .margotrs_fit_palette(n_pol)
+  cols <- .margotrs_fit_inks(n_pol)
   pal <- .margotrs_plot_palette()
-  pchs <- rep_len(c(19L, 17L, 15L, 18L), n_pol)
+  pchs <- rep_len(c(19L, 15L, 17L, 18L, 8L, 3L), n_pol)
 
   # Top-to-bottom within-outcome dodging matches legend order left-to-right.
   offsets <- if (n_pol == 1L) 0.0 else seq(0.20, -0.20, length.out = n_pol)
@@ -170,7 +174,7 @@ plot.margotrs_fit <- function(
 
   max_lbl <- max(nchar(outcomes, type = "width"), 4L)
   left_mar <- min(14.0, max(5.2, 2.2 + 0.48 * max_lbl))
-  op <- graphics::par(mar = c(4.6, left_mar, 3.6, 1.4))
+  op <- graphics::par(mar = c(4.6, left_mar, 3.6, 1.4), tcl = -0.25)
   on.exit(graphics::par(op), add = TRUE)
 
   top_pad <- if (n_pol > 1L) 1.05 else 0.55
@@ -178,14 +182,13 @@ plot.margotrs_fit <- function(
     NA, NA,
     xlim = xlim, ylim = c(0.45, n_out + top_pad),
     xlab = xlab, ylab = "", main = main,
-    yaxt = "n", bty = "l", ...
+    yaxt = "n", bty = "n", ...
   )
-  graphics::grid(nx = NULL, ny = NA, col = pal$grid, lty = 1L)
-  graphics::abline(h = seq_len(n_out), col = pal$grid, lty = 3L)
+  graphics::axis(1L, lwd = 0.7, col = pal$primary)
   if (isTRUE(show_zero) && is.finite(ref_val)) {
-    graphics::abline(v = ref_val, col = pal$ref, lty = 2L, lwd = 1.2)
+    graphics::abline(v = ref_val, col = pal$ref, lty = 1L, lwd = 0.6)
   }
-  graphics::axis(2L, at = seq_len(n_out), labels = outcomes, las = 1L)
+  graphics::axis(2L, at = seq_len(n_out), labels = outcomes, las = 1L, tick = FALSE, lwd = 0)
 
   has_approx <- any(ci_avail & st_vec == "approximate_binding_trim")
   has_unavail <- any(!ci_avail)
@@ -196,19 +199,19 @@ plot.margotrs_fit <- function(
       y = y_pos[[i]], col = cols[[p_idx]], pch = pchs[[p_idx]],
       ci_avail = ci_avail[[i]], show_ci = TRUE,
       approx = identical(st_vec[[i]], "approximate_binding_trim"),
-      lwd = 2.0, cex = 1.05
+      lwd = 1.8, cex = 1.0
     )
   }
 
   if (n_pol > 1L) {
     graphics::legend(
-      "top", legend = pols, col = cols, pch = pchs, lwd = 2.0,
-      horiz = TRUE, bty = "n", cex = 0.85
+      "top", legend = pols, col = cols, pch = pchs, lwd = 1.8,
+      horiz = TRUE, bty = "n", cex = 0.82
     )
   }
   notes <- c(
-    if (has_approx) "dashed CI: approximate_binding_trim",
-    if (has_unavail) "open circle: interval unavailable",
+    if (has_approx) "hollow + dashed: approximate_binding_trim",
+    if (has_unavail) "x: interval unavailable",
     if (n_dropped > 0L) sprintf("%d non-finite row(s) omitted", n_dropped)
   )
   .margotrs_plot_caption(notes, pal)
@@ -288,8 +291,7 @@ plot.margotrs_lmtp_survival_fit <- function(
   }
 
   pal <- .margotrs_plot_palette()
-  ref_col <- "#2a9d8f"
-  ref_fill <- grDevices::adjustcolor(ref_col, alpha.f = 0.16)
+  ref_col <- pal$secondary
   pol_lbl <- as.character(.margotrs_or(x$metadata$policy, if (paired) "shift" else "policy"))
   ref_lbl <- as.character(.margotrs_or(x$metadata$reference, if (paired) "natural" else NA_character_))
 
@@ -297,7 +299,7 @@ plot.margotrs_lmtp_survival_fit <- function(
   is_approx <- identical(st, "approximate_binding_trim") || isTRUE(x$diagnostics$trim_binding_warning)
   is_unavail <- identical(st, "unavailable")
   note_parts <- c(
-    if (is_approx) "dashed CI: approximate_binding_trim",
+    if (is_approx) "dashed: approximate_binding_trim",
     if (is_unavail) "intervals: unavailable"
   )
 
@@ -321,19 +323,19 @@ plot.margotrs_lmtp_survival_fit <- function(
       graphics::plot(
         NA, NA, xlim = x_lim, ylim = c(0.5, nrow(rows) + 0.5),
         xlab = panel_xlab, ylab = "", main = panel_main,
-        yaxt = "n", bty = "l", ...
+        yaxt = "n", bty = "n", ...
       )
-      graphics::grid(nx = NULL, ny = NA, col = pal$grid, lty = 1L)
+      graphics::axis(1L, lwd = 0.7, col = pal$primary)
       if (isTRUE(null_zero) && isTRUE(show_zero)) {
-        graphics::abline(v = 0.0, col = pal$ref, lty = 2L, lwd = 1.2)
+        graphics::abline(v = 0.0, col = pal$ref, lty = 1L, lwd = 0.6)
       }
-      graphics::axis(2L, at = seq_len(nrow(rows)), labels = labels, las = 1L)
+      graphics::axis(2L, at = seq_len(nrow(rows)), labels = labels, las = 1L, tick = FALSE, lwd = 0)
       for (i in seq_len(nrow(rows))) {
         .margotrs_draw_ci_point(
           est = rows$estimate[[i]], lo = rows$ci_low[[i]], hi = rows$ci_high[[i]],
           y = i, col = cols[[i]], pch = 19L,
           ci_avail = ci_avail[[i]], show_ci = show_ci, approx = is_approx,
-          lwd = 2.4, cex = 1.2
+          lwd = 2.0, cex = 1.05
         )
       }
       .margotrs_plot_caption(note_parts, pal)
@@ -399,7 +401,7 @@ plot.margotrs_lmtp_survival_fit <- function(
   }
   draw_ci <- isTRUE(show_ci) && identical(val_col, "estimate") && !is_unavail
 
-  op <- graphics::par(mar = c(4.6, 4.8, 3.6, 1.4))
+  op <- graphics::par(mar = c(4.6, 4.8, 3.6, 1.4), tcl = -0.25)
   on.exit(graphics::par(op), add = TRUE)
 
   if (identical(estimand, "difference")) {
@@ -417,16 +419,15 @@ plot.margotrs_lmtp_survival_fit <- function(
       xlab = xlab,
       ylab = .margotrs_or(ylab, "Cumulative incidence difference"),
       main = .margotrs_or(main, paste0("Risk difference: ", pol_lbl, " - ", ref_lbl)),
-      bty = "l", ...
+      bty = "l", las = 1L, ...
     )
     graphics::axis(1L, at = x_vals, labels = x_vals)
-    graphics::grid(col = pal$grid, lty = 1L)
-    if (isTRUE(show_zero)) graphics::abline(h = 0.0, col = pal$ref, lty = 2L, lwd = 1.2)
+    if (isTRUE(show_zero)) graphics::abline(h = 0.0, col = pal$ref, lty = 1L, lwd = 0.6)
     if (draw_ci) {
       .margotrs_draw_curve_ribbon(x_vals, sub$ci_low, sub$ci_high, pal$ci_fill, pal$primary, approx = is_approx)
     }
-    graphics::lines(x_vals, yv, col = pal$primary, lwd = 2.2)
-    graphics::points(x_vals, yv, pch = 19L, col = pal$primary, cex = 0.95)
+    graphics::lines(x_vals, yv, col = pal$primary, lwd = 1.6)
+    graphics::points(x_vals, yv, pch = if (is_approx) 21L else 19L, col = pal$primary, bg = "white", cex = 0.90)
     .margotrs_plot_caption(note_parts, pal)
     return(invisible(x))
   }
@@ -442,18 +443,18 @@ plot.margotrs_lmtp_survival_fit <- function(
     list(
       list(
         df = est_df[est_df$estimand == paste0(base_est, "_reference"), , drop = FALSE],
-        label = ref_lbl, col = ref_col, fill = ref_fill, lty = 2L, pch = 1L, lwd = 2.0
+        label = ref_lbl, col = ref_col, fill = NULL, outline_only = TRUE, lty = 2L, pch = 21L, lwd = 1.4
       ),
       list(
         df = est_df[est_df$estimand == paste0(base_est, "_shifted"), , drop = FALSE],
-        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, lty = 1L, pch = 19L, lwd = 2.3
+        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, outline_only = FALSE, lty = 1L, pch = 19L, lwd = 1.7
       )
     )
   } else {
     list(
       list(
         df = est_df[est_df$estimand == base_est, , drop = FALSE],
-        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, lty = 1L, pch = 19L, lwd = 2.3
+        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, outline_only = FALSE, lty = 1L, pch = 19L, lwd = 1.7
       )
     )
   }
@@ -482,25 +483,25 @@ plot.margotrs_lmtp_survival_fit <- function(
   graphics::plot(
     x_vals, curves[[length(curves)]]$y, type = "n", ylim = ylim, xaxt = "n",
     xlab = xlab, ylab = ylab, main = .margotrs_or(main, default_main),
-    bty = "l", ...
+    bty = "l", las = 1L, ...
   )
   graphics::axis(1L, at = x_vals, labels = x_vals)
-  graphics::grid(col = pal$grid, lty = 1L)
   if (draw_ci) {
     for (crv in curves) {
-      .margotrs_draw_curve_ribbon(x_vals, crv$df$ci_low, crv$df$ci_high, crv$fill, crv$col, approx = is_approx)
+      .margotrs_draw_curve_ribbon(x_vals, crv$df$ci_low, crv$df$ci_high, crv$fill, crv$col,
+                                  approx = is_approx, outline_only = isTRUE(crv$outline_only))
     }
   }
   for (crv in curves) {
     graphics::lines(x_vals, crv$y, col = crv$col, lwd = crv$lwd, lty = crv$lty)
-    graphics::points(x_vals, crv$y, pch = crv$pch, col = crv$col, cex = 0.95, lwd = if (crv$pch == 1L) 1.5 else 1.0)
+    graphics::points(x_vals, crv$y, pch = crv$pch, col = crv$col, bg = "white", cex = 0.90)
   }
   if (paired) {
     leg_pos <- if (identical(estimand, "cumulative_incidence")) "topleft" else "bottomleft"
     graphics::legend(
       leg_pos, legend = c(pol_lbl, ref_lbl),
-      col = c(pal$primary, ref_col), lty = c(1L, 2L), pch = c(19L, 1L),
-      lwd = c(2.3, 2.0), bty = "n", cex = 0.88
+      col = c(pal$primary, ref_col), lty = c(1L, 2L), pch = c(19L, 21L), pt.bg = c(pal$primary, "white"),
+      lwd = c(1.7, 1.4), bty = "n", cex = 0.84
     )
   }
   .margotrs_plot_caption(note_parts, pal)

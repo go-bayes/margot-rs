@@ -20,6 +20,54 @@ To verify the sequentially doubly robust (SDR) recursion and finite-cluster vari
 
 ## 2. Monte Carlo calibration
 
+### Baseline policy heterogeneity and held-out targeting (`v0.11.0`) {#heterogeneity-calibration-011}
+
+To test pointwise intervals, within-family simultaneous sup-$t$ bands, omnibus tests, and cluster-disjoint held-out targeting across continuous and survival endpoints, we ran a fixed simulation script committed prior to execution (`ffe5a69`, reproducible source and summaries in [`benchmarks/v0.11.0-het-calibration/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.11.0-het-calibration)). Every replicate used `five_fam_xbart` (`exposure_nonlinear`, `observation_nonlinear`), 5 outer folds, untrimmed weights (`trim = 1.0`), 5,000 sup-$t$ multiplier draws, and 300 clusters of 5 participants ($N = 1{,}500$; 150 clusters per half in cluster-disjoint development/evaluation splits). Exact population truths were computed from $N = 1{,}000{,}000$ independent counterfactual draws (integrating over longitudinal confounders and within-cluster correlation); spline truths are exact population weighted projections onto the fixed natural cubic spline basis over the nine-point grid, and held-out targeting and policy-value truths condition on each replicate's frozen development rule or score over an independent population of $200{,}000$.
+
+All 850 replicates completed with **zero failed fits, zero unavailable intervals, and zero approximate intervals** (`n_failed = 0`, `n_unavailable = 0`, `n_approximate = 0`). These numbers therefore assess `"nominal_fitted_score"` intervals in this one design family only; they do not cover trimmed, extrapolated, small-cluster, or degraded statuses, and applied coverage still depends on study design and nuisance-model fit.
+
+#### Pure null of heterogeneity ($R = 400$, constant contrast `0.5475` under nonlinear confounding and attrition)
+
+In this design, baseline outcomes, two-wave binary exposures, and informative attrition are all strongly nonlinearly confounded with cluster correlation, while the true `always_1` versus `always_0` contrast equals `0.5475` identically for every participant. To verify that the study detects miscalibration, we also included a deliberately invalid negative control fitting the exact same CATE score and binary rule **in-sample** on the evaluation split without cluster-disjointness:
+
+| Estimator / test (pure null, $R = 400$) | Metric | Rate (Wilson 95% MC CI) | SE / SD |
+|:--|:--|---:|---:|
+| Marginal ATE | 95% CI coverage | `95.0%` (`92.4%–96.7%`) | `0.985` |
+| Subgroups ($K = 4$, full cohort) | Simultaneous 95% sup-$t$ / omnibus Type I | `94.8%` (`92.1%–96.5%`) / `5.8%` (`3.9%–8.5%`) | `0.987` |
+| Subgroup pairwise contrasts ($6$ pairs) | Simultaneous 95% sup-$t$ | `94.5%` (`91.8%–96.3%`) | — |
+| Spline curve (`ns`, 9 grid points) | Simultaneous 95% sup-$t$ / constancy Type I | `94.5%` (`91.8%–96.3%`) / `6.0%` (`4.1%–8.8%`) | `0.984` |
+| Held-out Qini (150 eval clusters) | 95% CI coverage / Type I | `93.8%` (`90.9%–95.7%`) / `6.3%` (`4.3%–9.1%`) | `0.968` |
+| Held-out BLP calibration slope | 95% CI coverage / Type I | `94.8%` (`92.1%–96.5%`) / `5.3%` (`3.5%–7.9%`) | `0.918` |
+| Held-out fixed-cutpoint TOC / Qini | Simultaneous 95% sup-$t$ | `93.8%` (`90.9%–95.7%`) / `93.5%` (`90.6%–95.5%`) | — |
+| Held-out policy net value / between-leaf | 95% CI coverage / between-leaf Type I | `93.8%` (`90.9%–95.7%`) / `94.3%` (`91.5%–96.1%`), `5.8%` | `0.997` / `0.965` |
+| *Deliberately invalid in-sample score (negative control)* | *Qini / BLP / between-leaf Type I* | *`34.0%` (`29.5%–38.8%`) / `39.3%` (`34.6%–44.1%`) / `31.0%` (`26.7%–35.7%`)* | — |
+
+Mean coordinatewise pointwise coverage across the correlated subgroup and curve grids was `94.6%` (`subgroups`), `94.7%` (`contrasts`), `94.6%` (`ns` curve), `93.8%` (`TOC`), and `93.9%` (`Qini` ordinates). All five valid null tests stayed within their replicate-level Wilson intervals of `5%` (`5.3%–6.3%`, though every point estimate sat slightly above `5%` on these shared 400 cohorts), whereas evaluating an in-sample learned score inflated false positives six- to eight-fold (`31.0%–39.3%`).
+
+#### Nonlinear heterogeneity ($R = 300$) and discrete-time survival ($\tau = 4$, $R = 150$, screening resolution)
+
+| Regime & target | Replicate-level 95% coverage (Wilson 95% MC CI) | Mean pointwise cov.† | Power ($\alpha = 0.05$) | Bias | SE / SD |
+|:--|:--|---:|---:|---:|---:|
+| **Nonlinear het ($R = 300$):** Marginal ATE (`0.5022`) | `95.3%` (`92.3%–97.2%`) | — | — | `+0.0022` | `1.014` |
+| Subgroups ($K = 4$, `Q1 = -0.161` to `Q4 = +0.978`) | `93.0%` (`89.5%–95.4%`) sup-$t$ | `93.6%` | `100.0%` (omnibus) | `+0.0004` | `0.975` |
+| Subgroup pairwise contrasts ($6$ pairs) | `91.7%` (`88.0%–94.3%`) sup-$t$ | `93.4%` | — | — | — |
+| Spline curve (`ns`, 9 grid points) | `94.7%` (`91.5%–96.7%`) sup-$t$ | `94.2%` | `100.0%` (constancy) | `+0.0010` | `0.992` |
+| Held-out Qini / BLP slope (150 eval clusters) | `95.3%` (`92.3%–97.2%`) / `94.7%` (`91.5%–96.7%`) | — | `97.3%` / `96.3%` | `+0.0096` / `+0.0691` | `1.015` / `0.951` |
+| Held-out fixed-cutpoint TOC / Qini ordinates | `95.0%` (`91.9%–96.9%`) / `95.0%` (`91.9%–96.9%`) sup-$t$ | `95.4%` / `94.7%` | — | — | — |
+| Held-out policy net value / between-leaf | `93.7%` (`90.3%–95.9%`) / `93.7%` (`90.3%–95.9%`) | — | `91.3%` (leaf) | `+0.0115` / `+0.0487` | `0.952` / `0.973` |
+| **Survival $\tau = 4$ RMST ($R = 150$):** Subgroups ($K = 4$) | `94.0%` (`89.0%–96.8%`) sup-$t$ | `94.0%` | `95.3%` (omnibus) | `-0.0040` | `0.980` |
+| Survival $\tau = 4$ RMST: Spline curve (`ns`) | `96.0%` (`91.5%–98.2%`) sup-$t$ | `95.2%` | `96.0%` (constancy) | `-0.0049` | `1.000` |
+| **Survival $\tau = 4$ CIF(4) ($R = 150$):** Subgroups ($K = 4$) | `94.0%` (`89.0%–96.8%`) sup-$t$ | `95.3%` | `65.3%` (omnibus) | `+0.0035` | `0.977` |
+| Survival $\tau = 4$ CIF(4): Spline curve (`ns`) | `96.7%` (`92.4%–98.6%`) sup-$t$ | `96.0%` | `74.7%` (constancy) | `+0.0037` | `0.986` |
+| Survival CIF(4) held-out Qini (`direction = "lower"`) | `94.0%` (`89.0%–96.8%`) | — | `38.0%` | `+0.0014` | `0.914` |
+| Survival CIF(4) held-out between-leaf (`direction = "lower"`) | `91.3%` (`85.7%–94.9%`) | — | `29.3%` | `+0.0075` | `0.931` |
+
+*†Mean pointwise coverage averages across correlated coordinates within each replicate (4 subgroups, 6 contrasts, 9 curve grid points, or 3 non-full targeting tiers) and is reported descriptively without independent binomial Wilson intervals.*
+
+Two replicate-level Wilson intervals fell slightly below 95% in this design: nonlinear subgroup pairwise contrasts simultaneous sup-$t$ coverage (`91.7%`, `88.0%–94.3%`) and held-out CIF(4) between-leaf contrast coverage (`91.3%`, `85.7%–94.9%`, where mean SE ran 7% below empirical SD at 150 evaluation clusters, and held-out power was low at `29.3%–38.0%`). Under `nonlinear_het`, held-out Qini, BLP, and between-leaf estimates also showed modest positive finite-sample bias (`+0.0096`, `+0.0691`, `+0.0487`) while retaining `93.7%–95.3%` coverage. All other replicate-level coverage intervals included 95%, with SE/SD ratios between `0.914` and `1.015`.
+
+![Monochrome two-panel Monte Carlo heterogeneity calibration summary across 850 replicates: Panel A shows replicate-level 95% CI and simultaneous sup-t coverage with Wilson 95% intervals; Panel B compares pure-null Type I error under cluster-disjoint held-out and prespecified tests against the deliberately invalid in-sample negative control.](assets/fig_v011_het_calibration.png)
+
 ### How often do the intervals include the true difference? {#coverage-090}
 
 We used version 0.9.0 to estimate a known population difference. We compared two scenarios. Under the intervention, we increased each participant’s exposure by one level at each of two waves, up to level seven. Under the comparison condition, we left exposure unchanged. Exposure and outcomes depended on combinations of earlier characteristics. We used `trees_4fam` with five outer and five inner folds and kept the full weights. We used eight threads and seed 42 for each fit. The seeds for the simulated studies ran from 50100001 to 50100100 for milder loss and from 50200001 to 50200100 for heavier loss.

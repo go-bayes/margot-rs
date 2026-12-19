@@ -155,13 +155,15 @@
   policy_point, policy_se, reference_point, reference_se,
   imeta, is_partial, cohort_digest, fold_digest, cohort_design_digest,
   report, reference_report, fit_signature,
-  policy_definition = NA_character_, reference_definition = NA_character_
+  policy_definition = NA_character_, reference_definition = NA_character_,
+  survival_meta = NULL
 ) {
   structure(
     list(
       outcome = outcome, outcome_kind = outcome_kind, estimand = estimand,
       policy = policy, reference = reference, arm = arm_selected,
       policy_definition = policy_definition, reference_definition = reference_definition,
+      survival_meta = survival_meta,
       id = id, score = score, action_scores = action_scores, action_labels = action_labels,
       outer_membership = outer_membership, sampling_unit = sampling_unit,
       independent_units = independent_units, marginal_point = marginal_point,
@@ -366,6 +368,21 @@ margotrs_scores.character <- function(x, ..., bin = NULL) {
   invisible(NULL)
 }
 
+.margotrs_survival_policy_def <- function(fit, proj, arm_key) {
+  # Prefer canonical data-independent manifest policy definitions; legacy survival
+  # manifests without canonical definitions return NA so cross-version checks do not
+  # falsely reject identical policies.
+  if (identical(arm_key, "natural")) {
+    md <- fit$metadata$reference_definition
+  } else {
+    md <- fit$metadata$policy_definition
+  }
+  if (!is.null(md) && length(md) == 1L && !is.na(md) && nzchar(as.character(md))) {
+    return(as.character(md))
+  }
+  NA_character_
+}
+
 #' @rdname margotrs_scores
 #' @export
 margotrs_scores.margotrs_lmtp_survival_fit <- function(
@@ -467,8 +484,14 @@ margotrs_scores.margotrs_lmtp_survival_fit <- function(
     se <- .margotrs_scalar_num(arm_est$standard_error)
     om <- .margotrs_extract_outer_membership(ld$proj$outer_membership, sc$id)
     pol_lbl <- if (identical(arm, "natural")) ref_name else pol_name
-    pdesc <- ld$proj$policy_descriptions
-    pol_def <- if (!is.null(pdesc)) as.character(.margotrs_or(pdesc[[arm]], NA_character_)) else NA_character_
+    pol_def <- .margotrs_survival_policy_def(x, ld$proj, arm)
+    surv_meta <- list(
+      estimand = estimand,
+      horizon = if (is_linear) NA_integer_ else as.integer(target_h),
+      horizons = if (is_linear) as.integer(unlist(ld$proj$horizons)) else NULL,
+      interval_widths = if (is_linear) as.numeric(unlist(ld$proj$interval_widths)) else NULL,
+      has_competing = isTRUE(x$has_competing)
+    )
     imeta <- mk_imeta(ld, tgt$unavail, ld$proj)
     sig <- .margotrs_scalar_signature(list(
       report = ld$report, outcome = outcome_label, arm = arm,
@@ -482,7 +505,8 @@ margotrs_scores.margotrs_lmtp_survival_fit <- function(
       pt, se, "engine", pt, se, NA_real_, NA_real_,
       imeta, FALSE, as.character(ld$proj$cohort_digest), as.character(ld$proj$fold_digest),
       ld$cohort_design_digest, ld$report, NA_character_, sig,
-      policy_definition = pol_def, reference_definition = NA_character_
+      policy_definition = pol_def, reference_definition = NA_character_,
+      survival_meta = surv_meta
     ))
   }
 
@@ -521,9 +545,8 @@ margotrs_scores.margotrs_lmtp_survival_fit <- function(
     pol_se <- .margotrs_scalar_num(ta$shifted$standard_error)
     ref_se <- .margotrs_scalar_num(ta$natural$standard_error)
     ref_lbl <- ref_name; ref_rep <- la$report; dd <- la$cohort_design_digest
-    pdesc <- pa$policy_descriptions
-    pol_def <- if (!is.null(pdesc)) as.character(.margotrs_or(pdesc$shift, NA_character_)) else NA_character_
-    ref_def <- if (!is.null(pdesc)) as.character(.margotrs_or(pdesc$natural, NA_character_)) else NA_character_
+    pol_def <- .margotrs_survival_policy_def(x, pa, "shift")
+    ref_def <- .margotrs_survival_policy_def(x, pa, "natural")
   } else {
     if (!identical(isTRUE(x$has_competing), isTRUE(ref$has_competing))) {
       stop("cannot contrast survival scores with mismatched competing-event declarations", call. = FALSE)
@@ -597,10 +620,17 @@ margotrs_scores.margotrs_lmtp_survival_fit <- function(
     dd <- if (!is.na(la$cohort_design_digest)) la$cohort_design_digest else lb$cohort_design_digest
     arm_a_key <- if (paired_x) "shift" else "policy"
     arm_b_key <- if (identical(pb$estimation_mode, "survival_paired")) "shift" else "policy"
-    pol_def <- if (!is.null(pa$policy_descriptions)) as.character(.margotrs_or(pa$policy_descriptions[[arm_a_key]], NA_character_)) else NA_character_
-    ref_def <- if (!is.null(pb$policy_descriptions)) as.character(.margotrs_or(pb$policy_descriptions[[arm_b_key]], NA_character_)) else NA_character_
+    pol_def <- .margotrs_survival_policy_def(x, pa, arm_a_key)
+    ref_def <- .margotrs_survival_policy_def(ref, pb, arm_b_key)
   }
 
+  surv_meta <- list(
+    estimand = estimand,
+    horizon = if (is_linear) NA_integer_ else as.integer(target_h),
+    horizons = if (is_linear) as.integer(unlist(pa$horizons)) else NULL,
+    interval_widths = if (is_linear) as.numeric(unlist(pa$interval_widths)) else NULL,
+    has_competing = isTRUE(x$has_competing)
+  )
   action_mat <- cbind(control = ctrl, treated = trt)
   rownames(action_mat) <- sa$id
   sig <- .margotrs_scalar_signature(list(
@@ -616,7 +646,8 @@ margotrs_scores.margotrs_lmtp_survival_fit <- function(
     marg_pt, marg_se, marg_src, pol_pt, pol_se, ref_pt, ref_se,
     imeta, FALSE, as.character(pa$cohort_digest), as.character(pa$fold_digest),
     dd, la$report, ref_rep, sig,
-    policy_definition = pol_def, reference_definition = ref_def
+    policy_definition = pol_def, reference_definition = ref_def,
+    survival_meta = surv_meta
   )
 }
 
@@ -1049,6 +1080,10 @@ print.margotrs_scores <- function(x, ...) {
   bread <- 0.5 * (bread_piv[inv_piv, inv_piv, drop = FALSE] + t(bread_piv[inv_piv, inv_piv, drop = FALSE]))
 
   res <- y - drop(B %*% coef)
+  y_scale <- max(abs(y))
+  if (is.finite(y_scale) && y_scale > 0 && max(abs(res)) <= 1e-13 * y_scale) {
+    res[] <- 0.0
+  }
   T_mat <- rowsum(B * (w * res), cl, reorder = FALSE)
   g <- nrow(T_mat)
   U_scaled <- T_mat %*% bread
@@ -1140,14 +1175,131 @@ print.margotrs_scores <- function(x, ...) {
       }
     }
   }
-  ci_low <- ifelse(avail, est - z * se, NA_real_)
-  ci_high <- ifelse(avail, est + z * se, NA_real_)
+  zero_se <- avail & is.finite(se) & (se == 0 | (is.finite(est) & abs(est) > 0 & se <= 1e-13 * abs(est)))
+  if (any(zero_se)) se[zero_se] <- 0.0
+  eff_avail <- avail & is.finite(se) & se > 0
+  ci_low <- ifelse(eff_avail, est - z * se, NA_real_)
+  ci_high <- ifelse(eff_avail, est + z * se, NA_real_)
   if (isTRUE(omit_p_value)) {
     pval <- rep(NA_real_, length(est))
   } else {
-    pval <- ifelse(!avail, NA_real_, ifelse(se == 0, ifelse(est == 0, 1.0, 0.0), 2 * stats::pnorm(abs(est) / se, lower.tail = FALSE)))
+    pval <- ifelse(eff_avail, 2 * stats::pnorm(abs(est) / se, lower.tail = FALSE), NA_real_)
   }
-  list(se = unname(se), ci_low = unname(ci_low), ci_high = unname(ci_high), p_value = unname(pval))
+  list(se = unname(se), ci_low = unname(ci_low), ci_high = unname(ci_high),
+       p_value = unname(pval), zero_se = unname(zero_se))
+}
+
+.margotrs_center_num <- function(x, mu) {
+  d <- x - mu
+  sc <- max(abs(x))
+  if (is.finite(sc) && sc > 0 && max(abs(d)) <= 1e-13 * sc) d[] <- 0.0
+  d
+}
+
+.margotrs_apply_zero_se <- function(st, w) {
+  idx <- which(!is.na(w$zero_se) & w$zero_se)
+  if (length(idx) > 0L) {
+    st$available[idx] <- FALSE
+    st$status[idx] <- "unavailable"
+    for (j in idx) {
+      cur <- st$reasons[[j]]
+      st$reasons[[j]] <- if (is.na(cur) || !nzchar(cur)) {
+        "zero_standard_error"
+      } else if (grepl("zero_standard_error", cur, fixed = TRUE)) {
+        cur
+      } else {
+        paste(cur, "zero_standard_error", sep = "; ")
+      }
+    }
+  }
+  st
+}
+
+.margotrs_bind_top_leverage <- function(parts) {
+  if (!length(parts)) {
+    return(data.frame(
+      section = character(0), target = character(0), unit_id = character(0),
+      variance_share = numeric(0), stringsAsFactors = FALSE
+    ))
+  }
+  df <- do.call(rbind, parts)
+  rownames(df) <- NULL
+  df
+}
+
+.margotrs_top_leverage_units <- function(U_mat, cl_int, cluster_id, labels, section = NA_character_, top_n = 5L) {
+  if (!is.matrix(U_mat) || !nrow(U_mat) || !ncol(U_mat)) return(.margotrs_bind_top_leverage(list()))
+  u_map <- cluster_id[!duplicated(cl_int)]
+  u_keys <- cl_int[!duplicated(cl_int)]
+  rn <- rownames(U_mat)
+  row_units <- if (!is.null(rn) && length(rn) == nrow(U_mat)) {
+    u_map[match(as.integer(rn), u_keys)]
+  } else {
+    u_map[seq_len(nrow(U_mat))]
+  }
+  sec_vec <- if (length(section) == 1L) rep(as.character(section), ncol(U_mat)) else as.character(section)
+  out <- list()
+  for (j in seq_len(ncol(U_mat))) {
+    u <- U_mat[, j]
+    mx <- max(abs(u))
+    if (!is.finite(mx) || mx == 0) next
+    s2 <- (u / mx)^2
+    tot <- sum(s2)
+    if (!is.finite(tot) || tot <= 0) next
+    sh <- s2 / tot
+    ord <- order(sh, decreasing = TRUE)
+    take <- ord[seq_len(min(as.integer(top_n), length(ord)))]
+    take <- take[sh[take] > 0]
+    if (length(take)) {
+      out[[length(out) + 1L]] <- data.frame(
+        section = rep(sec_vec[[j]], length(take)),
+        target = rep(as.character(labels[[j]]), length(take)),
+        unit_id = as.character(row_units[take]),
+        variance_share = as.numeric(sh[take]),
+        stringsAsFactors = FALSE
+      )
+    }
+  }
+  .margotrs_bind_top_leverage(out)
+}
+
+.margotrs_subgroup_omnibus_test <- function(coef, U_scaled, g_units, sc, n_cl_g, base_avail) {
+  k <- length(coef)
+  null_label <- if (identical(sc$estimand, "policy_mean")) "equal_subgroup_policy_means" else "equal_subgroup_effects"
+  make_unavail <- function(reason) {
+    list(null_hypothesis = null_label, statistic = NA_real_, df = NA_integer_,
+         p_value = NA_real_, status = "unavailable", unavailable_reasons = reason)
+  }
+  min_cl <- if (length(n_cl_g)) min(n_cl_g) else 0L
+  if (!base_avail || g_units < 2L || min_cl < 2L) {
+    reasons <- unique(c(sc$interval_unavailable_reasons, if (min_cl < 2L) "causal_interval_unavailable_too_few_units"))
+    return(make_unavail(if (length(reasons)) paste(reasons, collapse = "; ") else "engine_interval_unavailable"))
+  }
+  if (k < 2L) return(make_unavail("fewer_than_two_subgroups"))
+  C_mat <- cbind(-1.0, diag(k - 1L))
+  delta <- drop(C_mat %*% coef)
+  # Form restriction influences directly to prevent catastrophic cancellation in C V C'
+  U_c <- U_scaled %*% t(C_mat)
+  u_scale <- max(abs(U_scaled))
+  for (j in seq_len(ncol(U_c))) {
+    col_mx <- max(abs(U_c[, j]))
+    if (!is.finite(col_mx) || (is.finite(u_scale) && u_scale > 0 && col_mx <= 1e-13 * u_scale) || col_mx == 0) {
+      return(make_unavail("singular_restriction_covariance"))
+    }
+  }
+  V_c <- (g_units / (g_units - 1)) * crossprod(U_c)
+  V_c <- 0.5 * (V_c + t(V_c))
+  if (any(!is.finite(V_c))) return(make_unavail("non_finite_restriction_covariance"))
+  eg <- eigen(V_c, symmetric = TRUE)
+  if (any(!is.finite(eg$values)) || max(eg$values) <= 0 || min(eg$values) <= 1e-12 * max(eg$values)) {
+    return(make_unavail("singular_restriction_covariance"))
+  }
+  stat <- sum((drop(crossprod(eg$vectors, delta))^2) / eg$values)
+  df <- as.integer(k - 1L)
+  st <- .margotrs_het_status_vec(sc, min_cl, base_available = base_avail)$status[[1L]]
+  list(null_hypothesis = null_label, statistic = stat, df = df,
+       p_value = stats::pchisq(stat, df = df, lower.tail = FALSE),
+       status = st, unavailable_reasons = NA_character_)
 }
 
 .margotrs_fmt_pct <- function(conf_level) {
@@ -1542,7 +1694,12 @@ print.margotrs_scores <- function(x, ...) {
 #'   bands (default `1L`); caller RNG state and normal cache are untouched.
 #'   Must be named.
 #' @return An object of class `"margotrs_subgroups"` containing `groups`,
-#'   `contrasts`, `vcov`, `simultaneous_band`, `reconciliation`, and `metadata`.
+#'   `contrasts`, `vcov`, `omnibus_test` (asymptotic cluster-robust Wald
+#'   \eqn{\chi^2_{K-1}} test of equal subgroup effects, without small-sample
+#'   correction when few units appear in a subgroup), `simultaneous_band`,
+#'   `top_leverage_units` (top variance-contributing units per estimate;
+#'   `unit_id` holds participant or cluster identifiers and must not be
+#'   published), `reconciliation`, and `metadata`.
 #' @examples
 #' \donttest{
 #' run_dir <- file.path(tempdir(), "margotrs-scores-run")
@@ -1630,6 +1787,7 @@ margotrs_subgroups.default <- function(
   lev_g <- .margotrs_leverage_mat(proj$U_scaled, n_cl_g)
   w_g <- .margotrs_wald_vec(unname(proj$coef), proj$U_scaled, g_units, z, st_g$available,
                             omit_p_value = identical(sc$estimand, "policy_mean"))
+  st_g <- .margotrs_apply_zero_se(st_g, w_g)
   band_g <- .margotrs_sup_t_band(
     unname(proj$coef), w_g$se, st_g$available, st_g$status, conf_level,
     band_draws = band_draws, band_seed = band_seed, U_mat = proj$U_scaled,
@@ -1668,6 +1826,7 @@ margotrs_subgroups.default <- function(
     st_c <- .margotrs_het_status_vec(sc, min_cl_c, base_available = base_avail)
     lev_c <- .margotrs_leverage_mat(U_con, ifelse(min_cl_c >= 2L, n_act_c, 0L))
     w_c <- .margotrs_wald_vec(est_con, U_con, g_units, z, st_c$available, omit_p_value = FALSE)
+    st_c <- .margotrs_apply_zero_se(st_c, w_c)
     band_c <- .margotrs_sup_t_band(
       unname(est_con), w_c$se, st_c$available, st_c$status, conf_level,
       band_draws = band_draws, band_seed = band_seed,
@@ -1711,6 +1870,28 @@ margotrs_subgroups.default <- function(
   vcov_out <- proj$vcov
   if (!base_avail) vcov_out[, ] <- NA_real_ else if (any(n_cl_g < 2L)) { bad <- which(n_cl_g < 2L); vcov_out[bad, ] <- NA_real_; vcov_out[, bad] <- NA_real_ }
 
+  omnibus <- .margotrs_subgroup_omnibus_test(unname(proj$coef), proj$U_scaled, g_units, sc, n_cl_g, base_avail)
+  top_lev_parts <- list()
+  if (base_avail) {
+    ok_g <- which(n_cl_g >= 2L)
+    if (length(ok_g)) {
+      top_lev_parts[[length(top_lev_parts) + 1L]] <- .margotrs_top_leverage_units(
+        proj$U_scaled[, ok_g, drop = FALSE], aligned$cluster, aligned$cluster_id,
+        obs_levels[ok_g], section = "group"
+      )
+    }
+    if (nr > 0L) {
+      ok_c <- which(min_cl_c >= 2L)
+      if (length(ok_c)) {
+        top_lev_parts[[length(top_lev_parts) + 1L]] <- .margotrs_top_leverage_units(
+          U_con[, ok_c, drop = FALSE], aligned$cluster, aligned$cluster_id,
+          rownames(L)[ok_c], section = "contrast"
+        )
+      }
+    }
+  }
+  top_lev_df <- .margotrs_bind_top_leverage(top_lev_parts)
+
   sim_band <- list(
     method = band_g$method,
     conf_level = conf_level,
@@ -1732,7 +1913,9 @@ margotrs_subgroups.default <- function(
   structure(
     list(
       groups = groups_df, contrasts = contrasts_df, vcov = vcov_out,
+      omnibus_test = omnibus,
       simultaneous_band = sim_band,
+      top_leverage_units = top_lev_df,
       reconciliation = c(aligned$reconciliation, list(
         weighted_group_mean = weighted_mean,
         decomposition_residual = weighted_mean - aligned$reconciliation$marginal_estimate,
@@ -1762,6 +1945,14 @@ print.margotrs_subgroups <- function(x, ...) {
   cat("  n = ", x$reconciliation$n_participants, "  units = ", x$reconciliation$independent_units,
       " (", x$reconciliation$sampling_unit, ")  trim = ", m$trim,
       "  verified = ", x$reconciliation$input_verified, "\n", sep = "")
+  ot <- x$omnibus_test
+  if (!is.null(ot) && is.finite(ot$statistic)) {
+    cat("  omnibus test (", ot$null_hypothesis, "): chi2(", ot$df, ") = ",
+        format(ot$statistic, digits = 4L), ", p = ", format(ot$p_value, digits = 4L),
+        " [", ot$status, "]\n", sep = "")
+  } else if (!is.null(ot)) {
+    cat("  omnibus test: unavailable (", ot$unavailable_reasons, ")\n", sep = "")
+  }
   sb <- x$simultaneous_band
   if (!is.null(sb) && is.finite(sb$groups_crit_value)) {
     cat("  simultaneous band (", sb$method, ", ", .margotrs_fmt_pct(sb$conf_level),
@@ -1928,9 +2119,15 @@ print.margotrs_subgroups <- function(x, ...) {
 #' @param band_seed Deterministic 32-bit integer seed for the simultaneous
 #'   sup-t band (default `1L`); caller RNG state and normal cache are untouched.
 #'   Must be named.
+#' @param na_action `"fail"` (default) refuses missing `modifier` values;
+#'   `"omit"` drops participants with missing (`NA`) `modifier` values after
+#'   full-cohort reconciliation and projects onto the complete-modifier
+#'   subpopulation. Must be named.
 #' @return An object of class `"margotrs_curve"` containing `grid`, `grid_vcov`,
 #'   `contrasts`, `coefficients`, `vcov`, `constancy_test`, `simultaneous_band`,
-#'   `condition_number`, `reconciliation`, and `metadata`.
+#'   `top_leverage_units` (top variance-contributing units per grid point and
+#'   contrast; `unit_id` holds participant or cluster identifiers and must not
+#'   be published), `condition_number`, `reconciliation`, and `metadata`.
 #' @examples
 #' \donttest{
 #' run_dir <- file.path(tempdir(), "margotrs-scores-run")
@@ -1960,9 +2157,10 @@ margotrs_curve.default <- function(
   outcome = NULL, policy = NULL, reference = NULL, ref = NULL, arm = NULL,
   conf_level = 0.95, allow_partial = FALSE, allow_degraded = FALSE,
   allow_trimmed = FALSE, bin = NULL, ...,
-  band_draws = NULL, band_seed = 1L
+  band_draws = NULL, band_seed = 1L, na_action = c("fail", "omit")
 ) {
   .margotrs_reject_dots(...)
+  na_action <- match.arg(na_action)
   .margotrs_flag(allow_partial, "allow_partial")
   .margotrs_flag(allow_degraded, "allow_degraded")
   .margotrs_flag(allow_trimmed, "allow_trimmed")
@@ -1980,11 +2178,40 @@ margotrs_curve.default <- function(
   )
   aligned <- .margotrs_align_and_reconcile(sc, data, id = id, weight = weight, cluster = cluster,
                                            target_col = modifier, target_label = "modifier")
-  v <- aligned$target
-  if (!is.numeric(v) || !is.null(dim(v)) || any(!is.finite(v))) {
-    stop("modifier column '", modifier, "' must contain finite numeric values without NA", call. = FALSE)
+  v_raw <- aligned$target
+  if (!is.numeric(v_raw) || !is.null(dim(v_raw))) {
+    stop("modifier column '", modifier, "' must be a numeric vector", call. = FALSE)
   }
-  v <- as.numeric(v); v_range <- range(v)
+  if (any(is.nan(v_raw) | is.infinite(v_raw))) {
+    stop("modifier column '", modifier, "' must not contain NaN or infinite values", call. = FALSE)
+  }
+  is_na_v <- is.na(v_raw)
+  missing_n <- as.integer(sum(is_na_v))
+  missing_w_share <- if (missing_n > 0L) sum(aligned$w_share[is_na_v]) else 0.0
+  if (missing_n > 0L && identical(na_action, "fail")) {
+    stop("modifier column '", modifier, "' contains ", missing_n,
+         " missing value(s); resolve missingness or set na_action = 'omit'", call. = FALSE)
+  }
+  if (missing_n > 0L) {
+    keep <- !is_na_v
+    if (sum(keep) < 2L) {
+      stop("modifier column '", modifier, "' has fewer than two non-missing observations after omitting NAs", call. = FALSE)
+    }
+    v <- as.numeric(v_raw[keep])
+    score_use <- sc$score[keep]
+    w_use <- aligned$w_share[keep]
+    w_use <- w_use / sum(w_use)
+    cl_id_use <- aligned$cluster_id[keep]
+    u_cl_use <- unique(cl_id_use)
+    cl_use <- match(cl_id_use, u_cl_use)
+  } else {
+    v <- as.numeric(v_raw)
+    score_use <- sc$score
+    w_use <- aligned$w_share
+    cl_id_use <- aligned$cluster_id
+    cl_use <- aligned$cluster
+  }
+  v_range <- range(v)
 
   align_basis <- function(B_new, label) {
     if (ncol(B_new) != p) {
@@ -2031,13 +2258,13 @@ margotrs_curve.default <- function(
     nc <- 0L
   }
 
-  proj <- .margotrs_cluster_project(B, sc$score, aligned$w_share, aligned$cluster)
+  proj <- .margotrs_cluster_project(B, score_use, w_use, cl_use)
   g_units <- proj$n_clusters
   z <- stats::qnorm((1 - conf_level) / 2, lower.tail = FALSE)
   base_avail <- g_units >= 2L && !identical(sc$engine_interval_status, "unavailable")
 
   A_all <- cbind(diag(p), t(B_at), if (nc > 0L) cbind(t(B_ca), t(B_cb), t(B_cd)) else NULL)
-  cl_all <- .margotrs_contributing_clusters_mat(B, proj$bread, aligned$w_share, aligned$cluster, A_all)
+  cl_all <- .margotrs_contributing_clusters_mat(B, proj$bread, w_use, cl_use, A_all)
   coef_cl <- cl_all[seq_len(p)]
   grid_cl <- cl_all[p + seq_len(m_at)]
 
@@ -2049,6 +2276,7 @@ margotrs_curve.default <- function(
 
   st_coef <- .margotrs_het_status_vec(sc, coef_cl, base_available = base_avail)
   w_coef <- .margotrs_wald_vec(unname(proj$coef), proj$U_scaled, g_units, z, st_coef$available, omit_p_value = TRUE)
+  st_coef <- .margotrs_apply_zero_se(st_coef, w_coef)
   coef_df <- data.frame(
     term = names(proj$coef), estimate = unname(proj$coef), std_error = w_coef$se,
     conf_level = rep(conf_level, p), ci_low = w_coef$ci_low, ci_high = w_coef$ci_high,
@@ -2063,6 +2291,7 @@ margotrs_curve.default <- function(
   lev_grid <- .margotrs_leverage_mat(grid_U, grid_cl)
   w_grid <- .margotrs_wald_vec(grid_est, grid_U, g_units, z, st_grid$available,
                                omit_p_value = identical(sc$estimand, "policy_mean"))
+  st_grid <- .margotrs_apply_zero_se(st_grid, w_grid)
   band_grid <- .margotrs_sup_t_band(
     unname(grid_est), w_grid$se, st_grid$available, st_grid$status, conf_level,
     band_draws = band_draws, band_seed = band_seed,
@@ -2107,6 +2336,7 @@ margotrs_curve.default <- function(
     st_c <- .margotrs_het_status_vec(sc, min_cl_c, base_available = base_avail, extrapolated = ext_c)
     lev_c <- .margotrs_leverage_mat(U_c, ifelse(min_cl_c >= 2L, cl_cd, 0L))
     w_c <- .margotrs_wald_vec(est_c, U_c, g_units, z, st_c$available, omit_p_value = FALSE)
+    st_c <- .margotrs_apply_zero_se(st_c, w_c)
     band_con <- .margotrs_sup_t_band(
       unname(est_c), w_c$se, st_c$available, st_c$status, conf_level,
       band_draws = band_draws, band_seed = band_seed,
@@ -2144,6 +2374,27 @@ margotrs_curve.default <- function(
   vcov_out <- proj$vcov
   if (!base_avail) vcov_out[, ] <- NA_real_ else if (any(coef_cl < 2L)) { bad_c <- which(coef_cl < 2L); vcov_out[bad_c, ] <- NA_real_; vcov_out[, bad_c] <- NA_real_ }
 
+  top_lev_parts <- list()
+  if (base_avail) {
+    ok_g <- which(grid_cl >= 2L)
+    if (length(ok_g)) {
+      top_lev_parts[[length(top_lev_parts) + 1L]] <- .margotrs_top_leverage_units(
+        grid_U[, ok_g, drop = FALSE], cl_use, cl_id_use,
+        at_labels[ok_g], section = "grid"
+      )
+    }
+    if (nc > 0L) {
+      ok_c <- which(min_cl_c >= 2L)
+      if (length(ok_c)) {
+        top_lev_parts[[length(top_lev_parts) + 1L]] <- .margotrs_top_leverage_units(
+          U_c[, ok_c, drop = FALSE], cl_use, cl_id_use,
+          c_nms[ok_c], section = "contrast"
+        )
+      }
+    }
+  }
+  top_lev_df <- .margotrs_bind_top_leverage(top_lev_parts)
+
   sim_band <- list(
     method = band_grid$method,
     conf_level = conf_level,
@@ -2167,14 +2418,20 @@ margotrs_curve.default <- function(
       grid = grid_df, grid_vcov = grid_vcov, contrasts = contrasts_df,
       coefficients = coef_df, vcov = vcov_out, constancy_test = constancy,
       simultaneous_band = sim_band,
+      top_leverage_units = top_lev_df,
       condition_number = proj$condition_number,
       reconciliation = c(aligned$reconciliation, list(
-        n_participants = as.integer(length(v)), independent_units = aligned$n_clusters,
-        sampling_unit = sc$sampling_unit, modifier_range = v_range
+        n_participants = as.integer(length(sc$id)),
+        n_complete = as.integer(length(v)),
+        independent_units = as.integer(aligned$n_clusters),
+        complete_units = as.integer(g_units),
+        sampling_unit = sc$sampling_unit, modifier_range = v_range,
+        missing_modifier_n = missing_n,
+        missing_modifier_weight_share = missing_w_share
       )),
       metadata = list(
         outcome = sc$outcome, outcome_kind = sc$outcome_kind, estimand = sc$estimand,
-        policy = sc$policy, reference = sc$reference, modifier = modifier,
+        policy = sc$policy, reference = sc$reference, modifier = modifier, na_action = na_action,
         basis = bspec$kind, knots = bspec$knots, boundary_knots = bspec$boundary_knots,
         trim = sc$trim, trim_scope = sc$trim_scope, regularisation_status = sc$regularisation_status,
         engine_interval_status = sc$engine_interval_status,
@@ -2192,10 +2449,14 @@ print.margotrs_curve <- function(x, ...) {
   cat("margotrs baseline curve projection (", m$policy,
       if (!is.na(m$reference)) paste0(" vs ", m$reference) else "",
       " / ", m$outcome, " on ", m$modifier, ", basis = ", m$basis, ")\n", sep = "")
+  miss_txt <- if (!is.null(x$reconciliation$missing_modifier_n) && x$reconciliation$missing_modifier_n > 0L) {
+    paste0("  omitted_na = ", x$reconciliation$missing_modifier_n,
+           " (complete n = ", x$reconciliation$n_complete, ", units = ", x$reconciliation$complete_units, ")")
+  } else ""
   cat("  n = ", x$reconciliation$n_participants, "  units = ", x$reconciliation$independent_units,
       " (", x$reconciliation$sampling_unit, ")  trim = ", m$trim,
       "  cond = ", format(x$condition_number, digits = 3L),
-      "  verified = ", x$reconciliation$input_verified, "\n", sep = "")
+      "  verified = ", x$reconciliation$input_verified, miss_txt, "\n", sep = "")
   ct <- x$constancy_test
   if (is.finite(ct$statistic)) {
     cat("  constancy test (", ct$null_hypothesis, "): chi2(", ct$df, ") = ",

@@ -1,44 +1,45 @@
 ---
 title: "CLI, Outcome-Wide Batches & Checkpoints"
-subtitle: "Running deterministic batches, sharing fitted laws, and recovering cleanly from interruptions"
+subtitle: "Running deterministic batches from the command line, reusing saved models, and resuming cleanly"
 ---
 
-Every analysis in `margot-rs` runs inside a compiled executable, whether launched from R (`margotrs`) or from a shell script. Calling the CLI directly is useful for cluster schedulers, reproducible pipelines, and post-run inspection of multi-gigabyte reports.
+Every analysis in `margot-rs` runs inside a compiled executable, whether you launch it from R (`margotrs`) or from a shell script. Calling the command-line tool directly is useful on cluster schedulers, in automated pipelines, and when inspecting multi-gigabyte audit reports.
 
 ## Command-line subcommands
 
-The `margot-rs` binary divides an LMTP study into eight explicit commands. Assuming `MARGOT_RS_BIN` points to your compiled binary (see [Installation](index.qmd#installation)):
+The `margot-rs` executable provides eight commands. Assuming `MARGOT_RS_BIN` points to your binary (see [Installation](index.qmd#installation)):
 
 ```sh
 work=$(mktemp -d)
 
-# validate two-occasion planning metadata and memory bounds
+# 1. check two-wave planning metadata and memory bounds
 "$MARGOT_RS_BIN" plan fixtures/invented-tuned.json --out "$work/plan.json"
 "$MARGOT_RS_BIN" inspect "$work/plan.json"
 
-# audit exposure support across policies without outcomes
+# 2. audit exposure support across policies without outcomes
 "$MARGOT_RS_BIN" positivity positivity_request.json \
   --threads 10 \
   --law-store-dir "$work/law_store" \
   --out "$work/positivity.json"
 
-# fit multiple outcomes sharing exposure and observation fits
+# 3. fit multiple outcomes sharing exposure and dropout models
+#    (use --report-detail eif for contrasts/lmtp handoff, or --report-detail scores to also save heterogeneity scores)
 "$MARGOT_RS_BIN" run-batch batch_request.json \
   --threads 10 \
-  --report-detail eif \
+  --report-detail scores \
   --checkpoint-dir "$work/checkpoints" \
   --law-store-dir "$work/law_store" \
   --continue-on-outcome-error \
   --out "$work/report.json"
 
-# stream-inspect summary, eif, or scores projection and export aggregate csv tables
+# 4. stream-inspect summary, influence functions, or heterogeneity scores and export CSV tables
 "$MARGOT_RS_BIN" inspect "$work/report.json" --format json
 "$MARGOT_RS_BIN" inspect "$work/report.json" --format json --include-eif > "$work/eif_view.json"
 "$MARGOT_RS_BIN" inspect "$work/report.json" --format json --include-scores > "$work/scores_view.json"
 "$MARGOT_RS_BIN" export "$work/report.json" --out-dir "$work/tables"
 
-# run a full-detail schema-v2 single-arm batch (with policy and config.retain_stage_predictions = true)
-# and stream one outcome's retained stage predictions without loading cross_fitted_laws
+# 5. run a full-detail single-arm batch (with policy and config.retain_stage_predictions = true)
+#    and stream one outcome's held-out stage predictions
 "$MARGOT_RS_BIN" run-batch single_arm_batch.json \
   --threads 10 \
   --report-detail full \
@@ -46,25 +47,25 @@ work=$(mktemp -d)
   --out "$work/stage-report.json"
 "$MARGOT_RS_BIN" inspect "$work/stage-report.json" --format json --include-stage-predictions --outcome=y_cont > "$work/stage_y_cont.json"
 
-# estimate discrete-time survival and competing-risks curves across 1..64 intervals
+# 6. estimate discrete-time survival and competing-risks curves across 1..64 intervals
 "$MARGOT_RS_BIN" run-survival survival_request.json \
   --threads 10 \
   --report-detail eif \
   --out "$work/survival-report.json"
 "$MARGOT_RS_BIN" inspect "$work/survival-report.json" --format json
 
-# preview and remove obsolete law-store entries after an engine upgrade
+# 7. preview and remove outdated saved model files after an engine upgrade
 "$MARGOT_RS_BIN" prune-law-store "$work/law_store" --stale-builds --dry-run
 "$MARGOT_RS_BIN" prune-law-store "$work/law_store" --stale-builds
 ```
 
-Pass `-` as the input path to read JSON from standard input (`prune-law-store` takes a directory; `inspect` prints text by default, and `export` writes CSVs to `--out-dir`). Commands that emit JSON write to standard output unless `--out FILE` is supplied.
+Pass `-` as the input path to read JSON from standard input (`prune-law-store` takes a directory; `inspect` prints plain text by default, and `export` writes CSV files to `--out-dir`). Commands that emit JSON write to standard output unless `--out FILE` is given.
 
-Both `run` and `run-batch` dispatch automatically between paired inputs (`natural` and `shift`: schema v1 at 2 occasions, or schema v2 across 1 to 64 occasions) and single-arm inputs (`policy` only, schema v2 across 1 to 64 occasions). Mixing `policy` with `natural` or `shift`, or pairing `policy` with schema v1, fails closed. Similarly, `run-survival` dispatches between paired (`natural` and `shift`) and single-arm (`policy` or censoring-only `exposure_waves = 0`) survival requests across 1 to 64 intervals. Invalid requests, degraded-law gates, checkpoint mismatches, and fatal worker errors exit with code `2` and emit structured JSON describing the failure.
+Both `run` and `run-batch` detect automatically whether an input is two-arm (`natural` and `shift`) or single-arm (`policy` only, schema v2 across 1 to 64 waves). Mixing `policy` with `natural` or `shift`, or using `policy` with schema v1, stops with an error. `run-survival` similarly handles two-arm (`natural` and `shift`) and single-arm (`policy` or censoring-only `exposure_waves = 0`) requests across 1 to 64 intervals. Invalid inputs, fallback-model stops, checkpoint mismatches, and fatal errors exit with code `2` and print structured JSON describing the cause.
 
 ### Generating a CLI request from R
 
-You rarely need to hand-author wide JSON files. To inspect or replay the exact schema-v2 payload that `margotrs` sends to the engine (for example, to submit a batch directly on an HPC scheduler), run a small dry run in R with `retain_input_json = TRUE` and inspect the saved `input.json`:
+You rarely need to write wide JSON files by hand. To capture the exact schema-v2 `input.json` that `margotrs` sends to the engine (for example, to replay a batch on a cluster scheduler), run a fit in R with `retain_input_json = TRUE` (using small `folds` or a tiny subset if you only want the JSON file quickly, because `retain_input_json = TRUE` still executes the fit):
 
 ```r
 fit <- margotrs_lmtp_paired(
@@ -84,51 +85,51 @@ fit <- margotrs_lmtp_paired(
 input_path <- fit$paths$policies$shift_up$input
 ```
 
-The saved `input.json` follows the strict schema-v2 `MultiWaveBatchRunInput` layout (`#[serde(deny_unknown_fields)]`) with six top-level keys:
+The saved `input.json` follows the strict schema-v2 `MultiWaveBatchRunInput` structure (rejecting unknown keys) with six top-level entries:
 
 - `schema_version`: `2`;
-- `natural` and `shift`: policy descriptors (for discrete maps, `{"kind": "deterministic_map", "images": [...]}` or integer image arrays);
-- `config`: fitting settings (`outer_folds`, `inner_folds`, `root_seed`, `trim`, `trim_scope`, `report_detail`, `combiner`, `inference`, and per-role learner libraries);
-- `shared`: column-oriented cohort payload (`participant_id`, `cluster_id`, `baseline_population_weight`, `weight_dependencies`, `exposure`, `exposure_domain`, `observation_masks`, `covariates`, and `history_map`);
-- `outcomes`: array of outcome entries, each carrying `name`, `outcome_kind`, `final_mask`, and `outcome`.
+- `natural` and `shift`: policy definitions (for discrete maps, `{"kind": "deterministic_map", "images": [...]}` or integer image arrays);
+- `config`: fitting settings (`outer_folds`, `inner_folds`, `root_seed`, `trim`, `trim_scope`, `report_detail`, `combiner`, `inference`, and learner libraries);
+- `shared`: column-oriented cohort data (`participant_id`, `cluster_id`, `baseline_population_weight`, `weight_dependencies`, `exposure`, `exposure_domain`, `observation_masks`, `covariates`, and `history_map`);
+- `outcomes`: array of outcomes, each with `name`, `outcome_kind`, `final_mask`, and `outcome`.
 
-Pass the path printed by `input_path` straight to `"$MARGOT_RS_BIN" run-batch /path/to/input.json --threads 10 --out "$work/report.json"`.
+Pass `input_path` straight to `"$MARGOT_RS_BIN" run-batch /path/to/input.json --threads 10 --out "$work/report.json"`.
 
-## Sharing fitted laws across shifts and outcomes (`--law-store-dir`)
+## Sharing fitted models across shifts and outcomes (`--law-store-dir`)
 
-In an outcome-wide study comparing several shift regimes on the same cohort, refitting exposure models ($g_t$), pre-outcome observation models ($q_t$), and natural-arm stage-one regressions wastes most of the compute budget. Pointing `positivity`, `run`, and `run-batch` at a shared `--law-store-dir` eliminates that redundant work.
+In an outcome-wide study comparing several shifts on the same cohort, refitting exposure models ($g_t$), pre-outcome dropout models ($q_t$), and observed-exposure regressions wastes most of your compute time. Pointing `positivity`, `run`, and `run-batch` at one shared `--law-store-dir` eliminates that duplicate work.
 
-`margot-rs` stores fitted nuisance predictions in a framed binary format under `laws/v3/` (`MGLW` header, schema 3, SHA-256 verified over the full payload before allocation). Each law key binds the engine build stamp, cohort membership digest, covariates, fold split, learner library, and fitting controls.
+`margot-rs` stores fitted predictions in a binary cache under `laws/v3/` verified by SHA-256 before loading. Every cache key binds the engine build stamp, cohort digest, covariates, fold split, learner library, and fitting controls.
 
-![Matrix of shared laws/v3 cache reuse across positivity, shift_up, and shift_down alongside safe sibling directory layout.](assets/fig_law_store_reuse.svg)
+![Matrix of shared laws/v3 cache reuse across positivity, shift_up, and shift_down with safe sibling directory layout.](assets/fig_law_store_reuse.svg)
 
-For example, suppose you run an outcome-free `positivity` audit first, then run a 40-outcome batch under `shift_up`, and then run the same 40 outcomes under `shift_down`:
+Suppose you run a `positivity` support check first, then a 40-outcome batch under `shift_up`, and then the same 40 outcomes under `shift_down`:
 
-1. `positivity` fits and stores the exposure laws ($g_1 \dots g_T$) and observation laws ($q_1 \dots q_{T-1}$, plus $q_T$ when `final_mask` is supplied) once.
-2. `shift_up` reuses every verified exposure and observation law from disk and stores the terminal outcome and natural-arm stage-one laws as each outcome completes.
-3. `shift_down` reuses all shared exposure, observation, terminal, and natural-arm stage-one laws, fitting only the shifted-arm backward regressions and cutting warm-shift wall time to roughly a third of a cold run (11 to 12 seconds per outcome at $N = 40{,}000$).
+1. `positivity` fits and saves the exposure models ($g_1 \dots g_T$) and dropout models ($q_1 \dots q_{T-1}$, plus $q_T$ when `final_mask` is provided) once.
+2. `shift_up` reuses every verified exposure and dropout model from disk and saves the terminal and observed-exposure regressions for each outcome as it finishes.
+3. `shift_down` reuses all exposure, dropout, terminal, and observed-exposure models, fitting only the shifted-arm backward regressions and cutting wall time to roughly one third of a cold run (11 to 12 seconds per outcome at $N = 40{,}000$).
 
-Single-arm runs pointing at the same `--law-store-dir` reuse fitted laws across policies whenever the inputs to those fits match (terminal fits also depend on the outcome or its observation mask), while natural-arm stage-one caches stay isolated to paired two-arm runs. Use separate checkpoint directories for paired and single-arm batches because an incompatible manifest is rejected.
+Single-arm runs pointing at the same `--law-store-dir` reuse fitted models whenever their inputs match, while observed-exposure caches stay separate from single-arm runs. Keep separate checkpoint directories for two-arm and single-arm batches because incompatible manifests are rejected.
 
-In CLI `run-batch`, keep `--law-store-dir` either equal to `--checkpoint-dir` or in a separate sibling directory (`margot-rs` rejects nested checkpoint and law-store paths to prevent accidental pruning or lock collisions). In CLI `run` / `positivity` and R `margotrs_lmtp_positivity()`, pass either `--checkpoint-dir` or `--law-store-dir` (or the same path), not two distinct directories. In R `margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`, keep `law_store_dir` as a distinct sibling beside `out_dir` and any per-policy `checkpoint_dir/<policy>` subdirectories. Keep both directories under exclusive user write control because any process with write permission could overwrite stored files and their checksums.
+For directory layout: in CLI `run-batch`, set `--law-store-dir` either equal to `--checkpoint-dir` or as a separate sibling directory (`margot-rs` rejects nested paths to prevent accidental deletion or lock conflicts). In CLI `run` / `positivity` and R `margotrs_lmtp_positivity()`, pass either `--checkpoint-dir` or `--law-store-dir` (or the same path), not two separate paths. In R `margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`, keep `law_store_dir` as a separate sibling beside `out_dir` and any per-policy `checkpoint_dir/<policy>` directories. Keep both directories writable only by your user account.
 
 ## Checkpoints, thread-invariant resume, and partial batches
 
-Passing `--checkpoint-dir DIR` persists each completed outcome immediately in deterministic commit order while the batch continues streaming:
+Passing `--checkpoint-dir DIR` saves each finished outcome immediately in deterministic order while the batch continues running:
 
-- **Thread-invariant resume:** If a batch is interrupted (or if you add, reorder, or edit a subset of outcomes), re-running `run-batch` against the same `--checkpoint-dir` verifies saved outcome reports, reuses every unchanged outcome, and fits only the remaining work. You may change `--threads` freely between runs (for example, resuming a 16-thread run with 4 threads). With `record_timings = false`, resumed reports are byte-identical across thread counts.
-- **Fault isolation (`--continue-on-outcome-error`):** In schema-v2 batches, passing `--continue-on-outcome-error` isolates endpoint-local failures (such as a degenerate outcome or outcome-specific degraded nuisance law) into `failed_outcomes` while completing all remaining outcomes, writing a valid partial `report.json` (`status = "partial"`) and exiting with code `3`. Shared-law errors (including degraded exposure or pre-terminal observation laws), digest mismatches, checkpoint errors, and `AllBatchOutcomesFailed` remain strictly fatal (exit code `2`). Toggling `fail_on_degraded_*_law` preserves checkpoint compatibility digests while enforcing the current run's gates on restore.
+- **Thread-invariant resume:** If a batch stops partway through — or if you add, reorder, or edit a subset of outcomes — rerunning `run-batch` with the same `--checkpoint-dir` verifies saved outcomes, reuses unchanged results, and fits only what remains. You can change `--threads` freely between runs (for example, resuming a 16-thread batch with 4 threads), and with `record_timings = false` the resumed report is byte-identical.
+- **Fault isolation (`--continue-on-outcome-error`):** In schema-v2 batches, `--continue-on-outcome-error` records outcome-specific errors (such as a degenerate outcome or outcome-level fallback model) in `failed_outcomes`, completes all remaining outcomes, writes a valid partial `report.json` (`status = "partial"`), and exits with code `3`. Shared exposure or dropout failures, digest mismatches, checkpoint errors, and runs where every outcome fails remain fatal (exit code `2`).
 
 ::: {.callout-note title="R client crash-recovery lock details" collapse="true"}
-When an R process calling `margotrs_lmtp_paired()`, `margotrs_lmtp_policy_mean()`, or `margotrs_lmtp_positivity()` is killed mid-run, the next call on the same host and `out_dir` that passes preflight acquires an atomic POSIX hard-link guard (`.margot-run.lock.recovering` or `.margot-client.lock.recovering`), verifies that the prior owner PID and worker are dead, restores any retired prior report and CSV tables (or keeps already-committed outputs if the crash occurred after commit), and cleans up `.margot-run.lock` / `.margot-client.lock`.
+If an R process calling `margotrs_lmtp_paired()`, `margotrs_lmtp_policy_mean()`, or `margotrs_lmtp_positivity()` is killed mid-run, the next call targeting the same `out_dir` acquires an atomic lock guard (`.margot-run.lock.recovering` or `.margot-client.lock.recovering`), checks that the previous owner process is no longer running, restores any retired prior outputs (or keeps already-committed outputs), and cleans up `.margot-run.lock` / `.margot-client.lock`.
 
-On `overwrite = TRUE`, the prior `manifest.json` is retired before overwriting policy subdirectories so an interrupted multi-policy rerun cannot be silently reloaded as a mixed generation. If any prior outputs already exist or were restored in `out_dir`, a retry with `overwrite = FALSE` stops with `output exists`; pass `overwrite = TRUE` (together with `checkpoint_dir` and `law_store_dir` to reuse completed work) or write to a fresh `out_dir`. If a recovery process itself is killed mid-rollback, verify on the recorded host that the PID recorded inside the `.recovering` guard file is no longer running, remove that file, and retry.
+With `overwrite = TRUE`, the prior `manifest.json` is retired before overwriting policy folders so an interrupted rerun cannot be reloaded as a mixed generation. If prior outputs exist in `out_dir`, a retry with `overwrite = FALSE` stops with `output exists`; pass `overwrite = TRUE` (with `checkpoint_dir` and `law_store_dir` to reuse finished work) or choose a fresh `out_dir`.
 :::
 
 ## Sizing threads and memory
 
-Because `margot-rs` parallelises outer folds, inner folds, and candidate learners natively inside one process, pass `--threads N` (or `threads = N` in R) directly to `margot-rs` rather than launching outer R `future` or `parallel` workers over outcomes:
+Because `margot-rs` parallelises folds and learners inside one compiled process, pass `--threads N` (or `threads = N` in R) directly instead of spawning outer R `future` or `parallel` workers over outcomes:
 
-- **`compact`, `eif`, and `scores` batches:** Peak RAM scales with cohort width and thread count rather than outcome count (~2.5 GB for 40,000 participants × 40 outcomes at 16 threads; ~2.4 GB for $p = 500$ predictors at $N = 20{,}000$). Set `--threads` up to the machine's performance-core count.
-- **`full` audit batches:** Multi-outcome `full` batches spill each finished outcome to disk immediately and stream-assemble `report.json` in constant memory (~1.8 GB Rust RSS across 4 or 8 outcomes at $N = 40{,}000$). Both `margot-rs inspect` and `margot-rs export` stream directly from disk in 4 to 26 MB RAM even on 4 to 8 GB reports.
-- **Upgrading versions:** Law-store and checkpoint manifests bind the engine build stamp and workspace source digest. Do not straddle a batch across an engine upgrade; use a fresh directory or clean obsolete v3 files with `margot-rs prune-law-store DIR --stale-builds` (corrupt or truncated files are always kept rather than silently deleted).
+- **`compact`, `eif`, and `scores` batches:** Peak RAM scales with cohort width and thread count rather than outcome count (~2.5 GB for 40,000 people × 40 outcomes at 16 threads; ~2.4 GB for $p = 500$ predictors at $N = 20{,}000$). Set `--threads` up to your machine's performance-core count.
+- **`full` audit batches:** Multi-outcome `full` batches write each completed outcome to disk as it finishes and assemble `report.json` in constant memory (~1.8 GB RAM). Both `margot-rs inspect` and `margot-rs export` stream from disk in 4 to 26 MB RAM even on 4 to 8 GB files.
+- **After engine upgrades:** Cache and checkpoint manifests record the engine build stamp and source digest. Start a fresh directory after upgrading, or remove outdated `laws/v3/` files with `margot-rs prune-law-store DIR --stale-builds` (corrupt or truncated files are kept rather than silently deleted).

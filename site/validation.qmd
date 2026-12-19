@@ -1,38 +1,40 @@
 ---
 title: "Technical Appendix: Validation, Performance & Development"
-subtitle: "Estimator parity, interval coverage, workstation footprint, and cross-checks with R lmtp"
+subtitle: "Estimator parity, Monte Carlo interval coverage, workstation footprint, and cross-checks with CRAN lmtp"
 ---
 
-How often do confidence intervals include the true effect? With `margot-rs` 0.9.0, we examined [coverage for each outcome](#coverage-090) and [coverage for both outcomes together](#do-both-intervals-include-their-targets-in-the-same-study). We also report [earlier simulations with 0.3.0](#earlier-simulations-with-version-0.3.0). The simulations used different designs and learners. We therefore cannot attribute changes in coverage to the software version alone.
+How often do confidence intervals include the true effect? With `margot-rs` 0.9.0, we examined [coverage for each outcome](#coverage-090) and [coverage for both outcomes together](#do-both-intervals-include-their-targets-in-the-same-study). We also report [heterogeneity calibration simulations](#heterogeneity-calibration-011) prepared on the development branch heading into `v0.11.0`, and [earlier simulations with 0.3.0](#earlier-simulations-with-version-0.3.0). Each simulation used different designs and learners, so changes in coverage cannot be attributed to software version alone.
 
-We also report a [multi-regime `v0.9.1` concordance and resource cross-check with CRAN `lmtp` 1.5.4](#multi-regime-comparison-with-r-lmtp-1.5.4-v0.9.1) across discrete, wide, multi-outcome, continuous-shift, survival, and nested target-trial clustered designs, together with the [archived `v0.5.0` learner-stack calibration and workstation scaling cross-check](#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0). We measured speed and memory use on 10-core and 16-core Apple Silicon workstations (`arm64` macOS, Rust `1.94`–`1.96`, R `4.6.2`, `lmtp 1.5.4`, `ife 0.2.5`). We have yet to measure throughput on x86-64 Linux.
+We also report a [multi-regime `v0.9.1` concordance and resource cross-check with CRAN `lmtp` 1.5.4](#multi-regime-comparison-with-r-lmtp-1.5.4-v0.9.1) across discrete, wide, multi-outcome, continuous-shift, survival, and nested target-trial clustered designs, together with the [archived `v0.5.0` learner-stack calibration and workstation scaling cross-check](#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0). Speed and memory measurements come from 10-core and 16-core Apple Silicon workstations (`arm64` macOS, Rust `1.94`–`1.96`, R `4.6.2`, `lmtp 1.5.4`, `ife 0.2.5`); throughput has not yet been benchmarked on x86-64 Linux.
 
 ## 1. Independent estimator parity
 
-To verify the sequentially doubly robust (SDR) recursion and finite-cluster variance formulas independently of `margot-rs`, we compared `margot-rs` against independent R reference implementations and against `lmtp::lmtp_contrast()`:
+To verify the sequentially doubly robust (SDR) recursion and cluster-robust variance formulas independently of `margot-rs`, we compared `margot-rs` against independent R reference code and against `lmtp::lmtp_contrast()`:
 
 | Check | Design | Max point difference | Max SE difference |
 |---|---|---:|---:|
 | Independent 6-wave R SDR (continuous) | Clustered, weighted, 5-wave censored, fixed nuisance | $\le 7.96 \times 10^{-13}$ | $\le 8.88 \times 10^{-16}$ |
 | Independent 6-wave R SDR (binary, RD & log-RR) | Clustered, weighted, 5-wave censored, fixed nuisance | $\le 5.55 \times 10^{-16}$ | $\le 2.22 \times 10^{-16}$ |
-| `lmtp::lmtp_contrast()` via `margotrs_as_lmtp()` (measured on `v0.3.0` `margot_rs_as_lmtp()`) | 120 fits ($N = 40{,}024$, 40 outcomes × 3 shifts) | $0.00 \times 10^{0}$ | $1.91 \times 10^{-17}$ |
-| Disk-backed 4.09 GB R API vs Rust (`margotrs_contrast()`, measured on `v0.3.0`) | $N = 40{,}024$, 2,000 clusters | $0.00 \times 10^{0}$ | $0.00 \times 10^{0}$ (`lmtp` SE $1.04 \times 10^{-17}$) |
+| `lmtp::lmtp_contrast()` via `margotrs_as_lmtp()` (measured on `v0.3.0`) | 120 fits ($N = 40{,}024$, 40 outcomes × 3 shifts) | $0.00 \times 10^{0}$ | $1.91 \times 10^{-17}$ |
+| Disk-backed 4.09 GB R API vs Rust (`margotrs_contrast()`, `v0.3.0`) | $N = 40{,}024$, 2,000 clusters | $0.00 \times 10^{0}$ | $0.00 \times 10^{0}$ (`lmtp` SE $1.04 \times 10^{-17}$) |
 
 ## 2. Monte Carlo calibration
 
-### Baseline policy heterogeneity and held-out targeting (`v0.11.0`) {#heterogeneity-calibration-011}
+### Baseline policy heterogeneity and held-out targeting (forthcoming `v0.11.0`) {#heterogeneity-calibration-011}
 
-To test pointwise intervals, within-family simultaneous sup-$t$ bands, omnibus tests, and cluster-disjoint held-out targeting across continuous and survival endpoints, we ran a fixed simulation script committed prior to execution (`ffe5a69`, reproducible source and summaries in [`benchmarks/v0.11.0-het-calibration/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.11.0-het-calibration)). Every replicate used `five_fam_xbart` (`exposure_nonlinear`, `observation_nonlinear`), 5 outer folds, untrimmed weights (`trim = 1.0`), 5,000 sup-$t$ multiplier draws, and 300 clusters of 5 participants ($N = 1{,}500$; 150 clusters per half in cluster-disjoint development/evaluation splits). Exact population truths were computed from $N = 1{,}000{,}000$ independent counterfactual draws (integrating over longitudinal confounders and within-cluster correlation); spline truths are exact population weighted projections onto the fixed natural cubic spline basis over the nine-point grid, and held-out targeting and policy-value truths condition on each replicate's frozen development rule or score over an independent population of $200{,}000$.
+To test pointwise intervals, simultaneous sup-$t$ bands, omnibus tests, and cluster-disjoint held-out targeting across continuous and survival outcomes (implemented on `main` after the `v0.10.0` release, heading into `v0.11.0`), we ran a prespecified simulation script committed before execution (`ffe5a69`; reproducible source and summary tables in [`benchmarks/v0.11.0-het-calibration/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.11.0-het-calibration)). Every replicate used `five_fam_xbart` with `exposure_nonlinear` and `observation_nonlinear`, 5 outer folds, untrimmed weights (`trim = 1.0`), 5,000 multiplier draws for sup-$t$ bands, and 300 clusters of 5 participants ($N = 1{,}500$; 150 clusters per half in cluster-disjoint splits).
 
-All 850 replicates completed with **zero failed fits, zero unavailable intervals, and zero approximate intervals** (`n_failed = 0`, `n_unavailable = 0`, `n_approximate = 0`). These numbers therefore assess `"nominal_fitted_score"` intervals in this one design family only; they do not cover trimmed, extrapolated, small-cluster, or degraded statuses, and applied coverage still depends on study design and nuisance-model fit.
+Reference target values are large-sample Monte Carlo population approximations computed from $N = 1{,}000{,}000$ independent counterfactual draws (integrating over longitudinal confounders and cluster correlation). Spline targets are population weighted projections onto the fixed natural cubic spline basis across the nine grid points. Held-out targeting and policy-value targets condition on each replicate's finalised development rule over an independent sample of $200{,}000$ counterfactual draws.
 
-#### Pure null of heterogeneity ($R = 400$, constant contrast `0.5475` under nonlinear confounding and attrition)
+All 850 replicates completed with **zero failed fits, zero unavailable intervals, and zero approximate intervals** (`n_failed = 0`, `n_unavailable = 0`, `n_approximate = 0`). These results therefore evaluate `"nominal_fitted_score"` intervals in this one design family; they do not cover trimmed, extrapolated, small-cluster, or degraded statuses, and applied coverage still depends on study design and model fit.
 
-In this design, baseline outcomes, two-wave binary exposures, and informative attrition are all strongly nonlinearly confounded with cluster correlation, while the true `always_1` versus `always_0` contrast equals `0.5475` identically for every participant. To verify that the study detects miscalibration, we also included a deliberately invalid negative control fitting the exact same CATE score and binary rule **in-sample** on the evaluation split without cluster-disjointness:
+#### Pure null of heterogeneity ($R = 400$, constant contrast `0.5475` under nonlinear confounding and dropout)
 
-| Estimator / test (pure null, $R = 400$) | Metric | Rate (Wilson 95% MC CI) | SE / SD |
+In this scenario, baseline outcomes, two-wave binary exposures, and selective dropout are strongly nonlinearly confounded with cluster correlation, while the true `always_1` versus `always_0` effect equals `0.5475` for every person. To confirm that the study catches invalid inference, we also included a deliberately invalid negative control that fits and evaluates the exact same score and binary rule **in-sample** on the evaluation split without splitting clusters:
+
+| Estimator or test (pure null, $R = 400$) | Metric | Rate (Wilson 95% MC CI) | SE / SD |
 |:--|:--|---:|---:|
-| Marginal ATE | 95% CI coverage | `95.0%` (`92.4%–96.7%`) | `0.985` |
+| Marginal average effect | 95% CI coverage | `95.0%` (`92.4%–96.7%`) | `0.985` |
 | Subgroups ($K = 4$, full cohort) | Simultaneous 95% sup-$t$ / omnibus Type I | `94.8%` (`92.1%–96.5%`) / `5.8%` (`3.9%–8.5%`) | `0.987` |
 | Subgroup pairwise contrasts ($6$ pairs) | Simultaneous 95% sup-$t$ | `94.5%` (`91.8%–96.3%`) | — |
 | Spline curve (`ns`, 9 grid points) | Simultaneous 95% sup-$t$ / constancy Type I | `94.5%` (`91.8%–96.3%`) / `6.0%` (`4.1%–8.8%`) | `0.984` |
@@ -42,11 +44,11 @@ In this design, baseline outcomes, two-wave binary exposures, and informative at
 | Held-out policy net value / between-leaf | 95% CI coverage / between-leaf Type I | `93.8%` (`90.9%–95.7%`) / `94.3%` (`91.5%–96.1%`), `5.8%` | `0.997` / `0.965` |
 | *Deliberately invalid in-sample score (negative control)* | *Qini / BLP / between-leaf Type I* | *`34.0%` (`29.5%–38.8%`) / `39.3%` (`34.6%–44.1%`) / `31.0%` (`26.7%–35.7%`)* | — |
 
-Mean coordinatewise pointwise coverage across the correlated subgroup and curve grids was `94.6%` (`subgroups`), `94.7%` (`contrasts`), `94.6%` (`ns` curve), `93.8%` (`TOC`), and `93.9%` (`Qini` ordinates). All five valid null tests stayed within their replicate-level Wilson intervals of `5%` (`5.3%–6.3%`, though every point estimate sat slightly above `5%` on these shared 400 cohorts), whereas evaluating an in-sample learned score inflated false positives six- to eight-fold (`31.0%–39.3%`).
+Mean coordinatewise pointwise coverage across the correlated grids was `94.6%` (`subgroups`), `94.7%` (`contrasts`), `94.6%` (`ns` curve), `93.8%` (`TOC`), and `93.9%` (`Qini` ordinates). All five valid null tests stayed within their Monte Carlo Wilson intervals of `5%` (`5.3%` to `6.3%`), whereas reusing the same sample for training and evaluation inflated false positives six- to eight-fold (`31.0%` to `39.3%`).
 
 #### Nonlinear heterogeneity ($R = 300$) and discrete-time survival ($\tau = 4$, $R = 150$, screening resolution)
 
-| Regime & target | Replicate-level 95% coverage (Wilson 95% MC CI) | Mean pointwise cov.† | Power ($\alpha = 0.05$) | Bias | SE / SD |
+| Regime and target | Replicate-level 95% coverage (Wilson 95% MC CI) | Mean pointwise cov.† | Power ($\alpha = 0.05$) | Bias | SE / SD |
 |:--|:--|---:|---:|---:|---:|
 | **Nonlinear het ($R = 300$):** Marginal ATE (`0.5022`) | `95.3%` (`92.3%–97.2%`) | — | — | `+0.0022` | `1.014` |
 | Subgroups ($K = 4$, `Q1 = -0.161` to `Q4 = +0.978`) | `93.0%` (`89.5%–95.4%`) sup-$t$ | `93.6%` | `100.0%` (omnibus) | `+0.0004` | `0.975` |
@@ -62,11 +64,11 @@ Mean coordinatewise pointwise coverage across the correlated subgroup and curve 
 | Survival CIF(4) held-out Qini (`direction = "lower"`) | `94.0%` (`89.0%–96.8%`) | — | `38.0%` | `+0.0014` | `0.914` |
 | Survival CIF(4) held-out between-leaf (`direction = "lower"`) | `91.3%` (`85.7%–94.9%`) | — | `29.3%` | `+0.0075` | `0.931` |
 
-*†Mean pointwise coverage averages across correlated coordinates within each replicate (4 subgroups, 6 contrasts, 9 curve grid points, or 3 non-full targeting tiers) and is reported descriptively without independent binomial Wilson intervals.*
+*†Mean pointwise coverage averages across correlated coordinates within each replicate (4 subgroups, 6 contrasts, 9 curve grid points, or 3 non-full targeting tiers) and is descriptive.*
 
-Two replicate-level Wilson intervals fell slightly below 95% in this design: nonlinear subgroup pairwise contrasts simultaneous sup-$t$ coverage (`91.7%`, `88.0%–94.3%`) and held-out CIF(4) between-leaf contrast coverage (`91.3%`, `85.7%–94.9%`, where mean SE ran 7% below empirical SD at 150 evaluation clusters, and held-out power was low at `29.3%–38.0%`). Under `nonlinear_het`, held-out Qini, BLP, and between-leaf estimates also showed modest positive finite-sample bias (`+0.0096`, `+0.0691`, `+0.0487`) while retaining `93.7%–95.3%` coverage. All other replicate-level coverage intervals included 95%, with SE/SD ratios between `0.914` and `1.015`.
+Two replicate-level Wilson intervals fell slightly below 95%. Simultaneous coverage for the six pairwise subgroup contrasts under nonlinear heterogeneity was `91.7%` (`88.0%–94.3%`), and held-out between-leaf coverage for cumulative incidence at horizon 4 was `91.3%` (`85.7%–94.9%`), where mean standard errors ran 7% below empirical standard deviations across 150 evaluation clusters and held-out power was `29.3%` to `38.0%`. Under nonlinear heterogeneity, held-out Qini, BLP, and between-leaf estimates showed modest positive finite-sample bias (`+0.0096`, `+0.0691`, `+0.0487`) while keeping `93.7%` to `95.3%` coverage. Every other replicate-level coverage interval included 95%, with SE/SD ratios between `0.914` and `1.015`.
 
-![Monochrome two-panel Monte Carlo heterogeneity calibration summary across 850 replicates: Panel A shows replicate-level 95% CI and simultaneous sup-t coverage with Wilson 95% intervals; Panel B compares pure-null Type I error under cluster-disjoint held-out and prespecified tests against the deliberately invalid in-sample negative control.](assets/fig_v011_het_calibration.png)
+![Monochrome two-panel Monte Carlo heterogeneity calibration summary across 850 replicates: Panel A displays replicate-level 95% CI and simultaneous sup-t coverage with Wilson 95% intervals; Panel B compares pure-null Type I error under cluster-disjoint held-out and prespecified tests against the deliberately invalid in-sample negative control.](assets/fig_v011_het_calibration.png)
 
 ### How often do the intervals include the true difference? {#coverage-090}
 
@@ -81,7 +83,7 @@ For each outcome and degree of loss to follow-up, we counted how many of the 100
 
 Why do so many intervals miss the true difference? With milder loss to follow-up, the true difference in average scores is 0.208 standard deviations. Across studies the average estimate is 0.241 with an average standard error of 0.015. The bias exceeds twice the average standard error. Coverage remains at 40 of 100 studies after we trim weights at the 99th percentile across participants and waves. Even if the software labels an untrimmed interval `nominal`, bias can put the population difference outside the interval.
 
-### Do both intervals include their targets in the same study?
+### Do both intervals include their targets in the same study? {#do-both-intervals-include-their-targets-in-the-same-study}
 
 We repeated the two-wave simulation on the same participants using `five_fam_xbart` and ten outer folds, and switched from 95% individual intervals to 97.5% Bonferroni intervals targeting 95% joint coverage across both outcomes. We kept five inner folds and seed 42, used ten threads, and fitted nonlinear models for exposure and continued observation. Because the learner library, fold count, and individual nominal level all changed together, the comparison reflects their combined effect rather than any single setting alone.
 
@@ -98,65 +100,67 @@ We trimmed at the 99th percentile across participants and waves, including zeros
 
 ![Version 0.9.0 interval coverage under two-wave nonlinear confounding across milder and heavier loss to follow-up (100 studies, N = 2,000, untrimmed), comparing trees_4fam at 95% individual level against five_fam_xbart at 97.5% Bonferroni / 95% joint level with 95% Wilson Monte Carlo intervals.](assets/fig_v090_coverage.png)
 
-### Earlier simulations with version 0.3.0
+### Earlier simulations with version 0.3.0 {#earlier-simulations-with-version-0.3.0}
 
-We evaluated bias, variance and the coverage of 95% confidence intervals in 1,000 simulations per scenario (333 for `five_fam_xbart`). We used the `v0.3.0` defaults (`glm_penalty = 1e-4`, `glm_standardize = TRUE`, `trim = 0.999` unless varied). Later versions use different defaults for estimating exposure probabilities. Every cell below completed with **zero errors, zero degraded laws, zero failed candidates and zero combiner fallbacks**.
+We evaluated bias, variance, and 95% interval coverage across 1,000 simulated studies per scenario (333 for `five_fam_xbart`) using `v0.3.0` defaults (`trim = 0.999` unless varied). Later versions use different default exposure-model penalties. Every cell below completed with **zero errors, zero fallback models, zero failed candidates, and zero combiner fallbacks**.
 
 | Scenario | Replicates | Mean \|Bias\| / SD | SE / SD | 95% coverage (±MC SE) | `interval_status` |
 |---|---:|---:|---:|---:|---|
 | 3-wave continuous nonlinear + unequal weights (`trees_4fam`) | 1,000 | 0.033 | 0.989 | 94.8% (±0.7%) | `nominal` |
 | 3-wave continuous nonlinear + unequal weights (`five_fam_xbart`) | 333 | 0.011 | 0.994 | 95.2% (±1.2%) | `nominal` |
-| 3-wave rare binary RD (~4.5% → 8.2%) | 1,000 | 0.031 | 1.017 | 95.1% (±0.7%) | `nominal` |
-| 3-wave rare binary log-RR (~4.5% → 8.2%) | 1,000 | 0.034 | 1.007 | 95.3% (±0.7%) | `nominal` |
+| 3-wave rare binary RD (~4.5% to 8.2%) | 1,000 | 0.031 | 1.017 | 95.1% (±0.7%) | `nominal` |
+| 3-wave rare binary log-RR (~4.5% to 8.2%) | 1,000 | 0.034 | 1.007 | 95.3% (±0.7%) | `nominal` |
 | 5-wave longitudinal continuous (`depth = 1`) | 1,000 | 0.032 | 1.026 | 95.7% (±0.6%) | `nominal` |
 | 6-wave longitudinal continuous (`depth = 1`) | 1,000 | 0.023 | 1.019 | 95.3% (±0.7%) | `nominal` |
 | Risk-ratio IPSI ($\delta = 2$, exact oracle) | 1,000 | 0.015 | 1.014 | 94.5% (±0.7%) | `nominal` |
 | Pure baseline null (continuous) | 1,000 | 0.013 | 0.976 | 95.9% (±0.6%) | `nominal` |
 
-In a 6-wave scaling check comparing $N = 1{,}500$ with $N = 6{,}000$, finite-sample bias shrank by 5.8× while empirical coverage remained nominal (94.8% at $N = 1{,}500$; 96.4% at $N = 6{,}000$).
+In a 6-wave sample-size check comparing $N = 1{,}500$ with $N = 6{,}000$, finite-sample bias shrank by 5.8× while empirical coverage stayed nominal (`94.8%` at $N = 1{,}500$; `96.4%` at $N = 6{,}000$).
 
-### Trimming stress calibration (1,000 replicates)
+### Trimming calibration under heavy weight concentration (1,000 replicates)
 
-To test interval honesty under severe positivity stress, we evaluated a high-weight-concentration regime across four trim thresholds (`trees_4fam` plus a well-specified linear library at `trim = 0.95`):
+To see how trimming affects interval coverage when weights are concentrated, we ran 1,000 replicates across four trim thresholds (`trees_4fam`, plus a well-specified linear library at `trim = 0.95`):
 
-| Trim threshold | Share of positive weights capped | Empirical 95% coverage | `interval_status` emitted |
+| Trim threshold | Share of positive weights trimmed | Empirical 95% coverage | `interval_status` emitted |
 |---|---:|---:|---|
 | `trim = 1.00` (untrimmed) | 0.0% | 94.9% | `nominal` (1,000 / 1,000) |
 | `trim = 0.999` (default) | 0.54% | 94.4% | `nominal` (1,000 / 1,000) |
 | `trim = 0.99` | 4.39% | 90.7% | `approximate_binding_trim` (1,000 / 1,000) |
 | `trim = 0.95` (`trees_4fam` / well-specified linear) | 16.93% | 83.3% / 83.6% | `approximate_binding_trim` (1,000 / 1,000) |
 
-In the trimming simulation, coverage falls as we trim more positive weights. The label `approximate_binding_trim` warns readers when trimming affects more than 1% of positive weights. As in the [two-wave example](#coverage-090), other sources of bias can also reduce coverage.
+Coverage falls as trimming affects more positive weights. The label `approximate_binding_trim` warns readers whenever trimming affects more than 1% of positive weights. As in the [two-wave example](#coverage-090), model bias can also reduce coverage even when weights are untrimmed.
 
-## 3. Numerical invariance and outlier resistance
+## 3. Numerical invariance and stress tests
 
-We tested response rescaling, response translation, extreme covariate offsets and pathological ensemble candidates across linear, tree, XBART and combiner solvers:
+We tested outcome rescaling, outcome shifts, extreme covariate offsets, and outlier candidates across all linear, tree, XBART, and combiner learners:
 
-- **Scale invariance ($10^{-8} Y$ to $10^{8} Y$):** Across 1,000 default-CLI Monte Carlo replicates, rescaling outcomes by $10^{-8}$ or $10^{8}$ changed rescaled point estimates by at most $3.33 \times 10^{-16}$ and standard errors by at most $4.16 \times 10^{-17}$. On a multi-learner `five_fam_xbart` stress fixture, rescaled estimates agreed to $0.00 \times 10^{0}$ (`SE` difference $6.94 \times 10^{-18}$).
-- **Translation invariance ($10^{7} + Y$ and $10^{12} + Y$):** Shifting outcomes by $+10^7$ across 1,000 replicates produced a maximum pairwise difference of $1.68 \times 10^{-10}$ with zero degraded laws and zero combiner fallbacks. Continuous XBART loss matches rescoring bit for bit on a $10^{12}$-origin fixture, and ridge/elastic-net weights agree within $4.44 \times 10^{-16}$.
-- **Covariate stress and outlier candidates:** Combined stress fixtures with $10^{16} + X$ offsets, $10^{-100} X$ scales, exact collinearity, constant columns and skewed weights completed with zero degraded laws. Both `SimplexCombiner` and `NormalisedNnlsCombiner` select exact predictors over $10^7$ outlier candidates regardless of candidate column order.
+- **Scale invariance ($10^{-8} Y$ to $10^{8} Y$):** Across 1,000 replicates, rescaling outcomes by $10^{-8}$ or $10^{8}$ changed rescaled estimates by at most $3.33 \times 10^{-16}$ and standard errors by at most $4.16 \times 10^{-17}$. On a `five_fam_xbart` stress dataset, rescaled estimates agreed to $0.00 \times 10^{0}$ (`SE` difference $6.94 \times 10^{-18}$).
+- **Translation invariance ($10^{7} + Y$ and $10^{12} + Y$):** Shifting outcomes by $+10^7$ across 1,000 replicates produced a maximum difference of $1.68 \times 10^{-10}$ with zero fallbacks. Continuous XBART loss matched bit for bit on a $10^{12}$-shifted test, and ridge/elastic-net weights agreed within $4.44 \times 10^{-16}$.
+- **Covariate stress and outlier candidates:** Datasets combining $10^{16} + X$ offsets, $10^{-100} X$ scales, exact collinearity, constant columns, and skewed weights completed with zero fallbacks, and both ensemble combiners rejected $10^7$-scale outlier candidates regardless of column order.
 
-## 4. Throughput, scaling and constant-memory streaming
+## 4. Throughput, scaling, and low-memory streaming
 
-| Workload | Hardware & threads | Wall time | Peak RSS / R heap | Key artefact / parity |
+| Workload | Hardware and threads | Wall time | Peak RAM / R heap | Key artefact or parity |
 |---|---|---:|---:|---|
 | Outcome-wide batch ($N = 40{,}024$, 40 outcomes × 3 shifts = 120 10-fold fits, `trees_4fam`, `eif`) | 16-core arm64, 16 threads | ~34 min (warm shifts ~11–12 s/outcome) | ~2.5 GB | ~20 MB `report.json` per shift; `lmtp` SE diff $1.91 \times 10^{-17}$ |
-| Paired 3-wave 6-outcome × 2-shift cohort ($N = 19{,}758$, 1,000 clusters, 5/3 folds, `trees_4fam`) | 10-core arm64, 10 threads | 33.88 s median (3 repeats: 33.88 / 34.25 / 33.32 s) | ~530 MB | Exact cross-repeat determinism; `deg = 0`, `fc = 0` |
-| Same cohort with `five_fam_xbart` | 10-core arm64, 10 threads | 47.57 s | ~534 MB | XBART mean outcome weight `0.379`; `deg = 0` |
-| Wide-design stress ($p = 500$ predictors, $N = 20{,}000$) | 16-core arm64, 16 threads | 80.16 s | 2,373 MB | Chunked inner folds keep RSS bounded |
-| Streaming `Full` report export (4.09 GB / 8.17 GB JSON, 4 vs 8 outcomes at $N = 40{,}024$) | 16-core arm64 | 3.72 s / 7.38 s | 15.4 MB / 26.4 MB | O(1) RAM independent of file size |
-| Streaming `inspect --format json --include-eif` (4.09 GB JSON) | 16-core arm64 | 3.67 s (`1.11 GB/s`) | 3.7 MB | Preserves `unit_d` and legacy `participant_d` |
-| Changed-thread `16 → 4` 100% resume on 4.09 GB `Full` report | 16-core arm64, 4 threads | 22.07 s | 31.8 MB | Exact CSV SHA-256 parity across cold, partial and resumed runs |
-| Disk-backed R API on 4.09 GB `Full` report (2,000 clusters: `print`, `effects`, `diagnostics`, `as_lmtp`, `contrast`, `v0.3.0`) | 16-core arm64 | 4.48 s | 152.6 MB (R process) | `0.0` contrast/SE diff vs Rust |
-| Pure-R streaming transport benchmark (`v0.5.0`, $N = 47{,}224 \times 512$ covariates, 4 policies spliced) | 16-core arm64, R 4.6.2 | `spec` 0.06 s; stream 11.97 s; 4× splice 0.41 s | +73.1 MiB R Vcells delta (`gc()`) | 467.2 MB shared body (default missingness omitted); `fit` object $< 5$ MB |
+| Paired 3-wave 6-outcome × 2-shift cohort ($N = 19{,}758$, 1,000 clusters, 5/3 folds, `trees_4fam`) | 10-core arm64, 10 threads | 33.88 s median (3 repeats: 33.88 / 34.25 / 33.32 s) | ~530 MB | Exact cross-repeat determinism; 0 fallbacks, 0 failed candidates |
+| Same cohort with `five_fam_xbart` | 10-core arm64, 10 threads | 47.57 s | ~534 MB | XBART mean outcome weight `0.379`; 0 fallbacks |
+| Wide-design stress ($p = 500$ predictors, $N = 20{,}000$) | 16-core arm64, 16 threads | 80.16 s | 2,373 MB | Chunked inner folds keep RAM bounded |
+| Streaming `Full` report export (4.09 GB / 8.17 GB JSON, 4 vs 8 outcomes at $N = 40{,}024$) | 16-core arm64 | 3.72 s / 7.38 s | 15.4 MB / 26.4 MB | Constant RAM independent of file size |
+| Streaming `inspect --format json --include-eif` (4.09 GB JSON) | 16-core arm64 | 3.67 s (`1.11 GB/s`) | 3.7 MB | Keeps `unit_d` and legacy `participant_d` |
+| Changed-thread `16 -> 4` 100% resume on 4.09 GB `Full` report | 16-core arm64, 4 threads | 22.07 s | 31.8 MB | Exact CSV SHA-256 parity across cold, partial, and resumed runs |
+| Disk-backed R API on 4.09 GB `Full` report (2,000 clusters, `v0.3.0`) | 16-core arm64 | 4.48 s | 152.6 MB (R process) | `0.0` contrast/SE diff vs Rust |
+| Pure-R streaming transport benchmark (`v0.5.0`, $N = 47{,}224 \times 512$ covariates, 4 policies) | 16-core arm64, R 4.6.2 | `spec` 0.06 s; stream 11.97 s; 4× splice 0.41 s | +73.1 MiB R Vcells delta (`gc()`) | 467.2 MB shared body; `fit` object $< 5$ MB |
 
 ### Crash recovery and determinism
 
-Live `SIGKILL` tests across four interruption boundaries (pre-publish backup, partial CSV retirement during `publishing`, post-`committed` cleanup and fresh `overwrite = FALSE` runs) plus mid-batch Rust checkpoint interruptions reproduced bit-identical estimates and CSV digests on resume. `margot-rs prune-law-store --stale-builds` verified full frame SHA-256 digests and preserved truncated or checksum-damaged files while removing valid stale-build frames.
+Live `SIGKILL` tests across four interruption points plus mid-batch Rust checkpoint interruptions reproduced bit-identical estimates and CSV digests on resume. `margot-rs prune-law-store --stale-builds` verified SHA-256 checksums and kept corrupt or truncated files untouched while removing valid outdated files.
 
 ## 5. Multi-regime concordance and resource cross-check with CRAN `lmtp 1.5.4` (`v0.9.1`) {#multi-regime-comparison-with-r-lmtp-1.5.4-v0.9.1}
 
-To cross-check point estimates, standard errors, and workstation resource footprints across every major workflow shipped through `v0.9.1` on identical synthetic cohorts, we ran `margotrs 0.9.1` (`margot-rs 0.9.1`, `trees_4fam` and `five_fam_xbart` at matched 5 threads and 14 workstation threads) alongside the reference R implementation CRAN `lmtp 1.5.4` (`SuperLearner 2.0.42` with `SL.mean`, `SL.glmnet 5.2`, `SL.ranger 0.18.0`, and `SL.xgboost 3.2.1.1`; 5 `future::multisession` outer-fold workers with single-threaded learners) under R `4.6.2` on a 16-core Apple Silicon workstation (`arm64` macOS). Each cell records one timed run on its synthetic cohort, comparing different learner implementations rather than identical learner code, and peak memory is summed across the process group and descendant workers (`measure_rss.py`, 50 ms polling). Reproducible scripts, raw CSVs, and software provenance live in [`benchmarks/v0.9.1-vs-lmtp/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.9.1-vs-lmtp).
+We cross-checked point estimates, standard errors, wall time, and peak RAM across seven synthetic designs using `margotrs 0.9.1` (`trees_4fam` and `five_fam_xbart` at 5 and 14 threads) alongside CRAN `lmtp 1.5.4` (`SuperLearner 2.0.42` with `SL.mean`, `SL.glmnet`, `SL.ranger`, and `SL.xgboost`; 5 `future::multisession` workers with single-threaded learners) under R `4.6.2` on a 16-core Apple Silicon workstation (`arm64` macOS).
+
+Each row records a timed run on its synthetic dataset, comparing different learner implementations rather than identical learner code. Peak memory sums across each process group and all worker processes (`measure_rss.py`, 50 ms polling). Reproducible scripts and raw CSVs live in [`benchmarks/v0.9.1-vs-lmtp/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.9.1-vs-lmtp).
 
 | Regime (paired SDR contrast) | R `lmtp 1.5.4` (5 workers) | `margotrs 0.9.1` `five_fam_xbart` (5 / 14 thr) | `margotrs 0.9.1` `trees_4fam` (5 / 14 thr) | Time ratio (5 / 14 thr) | Peak RAM ratio (5 / 14 thr) | Estimate (SE): `lmtp` vs `XBART` |
 |:--|:--|:--|:--|---:|---:|:--|
@@ -168,16 +172,16 @@ To cross-check point estimates, standard errors, and workstation resource footpr
 | Discrete survival ($N = 2.5\text{k}, \tau = 4$, 5×3) | `873.9 s` · `6.58 GiB` | `30.9 s` (`0.23 GiB`) / `14.1 s` (`0.29 GiB`) | `14.6 s` (`0.24 GiB`) / `7.4 s` (`0.28 GiB`) | `28×–60×` / `62×–118×` | `28×–29×` / `23×–24×` | `-0.071 (0.045)` vs `-0.063 (0.052)` |
 | Nested clustered ($1\text{k}$ clusters × 4, 5×3) | `197.1 s` · `9.80 GiB` | `11.7 s` (`0.24 GiB`) / `6.2 s` (`0.29 GiB`) | `8.0 s` (`0.22 GiB`) / `4.6 s` (`0.28 GiB`) | `17×–25×` / `32×–43×` | `41×–44×` / `33×–35×` | `+0.318 (0.028)` vs `+0.321 (0.029)` |
 
-Across all seven synthetic regimes, `margotrs 0.9.1` and CRAN `lmtp 1.5.4` return broadly aligned point estimates, with differences reflecting different underlying learner stacks (`margotrs` reports equal or wider standard errors across the seven cells). On this workstation, `margotrs` completes the seven cells in 4.6–109.3 s at 0.20–0.60 GiB peak RAM (corresponding to time ratios of 10×–60× at matched 5 threads and 20×–118× at 14 threads, and peak RAM ratios of 23×–52×). The largest time ratios appear in multi-outcome batches and discrete-time survival, where `margot-rs` caches and reuses shared exposure and censoring models across outcomes or horizons rather than refitting separate chains per endpoint.
+Across all seven designs, `margotrs 0.9.1` and CRAN `lmtp 1.5.4` returned aligned point estimates, with minor differences reflecting their different learner libraries (`margotrs` reported equal or wider standard errors in all seven cells). On this workstation, `margotrs` finished in `4.6` to `109.3` seconds at `0.20` to `0.60` GiB peak RAM, with the largest time reductions appearing in multi-outcome batches and discrete-time survival where exposure and dropout models are reused across outcomes or horizons.
 
-![Multi-regime wall time and peak RAM cross-check: margotrs 0.9.1 (five_fam_xbart at 5 and 14 threads) alongside CRAN lmtp 1.5.4 (5 workers) across seven LMTP regimes.](assets/fig_v091_vs_lmtp_regimes.png)
+![Multi-regime wall time and peak RAM cross-check: margotrs 0.9.1 (five_fam_xbart at 5 and 14 threads) with CRAN lmtp 1.5.4 (5 workers) across seven LMTP regimes.](assets/fig_v091_vs_lmtp_regimes.png)
 
-### Bit-identical throughput gains from `v0.9.0` to `v0.9.1`
+### Bit-identical speedups from `v0.9.0` to `v0.9.1`
 
-Compared head-to-head against `v0.9.0` on a 10-core Apple Silicon workstation (`arm64` macOS, 10 threads; recorded in `benchmarks/v0.9.1-vs-lmtp/results/v090_vs_v091.csv` and `results/thread_scaling.csv`), `v0.9.1` cuts wall time by **1.13×–1.39×** across tree, XBART, wide (`p = 250–500`), continuous, and multi-outcome workloads while fixing thread-budget oversubscription in `run-survival` (−9.9% CPU-seconds). Every workload and thread count (`1, 5, 7, 10`) produced byte-for-byte identical CSV estimates, standard errors, and weights:
+Measured head-to-head against `v0.9.0` on a 10-core Apple Silicon workstation (`arm64` macOS, 10 threads; `benchmarks/v0.9.1-vs-lmtp/results/v090_vs_v091.csv`), `v0.9.1` cut wall time by **1.13× to 1.39×** across tree, XBART, wide, continuous, and multi-outcome workloads while reducing survival CPU-seconds by `9.9%`. Every workload and thread count (`1`, `5`, `7`, `10`) produced bit-identical estimates, standard errors, and weights:
 
 | Workload (10 threads, Apple Silicon arm64) | `v0.9.0` | `v0.9.1` | Speedup | CPU-s change | CSV parity |
-|:--|---:|---:|---:|---:|:--|
+|:--|:--|--:|--:|--:|:--|
 | `W1` `trees_4fam` ($N = 20\text{k}, p = 50$, 5×5) | 68.97 s | **49.65 s** | **1.39×** | −20.7% | Bit-identical |
 | `W2` `five_fam_xbart` ($N = 20\text{k}, p = 50$, 5×5) | 77.70 s | **57.34 s** | **1.36×** | −18.6% | Bit-identical |
 | `W3` Wide `trees_4fam` ($N = 20\text{k}, p = 250$, 5×3) | 110.92 s | **80.45 s** | **1.38×** | −21.5% | Bit-identical |
@@ -187,21 +191,21 @@ Compared head-to-head against `v0.9.0` on a 10-core Apple Silicon workstation (`
 | `W7` `six_fam_hal` ($N = 3\text{k}, p = 30$, 5×3) | 114.64 s | **110.60 s** | **1.04×** | −0.0% | Bit-identical |
 | `W8` Wide stress ($N = 20\text{k}, p = 500$, 5×3) | 223.06 s | **192.96 s** | **1.16×** | −20.9% | Bit-identical |
 
-![Bit-identical wall-time speedups from v0.9.0 to v0.9.1 across eight workloads (Panel A) and strong thread scaling from 1 to 10 threads on N = 2,000, p = 30, five_fam_xbart (Panel B).](assets/fig_v091_speedup.png)
+![Bit-identical wall-time speedups from v0.9.0 to v0.9.1 across eight workloads (Panel A) and thread scaling from 1 to 10 threads on N = 2,000, p = 30, five_fam_xbart (Panel B).](assets/fig_v091_speedup.png)
 
-### Screened HAL speedups and full binary path convergence in `v0.10.0`
+### Faster screened HAL fits in `v0.10.0`
 
-In `v0.10.0`, compacting HAL basis bitsets onto positive-weight rows, replacing serial bitset scans with 4-bit nibble lookup tables, adding an L1-resident Gaussian sub-Gram, and replacing binary logistic HAL's row-space inner sweeps with an exact Hessian-weighted Gram-space proximal-Newton + chord-Newton solver accelerated standalone binary HAL paths by **3.98×–6.34×** while lifting small-lambda penalty-path convergence from `8/16` to `16/16` (matching shared-penalty objectives to 9 digits). On full 6-learner `six_fam_hal` paired LMTP benchmarks (5 outer folds, 3 inner folds, 10 threads on Apple Silicon `arm64`), wall time dropped by **1.50×** on continuous outcomes (`HAL_cont_2500_p30`: `56.70 s` → `37.80 s`, `|Δest| = 2.91e-9`), **3.81×** on binary outcomes (`HAL_bin_1500_p20`: `150.38 s` → `39.52 s`), and **6.03×** on combined continuous + binary outcomes (`N = 3,000, p = 30`: `885.48 s` → `146.90 s`).
+In `v0.10.0`, compacting HAL basis storage onto positive-weight rows and redesigning the binary logistic HAL solver made standalone binary HAL fits **4× to 6× faster** (`3.98×` to `6.34×`) and lifted convergence across small-penalty paths from `8/16` to `16/16` (matching shared-penalty objectives to 9 digits; low-level solver details appear in the [Release history](changelog.qmd)). On full 6-learner `six_fam_hal` paired LMTP benchmarks (5 outer folds, 3 inner folds, 10 threads on Apple Silicon), wall time fell by **1.50×** on continuous outcomes (`56.70 s` to `37.80 s`, `|Δest| = 2.91e-9`), **3.81×** on binary outcomes (`150.38 s` to `39.52 s`), and **6.03×** on combined continuous and binary outcomes (`885.48 s` to `146.90 s`).
 
 ## 6. Archived learner-stack calibration and workstation scaling cross-check (`v0.5.0`) {#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0}
 
-To examine learner-stack sensitivity and workstation resource scaling on identical synthetic cohorts, we ran `margotrs 0.5.0` (`margot-rs 0.5.0`, `exposure_nonlinear` and `observation_nonlinear`, with both `trees_4fam` and `five_fam_xbart`; learner compositions are documented in the [Reference](reference.qmd)) alongside CRAN `lmtp 1.5.4` (`SuperLearner 2.0.42` with `SL.mean`, `SL.glmnet` (`glmnet 5.2`), `SL.ranger` (`ranger 0.18.0`), and `SL.xgboost` (`xgboost 3.2.1.1`)) under R `4.6.2` on Apple Silicon (`arm64` macOS). Both engines ran 5 outer cross-fitting folds, 5 inner SuperLearner folds, and untrimmed weights (`trim = 1.0`). Because R `lmtp` parallelises across outer cross-fitting folds (one worker per fold, so additional workers sit idle), R `lmtp` ran with 5 `future::multisession` workers and single-threaded nuisance learners (`R_RANGER_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`, `MKL_NUM_THREADS=1`, `RCPP_PARALLEL_NUM_THREADS=1`). Weighted centred influence-function Wald intervals were computed for R `lmtp` contrasts to ensure consistent finite-sample weighting. Reproducible synthetic benchmark scripts and summary CSVs live in [`benchmarks/v0.5.0-vs-lmtp/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.5.0-vs-lmtp).
+In an earlier `v0.5.0` comparison, we ran `margotrs 0.5.0` (`trees_4fam` and `five_fam_xbart`) beside CRAN `lmtp 1.5.4` (`SuperLearner` with `SL.mean`, `SL.glmnet`, `SL.ranger`, and `SL.xgboost`) on identical synthetic cohorts under R `4.6.2` on Apple Silicon (`arm64` macOS). Both tools used 5 outer folds, 5 inner folds, and untrimmed weights (`trim = 1.0`). R `lmtp` ran with 5 `future::multisession` workers and single-threaded learners, with weighted centred influence-function intervals for consistent weighting. Scripts and CSVs live in [`benchmarks/v0.5.0-vs-lmtp/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.5.0-vs-lmtp).
 
 ### Learner-stack sensitivity under nonlinear confounding (100 identical cohorts, $N = 2{,}000$)
 
-On a two-wave longitudinal shift ($d(a) = \min(a + 1, 7)$ vs natural course on a 7-level ordinal exposure) with nonlinear exposure, censoring, and outcome laws, unequal baseline weights, and exact analytically enumerated oracle truth, both engines ran at matched concurrency (5 workers vs 5 Rust threads) across 100 identical cohorts. Because the two engines use different learner libraries (the R `SuperLearner` stack did not include BART/XBART), this experiment evaluates the effect of learner-library choice rather than estimator superiority. All 200 `margotrs` fits completed with zero errors and zero degraded exposure or nuisance laws:
+On a two-wave shift ($d(a) = \min(a + 1, 7)$ vs observed exposure on a 7-level ordinal scale) with nonlinear confounding, unequal weights, and analytically enumerated truth, both tools ran at matched 5-worker concurrency across 100 cohorts. Because the R `SuperLearner` stack did not include BART/XBART, this comparison isolates learner-library choice rather than estimator superiority. All 200 `margotrs` fits completed with zero errors and zero fallback models:
 
-| Outcome & statistical estimand (exact truth) | Engine & learner stack | Bias | Policy RMSE (±MC SE) | SE / SD | 95% coverage | Median wall (s) |
+| Outcome and statistical estimand (analytical truth) | Engine and learner stack | Bias | Policy RMSE (±MC SE) | SE / SD | 95% coverage | Median wall (s) |
 |:--|:--|---:|---:|---:|---:|---:|
 | Continuous difference (`0.2076`) | R `lmtp 1.5.4` (SL 4-fam) | `+0.0202` | `0.0253` (`±0.0016`) | `0.821` | `59.0%` | `32.09` |
 | Continuous difference (`0.2076`) | `margotrs` `trees_4fam` | `+0.0335` | `0.0373` (`±0.0015`) | `0.889` | `37.0%` | `1.15` |
@@ -213,13 +217,13 @@ On a two-wave longitudinal shift ($d(a) = \min(a + 1, 7)$ vs natural course on a
 | Binary log risk ratio (`0.1338`) | `margotrs` `trees_4fam` | `+0.0291` | `0.0395` (`±0.0024`) | `1.029` | `81.0%` | `1.15` |
 | Binary log risk ratio (`0.1338`) | `margotrs` `five_fam_xbart` | `+0.0238` | `0.0359` (`±0.0024`) | `1.027` | `85.0%` | `1.39` |
 
-Under this severe nonlinear stress design at $N = 2{,}000$, finite-sample nuisance bias causes every library to undercover relative to the nominal 95% target (ranging from `37.0%` to `87.0%`). The main methodological lesson is about learner choice, not estimator differences: without XBART, `margotrs` `trees_4fam` had higher continuous-outcome RMSE (`0.0373` vs `0.0253`) and lower coverage (`37.0%` vs `59.0%`) than the 4-family R `SuperLearner` stack, whereas adding XBART (`five_fam_xbart`) lowered continuous RMSE to `0.0180` and raised coverage to `84.0%`. On the binary outcome, paired RMSE differences between `five_fam_xbart` and CRAN `lmtp` lay within Monte Carlo error (risk-difference paired gain `+0.0004`, 95% MC CI `[-0.0010, +0.0018]`; log-risk-ratio gain `+0.0017`, 95% MC CI `[-0.0016, +0.0049]`). Within `margotrs`, `five_fam_xbart` is therefore the default outcome preset when nonlinear confounding is plausible, while CRAN `lmtp` remains the recommended starting point for typical cohorts, TMLE, any `SuperLearner` library (including custom wrappers), and general custom shift functions.
+Under this severe nonlinear design at $N = 2{,}000$, finite-sample bias caused every library to undercover relative to 95% (`37.0%` to `87.0%`). Adding XBART (`five_fam_xbart`) cut continuous-outcome RMSE from `0.0373` to `0.0180` and lifted coverage from `37.0%` to `84.0%`. On the binary outcome, RMSE differences between `five_fam_xbart` and CRAN `lmtp` lay within Monte Carlo error. `five_fam_xbart` is therefore the default preset in `margotrs`, while CRAN `lmtp` remains the recommended default for typical studies, TMLE, custom `SuperLearner` libraries, and general custom shifts.
 
-![Nonlinear two-wave LMTP learner-stack calibration: margotrs 0.5.0 (trees_4fam and five_fam_xbart) alongside R lmtp 1.5.4 (SL 4-fam)](assets/fig1_accuracy_coverage.png)
+![Nonlinear two-wave LMTP learner-stack calibration: margotrs 0.5.0 (trees_4fam and five_fam_xbart) with R lmtp 1.5.4 (SL 4-fam).](assets/fig1_accuracy_coverage.png)
 
 ### Workstation scaling of wall time and peak memory ($p = 51$ covariates)
 
-On a 16-core Apple Silicon workstation (`128 GiB` unified memory), we recorded one timed run per cell measuring wall time and peak resident memory summed across each process group (including every R `multisession` worker and the Rust executable) across sample sizes $N \in \{1{,}000, 5{,}000, 20{,}000, 40{,}000\}$ ($M = 1$ outcome) and outcome-wide batches $M \in \{1, 5, 10\}$ ($N = 5{,}000$). Both matched concurrency (5 Rust threads vs 5 R workers) and full workstation concurrency (14 Rust threads) are shown:
+On a 16-core Apple Silicon workstation (`128 GiB` memory), we timed one run per cell across sample sizes $N \in \{1{,}000, 5{,}000, 20{,}000, 40{,}000\}$ ($M = 1$ outcome) and outcome batches $M \in \{1, 5, 10\}$ ($N = 5{,}000$), measuring total peak RAM across each process group:
 
 | Workload ($p = 51$) | R `lmtp 1.5.4` (5 workers) | `margotrs` `trees_4fam` (5 / 14 thr) | `margotrs` `five_fam_xbart` (5 / 14 thr) | Time ratio (5 / 14 thr) | Peak RAM ratio (5 / 14 thr) |
 |:--|:--|:--|:--|---:|---:|
@@ -230,9 +234,9 @@ On a 16-core Apple Silicon workstation (`128 GiB` unified memory), we recorded o
 | $N = 5{,}000, M = 5$ | `1,738.1 s` (`29.0 m`) · `14.66 GiB` | `20.3 s` (`0.29 GiB`) / `11.0 s` (`0.37 GiB`) | `35.0 s` (`0.30 GiB`) / `17.9 s` (`0.40 GiB`) | `50×–86×` / `97×–159×` | `48×–50×` / `37×–39×` |
 | $N = 5{,}000, M = 10$ | `3,474.4 s` (`57.9 m`) · `15.51 GiB` | `31.1 s` (`0.31 GiB`) / `15.2 s` (`0.39 GiB`) | `59.7 s` (`0.32 GiB`) / `27.4 s` (`0.41 GiB`) | `58×–112×` / `127×–228×` | `48×–50×` / `37×–39×` |
 
-Two architectural differences explain these resource profiles. First, `margot-rs` shares one read-only cohort across Rust worker threads (`0.81–1.11 GiB` at $N = 40{,}000$, fitting comfortably on a 16–32 GiB laptop), whereas parallel R `multisession` workers each hold a copy of the data frame and `SuperLearner` objects (`42.5 GiB` at $N = 40{,}000$ across five workers). Second, in outcome-wide batches (`M = 10`), `margot-rs` caches shared exposure and observation laws in `law_store_dir` and reuses them across outcomes rather than refitting separate natural-course and shifted arms for each endpoint.
+Two design differences explain these numbers. First, `margot-rs` shares one read-only cohort across worker threads (`0.81` to `1.11` GiB at $N = 40{,}000$, fitting easily on a 16–32 GiB laptop), whereas parallel R `multisession` workers each copy the data frame (`42.5` GiB across five workers). Second, in multi-outcome batches (`M = 10`), `margot-rs` reuses saved exposure and dropout models across outcomes instead of refitting them for each endpoint.
 
-![Wall time and peak RAM scaling: margotrs 0.5.0 alongside R lmtp 1.5.4](assets/fig3_scaling_speed_memory.png)
+![Wall time and peak RAM scaling: margotrs 0.5.0 with R lmtp 1.5.4.](assets/fig3_scaling_speed_memory.png)
 
 ## 7. Development and AI-assisted engineering disclosure
 

@@ -34,27 +34,36 @@ add_summary <- function(...) {
   summary_lines <<- c(summary_lines, txt)
 }
 
-# Shared publication theme matching existing site/assets figures
+# Minimal monochrome Tufte publication theme (zero gridlines, open axes, opaque greys)
 theme_margot <- function(base_size = 11) {
-  theme_minimal(base_size = base_size) +
+  theme_classic(base_size = base_size) +
     theme(
-      plot.title = element_text(face = "bold", size = base_size + 1.5, hjust = 0),
-      plot.subtitle = element_text(color = "#4a5568", size = base_size - 0.5, hjust = 0),
-      plot.caption = element_text(color = "#4a5568", size = base_size - 1.5, hjust = 0),
+      panel.grid = element_blank(),
+      axis.line = element_line(color = "#111111", linewidth = 0.45),
+      axis.ticks = element_line(color = "#111111", linewidth = 0.45),
+      axis.text = element_text(color = "#222222"),
+      axis.title = element_text(color = "#111111"),
+      plot.title = element_text(face = "bold", size = base_size + 1.2, hjust = 0, color = "#111111"),
+      plot.subtitle = element_text(color = "#555555", size = base_size - 0.6, hjust = 0),
+      plot.caption = element_text(color = "#555555", size = base_size - 1.5, hjust = 0),
       legend.position = "bottom",
-      legend.title = element_text(face = "bold", size = base_size - 0.5),
-      panel.grid.minor = element_blank(),
-      strip.text = element_text(face = "bold", size = base_size),
+      legend.title = element_blank(),
+      legend.background = element_blank(),
+      strip.background = element_blank(),
+      strip.text = element_text(face = "bold", size = base_size, color = "#111111"),
       plot.background = element_rect(fill = "white", color = NA),
       panel.background = element_rect(fill = "white", color = NA)
     )
 }
 
-col_nat <- "#64748b"
-col_shift <- "#0072B2"
-col_alt <- "#E69F00"
-col_warn <- "#D55E00"
-col_ok <- "#009E73"
+col_nat <- "#888888"
+col_shift <- "#111111"
+col_alt <- "#BDBDBD"
+col_warn <- "#444444"
+col_ok <- "#111111"
+fill_nat <- "#FFFFFF"
+fill_shift <- "#333333"
+fill_warn <- "#CCCCCC"
 
 # ---------------------------------------------------------------------------
 # Shared synthetic 3-wave cohort used across index.qmd and r-workflow.qmd
@@ -126,29 +135,29 @@ disc_df <- rbind(
 disc_df$regime <- factor(disc_df$regime, levels = c("Observed (natural course)", "Shifted: shift(+1), clamped at 3"))
 
 p_disc <- ggplot(disc_df, aes(x = factor(level), y = prop, fill = regime)) +
-  geom_col(position = position_dodge(width = 0.72), width = 0.65, color = "white", linewidth = 0.3) +
+  geom_col(position = position_dodge(width = 0.72), width = 0.65, color = "#111111", linewidth = 0.35) +
   geom_text(
     aes(label = sprintf("%.0f%%", 100 * prop)),
     position = position_dodge(width = 0.72),
-    vjust = -0.4, size = 3.2, color = "#1e293b"
+    vjust = -0.4, size = 3.1, color = "#111111"
   ) +
   annotate("segment", x = 1.0, xend = 1.9, y = 0.49, yend = 0.49,
-           arrow = arrow(length = unit(0.16, "cm")), color = col_shift, linewidth = 0.7) +
+           arrow = arrow(length = unit(0.15, "cm")), color = "#111111", linewidth = 0.6) +
   annotate("segment", x = 2.0, xend = 2.9, y = 0.49, yend = 0.49,
-           arrow = arrow(length = unit(0.16, "cm")), color = col_shift, linewidth = 0.7) +
+           arrow = arrow(length = unit(0.15, "cm")), color = "#111111", linewidth = 0.6) +
   annotate("segment", x = 3.0, xend = 3.9, y = 0.49, yend = 0.49,
-           arrow = arrow(length = unit(0.16, "cm")), color = col_shift, linewidth = 0.7) +
-  annotate("text", x = 2.45, y = 0.525, label = "0 → 1, 1 → 2, 2 → 3  (shift +1)",
-           size = 3.1, fontface = "bold", color = col_shift) +
-  annotate("label", x = 4.0, y = 0.45, label = "3 → 3\n(clamped)",
-           size = 2.9, fill = "#fff7ed", color = col_warn, linewidth = 0.35) +
-  scale_fill_manual(values = c("Observed (natural course)" = col_nat,
-                               "Shifted: shift(+1), clamped at 3" = col_shift)) +
+           arrow = arrow(length = unit(0.15, "cm")), color = "#111111", linewidth = 0.6) +
+  annotate("text", x = 2.45, y = 0.53, label = "0 -> 1, 1 -> 2, 2 -> 3  (shift +1)",
+           size = 3.0, fontface = "bold", color = "#111111") +
+  annotate("text", x = 4.0, y = 0.605, label = "3 -> 3 (clamped)",
+           size = 2.9, color = "#444444", fontface = "italic") +
+  scale_fill_manual(values = c("Observed (natural course)" = fill_nat,
+                               "Shifted: shift(+1), clamped at 3" = fill_shift)) +
   scale_y_continuous(labels = percent_format(accuracy = 1), limits = c(0, 0.64), expand = c(0, 0)) +
   labs(
     title = "A. Discrete policy: shift(+1)",
     subtitle = "Wave 1 exposure (0..3, N = 1,200); level 3 stays at 3",
-    x = "Exposure level (A₁)",
+    x = "Exposure level (A1)",
     y = "Share of participants",
     fill = NULL
   ) +
@@ -169,17 +178,14 @@ cont_plot_df$regime <- factor(
   levels = c("Observed exposure", 'shift_continuous(+0.5, boundary = "keep")')
 )
 
-p_cont <- ggplot(cont_plot_df, aes(x = x, color = regime, fill = regime, linetype = regime)) +
-  annotate("rect", xmin = 4.5, xmax = 5.0, ymin = 0, ymax = Inf, fill = "#fff7ed", alpha = 0.9) +
-  geom_density(alpha = 0.22, linewidth = 0.9, bounds = c(0, 5)) +
-  geom_vline(xintercept = 4.5, linetype = "dotted", color = col_warn, linewidth = 0.85) +
-  annotate("label", x = 0.12, y = 0.48, hjust = 0, vjust = 1, size = 2.85,
-           fill = "#fff7ed", color = "#7c2d12", linewidth = 0.3,
+p_cont <- ggplot(cont_plot_df, aes(x = x, color = regime, linetype = regime)) +
+  annotate("rect", xmin = 4.5, xmax = 5.0, ymin = 0, ymax = Inf, fill = "#EBEBEB") +
+  geom_density(linewidth = 0.9, bounds = c(0, 5), fill = NA) +
+  geom_vline(xintercept = 4.5, linetype = "dotted", color = "#555555", linewidth = 0.75) +
+  annotate("text", x = 0.12, y = 0.48, hjust = 0, vjust = 1, size = 2.85, color = "#333333",
            label = sprintf("Boundary zone [4.5, 5.0] (%.1f%%)\nkeep: retains natural value\nclamp: piles mass at x = 5", 100 * frac_boundary)) +
-  scale_color_manual(values = c("Observed exposure" = col_nat,
-                                'shift_continuous(+0.5, boundary = "keep")' = col_shift)) +
-  scale_fill_manual(values = c("Observed exposure" = col_nat,
-                               'shift_continuous(+0.5, boundary = "keep")' = col_shift)) +
+  scale_color_manual(values = c("Observed exposure" = "#666666",
+                                'shift_continuous(+0.5, boundary = "keep")' = "#111111")) +
   scale_linetype_manual(values = c("Observed exposure" = "dashed",
                                    'shift_continuous(+0.5, boundary = "keep")' = "solid")) +
   scale_x_continuous(limits = c(0, 5), breaks = 0:5) +
@@ -189,7 +195,7 @@ p_cont <- ggplot(cont_plot_df, aes(x = x, color = regime, fill = regime, linetyp
     subtitle = "Shift +0.5 on [0, 5]; avoids a singular point mass at 5",
     x = "Continuous exposure (A)",
     y = "Density",
-    color = NULL, fill = NULL, linetype = NULL
+    color = NULL, linetype = NULL
   ) +
   theme_margot()
 
@@ -198,8 +204,8 @@ fig_pol <- (p_disc | p_cont) +
     title = "What a modified treatment policy does to the exposure distribution",
     subtitle = "Modified policies shift each participant's natural exposure inside observed support rather than forcing everyone to one fixed level",
     theme = theme(
-      plot.title = element_text(face = "bold", size = 13.5),
-      plot.subtitle = element_text(color = "#4a5568", size = 10.5),
+      plot.title = element_text(face = "bold", size = 13.0, color = "#111111"),
+      plot.subtitle = element_text(color = "#555555", size = 10.0),
       plot.background = element_rect(fill = "white", color = NA)
     )
   )
@@ -329,11 +335,11 @@ prev_df$occasion_lab <- factor(paste0("Wave ", prev_df$occasion), levels = paste
 prev_df$regime <- factor(prev_df$regime, levels = c("Observed", "shift(+1) [moderate]", "shift(+2) [aggressive]"))
 
 p_pos_a <- ggplot(prev_df, aes(x = factor(level), y = share, fill = regime)) +
-  geom_col(position = position_dodge(width = 0.78), width = 0.72, color = "white", linewidth = 0.25) +
+  geom_col(position = position_dodge(width = 0.78), width = 0.72, color = "#111111", linewidth = 0.3) +
   facet_wrap(~ occasion_lab, nrow = 1) +
-  scale_fill_manual(values = c("Observed" = col_nat,
-                               "shift(+1) [moderate]" = col_shift,
-                               "shift(+2) [aggressive]" = col_warn)) +
+  scale_fill_manual(values = c("Observed" = "#FFFFFF",
+                               "shift(+1) [moderate]" = "#999999",
+                               "shift(+2) [aggressive]" = "#222222")) +
   scale_y_continuous(labels = percent_format(accuracy = 1), limits = c(0, 1.02), expand = c(0, 0)) +
   labs(
     title = "A. Observed vs policy-implied exposure prevalence by wave",
@@ -363,11 +369,11 @@ ess_metrics$lab <- ifelse(grepl("%", ess_metrics$metric),
                           sprintf("%.0f", ess_metrics$value))
 
 p_pos_b <- ggplot(ess_metrics, aes(x = policy, y = value, fill = policy)) +
-  geom_col(width = 0.56, color = "white") +
-  geom_text(aes(label = lab), vjust = -0.35, size = 3.3, fontface = "bold", color = "#1e293b") +
+  geom_col(width = 0.52, color = "#111111", linewidth = 0.35) +
+  geom_text(aes(label = lab), vjust = -0.35, size = 3.2, fontface = "bold", color = "#111111") +
   facet_wrap(~ metric, scales = "free_y", nrow = 1) +
-  scale_fill_manual(values = c("shift(+1)\n[moderate]" = col_shift,
-                               "shift(+2)\n[aggressive]" = col_warn)) +
+  scale_fill_manual(values = c("shift(+1)\n[moderate]" = "#D9D9D9",
+                               "shift(+2)\n[aggressive]" = "#222222")) +
   scale_y_continuous(expand = expansion(mult = c(0, 0.20))) +
   labs(
     title = "B. Outcome-free effective sample size and paired contrast leverage (N = 1,200)",
@@ -385,8 +391,8 @@ fig_pos <- (p_pos_a / p_pos_b) +
     title = "Reading an outcome-free positivity audit before inspecting outcomes",
     subtitle = "3-wave synthetic cohort (N = 1,200, 300 clusters, final_mask = \"r4\", five_fam_xbart); marginal prevalence is necessary but not sufficient for conditional support",
     theme = theme(
-      plot.title = element_text(face = "bold", size = 13.5),
-      plot.subtitle = element_text(color = "#4a5568", size = 10.2),
+      plot.title = element_text(face = "bold", size = 13.0, color = "#111111"),
+      plot.subtitle = element_text(color = "#555555", size = 10.0),
       plot.background = element_rect(fill = "white", color = NA)
     )
   )
@@ -486,8 +492,8 @@ surv_fit <- margotrs_lmtp_survival(
 add_summary("\n=== SURVIVAL SINGLE-EVENT ===")
 s_eff <- margotrs_effects(surv_fit, estimand = c("cumulative_incidence_shifted", "cumulative_incidence_reference"))
 s_diff <- margotrs_contrast(surv_fit, scale = "difference")
-add_summary(paste(capture.output(print(s_eff[, c("horizon", "estimand", "estimate", "projected", "se", "ci_low", "ci_high")])), collapse = "\n"))
-add_summary(paste(capture.output(print(s_diff[, c("horizon", "estimate", "se", "ci_low", "ci_high")])), collapse = "\n"))
+add_summary(paste(capture.output(print(s_eff[, intersect(c("horizon", "estimand", "estimate", "projected", "std_error", "ci_low", "ci_high"), names(s_eff))])), collapse = "\n"))
+add_summary(paste(capture.output(print(s_diff[, intersect(c("horizon", "estimate", "std_error", "ci_low", "ci_high"), names(s_diff))])), collapse = "\n"))
 add_summary(paste(capture.output(print(surv_fit$restricted_time)), collapse = "\n"))
 
 # Build discrete-time step plot from F(0) = 0 with raw SDR pointwise CIs + hollow PAVA markers + right-endpoint RMTL shading
@@ -517,21 +523,21 @@ rmtl_rects$xmax <- rmtl_rects$horizon
 
 p_surv_a <- ggplot() +
   geom_rect(data = rmtl_rects, aes(xmin = xmin, xmax = xmax, ymin = 0, ymax = estimate),
-            fill = col_shift, alpha = 0.09, color = NA) +
+            fill = "#EBEBEB", color = NA) +
   geom_step(data = s_curve, aes(x = horizon, y = estimate, color = arm_lab, linetype = arm_lab),
             direction = "hv", linewidth = 0.85) +
   geom_errorbar(data = s_curve[s_curve$horizon > 0L, ],
                 aes(x = h_dodge, ymin = ci_low, ymax = ci_high, color = arm_lab),
-                width = 0.12, linewidth = 0.7) +
+                width = 0.12, linewidth = 0.65) +
   geom_point(data = s_curve[s_curve$horizon > 0L, ],
-             aes(x = h_dodge, y = estimate, color = arm_lab, shape = arm_lab), size = 2.6) +
+             aes(x = h_dodge, y = estimate, color = arm_lab, shape = arm_lab), size = 2.5) +
   geom_point(data = s_curve[s_curve$horizon > 0L, ],
              aes(x = h_dodge, y = projected, color = arm_lab),
-             shape = 1, size = 4.2, stroke = 0.85, show.legend = FALSE) +
-  annotate("text", x = 2.5, y = 0.035, size = 3.0, color = col_shift, fontface = "italic",
+             shape = 1, size = 4.1, stroke = 0.8, show.legend = FALSE) +
+  annotate("text", x = 2.5, y = 0.035, size = 2.9, color = "#444444", fontface = "italic",
            label = "Shaded area = right-endpoint RMTL (shifted)") +
-  scale_color_manual(values = c("Natural course (censoring prevented)" = col_nat,
-                                "Shifted: shift(+1)" = col_shift)) +
+  scale_color_manual(values = c("Natural course (censoring prevented)" = "#666666",
+                                "Shifted: shift(+1)" = "#111111")) +
   scale_linetype_manual(values = c("Natural course (censoring prevented)" = "dashed",
                                    "Shifted: shift(+1)" = "solid")) +
   scale_shape_manual(values = c("Natural course (censoring prevented)" = 17,
@@ -557,18 +563,18 @@ rt_note <- sprintf(
 )
 
 p_surv_b <- ggplot(s_diff, aes(x = horizon, y = estimate)) +
-  geom_hline(yintercept = 0, linetype = "dashed", color = "#64748b", linewidth = 0.6) +
-  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.14, color = col_shift, linewidth = 0.8) +
-  geom_point(color = col_shift, size = 2.8) +
+  geom_hline(yintercept = 0, linetype = "solid", color = "#888888", linewidth = 0.5) +
+  geom_errorbar(aes(ymin = ci_low, ymax = ci_high), width = 0.14, color = "#111111", linewidth = 0.75) +
+  geom_point(color = "#111111", size = 2.6) +
   geom_text(aes(label = sprintf("%+.1f pp", 100 * estimate)),
-            nudge_x = 0.14, hjust = 0, size = 3.0, color = "#1e293b") +
-  annotate("label", x = 0.72, y = -0.34, hjust = 0, vjust = 0,
-           label = rt_note, size = 2.9, fill = "#f8fafc", color = "#1e293b", linewidth = 0.35) +
+            nudge_x = 0.14, hjust = 0, size = 2.9, color = "#111111") +
+  annotate("text", x = 0.72, y = -0.34, hjust = 0, vjust = 0,
+           label = rt_note, size = 2.85, color = "#333333") +
   scale_x_continuous(breaks = 1:4, limits = c(0.65, 4.75)) +
   scale_y_continuous(labels = function(x) sprintf("%+.0f pp", 100 * x)) +
   coord_cartesian(ylim = c(-0.36, 0.05)) +
   labs(
-    title = "B. Paired risk difference (shifted − natural)",
+    title = "B. Paired risk difference (shifted - natural)",
     subtitle = "Accounts for paired covariance across arms (pointwise 95% CIs)",
     x = "Follow-up horizon (h)",
     y = "Risk difference (percentage points)"
@@ -577,11 +583,11 @@ p_surv_b <- ggplot(s_diff, aes(x = horizon, y = estimate)) +
 
 fig_surv1 <- (p_surv_a | p_surv_b) +
   plot_annotation(
-    title = "Single-event discrete-time survival LMTP output (N = 600, τ = 4, five_fam_xbart)",
+    title = "Single-event discrete-time survival LMTP output (N = 600, tau = 4, five_fam_xbart)",
     subtitle = "Natural course adjusts for informative interval censoring (differs from raw completer incidence)",
     theme = theme(
-      plot.title = element_text(face = "bold", size = 13.5),
-      plot.subtitle = element_text(color = "#4a5568", size = 10.5),
+      plot.title = element_text(face = "bold", size = 13.0, color = "#111111"),
+      plot.subtitle = element_text(color = "#555555", size = 10.0),
       plot.background = element_rect(fill = "white", color = NA)
     )
   )
@@ -616,8 +622,8 @@ cr_fit <- margotrs_lmtp_survival(
 add_summary("\n=== SURVIVAL COMPETING RISKS ===")
 cr_eff <- margotrs_effects(cr_fit, estimand = c("cumulative_incidence_shifted", "cumulative_incidence_reference"))
 cr_diff <- margotrs_contrast(cr_fit, scale = "difference")
-add_summary(paste(capture.output(print(cr_eff[, c("horizon", "estimand", "estimate", "projected", "se", "ci_low", "ci_high")])), collapse = "\n"))
-add_summary(paste(capture.output(print(cr_diff[, c("horizon", "estimate", "se", "ci_low", "ci_high")])), collapse = "\n"))
+add_summary(paste(capture.output(print(cr_eff[, intersect(c("horizon", "estimand", "estimate", "projected", "std_error", "ci_low", "ci_high"), names(cr_eff))])), collapse = "\n"))
+add_summary(paste(capture.output(print(cr_diff[, intersect(c("horizon", "estimate", "std_error", "ci_low", "ci_high"), names(cr_diff))])), collapse = "\n"))
 add_summary(paste(capture.output(print(cr_fit$restricted_time)), collapse = "\n"))
 cr_sup <- margotrs_diagnostics(cr_fit)$support
 add_summary(paste(capture.output(print(cr_sup[cr_sup$arm == "shift", c("occasion", "at_risk_observed", "at_risk_censored", "unreached_censored", "absorbed_event", "absorbed_competing", "policy_zero", "positive")])), collapse = "\n"))
@@ -644,16 +650,16 @@ p_cr_a <- ggplot() +
             direction = "hv", linewidth = 0.85) +
   geom_errorbar(data = cr_curve[cr_curve$horizon > 0L, ],
                 aes(x = h_dodge, ymin = ci_low, ymax = ci_high, color = arm_lab),
-                width = 0.12, linewidth = 0.7) +
+                width = 0.12, linewidth = 0.65) +
   geom_point(data = cr_curve[cr_curve$horizon > 0L, ],
-             aes(x = h_dodge, y = estimate, color = arm_lab, shape = arm_lab), size = 2.6) +
+             aes(x = h_dodge, y = estimate, color = arm_lab, shape = arm_lab), size = 2.5) +
   geom_point(data = cr_curve[cr_curve$horizon > 0L, ],
              aes(x = h_dodge, y = projected, color = arm_lab),
-             shape = 1, size = 4.2, stroke = 0.85, show.legend = FALSE) +
-  annotate("label", x = 0.15, y = max(cr_curve$ci_high, na.rm = TRUE) * 1.05, hjust = 0, vjust = 1,
-           label = cr_note, size = 2.85, fill = "#f8fafc", color = "#1e293b", linewidth = 0.35) +
-  scale_color_manual(values = c("Natural course (censoring prevented)" = col_nat,
-                                "Shifted: shift(+1)" = col_shift)) +
+             shape = 1, size = 4.1, stroke = 0.8, show.legend = FALSE) +
+  annotate("text", x = 0.15, y = max(cr_curve$ci_high, na.rm = TRUE) * 1.06, hjust = 0, vjust = 1,
+           label = cr_note, size = 2.85, color = "#333333") +
+  scale_color_manual(values = c("Natural course (censoring prevented)" = "#666666",
+                                "Shifted: shift(+1)" = "#111111")) +
   scale_linetype_manual(values = c("Natural course (censoring prevented)" = "dashed",
                                    "Shifted: shift(+1)" = "solid")) +
   scale_shape_manual(values = c("Natural course (censoring prevented)" = 17,
@@ -663,7 +669,7 @@ p_cr_a <- ggplot() +
   coord_cartesian(ylim = c(0, max(cr_curve$ci_high, na.rm = TRUE) * 1.15)) +
   labs(
     title = "A. Cause-specific cumulative incidence F_Y(h)",
-    subtitle = "Complement 1 − F_Y(h) is event-free, not overall survival",
+    subtitle = "Complement 1 - F_Y(h) is event-free, not overall survival",
     x = "Follow-up horizon (h)",
     y = "Cause-specific incidence F_Y(h)",
     color = NULL, linetype = NULL, shape = NULL
@@ -686,13 +692,13 @@ risk_long$status <- factor(
 )
 
 p_cr_b <- ggplot(risk_long, aes(x = factor(occasion), y = n, fill = status)) +
-  geom_col(width = 0.62, color = "white", linewidth = 0.25) +
+  geom_col(width = 0.60, color = "#111111", linewidth = 0.3) +
   scale_fill_manual(values = c(
-    "At risk, observed" = col_shift,
-    "Censored this wave" = "#56B4E9",
-    "Prior censored" = "#cbd5e1",
-    "Absorbed: event (Y)" = col_warn,
-    "Absorbed: competing (D)" = col_alt
+    "At risk, observed" = "#FFFFFF",
+    "Censored this wave" = "#D9D9D9",
+    "Prior censored" = "#A6A6A6",
+    "Absorbed: event (Y)" = "#555555",
+    "Absorbed: competing (D)" = "#111111"
   )) +
   scale_y_continuous(expand = c(0, 0), limits = c(0, 630)) +
   labs(
@@ -708,10 +714,10 @@ p_cr_b <- ggplot(risk_long, aes(x = factor(occasion), y = n, fill = status)) +
 fig_cr <- (p_cr_a | p_cr_b) +
   plot_annotation(
     title = "Competing-risks LMTP cumulative incidence and per-occasion risk-set flow",
-    subtitle = "N = 600 clustered participants, τ = 4 intervals, five_fam_xbart; swap events and competing to audit competing-event incidence F_D(h)",
+    subtitle = "N = 600 clustered participants, tau = 4 intervals, five_fam_xbart; swap events and competing to audit competing-event incidence F_D(h)",
     theme = theme(
-      plot.title = element_text(face = "bold", size = 13.5),
-      plot.subtitle = element_text(color = "#4a5568", size = 10.3),
+      plot.title = element_text(face = "bold", size = 13.0, color = "#111111"),
+      plot.subtitle = element_text(color = "#555555", size = 10.0),
       plot.background = element_rect(fill = "white", color = NA)
     )
   )
@@ -755,12 +761,12 @@ cap_long <- rbind(
 cap_long$scope <- factor(cap_long$scope, levels = c("pooled_all (99th pct incl. zeros)", "per_occasion_positive (99th pct > 0)"))
 
 p_trim_a <- ggplot(j_pos, aes(x = j)) +
-  geom_histogram(bins = 36, fill = "#94a3b8", color = "white", linewidth = 0.15, alpha = 0.85) +
-  geom_vline(data = cap_long, aes(xintercept = cap, color = scope, linetype = scope), linewidth = 0.95) +
+  geom_histogram(bins = 36, fill = "#D9D9D9", color = "white", linewidth = 0.15) +
+  geom_vline(data = cap_long, aes(xintercept = cap, color = scope, linetype = scope), linewidth = 0.9) +
   facet_wrap(~ wave_lab, nrow = 1) +
   scale_x_log10(breaks = c(0.2, 0.5, 1, 2, 5, 10, 20), labels = c("0.2", "0.5", "1", "2", "5", "10", "20")) +
-  scale_color_manual(values = c("pooled_all (99th pct incl. zeros)" = col_warn,
-                                "per_occasion_positive (99th pct > 0)" = col_shift)) +
+  scale_color_manual(values = c("pooled_all (99th pct incl. zeros)" = "#555555",
+                                "per_occasion_positive (99th pct > 0)" = "#111111")) +
   scale_linetype_manual(values = c("pooled_all (99th pct incl. zeros)" = "dashed",
                                    "per_occasion_positive (99th pct > 0)" = "solid")) +
   labs(
@@ -783,33 +789,34 @@ trim_cal <- data.frame(
 trim_cal$mcse <- sqrt((trim_cal$cov_pct / 100) * (1 - trim_cal$cov_pct / 100) / 1000) * 100
 trim_cal$status <- factor(trim_cal$status, levels = c("nominal", "approximate_binding_trim"))
 
-p_trim_b <- ggplot(trim_cal, aes(x = capped_pct, y = cov_pct, color = status, shape = status)) +
-  geom_hline(yintercept = 95, linetype = "dashed", color = "#475569", linewidth = 0.65) +
-  geom_vline(xintercept = 1.0, linetype = "dotted", color = col_warn, linewidth = 0.85) +
-  annotate("text", x = 1.35, y = 80.5, hjust = 0, size = 3.0, color = col_warn, fontface = "bold",
+p_trim_b <- ggplot(trim_cal, aes(x = capped_pct, y = cov_pct, shape = status, fill = status)) +
+  geom_hline(yintercept = 95, linetype = "dashed", color = "#777777", linewidth = 0.6) +
+  geom_vline(xintercept = 1.0, linetype = "dotted", color = "#555555", linewidth = 0.8) +
+  annotate("text", x = 1.35, y = 80.5, hjust = 0, size = 2.95, color = "#444444", fontface = "italic",
            label = "1% binding-trim warning threshold") +
-  geom_line(aes(group = 1), color = "#94a3b8", linewidth = 0.7) +
-  geom_errorbar(aes(ymin = cov_pct - 1.96 * mcse, ymax = cov_pct + 1.96 * mcse), width = 0.45, linewidth = 0.8) +
-  geom_point(size = 3.3) +
-  annotate("text", x = 0.0, y = 97.6, hjust = 0, size = 2.95, color = col_ok, fontface = "bold",
+  geom_line(aes(group = 1), color = "#888888", linewidth = 0.7) +
+  geom_errorbar(aes(ymin = cov_pct - 1.96 * mcse, ymax = cov_pct + 1.96 * mcse),
+                width = 0.45, linewidth = 0.75, color = "#111111") +
+  geom_point(size = 3.1, color = "#111111", stroke = 0.8) +
+  annotate("text", x = 0.0, y = 97.6, hjust = 0, size = 2.9, color = "#111111", fontface = "bold",
            label = "trim = 1.00 (94.9%)") +
-  annotate("text", x = 1.15, y = 86.8, hjust = 0, size = 2.95, color = col_ok, fontface = "bold",
+  annotate("text", x = 1.15, y = 86.8, hjust = 0, size = 2.9, color = "#111111", fontface = "bold",
            label = "trim = 0.999 default (94.4%)") +
-  annotate("segment", x = 0.58, xend = 1.10, y = 92.8, yend = 87.4, color = col_ok, linewidth = 0.4) +
-  annotate("text", x = 4.39, y = 93.7, hjust = 0.5, size = 2.95, color = col_warn, fontface = "bold",
+  annotate("segment", x = 0.58, xend = 1.10, y = 92.8, yend = 87.4, color = "#555555", linewidth = 0.4) +
+  annotate("text", x = 4.39, y = 93.7, hjust = 0.5, size = 2.9, color = "#444444",
            label = "trim = 0.99 (90.7%)") +
-  annotate("text", x = 16.93, y = 87.0, hjust = 0.5, size = 2.95, color = col_warn, fontface = "bold",
+  annotate("text", x = 16.93, y = 87.0, hjust = 0.5, size = 2.9, color = "#444444",
            label = "trim = 0.95 (83.3%)") +
-  scale_color_manual(values = c("nominal" = col_ok, "approximate_binding_trim" = col_warn)) +
-  scale_shape_manual(values = c("nominal" = 16, "approximate_binding_trim" = 17)) +
+  scale_shape_manual(values = c("nominal" = 21, "approximate_binding_trim" = 21)) +
+  scale_fill_manual(values = c("nominal" = "#111111", "approximate_binding_trim" = "white")) +
   scale_x_continuous(limits = c(-0.6, 19.5), labels = function(x) paste0(x, "%")) +
   scale_y_continuous(limits = c(78, 99.8), labels = function(x) paste0(x, "%")) +
   labs(
     title = "B. Empirical 95% coverage vs share of positive weights capped (v0.3.0, 1,000 replicates)",
-    subtitle = "Error bars show ±1.96 Monte Carlo SE; interval_status flags binding trim above 1% capped",
+    subtitle = "Error bars show +/- 1.96 Monte Carlo SE; hollow circles mark approximate_binding_trim (> 1% capped)",
     x = "Share of positive step factors capped",
     y = "Empirical 95% CI coverage",
-    color = "interval_status", shape = "interval_status"
+    shape = NULL, fill = NULL
   ) +
   theme_margot()
 
@@ -818,7 +825,7 @@ fig_trim <- (p_trim_a / p_trim_b) +
   plot_annotation(
     title = "Step-factor trimming scopes and honest interval calibration",
     theme = theme(
-      plot.title = element_text(face = "bold", size = 13.5),
+      plot.title = element_text(face = "bold", size = 13.0, color = "#111111"),
       plot.background = element_rect(fill = "white", color = NA)
     )
   )
@@ -861,22 +868,26 @@ v090_df$hi <- ci_mat[, "hi"]
 
 v090_df$vjust_lab <- ifelse(v090_df$setting == "trees_4fam, 5 folds (95% individual CI)", 1.95, -0.85)
 
-fig_v090 <- ggplot(v090_df, aes(x = covered, y = target, color = setting, shape = setting)) +
-  geom_vline(xintercept = 95, linetype = "dashed", color = "#475569", linewidth = 0.7) +
-  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.18, orientation = "y",
-                position = position_dodge(width = 0.48), linewidth = 0.85) +
-  geom_point(position = position_dodge(width = 0.48), size = 3.2) +
+fig_v090 <- ggplot(v090_df, aes(x = covered, y = target, color = setting, fill = setting, shape = setting)) +
+  geom_vline(xintercept = 95, linetype = "dashed", color = "#777777", linewidth = 0.65) +
+  geom_errorbar(aes(xmin = lo, xmax = hi), width = 0.16, orientation = "y",
+                position = position_dodge(width = 0.48), linewidth = 0.8) +
+  geom_point(position = position_dodge(width = 0.48), size = 3.0, stroke = 0.8) +
   geom_text(aes(label = sprintf("%d/100", covered), vjust = vjust_lab),
             position = position_dodge(width = 0.48),
-            size = 3.05, fontface = "bold", show.legend = FALSE) +
+            size = 2.95, fontface = "bold", show.legend = FALSE) +
   facet_wrap(~ loss, nrow = 1) +
   scale_color_manual(values = c(
-    "trees_4fam, 5 folds (95% individual CI)" = col_warn,
-    "five_fam_xbart, 10 folds (97.5% Bonferroni / 95% joint)" = col_ok
+    "trees_4fam, 5 folds (95% individual CI)" = "#555555",
+    "five_fam_xbart, 10 folds (97.5% Bonferroni / 95% joint)" = "#111111"
+  )) +
+  scale_fill_manual(values = c(
+    "trees_4fam, 5 folds (95% individual CI)" = "white",
+    "five_fam_xbart, 10 folds (97.5% Bonferroni / 95% joint)" = "#111111"
   )) +
   scale_shape_manual(values = c(
-    "trees_4fam, 5 folds (95% individual CI)" = 17,
-    "five_fam_xbart, 10 folds (97.5% Bonferroni / 95% joint)" = 16
+    "trees_4fam, 5 folds (95% individual CI)" = 24,
+    "five_fam_xbart, 10 folds (97.5% Bonferroni / 95% joint)" = 21
   )) +
   scale_x_continuous(limits = c(25, 102), breaks = seq(30, 100, by = 10),
                      labels = function(x) paste0(x, "%")) +
@@ -885,10 +896,10 @@ fig_v090 <- ggplot(v090_df, aes(x = covered, y = target, color = setting, shape 
     subtitle = "Error bars show 95% Wilson Monte Carlo intervals; dashed line marks 95% nominal target (note differing nominal levels across settings)",
     x = "Studies whose interval includes the population difference (%)",
     y = NULL,
-    color = NULL, shape = NULL
+    color = NULL, fill = NULL, shape = NULL
   ) +
   theme_margot() +
-  guides(color = guide_legend(nrow = 2))
+  guides(color = guide_legend(nrow = 2), fill = guide_legend(nrow = 2), shape = guide_legend(nrow = 2))
 
 ggsave(file.path(out_dir, "fig_v090_coverage.png"), fig_v090, width = 10.6, height = 4.6, dpi = 300, bg = "white")
 

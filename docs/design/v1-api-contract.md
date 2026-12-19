@@ -88,7 +88,7 @@ Every `margotrs` workflow writes an atomic `manifest.json` into `out_dir` as its
 
 ---
 
-## 4. Frozen R package API (`margotrs`, 35 exports + 6 `plot()` methods)
+## 4. Frozen R package API (`margotrs`, 37 exports + 7 `plot()` methods)
 
 ### 4.1 Default learner preset & parameter ordering
 
@@ -107,9 +107,9 @@ Every `margotrs` workflow writes an atomic `manifest.json` into `out_dir` as its
 | Policies (9) | `margotrs_lmtp_policy_shift`, `margotrs_lmtp_policy_static`, `margotrs_lmtp_policy_map`, `margotrs_lmtp_policy_kernel`, `margotrs_lmtp_policy_risk_ratio_ipsi`, `margotrs_lmtp_policy_natural`, `margotrs_lmtp_policy_shift_continuous`, `margotrs_lmtp_policy_threshold`, `margotrs_lmtp_policy_fn` |
 | Workflows (4) | `margotrs_lmtp_positivity`, `margotrs_lmtp_paired`, `margotrs_lmtp_policy_mean`, `margotrs_lmtp_survival` |
 | Accessors (6) | `margotrs_read`, `margotrs_effects`, `margotrs_contrast`, `margotrs_diagnostics`, `margotrs_eif`, `margotrs_stage_predictions` |
-| Heterogeneity (6) | `margotrs_scores`, `margotrs_split_clusters`, `margotrs_subgroups`, `margotrs_curve`, `margotrs_targeting`, `margotrs_policy_value` |
+| Heterogeneity (8) | `margotrs_scores`, `margotrs_split_clusters`, `margotrs_subgroups`, `margotrs_curve`, `margotrs_targeting`, `margotrs_policy_value`, `margotrs_tree_evaluate`, `margotrs_plot_policy_tree` |
 | Adapters (2) | `margotrs_as_lmtp`, `margotrs_as_lmtp_contrast` |
-| Base-R `plot()` S3 methods (6) | `plot.margotrs_fit`, `plot.margotrs_lmtp_survival_fit`, `plot.margotrs_subgroups`, `plot.margotrs_curve`, `plot.margotrs_targeting`, `plot.margotrs_policy_value` |
+| Base-R `plot()` S3 methods (7) | `plot.margotrs_fit`, `plot.margotrs_lmtp_survival_fit`, `plot.margotrs_subgroups`, `plot.margotrs_curve`, `plot.margotrs_targeting`, `plot.margotrs_policy_value`, `plot.margotrs_tree_eval` |
 
 ### 4.3 Unified estimation and EIF return contracts
 

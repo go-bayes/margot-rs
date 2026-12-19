@@ -1,32 +1,32 @@
 ---
 title: "CLI, Schema v2 & R Reference"
-subtitle: "Concise lookup tables for margot-rs v0.10.0 commands, exit codes, report tiers, and R functions"
+subtitle: "Lookup tables for margot-rs commands, exit codes, report tiers, and R functions"
 ---
 
-Use this page as a compact reference for `margot-rs v0.10.0` commands, options, exported tables and all 37 exported `margotrs_*` R functions (plus 7 base-R S3 `plot()` methods). In R, run `?margotrs_install_engine`, `?margotrs_lmtp_spec`, `?margotrs_lmtp_survival_spec`, `?margotrs_lmtp_nested_spec`, `?margotrs_lmtp_paired`, `?margotrs_lmtp_survival`, `?margotrs_lmtp_policy_mean`, `?margotrs_contrast`, `?margotrs_subgroups`, `?margotrs_curve`, `?margotrs_targeting`, `?margotrs_policy_value`, `?margotrs_tree_evaluate`, or `?margotrs_plot_policy_tree` for full argument documentation.
+Use this page as a compact reference for `margot-rs` (`v0.10.0` release plus forthcoming `v0.11.0` policy-tree helpers on `main`), covering all CLI commands, options, exported tables, and all 37 exported `margotrs_*` R functions (plus 7 base-R S3 `plot()` methods). In R, run `?margotrs_install_engine`, `?margotrs_lmtp_spec`, `?margotrs_lmtp_survival_spec`, `?margotrs_lmtp_nested_spec`, `?margotrs_lmtp_paired`, `?margotrs_lmtp_survival`, `?margotrs_lmtp_policy_mean`, `?margotrs_contrast`, `?margotrs_subgroups`, `?margotrs_curve`, `?margotrs_targeting`, `?margotrs_policy_value`, `?margotrs_tree_evaluate`, or `?margotrs_plot_policy_tree` for full argument details.
 
 ## 1. CLI subcommands
 
-Use `-` as the input path to read JSON from standard input (`prune-law-store` takes a directory; `inspect` prints text by default, and `export` writes CSVs to `--out-dir`). Commands that emit JSON write to standard output unless `--out FILE` is supplied.
+Pass `-` as the input path to read JSON from standard input (`prune-law-store` takes a directory; `inspect` prints text by default, and `export` writes CSV files to `--out-dir`). Commands that emit JSON write to standard output unless `--out FILE` is given.
 
 | Subcommand | Purpose | Main options |
 |---|---|---|
-| `plan` | Validate two-occasion paired planning metadata (schema v1 or v2), nested fit counts and memory bounds | `--out FILE`, `--overwrite` |
-| `positivity` | Audit discrete or continuous exposure support across 1 to 64 occasions without outcomes (optional `final_mask` fits and caches terminal $q_T$ and emits paired contrast-weight leverage; supports `trim_scope` and `fail_on_degraded_*_law` gates) | `--threads N`, `--law-store-dir DIR`, `--checkpoint-dir DIR`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
-| `run` | Fit a single outcome (paired v1 at 2 occasions, paired v2 across 1–64 occasions, or single-arm v2 across 1–64 occasions; discrete or continuous exposures) | `--threads N`, `--report-detail full\|compact\|eif\|scores` (`eif` and `scores` require v2), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--out FILE`, `--overwrite` |
-| `run-batch` | Fit multiple outcomes on a shared cohort (paired v1 at 2 occasions, paired v2 across 1–64 occasions, or single-arm v2 across 1–64 occasions; discrete or continuous exposures) | `--threads N`, `--report-detail full\|compact\|eif\|scores` (`eif` and `scores` require v2), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--continue-on-outcome-error` (v2 only), `--preflight-failures-json FILE` (v2 only), `--out FILE`, `--overwrite` |
-| `run-survival` | Fit paired or single-arm discrete-time survival and competing-risks LMTP curves across 1–64 intervals (discrete, continuous, prefix, or censoring-only exposures, PAVA monotone projections, right-endpoint RMTL/RMST, optional `scores` retention; no `--checkpoint-dir` or `--law-store-dir`) | `--threads N`, `--report-detail full\|compact\|eif\|scores`, `--out FILE`, `--overwrite` |
+| `plan` | Check two-wave planning metadata (schema v1 or v2), nested fit counts, and memory bounds | `--out FILE`, `--overwrite` |
+| `positivity` | Audit discrete or continuous exposure support across 1 to 64 waves without outcomes (optional `final_mask` fits and saves outcome-wave $q_T$ and reports squared contrast-weight leverage) | `--threads N`, `--law-store-dir DIR`, `--checkpoint-dir DIR`, `--report-detail compact\|full`, `--out FILE`, `--overwrite` |
+| `run` | Fit a single outcome (two-arm v1 at 2 waves, two-arm v2 across 1–64 waves, or single-arm v2 across 1–64 waves; discrete or continuous exposures) | `--threads N`, `--report-detail full\|compact\|eif\|scores` (`eif` and `scores` require v2), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--out FILE`, `--overwrite` |
+| `run-batch` | Fit multiple outcomes on a shared cohort (two-arm v1 at 2 waves, two-arm v2 across 1–64 waves, or single-arm v2 across 1–64 waves; discrete or continuous exposures) | `--threads N`, `--report-detail full\|compact\|eif\|scores` (`eif` and `scores` require v2), `--checkpoint-dir DIR`, `--law-store-dir DIR` (v2 only), `--continue-on-outcome-error` (v2 only), `--preflight-failures-json FILE` (v2 only), `--out FILE`, `--overwrite` |
+| `run-survival` | Fit two-arm or single-arm discrete-time survival and competing-risks curves across 1–64 intervals (discrete, continuous, early-wave, or censoring-only exposures, PAVA monotone projections, right-endpoint RMTL/RMST, optional `scores` retention; no `--checkpoint-dir` or `--law-store-dir`) | `--threads N`, `--report-detail full\|compact\|eif\|scores`, `--out FILE`, `--overwrite` |
 | `inspect` | Stream-summarise any plan, positivity, run, batch, or survival report in constant memory | `--format text\|json`, `--include-eif`, `--include-stage-predictions`, `--include-scores` (all three projections require `--format json`; stage predictions require a full single-arm report with `retain_stage_predictions = true`), `--outcome=NAME` (filters a batch projection) |
 | `export` | Stream-write aggregate CSV tables omitting individual identifiers (supports positivity, run, and batch reports; rejects plan and survival reports) | `--out-dir DIR` (required), `--overwrite` |
-| `prune-law-store` | Remove legacy pre-v3 or stale-build `laws/v3/` files while keeping corrupt frames | `DIR`, `--dry-run`, `--stale-builds`, `--out FILE`, `--overwrite` |
+| `prune-law-store` | Remove legacy pre-v3 or outdated `laws/v3/` cache files while keeping corrupt frames untouched | `DIR`, `--dry-run`, `--stale-builds`, `--out FILE`, `--overwrite` |
 
 ### Exit codes
 
 | Code | Meaning |
 |---:|---|
 | `0` | Success. |
-| `2` | Invalid request, schema error, degraded-law gate, all batch outcomes failed (`AllBatchOutcomesFailed`), checkpoint mismatch or fatal worker failure (structured JSON emitted; top-level `degraded_laws` is included beside `error` whenever the fatal error carries non-empty degradation records). |
-| `3` | Partial batch completion under `run-batch --continue-on-outcome-error` (`status = "partial"`; writes a valid partial `report.json` that `margot-rs export`—run automatically by `margotrs`—exports to CSV, with failed endpoints listed in `failed_outcomes` including `degraded_laws` when `stage = "degraded_nuisance"`). |
+| `2` | Invalid request, schema error, fallback-model stop, all batch outcomes failed (`AllBatchOutcomesFailed`), checkpoint mismatch, or fatal error (prints structured JSON; includes top-level `degraded_laws` whenever fallback models triggered the stop). |
+| `3` | Partial batch completion under `run-batch --continue-on-outcome-error` (`status = "partial"`; writes a valid partial `report.json` exported to CSV, with failed endpoints listed in `failed_outcomes`). |
 
 ## 2. Report detail tiers (`--report-detail` / `report_detail`)
 
@@ -34,64 +34,66 @@ Use `-` as the input path to read JSON from standard input (`prune-law-store` ta
 
 | Tier | Contains `unit_d` (EIF)? | Contains participant scores? | Contains fold-level predictions? | Typical size ($N = 40{,}000$, 40 outcomes) | Best use |
 |---|---|---|---|---|---|
-| `"eif"` | Yes | No | No | ~20 MB | Recommended default for applied R studies, contrasts and `lmtp`/`ife` handoff |
-| `"scores"` | Yes | Yes | No | ~35 MB | Baseline policy heterogeneity (`margotrs_scores()`, subgroups, curves, targeting) across paired, single-arm, and survival fits |
+| `"eif"` | Yes | No | No | ~20 MB | Default for applied R studies, contrasts, and `lmtp`/`ife` handoff |
+| `"scores"` | Yes | Yes | No | ~35 MB | Baseline policy heterogeneity (`margotrs_scores()`, subgroups, curves, targeting, policy trees) |
 | `"compact"` | No | No | No | ~10 MB | Lightweight CSV export when cross-policy EIF contrasts are not needed |
-| `"full"` | Yes | Yes | Yes | Multi-GB, streamed in O(1) RAM | Deep fold-level audit, debugging and `retain_stage_predictions = TRUE` |
+| `"full"` | Yes | Yes | Yes | Multi-GB, streamed in O(1) RAM | Deep fold-level audit, debugging, and `retain_stage_predictions = TRUE` |
 
 ## 3. Exported CSV tables (`margot-rs export`)
 
 | File | Contents |
 |---|---|
-| `estimates.csv` | Paired mode: natural average, shifted average, additive contrast (`shifted - natural`), ratios (`risk_ratio`/`log_risk_ratio` or `mean_ratio`/`log_mean_ratio`). Single-arm mode: `estimand = "policy"` rows only (participant-level `stage_predictions` are omitted from CSVs). Both modes emit SEs, 95% CIs, `interval_status` and `unavailable_reasons`. |
-| `support.csv` | Arm-by-occasion (`natural`/`shift`, or `policy` in single-arm mode) reached/observed counts, zero-mass destinations, extreme-factor fractions outside `[0.1, 10]`, `ESS`, retained factor mass, trimming summaries and identity-law skips. |
-| `learning.csv` | Fold-by-role learner weights, validation losses, candidate failure reasons and skipped-law indicators. |
-| `timings.csv` | Wall durations and recovered law/outcome counts (header only when `record_timings = false`). |
+| `estimates.csv` | Two-arm mode: natural average, shifted average, additive difference (`shifted - natural`), ratios (`risk_ratio`/`log_risk_ratio` or `mean_ratio`/`log_mean_ratio`). Single-arm mode: `estimand = "policy"` rows only (participant-level `stage_predictions` stay out of CSVs). Both modes emit SEs, 95% CIs, `interval_status`, and `unavailable_reasons`. |
+| `support.csv` | Arm-by-wave (`natural`/`shift`, or `policy` in single-arm mode) reached/observed counts, zero-support destinations, extreme-weight shares outside `[0.1, 10]`, `ESS`, retained weight mass, trimming summaries, and skipped identity waves. |
+| `learning.csv` | Fold-by-role learner weights, validation losses, candidate failure reasons, and skipped-model indicators. |
+| `timings.csv` | Wall durations and recovered cache/outcome counts (header only when `record_timings = false`). |
 
-Batch exports prepend an `outcome` column sorted by name, and `timings.csv` adds `__batch__` summary rows. Positivity reports export five CSV tables instead: `policies.csv`, `support.csv`, `exposure_levels.csv`, `learning.csv`, and `timings.csv` (with scoped preview-cap columns when `trim_scope` is active). Survival reports are inspected via `margot-rs inspect` and `margotrs_effects()` / `margotrs_contrast()` rather than `export`.
+Batch exports prepend an `outcome` column sorted by name, and `timings.csv` adds `__batch__` summary rows. Positivity reports export five CSV tables instead: `policies.csv`, `support.csv`, `exposure_levels.csv`, `learning.csv`, and `timings.csv`. Survival reports are inspected via `margot-rs inspect` and `margotrs_effects()` / `margotrs_contrast()` rather than `export`.
 
-See [`docs/design/v1-api-contract.md`](https://github.com/go-bayes/margot-rs/blob/main/docs/design/v1-api-contract.md) for the frozen v1.0.0 CLI, schema, manifest, and R API contract.
+See [`docs/design/v1-api-contract.md`](https://github.com/go-bayes/margot-rs/blob/main/docs/design/v1-api-contract.md) for the v1.0.0 CLI, schema, manifest, and R API contract.
 
-Use `margot-rs --source-digest` or `margotrs_version(include_source_digest = TRUE)` to check the source of the installed engine. The digest identifies the Rust sources and build manifests. Use the archive checksum to verify a downloaded binary.
+Use `margot-rs --source-digest` or `margotrs_version(include_source_digest = TRUE)` to check the source digest of the installed engine. Use the archive checksum (`SHA256SUMS.txt`) to verify a downloaded binary.
 
-## 4. Exported R functions (`margotrs 0.10.0`, 35 exports + 6 base-R `plot()` methods)
+## 4. Exported R functions (37 exports + 7 base-R `plot()` methods)
+
+All 35 functions from `v0.10.0` plus the two policy-tree helpers (`margotrs_tree_evaluate()` and `margotrs_plot_policy_tree()`, marked *dev / `v0.11.0`* below) are exported on `main`. Base-R `plot()` methods are registered for `margotrs_fit`, `margotrs_lmtp_survival_fit`, `margotrs_subgroups`, `margotrs_curve`, `margotrs_targeting`, `margotrs_policy_value`, and `margotrs_tree_eval`.
 
 | Group | Function | Role |
 |---|---|---|
 | Setup | `margotrs_install_engine()` | Download and SHA-256-verify a prebuilt `margot-rs` release executable into `tools::R_user_dir("margotrs", "cache")/bin` (no Rust toolchain required). |
 | Setup | `margotrs_lmtp_spec()` | Zero-copy outcome-free cohort specification (`exposure_type = "discrete"` or `"continuous"`, `censoring = R2..RT`, `exposures = NULL` for `T = 1` censoring-only, explicit `weight_dependencies`). |
 | Setup | `margotrs_lmtp_survival_spec()` | Discrete-time survival and competing-risks cohort specification (`events = Y1..Y_tau`, optional mutually exclusive `competing = D1..D_tau`, `exposures` for `T_A = 0..tau`, `censoring = R2..R_{tau+1}`, weights, and clustering). |
-| Setup | `margotrs_lmtp_nested_spec()` | Stacked / nested target-trial specification enforcing unique `(person, trial)` rows, person-level clustering, automatic trial-origin baseline encoding, and `"supplied"` / `"equal_per_trial"` weighting. |
+| Setup | `margotrs_lmtp_nested_spec()` | Stacked nested target-trial specification enforcing unique `(person, trial)` rows, person-level clustering, automatic trial-origin baseline encoding, and `"supplied"` / `"equal_per_trial"` weighting. |
 | Setup | `margotrs_lmtp_learners()` | Role-structured learner configuration defaulting to `preset = "five_fam_xbart"`, separating `continuous_outcome`, `binary_outcome`, `exposure`, `observation`, and `density_ratio`. |
 | Setup | `margotrs_library()` | Build validated single-role candidate lists (`"linear"`, `"trees_4fam"`, `"five_fam_xbart"`, `"hal"`, `"six_fam_hal"`, `"exposure_*"`, `"observation_*"`, `"density_ratio_*"`). |
 | Policies | `margotrs_lmtp_policy_shift()` | Clamped additive integer shift policy with optional `waves` subset scheduling. |
 | Policies | `margotrs_lmtp_policy_static()` | Static exposure level policy with optional `waves` subset scheduling. |
 | Policies | `margotrs_lmtp_policy_map()` | Deterministic discrete exposure map (`images` or `by_occasion`) with optional `waves` scheduling. |
-| Policies | `margotrs_lmtp_policy_kernel()` | Exogenous row-stochastic transition kernel (`matrix` or `by_occasion`) with optional `waves` scheduling. |
+| Policies | `margotrs_lmtp_policy_kernel()` | Row-stochastic transition kernel (`matrix` or `by_occasion`) with optional `waves` scheduling. |
 | Policies | `margotrs_lmtp_policy_risk_ratio_ipsi()` | Binary Díaz–Williams risk-ratio keep-or-set IPSI policy with optional `waves` scheduling. |
-| Policies | `margotrs_lmtp_policy_shift_continuous()` | Additive continuous-exposure shift with guarded `boundary = "keep"` (default) or `"clamp"` and singular-mass checks. |
-| Policies | `margotrs_lmtp_policy_threshold()` | Continuous-exposure truncation into `[lower, upper]` with structural zeros outside bounds. |
-| Policies | `margotrs_lmtp_policy_fn()` | Row-local deterministic continuous shift function `fn(data, trt)` validated against cross-row aggregations. |
-| Policies | `margotrs_lmtp_policy_natural()` | Explicit natural-course (identity) policy for continuous exposures. |
-| Workflows | `margotrs_lmtp_positivity()` | Outcome-free support audit across 1 to 64 occasions with optional `final_mask`, `trim_scope`, paired contrast-weight leverage diagnostics, reusable `law_store_dir`, and fail-fast degradation gates. |
-| Workflows | `margotrs_lmtp_paired()` | Paired two-arm LMTP estimation ($1 \le T \le 64$, discrete or continuous) across multiple policies and outcomes with `trim_scope`, streaming JSON transport, and atomic `manifest.json`. |
+| Policies | `margotrs_lmtp_policy_shift_continuous()` | Additive continuous-exposure shift with `boundary = "keep"` (default) or `"clamp"` and boundary pile-up checks. |
+| Policies | `margotrs_lmtp_policy_threshold()` | Continuous-exposure truncation into `[lower, upper]` with zero weight outside bounds. |
+| Policies | `margotrs_lmtp_policy_fn()` | Row-local deterministic continuous shift function `fn(data, trt)` verified against cross-row aggregations. |
+| Policies | `margotrs_lmtp_policy_natural()` | Explicit observed-exposure (identity) policy for continuous exposures. |
+| Workflows | `margotrs_lmtp_positivity()` | Support audit across 1 to 64 waves without outcomes, with optional `final_mask`, `trim_scope`, squared contrast-weight leverage, reusable `law_store_dir`, and fallback-model stops. |
+| Workflows | `margotrs_lmtp_paired()` | Two-arm LMTP estimation ($1 \le T \le 64$, discrete or continuous) across multiple policies and outcomes with `trim_scope`, streaming JSON transport, and atomic `manifest.json`. |
 | Workflows | `margotrs_lmtp_policy_mean()` | Single-arm policy mean estimation ($1 \le T \le 64$, including `T = 1` censoring-only via `exposures = NULL`, `trim_scope`, and optional `retain_stage_predictions = TRUE`). |
-| Workflows | `margotrs_lmtp_survival()` | Paired or single-arm discrete-time survival and competing-risks curve estimation ($1 \le \tau \le 64$, per-occasion and nested-fold nuisance reuse, bounded monotone PAVA projection, right-endpoint RMTL/RMST, survival-default `trim_scope = "per_occasion_positive"`). |
-| Accessors | `margotrs_read()` | Reopen any saved `margotrs` run directory losslessly via `manifest.json` (preserving custom policy labels), or open a standalone survival/LMTP `report.json` (using default report arm labels), into a `< 5 MB` disk-backed result object. |
-| Accessors | `margotrs_effects()` | Tidy `data.frame` of policy means, differences, and ratios (`std_error`, `se_scale`, `conf_level`, `ci_low`, `ci_high`, `interval_status`; 23-column schema for LMTP fits; horizon-by-estimand schema with raw SDR and PAVA `projected` columns for survival fits; refuses partial or degraded fits unless explicitly overridden). |
-| Accessors | `margotrs_contrast()` | Tidy contrasts for stored paired LMTP contrasts (`source = "engine"`), within-fit/cross-fit LMTP contrasts (`source = "eif"`), or paired survival contrasts (`"difference"`, `"risk_ratio"`, `"survival_ratio"`, `"event_free_ratio"`). |
-| Accessors | `margotrs_diagnostics()` | Structured list of diagnostic tables (`summary`, `support`, `learners`, `degraded_exposure`, `degraded_nuisance`, `failed_outcomes`, `timings`; survival fits include per-occasion risk-set/absorption support and interval diagnostics). |
-| Accessors | `margotrs_eif()` | Lazily stream one outcome's or survival horizon's centred influence function (`unit_d`) via `inspect --include-eif` into a `"margotrs_eif"` S3 object with atomic `eif`, `id`, `point`, `std_error`, and fingerprint verification. |
+| Workflows | `margotrs_lmtp_survival()` | Two-arm or single-arm discrete-time survival and competing-risks curve estimation ($1 \le \tau \le 64$, model reuse across horizons, bounded monotone PAVA projection, right-endpoint RMTL/RMST, survival default `trim_scope = "per_occasion_positive"`). |
+| Accessors | `margotrs_read()` | Reopen any saved `margotrs` run directory losslessly via `manifest.json` (keeping custom policy labels), or open a standalone survival/LMTP `report.json`, into a `< 5 MB` disk-backed result object. |
+| Accessors | `margotrs_effects()` | Tidy `data.frame` of policy averages, differences, and ratios (`std_error`, `se_scale`, `conf_level`, `ci_low`, `ci_high`, `interval_status`; 23-column schema for LMTP fits; statistical estimand by horizon schema with raw SDR and PAVA `projected` columns for survival fits; refuses partial or degraded fits unless overridden). |
+| Accessors | `margotrs_contrast()` | Tidy contrasts for stored two-arm LMTP contrasts (`source = "engine"`), within-fit or cross-fit LMTP contrasts (`source = "eif"`), or survival contrasts (`"difference"`, `"risk_ratio"`, `"survival_ratio"`, `"event_free_ratio"`). |
+| Accessors | `margotrs_diagnostics()` | Structured list of diagnostic tables (`summary`, `support`, `learners`, `degraded_exposure`, `degraded_nuisance`, `failed_outcomes`, `timings`; survival fits include per-interval risk-set and absorption support). |
+| Accessors | `margotrs_eif()` | Lazily stream one outcome's or survival horizon's centred influence function (`unit_d`) via `inspect --include-eif` into a `"margotrs_eif"` object with `eif`, `id`, `point`, `std_error`, and checksum verification. |
 | Accessors | `margotrs_stage_predictions()` | Lazily stream retained held-out `stage_predictions` and `outer_membership` from a `full` single-arm report. |
-| Heterogeneity | `margotrs_scores()` | Extract participant-level augmented outcomes (`report_detail = "scores"` or `"full"`) with reconciliation metadata for paired, single-arm, or survival/competing-risks (horizon risk & RMTL/RMST) LMTP fits. |
-| Heterogeneity | `margotrs_subgroups()` | Weighted prespecified discrete baseline subgroup effects and contrasts with cluster-sandwich SEs, simultaneous sup-$t$ bands, leverage diagnostics, and base-R `plot()`. |
-| Heterogeneity | `margotrs_curve()` | Weighted least-squares projection onto a prespecified continuous baseline basis (`"linear"`, `"hinge"`, `"ns"`, or custom) with pointwise intervals, simultaneous sup-$t$ bands, constancy Wald test, and base-R `plot()`. |
-| Heterogeneity | `margotrs_split_clusters()` | Deterministic cluster-disjoint development/evaluation splitter with preserved caller RNG state. |
-| Heterogeneity | `margotrs_policy_value()` | Held-out fixed binary policy-value evaluation with exact `heterogeneity_component` + `threshold_gap_component` gain decomposition, disjointness verification, and base-R `plot()`. |
+| Heterogeneity | `margotrs_scores()` | Extract participant-level SDR scores (`report_detail = "scores"` or `"full"`) with reconciliation metadata for two-arm, single-arm, or survival/competing-risks LMTP fits. |
+| Heterogeneity | `margotrs_subgroups()` | Weighted prespecified discrete baseline subgroup effects and contrasts with cluster-sandwich SEs, simultaneous sup-$t$ bands, leverage summaries, and base-R `plot()`. |
+| Heterogeneity | `margotrs_curve()` | Weighted least-squares projection onto a prespecified continuous baseline basis (`"linear"`, `"hinge"`, `"ns"`, or custom) with pointwise intervals, simultaneous sup-$t$ bands, constancy test, and base-R `plot()`. |
+| Heterogeneity | `margotrs_split_clusters()` | Deterministic cluster-disjoint development/evaluation splitter leaving the caller's R random seed unchanged. |
+| Heterogeneity | `margotrs_policy_value()` | Held-out fixed binary policy-value evaluation with exact `heterogeneity_component` + `threshold_gap_component` gain decomposition, disjointness check, and base-R `plot()`. |
 | Heterogeneity | `margotrs_targeting()` | Held-out prioritisation evaluation: tie-safe Qini targeting area, TOC and Qini curves (with simultaneous sup-$t$ bands for fixed/development cutpoints), BLP calibration, MSPE reduction, and base-R `plot()`. |
-| Heterogeneity | `margotrs_tree_evaluate()` | Zero-dependency held-out evaluation of an externally fitted depth-0/1/2 `policy_tree` (or canonical list), composing leaf-level `margotrs_subgroups()` contrasts and whole-rule `margotrs_policy_value()` gains with verified disjointness. |
-| Heterogeneity | `margotrs_plot_policy_tree()` | Monochrome Tufte base-R policy-tree plotting (`type = "tree"`, `"partition"`, or `"both"`) for `"margotrs_tree_eval"` objects (dendrogram + aligned forest plot and 1D/2D/conditional-1D partitions) or rules-only raw `policy_tree` schematics. |
+| Heterogeneity *(dev / `v0.11.0`)* | `margotrs_tree_evaluate()` | Zero-dependency held-out evaluation of an externally fitted depth-0/1/2 `policy_tree` (or canonical list), composing leaf-level `margotrs_subgroups()` contrasts and whole-rule `margotrs_policy_value()` gains with verified disjointness and signed `threshold` / `threshold_source`. |
+| Heterogeneity *(dev / `v0.11.0`)* | `margotrs_plot_policy_tree()` | Monochrome Tufte base-R policy-tree plotting (`type = "tree"`, `"partition"`, or `"both"`) for `"margotrs_tree_eval"` objects (dendrogram + aligned forest plot and 1D/2D/conditional-1D partitions) or rules-only raw `policy_tree` schematics. |
 | Adapters | `margotrs_as_lmtp()` | Convert one outcome and arm to an `"lmtp"` / `ife` object reproducing `margot-rs` SEs to machine precision (`< 3e-17`). |
 | Adapters | `margotrs_as_lmtp_contrast()` | Convert one single-outcome contrast to an `"lmtp_contrast"` S3 object. |
 | Ops | `margotrs_version()` | Locate `margot-rs`, run `--version`, and return package, engine, and schema version metadata. |
-| Ops | `margotrs_prune_law_store()` | Inspect or prune legacy/stale `laws/v3/` entries (`dry_run = TRUE` default). |
+| Ops | `margotrs_prune_law_store()` | Inspect or remove legacy/outdated `laws/v3/` cache entries (`dry_run = TRUE` default). |

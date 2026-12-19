@@ -50,7 +50,7 @@ website:
   sidebar:
     - id: tutorials
       title: "Tutorials"
-      style: floating
+      style: docked
       contents:
         - index.qmd
         - data-preparation.qmd

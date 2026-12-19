@@ -3712,6 +3712,223 @@ test_heterogeneity_v011_hardening <- function() {
   )
 }
 
+test_policy_tree_evaluate_and_plots <- function() {
+  set.seed(1201L)
+  n <- 180L
+  cl <- sprintf("c%03d", rep(seq_len(60L), each = 3L))
+  ids <- sprintf("p%04d", seq_len(n))
+  w <- exp(0.1 * stats::rnorm(n))
+  x1 <- stats::rnorm(n)
+  x2 <- stats::rnorm(n)
+  x3 <- stats::rnorm(n)
+  tau <- ifelse(x1 > 0 & x2 > -0.2, 0.5, ifelse(x1 <= 0 & x3 < -0.2, 0.3, -0.2))
+  phi0 <- 0.3 + stats::rnorm(n, 0, 0.4)
+  phi1 <- phi0 + tau + stats::rnorm(n, 0, 0.4)
+  df <- data.frame(id = ids, cl = cl, w = w, x1 = x1, x2 = x2, x3 = x3, stringsAsFactors = FALSE)
+
+  dev_ids <- sprintf("d%04d", seq_len(90L))
+  dev_cl <- sprintf("dc%03d", rep(seq_len(30L), each = 3L))
+  dev_w <- rep(1.0, 90L)
+  dev_phi0 <- stats::rnorm(90L, 0, 0.4)
+  dev_phi1 <- dev_phi0 + 0.1 + stats::rnorm(90L, 0, 0.4)
+  dev_df <- data.frame(id = dev_ids, cl = dev_cl, w = dev_w, stringsAsFactors = FALSE)
+
+  mk_sc <- function(ids_, p0, p1, w_, cl_, policy = "shift_up", reference = "natural", trim = 1.0) {
+    ord <- order(ids_, method = "radix")
+    ids_ <- as.character(ids_[ord]); p0 <- as.numeric(p0[ord]); p1 <- as.numeric(p1[ord])
+    w_ <- as.numeric(w_[ord]); cl_u <- as.character(cl_[ord])
+    ws <- (w_ / max(w_)) / sum(w_ / max(w_))
+    ucl <- unique(cl_u); ci <- match(cl_u, ucl); g <- length(ucl)
+    ms <- function(y) {
+      pt <- sum(ws * y)
+      tc <- drop(rowsum(ws * (y - pt), ci, reorder = FALSE))
+      list(pt = pt, se = sqrt((g / (g - 1)) * sum(tc * tc)))
+    }
+    ds <- p1 - p0; mc <- ms(ds); mp <- ms(p1); mr <- ms(p0)
+    act <- cbind(control = p0, treated = p1); rownames(act) <- ids_
+    dd <- margotrs:::.margotrs_cohort_design_digest(ids_, w_, cl_u)
+    im <- list(
+      trim = trim, trim_scope = if (trim < 1) "pooled_all" else "none",
+      trim_binding_warning = FALSE, regularisation_status = if (trim < 1) "trimmed" else "untrimmed",
+      engine_interval_status = "nominal", interval_unavailable_reasons = character(0),
+      degraded_exposure_laws = 0L, degraded_nuisance_laws = 0L
+    )
+    margotrs:::.margotrs_new_scores(
+      outcome = "y", outcome_kind = "continuous", estimand = "difference",
+      policy = policy, reference = reference, arm_selected = NULL,
+      id = ids_, score = ds, action_scores = act,
+      action_labels = c(control = reference, treated = policy),
+      outer_membership = NULL, sampling_unit = "cluster", independent_units = as.integer(g),
+      marginal_point = mc$pt, marginal_se = mc$se, marginal_source = "paired_report",
+      policy_point = mp$pt, policy_se = mp$se, reference_point = mr$pt, reference_se = mr$se,
+      imeta = im, is_partial = FALSE, cohort_digest = NA_character_,
+      fold_digest = NA_character_, cohort_design_digest = dd,
+      report = NA_character_, reference_report = NA_character_, fit_signature = NA_character_,
+      policy_definition = "{\"type\":\"shift\"}", reference_definition = "{\"type\":\"natural\"}",
+      survival_meta = NULL
+    )
+  }
+
+  sc <- mk_sc(ids, phi0, phi1, w, cl)
+  sc_dev <- mk_sc(dev_ids, dev_phi0, dev_phi1, dev_w, dev_cl)
+
+  # 1. Exact <= vs > boundary routing & depth-1 evaluation
+  t_d1 <- list(
+    nodes = list(
+      list(is_leaf = FALSE, split_variable = 1L, split_value = df$x1[[10L]], left_child = 2L, right_child = 3L),
+      list(is_leaf = TRUE, action = 1L),
+      list(is_leaf = TRUE, action = 2L)
+    ),
+    columns = c("x1", "x2"),
+    action.names = c("natural", "shift_up")
+  )
+  parsed1 <- margotrs:::.margotrs_parse_policy_tree(t_d1)
+  rt1 <- margotrs:::.margotrs_route_policy_tree(parsed1, df)
+  stopifnot(identical(rt1$action[[10L]], "natural"))  # exact equality x == split_value routes left!
+
+  ev1 <- margotrs_tree_evaluate(sc, t_d1, df, id = "id", weight = "w", cluster = "cl",
+                                dev_scores = sc_dev, dev_data = dev_df)
+  stopifnot(
+    inherits(ev1, "margotrs_tree_eval"),
+    identical(ev1$metadata$disjointness, "verified_ids_clusters"),
+    isTRUE(ev1$metadata$held_out_verified),
+    nrow(ev1$leaves) == 2L,
+    abs(sum(ev1$leaves$weighted_share) - 1.0) < 1e-12,
+    grepl("held-out policy tree", paste(capture.output(print(ev1)), collapse = "\n"), fixed = TRUE)
+  )
+
+  # 2. Unverified split omits "held-out" header
+  ev1_unv <- margotrs_tree_evaluate(sc, t_d1, df, id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    !isTRUE(ev1_unv$metadata$held_out_verified),
+    !grepl("held-out", paste(capture.output(print(ev1_unv)), collapse = "\n"), fixed = TRUE)
+  )
+
+  # 3. Depth-0 tree (single occupied leaf fallback)
+  t_d0 <- list(
+    nodes = list(list(is_leaf = TRUE, action = 2L)),
+    columns = "x1",
+    action.names = c("natural", "shift_up")
+  )
+  ev0 <- margotrs_tree_evaluate(sc, t_d0, df, id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    nrow(ev0$leaves) == 1L,
+    ev0$leaves$n[[1L]] == n,
+    is.null(ev0$subgroups),
+    abs(ev0$leaves$estimate[[1L]] - sc$marginal_point) < 1e-10
+  )
+
+  # 4. Asymmetric depth-2 tree with an empty leaf retained cleanly
+  t_asym_empty <- list(
+    nodes = list(
+      list(is_leaf = FALSE, split_variable = 1L, split_value = 999.0, left_child = 2L, right_child = 3L),
+      list(is_leaf = FALSE, split_variable = 2L, split_value = 0.0, left_child = 4L, right_child = 5L),
+      list(is_leaf = TRUE, action = 2L),
+      list(is_leaf = TRUE, action = 1L),
+      list(is_leaf = TRUE, action = 2L)
+    ),
+    columns = c("x1", "x2"),
+    action.names = c("natural", "shift_up")
+  )
+  ev_ae <- margotrs_tree_evaluate(sc, t_asym_empty, df, id = "id", weight = "w", cluster = "cl")
+  stopifnot(
+    nrow(ev_ae$leaves) == 3L,
+    ev_ae$leaves$n[[3L]] == 0L,
+    identical(ev_ae$leaves$interval_status[[3L]], "unavailable"),
+    identical(ev_ae$leaves$unavailable_reasons[[3L]], "empty_leaf"),
+    identical(ev_ae$metadata$band_scope, "populated_leaves_only")
+  )
+
+  # 5. Integer action.names requires explicit treated_action (prevents silent inversion)
+  t_int_act <- t_d1
+  t_int_act$action.names <- c(1L, 2L)
+  expect_error(
+    margotrs_tree_evaluate(sc, t_int_act, df, id = "id", weight = "w", cluster = "cl"),
+    "treated_action"
+  )
+  ev_int <- margotrs_tree_evaluate(sc, t_int_act, df, id = "id", weight = "w", cluster = "cl",
+                                   treated_action = 2L)
+  stopifnot(identical(ev_int$metadata$treated_action, "2"))
+
+  # 6. direction = "lower" + threshold preserves raw leaf estimates and negates decision boundary
+  ev_low <- margotrs_tree_evaluate(sc, t_d1, df, id = "id", weight = "w", cluster = "cl",
+                                   direction = "lower", threshold = 0.05)
+  stopifnot(
+    identical(ev_low$metadata$direction, "lower"),
+    abs(ev_low$metadata$decision_boundary - (-0.05)) < 1e-12,
+    all.equal(ev_low$leaves$estimate, ev1$leaves$estimate, tolerance = 1e-12) == TRUE
+  )
+
+  # 7. Depth-2 3-variable tree + parity with policytree::predict() when installed
+  t_3v <- list(
+    nodes = list(
+      list(is_leaf = FALSE, split_variable = 1L, split_value = 0.0, left_child = 2L, right_child = 3L),
+      list(is_leaf = FALSE, split_variable = 3L, split_value = -0.2, left_child = 4L, right_child = 5L),
+      list(is_leaf = FALSE, split_variable = 2L, split_value = -0.2, left_child = 6L, right_child = 7L),
+      list(is_leaf = TRUE, action = 2L),
+      list(is_leaf = TRUE, action = 1L),
+      list(is_leaf = TRUE, action = 1L),
+      list(is_leaf = TRUE, action = 2L)
+    ),
+    columns = c("x1", "x2", "x3"),
+    action.names = c("natural", "shift_up")
+  )
+  ev_3v <- margotrs_tree_evaluate(sc, t_3v, df, id = "id", weight = "w", cluster = "cl")
+  stopifnot(identical(ev_3v$metadata$split_vars, c("x1", "x3", "x2")))
+
+  if (requireNamespace("policytree", quietly = TRUE)) {
+    G <- cbind(natural = rep(0, n), shift_up = sc$score)
+    pt_nat <- policytree::policy_tree(df[, c("x1", "x2", "x3")], G, depth = 2)
+    ev_nat <- margotrs_tree_evaluate(sc, pt_nat, df, id = "id", weight = "w", cluster = "cl")
+    p_nat <- pt_nat$action.names[stats::predict(pt_nat, df[, pt_nat$columns, drop = FALSE])]
+    rt_nat <- margotrs:::.margotrs_route_policy_tree(ev_nat$tree, df)
+    stopifnot(identical(as.character(p_nat), as.character(rt_nat$action)))
+  }
+
+  # 8. Validation errors (depth > 2, >2 actions, missing/non-finite covariate, cycle)
+  t_d3 <- list(
+    nodes = list(
+      list(is_leaf = FALSE, split_variable = 1L, split_value = 0, left_child = 2L, right_child = 3L),
+      list(is_leaf = FALSE, split_variable = 1L, split_value = -1, left_child = 4L, right_child = 5L),
+      list(is_leaf = TRUE, action = 1L),
+      list(is_leaf = FALSE, split_variable = 2L, split_value = 0, left_child = 6L, right_child = 7L),
+      list(is_leaf = TRUE, action = 2L),
+      list(is_leaf = TRUE, action = 1L),
+      list(is_leaf = TRUE, action = 2L)
+    ),
+    columns = c("x1", "x2"),
+    action.names = c("natural", "shift_up")
+  )
+  expect_error(margotrs_tree_evaluate(sc, t_d3, df, id = "id", weight = "w", cluster = "cl"), "up to depth 2")
+  t_3act <- t_d1; t_3act$action.names <- c("natural", "shift_up", "other")
+  expect_error(margotrs_tree_evaluate(sc, t_3act, df, id = "id", weight = "w", cluster = "cl"), "2-action")
+  df_na <- df; df_na$x1[[5L]] <- NA_real_
+  expect_error(margotrs_tree_evaluate(sc, t_d1, df_na, id = "id", weight = "w", cluster = "cl"), "missing or non-finite")
+  t_cyc <- t_d1; t_cyc$nodes[[1L]]$left_child <- 1L
+  expect_error(margotrs_tree_evaluate(sc, t_cyc, df, id = "id", weight = "w", cluster = "cl"), "cycle")
+
+  # 9. Monochrome Tufte plots render cleanly across all geometries + rules-only + narrow width
+  pdf_tmp <- tempfile("margotrs-policy-tree-", fileext = ".pdf")
+  grDevices::pdf(pdf_tmp, width = 7.4, height = 4.5)
+  on.exit({ grDevices::dev.off(); unlink(pdf_tmp) }, add = TRUE)
+  stopifnot(
+    identical(plot(ev1, type = "tree"), ev1),
+    identical(plot(ev1, type = "partition"), ev1),
+    identical(plot(ev1, type = "both"), ev1),
+    identical(plot(ev0, type = "tree"), ev0),
+    identical(plot(ev_ae, type = "tree"), ev_ae),
+    identical(plot(ev_ae, type = "partition", show_points = "binned"), ev_ae),
+    identical(plot(ev_ae, type = "partition", show_points = "none"), ev_ae),
+    identical(plot(ev_3v, type = "tree"), ev_3v),
+    identical(plot(ev_3v, type = "partition"), ev_3v),
+    identical(margotrs_plot_policy_tree(ev_low, type = "tree"), ev_low),
+    identical(margotrs_plot_policy_tree(t_d1, type = "tree"), t_d1),
+    identical(margotrs_plot_policy_tree(t_d1, type = "partition", data = df), t_d1),
+    identical(margotrs_plot_policy_tree(t_asym_empty, type = "partition", data = df), t_asym_empty)
+  )
+  expect_error(plot(ev_3v, type = "both"), "3-variable")
+}
+
 run_all <- function() {
   root <- tempfile("margotrs-v050-")
   dir.create(root, recursive = TRUE)
@@ -3724,6 +3941,7 @@ run_all <- function() {
   test_heterogeneity_stage2_offline()
   test_simultaneous_bands_and_plots()
   test_heterogeneity_v011_hardening()
+  test_policy_tree_evaluate_and_plots()
   test_install_engine()
   test_live_workflows(root)
   cat("All margotrs package tests passed.\n")

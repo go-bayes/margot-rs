@@ -3,23 +3,23 @@ title: "Statistical Contract, Trimming & Diagnostics"
 subtitle: "Causal and statistical estimands, support checks, weight trimming, interval labels, and diagnostics"
 ---
 
-Fast estimation only helps causal inference when the target question, identifying assumptions, and finite-sample support limits stay clear in every report. `margot-rs` writes explicit checks for causal and statistical estimands, exposure support, weight trimming, and model fallbacks into every table and file it produces.
+Fast estimation only helps causal inference when the target question, identifying assumptions, and finite-sample support limitations stay clear in every report. `margot-rs` enforces explicit contracts for causal and statistical estimands, exposure support, weight trimming, and model fallbacks in every table and file it produces.
 
 ## Causal and statistical estimands
 
-`margot-rs` works on wide longitudinal tables across discrete and continuous exposures in two modes: two-arm estimation comparing a shifted policy against observed exposure across $1 \le T \le 64$ waves, and single-arm estimation evaluating a single policy $d$ across $1 \le T \le 64$ waves.
+`margot-rs` works on wide longitudinal tables across discrete and continuous exposures in two modes: paired estimation comparing a shifted policy against observed exposure across $1 \le T \le 64$ waves, and single-arm estimation evaluating one policy $d = (d_1, \dots, d_T)$ across $1 \le T \le 64$ waves.
 
-We use five symbols throughout:
+The core cohort variables are:
 
-- $W$: baseline covariates measured before the first exposure;
+- $W$: baseline covariates measured before the first exposure, with optional baseline survey weight $w(W)$;
 - $L_t$: time-varying confounders measured after exposure $A_{t-1}$ and before exposure $A_t$;
 - $H_t = (W, A_1, L_2, \dots, L_t)$: all observed history before exposure $A_t$;
-- $R_{t+1} \in \{0, 1\}$: the monotone **still-in-study indicator** at the end of wave $t$ (with $R_1 \equiv 1$ for everyone at baseline);
+- $R_{t+1} \in \{0, 1\}$: the monotone **still-in-study indicator** at the end of wave $t$ (with $R_1 \equiv 1$ at baseline; $\bar{R} = 1$ denotes remaining observed through the outcome wave);
 - $Y$: the final outcome, observed whenever $R_{T+1} = 1$.
 
 Consider two concrete questions. First, in a three-wave cohort ($A_1, A_2, A_3 \in \{0, 1, 2, 3\}$), suppose we ask what the population average outcome would be if each person's exposure at every wave were shifted up by one level where possible ($0 \mapsto 1$, $1 \mapsto 2$, $2 \mapsto 3$, $3 \mapsto 3$) and nobody left the study ($R_2 = R_3 = R_4 = 1$), compared with observed exposure under prevented dropout. Second, in a one-wave dropout-only study ($T = 1$, no exposure shift, still-in-study indicator $R_2$), suppose we ask for the survey-weighted, dropout-adjusted average outcome $\mathbb{E}\{w(W)\, Y(R_2 = 1)\} / \mathbb{E}\{w(W)\}$.
 
-Because a modified treatment policy can depend on the exposure each person would naturally receive, identifying its causal effect requires *strong sequential exchangeability* (no unmeasured confounders that jointly affect a person's natural exposure and potential outcomes given observed history $H_t$), together with *consistency* and *positivity* (every shifted exposure level actually occurs among people with similar histories; Díaz, Williams, Hoffman, and Schenck, 2023). Under those assumptions, the survey-weighted causal estimand $\theta_d = \mathbb{E}\{w(W)\, Y(\bar{d}, \bar{R} = 1)\} / \mathbb{E}\{w(W)\}$ is identified by backward sequential regression. For discrete exposures over support $\mathcal{A}$:
+Because a modified treatment policy can depend on the exposure each person would naturally receive, identifying its causal effect requires *strong sequential exchangeability* for both exposure and continued observation (given observed history $H_t$, both exposure $A_t$ and remaining observed $R_{t+1} = 1$ are conditionally independent of future counterfactual outcomes and future natural exposure values), together with *consistency* and *positivity* for both exposure shifts and continued observation (every shifted exposure level and continued observation occurs with positive probability among people with similar histories; Díaz, Williams, Hoffman, and Schenck, 2023; see [`docs/foundations/README.md`](https://github.com/go-bayes/margot-rs/blob/main/docs/foundations/README.md)). Under those assumptions, the survey-weighted causal estimand $\theta_d = \mathbb{E}\{w(W)\, Y(\bar{d}, \bar{R} = 1)\} / \mathbb{E}\{w(W)\}$ is identified by backward sequential regression. For discrete exposures over support $\mathcal{A}$:
 
 $$
 M_{T+1}^d = Y, \qquad Q_t(h_t, a) = \mathbb{E}\!\left\{M_{t+1}^d \,\middle|\, H_t = h_t,\, A_t = a,\, R_{t+1} = 1\right\}, \qquad M_t^d(H_t, A_t) = \sum_{a \in \mathcal{A}} d_t(a \mid A_t, H_t)\, Q_t(H_t, a),
@@ -31,10 +31,10 @@ For discrete exposures, `margot-rs` supports deterministic shift maps $d_t(a_t)$
 
 ### Sequentially doubly robust (SDR) estimation
 
-For each arm (observed exposure and shifted policy in two-arm mode, or the single policy in single-arm mode), `margot-rs` estimates helper models inside cluster-respecting outer cross-fitting folds:
+For each arm (observed exposure and shifted policy in paired mode, or the single policy in single-arm mode), `margot-rs` fits exposure, observation, and outcome models inside cluster-respecting outer cross-fitting folds:
 
-1. **Wave-level joint contributions:** At each wave $t$, the exposure density ratio $r_t(A_t, H_t)$ and the still-in-study probability $q_t(H_t, A_t) = P(R_{t+1} = 1 \mid H_t, A_t, R_t = 1)$ combine into the wave-level weight $J_t = r_t(A_t, H_t) / q_t(H_t, A_t)$. Cumulative products of $J_t$ across waves adjust the doubly robust score for confounding and selective dropout.
-2. **Backward sequential outcome regressions:** Starting from $Q_T$ on people observed at the end ($R_{T+1} = 1$), `margot-rs` computes the shifted pseudo-outcome $M_T^d$ and regresses backwards through $Q_{T-1}, \dots, Q_1$. Inside each outer training fold, inner cross-fitting builds out-of-sample training targets up to `nesting_depth_limit` (default `min(T - 1, 1)`: `"none"` at $T = 1$, `"full"` at $T = 2$, `"partial"` at $T \ge 3$, configurable up to 1,024 chains per outer fold). Outer validation units stay strictly held out at every depth.
+1. **Joint contributions:** At each wave $t$, the exposure ratio $r_t(A_t, H_t)$ and the still-in-study probability $q_t(H_t, A_t) = P(R_{t+1} = 1 \mid H_t, A_t, R_t = 1)$ combine into the joint contribution $J_t = \mathbb{I}(R_{t+1} = 1)\, r_t(A_t, H_t) / q_t(H_t, A_t)$ (equal to `0` on censored or unreached rows). Cumulative products of $J_t$ across waves adjust the doubly robust score for confounding and selective loss to follow-up.
+2. **Backward sequential outcome regressions:** Starting from $Q_T$ on people observed at the end ($R_{T+1} = 1$), `margot-rs` evaluates the shifted prediction $M_T^d$ and regresses backwards through $Q_{T-1}, \dots, Q_1$ onto doubly robust augmented pseudo-outcomes. Inside each outer training fold, inner cross-fitting builds out-of-sample training targets up to `nesting_depth_limit` (default `min(T - 1, 1)`: `"none"` at $T = 1$, `"full"` at $T = 2$, `"partial"` at $T \ge 3$, configurable up to 1,024 chains per outer fold). Outer validation units stay strictly held out at every depth.
 3. **Cluster-robust inference:** Averaging the cross-fitted orthogonal scores across outer validation folds yields each arm estimate ($\hat{\theta}_{\text{nat}}$ and $\hat{\theta}_{\text{shift}}$, or $\hat{\theta}_d$ in single-arm mode). In two-arm mode, `margot-rs` also computes the difference ($\hat{\theta}_{\text{shift}} - \hat{\theta}_{\text{nat}}$) and, for binary outcomes (or continuous outcomes with `request_risk_ratio = true`), the ratio ($\hat{\theta}_{\text{shift}} / \hat{\theta}_{\text{nat}}$) using cluster-robust standard errors that account for shared units and clusters. In single-arm mode, no contrast or ratio is computed (requesting `request_risk_ratio = true` stops with an error); at $T = 1$, SDR reduces to cross-fitted *augmented inverse probability weighting* (AIPW). If a single-arm binary estimate falls slightly outside $[0, 1]$, `margot-rs` leaves it unclipped and marks `estimate_out_of_range = true`. Setting `retain_stage_predictions = true` (with `report_detail = "full"`) stores held-out per-person stage predictions in `report.json` while keeping participant records out of aggregate CSV files.
 
 ### Discrete-time survival and competing risks (`run-survival`)
@@ -45,31 +45,31 @@ Exposure and interval-dropout models are fitted once per interval and split and 
 
 ## Checking exposure support before looking at outcomes
 
-Auditing empirical support *before* inspecting outcomes keeps study design honest. `margotrs_lmtp_positivity()` (and `margot-rs positivity`) uses the same outcome-free `margotrs_lmtp_spec()` object as estimation, checks discrete or continuous exposure support across 1 to 64 waves, fits pre-outcome dropout models ($q_1 \dots q_{T-1}$) whenever `censoring` is passed, and — when `final_mask` ($R_{T+1}$) is passed — also fits and saves the outcome-wave dropout model $q_T$. By default in R, if every non-average learner fails in an exposure or dropout fold, the audit stops with an error (`fail_on_degraded_exposure_law = TRUE`, `fail_on_degraded_nuisance_law = TRUE`). The audit reports:
+Auditing empirical support *before* inspecting outcomes protects study design from outcome-driven revision. `margotrs_lmtp_positivity()` (and `margot-rs positivity`) uses the same outcome-free `margotrs_lmtp_spec()` object as estimation, checks discrete or continuous exposure support across 1 to 64 waves, fits pre-outcome dropout models ($q_1 \dots q_{T-1}$) whenever `censoring` is passed, and — when `final_mask` ($R_{T+1}$) is passed — also fits and saves the outcome-wave dropout model $q_T$. By default in R, if every non-average learner fails in an exposure or dropout fold, the audit stops with an error (`fail_on_degraded_exposure_law = TRUE`, `fail_on_degraded_nuisance_law = TRUE`). The audit reports:
 
 - observed versus policy-implied exposure distributions (discrete) or boundary/support checks (continuous) at every wave;
 - zero-support counts (`zero_fitted_destination_mass_count`: cases where a policy assigns an exposure level with zero fitted probability);
 - minimum positive fitted probabilities on observed rows (`min_positive_observed_mass` and `min_positive_q_on_observed`) and any fallback models (`degraded_exposure_laws`, `degraded_nuisance_laws`);
 - effective sample size (`exposure_only.ess`, `pre_outcome_retention_adjusted.ess`, and `capped_ess`), extreme-weight shares (`upper_tail_gt_10_fraction`, `lower_tail_lt_0_1_fraction`), and retained weight mass (`retained_factor_mass_fraction`) under the preview `trim` and `trim_scope`;
-- **pre-outcome contrast-weight leverage:** normalised contrast weights $d_i = p_i^{\text{shift}} - p_i^{\text{nc}}$ summarising precision and squared-weight concentration (`paired_d2_sum`, `paired_sqrt_d2_sum`, `paired_top_1pct_d2_share`, `paired_max_unit_d2_share`, `paired_n_var`, plus trimmed previews `capped_paired_*`).
+- **pre-outcome contrast-weight leverage:** unit-level (cluster-aggregated when `cluster` is set) normalised contrast weights $\omega_u = p_u^{\text{shift}} - p_u^{\text{nat}}$, where $p_u^{\text{shift}}$ and $p_u^{\text{nat}}$ are unit $u$'s shares of total cumulative inverse-probability weight in the shifted and observed-exposure arms, summarising pre-outcome weight precision and squared-weight concentration (`paired_d2_sum`, `paired_sqrt_d2_sum`, `paired_top_1pct_d2_share`, `paired_max_unit_d2_share`, `paired_n_var`, plus trimmed previews `capped_paired_*`).
 
 Starting in `v0.9.0`, estimation stops with an error if nobody with an observed outcome follows an assigned exposure path, and discrete runs also verify that training folds contain responses at every required exposure level. Passing these checks does not prove that every exposure history has strong support. When `positivity` writes to `--law-store-dir` (including `final_mask`), later estimation calls reuse those verified exposure and dropout models automatically.
 
 ## Trimming (`trim_scope`) and interval labels (`interval_status`) {#trimming-trim_scope-and-interval-labels-interval_status}
 
-Extreme inverse-probability weights can destabilise longitudinal estimates. At each wave $t$, the engine computes the wave-level weight
+Extreme inverse-probability weights can destabilise longitudinal estimates. At each wave $t$, the engine computes the joint contribution
 
 $$
-J_t = \frac{r_t(A_t, H_t)}{q_t(H_t, A_t)},
+J_t = \begin{cases} \dfrac{r_t(A_t, H_t)}{q_t(H_t, A_t)}, & \text{if } R_{t+1} = 1, \\[6pt] 0, & \text{if } R_{t+1} = 0 \text{ (censored or unreached)}, \end{cases}
 $$
 
-where $r_t$ is the exposure density ratio linking observed exposure to the target policy at wave $t$, and $q_t = P(R_{t+1} = 1 \mid H_t, A_t, R_t = 1)$ is the probability of staying in the study through the end of wave $t$. Setting `trim` to a probability in $(0, 1]$ trims these per-wave weights $J_t$ (not their cumulative product across waves) at the empirical type-7 quantile computed over the scope selected by `trim_scope`:
+where $r_t$ is the exposure ratio linking observed exposure to the target policy at wave $t$, and $q_t = P(R_{t+1} = 1 \mid H_t, A_t, R_t = 1)$ is the probability of staying in the study through the end of wave $t$. Setting `trim` to a probability in $(0, 1]$ trims these per-wave joint contributions $J_t$ (not their cumulative product across waves) at the empirical type-7 quantile computed over the scope selected by `trim_scope`:
 
 - `"pooled_all"` (default in ordinary LMTP runs): computes one quantile across all rows and waves, including zeros for people who already left the study (`trim = 1.0` leaves weights untrimmed);
-- `"pooled_positive"`: computes one quantile across strictly positive weights $J_t > 0$ pooled over waves;
-- `"per_occasion_positive"` (default in `margotrs_lmtp_survival()`): computes a separate quantile over strictly positive weights $J_t > 0$ at each wave. Prefer this whenever dropout or earlier events create many zeros in later waves, because pooling zeros lowers the quantile and trims more active participants.
+- `"pooled_positive"`: computes one quantile across strictly positive joint contributions $J_t > 0$ pooled over waves;
+- `"per_occasion_positive"` (default in `margotrs_lmtp_survival()`): computes a separate quantile over strictly positive joint contributions $J_t > 0$ at each wave. Prefer this whenever loss to follow-up or earlier events create many zeros in later waves, because pooling zeros lowers the quantile and trims more active participants.
 
-Heavy trimming changes the finite-sample behaviour of the estimator and can make confidence intervals too narrow for the untrimmed target. In 1,000-replicate simulations with heavy weight concentration (`v0.3.0`; see the [Technical Appendix](validation.qmd)), 95% interval coverage stayed near nominal at `trim = 1.0` (`94.9%`) and `trim = 0.999` (`94.4%`), but dropped to `90.7%` at `trim = 0.99` (`4.4%` trimmed) and `83.3%` at `trim = 0.95` (`16.9%` trimmed).
+Heavy trimming changes the finite-sample behaviour of the estimator and can cause confidence intervals to undercover the untrimmed causal estimand. In 1,000-replicate simulations with heavy weight concentration (`v0.3.0`; see the [Technical Appendix](validation.qmd)), 95% interval coverage stayed near nominal at `trim = 1.0` (`94.9%`) and `trim = 0.999` (`94.4%`), but dropped to `90.7%` at `trim = 0.99` (`4.4%` trimmed) and `83.3%` at `trim = 0.95` (`16.9%` trimmed).
 
 ![Wave-level positive weights and trimming thresholds by scope (Panel A) with 1,000-replicate empirical 95% coverage versus share of positive weights trimmed from version 0.3.0 (Panel B).](assets/fig_trimming_calibration.png)
 
@@ -94,5 +94,5 @@ Check four items in order:
 
 - **`degraded_exposure` and `degraded_nuisance`:** Tables showing whether any exposure, dropout, or outcome fold fell back to the simple weighted average because every other learner failed (distinct from an ensemble freely choosing weight on the simple average). By default in R, exposure or dropout fallbacks stop estimation with structured `failed_candidates`, `failure_reasons`, and `surviving_candidates` fields; if overridden with `FALSE`, `margotrs_effects()`, `margotrs_contrast()`, and `margotrs_eif()` still refuse degraded results unless you pass `allow_degraded = TRUE`.
 - **`failed_candidate_count` and `combiner_fallback_count`:** Counts of individual candidate learner errors and ensemble-combiner fallbacks. Healthy runs report `0` for both.
-- **Support and leverage summaries:** `min_exposure_prob`, `min_policy_destination_prob`, `min_observation_prob`, `max_fraction_positive_above_cap` (here `0.20%`, safely below `1%`), retained weight mass per wave, squared contrast-weight leverage (`top_1pct_contrast_variance_share`, `max_unit_contrast_variance_share`, `contrast_n_var`), and the zero-refit `untrimmed_correction_shift` with its standard error.
-- **Learner weights:** Fold-averaged ensemble weights by role (`exposure`, `observation`, `terminal`, `stage_one`) showing which learners drove each fitted model.
+- **Support and leverage summaries:** `min_exposure_prob`, `min_policy_destination_prob`, `min_observation_prob`, `max_fraction_positive_above_cap` (here `0.20%`, safely below `1%`), retained weight mass per wave, post-estimation influence-function contrast-variance leverage (`top_1pct_contrast_variance_share`, `max_unit_contrast_variance_share`, `contrast_n_var`, measuring how much of the estimated contrast variance comes from the most influential units), and the zero-refit `untrimmed_correction_shift` with its standard error.
+- **Learner weights:** Fold-averaged ensemble weights by role (`exposure`, `observation`, `terminal`, `stage_one`) showing which learners contributed to each fitted model.

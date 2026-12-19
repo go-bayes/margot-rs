@@ -5,12 +5,14 @@ subtitle: "Fast longitudinal causal inference for modified treatment policies"
 
 > **Current release:** [`v0.10.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.10.0) · [Release history](changelog.qmd) · [Version DOI `10.5281/zenodo.25380059`](https://doi.org/10.5281/zenodo.25380059) ([Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets, and R helpers may still evolve.
 
-Suppose a survey measures exercise on a `0` to `3` scale across several waves, and then measures wellbeing at the end of the study. Suppose we ask: *if every person had exercised one level higher at each wave (without pushing anyone past `3`), and nobody had left the study early, how would average wellbeing differ from what actually happened?*
+Suppose a survey measures exercise on a `0` to `3` scale across several waves, and then measures wellbeing at the end of the study. Suppose we ask: *if every person had exercised one level higher at each wave (without pushing anyone past `3`), and nobody had left the study early, how would average wellbeing differ from leaving everyone's exposure as it actually occurred, again with nobody leaving the study early?*
 
-`margot-rs` answers questions like this. It estimates causal effects for *longitudinal modified treatment policies* (LMTPs) — interventions that start from the exposure each person received and shift it by a stated rule, keeping every shifted value inside the exposure levels actually seen among similar people in the data. We compare two population averages:
+`margot-rs` answers questions like this. It estimates causal effects for *longitudinal modified treatment policies* (LMTPs) — interventions that start from the exposure each person received and shift it by a stated rule inside the exposure scale (whether similar people actually experienced those shifted levels is an empirical support check you run before estimating effects). We compare two population averages:
 
 1. the average outcome if exposures were shifted by the rule and nobody left the study early; and
 2. the average outcome if exposures were left as they actually occurred and, again, nobody left the study early.
+
+In code and output, the observed-exposure arm is called `natural` (or `reference` in survival output), and *prevented dropout* ($\bar{R} = 1$) means estimating what would have happened had nobody left the study early.
 
 ### A three-person picture
 
@@ -41,7 +43,7 @@ Notice two things. First, Sam is already at `3` in wave 2, so the shift leaves S
 - **First longitudinal fit:** run the self-contained three-wave example below, then read [Applied R Workflow](r-workflow.qmd) for support checks before looking at outcomes, continuous exposures, and nested target trials.
 - **Time-to-event outcomes or competing risks:** go straight to [Survival & Competing Risks](survival.qmd).
 - **Subgroup effects, continuous curves, and targeting rules:** read [Baseline Policy Heterogeneity](heterogeneity.qmd) (pass `report_detail = "scores"` and `trim = 1.0` when fitting).
-- **Simulation checks, learner choice, and speed:** read the [Technical Appendix](validation.qmd). For nonlinear confounding, start with the default `five_fam_xbart` learner preset.
+- **Simulation checks, learner choice, and speed:** read the [Technical Appendix](validation.qmd). Under strong nonlinear confounding, the faster `trees_4fam` preset covered the true continuous difference in only 40 of 100 simulated studies, so start applied studies with the default `five_fam_xbart` preset.
 :::
 
 ## Installation {#installation}
@@ -194,18 +196,18 @@ margotrs_effects(fit)[, c("outcome", "policy", "estimand", "estimate", "std_erro
 margotrs_diagnostics(fit)$summary[, c("policy", "status", "failed_candidate_count", "max_fraction_positive_above_cap")]
 ```
 
-### What the key arguments do
+### What the main arguments do
 
-- **`censoring` and `final_masks`:** `censoring = c("r2", "r3")` names the still-in-study indicators before the final exposure wave, and `final_masks = "r4"` names the still-in-study indicator at the outcome wave. If nobody drops out, omit both.
+- **`censoring` and `final_masks`:** `censoring = c("r2", "r3")` names the still-in-study indicators before the final exposure wave, and `final_masks = "r4"` names the still-in-study indicator at the outcome wave. Watch the naming convention: the argument is called `censoring`, yet `1` means the person is *still observed* and `0` means they left the study. If nobody drops out, omit both.
 - **`weight`, `weight_mechanism`, and `weight_dependencies`:** Optional baseline survey weights. When you want confidence intervals with weights, tell `margot-rs` how the weights were built (`"known_baseline_rule"`) and which baseline columns they depend on (`"w1"`, or `character(0)` if independent of covariates). If your study has no survey weights or clusters, omit `weight` and `cluster`.
-- **`folds` and `inner_folds`:** Number of outer and inner cross-fitting splits (`5` outer and `3` inner keeps this tutorial fast; use `10` outer and `5` inner for larger applied studies).
-- **`trim` and `trim_scope`:** Extreme inverse-probability weights can destabilise estimates. Setting `trim = 0.999` with `trim_scope = "per_occasion_positive"` trims the top `0.1%` of positive wave-level weights at each wave separately.
+- **`learners`, `folds`, and `inner_folds`:** `margot-rs` fits several prediction models (*learners*) for who receives each exposure, who stays in the study, and what the outcome is, then combines them into an ensemble. *Cross-fitting* (`folds` outer splits, `inner_folds` inner splits) means every person's predictions come from models trained on other people, so no model grades its own homework (`5` outer and `3` inner keeps this tutorial fast; use `10` outer and `5` inner for larger applied studies).
+- **`trim` and `trim_scope`:** At each wave, every observed person gets a wave-level weight measuring how much more often people like them would receive the shifted exposure and stay in the study than actually occurred. A few extreme weights can make estimates noisy, so `trim = 0.999` with `trim_scope = "per_occasion_positive"` trims the largest `0.1%` of positive wave-level weights at each wave separately.
 - **`report_detail`:** `"eif"` (the default) stores each person's contribution to the standard error so you can compute contrasts later while keeping files small. Switch to `"scores"` (with `trim = 1.0`) if you also plan to study subgroup effects or policy trees.
 - **`threads`, `out_dir`, and `allow_in_repo`:** `threads` sets how many CPU cores `margot-rs` uses inside one process. `out_dir` is where results are written, and `allow_in_repo = FALSE` stops you from accidentally saving outputs inside a Git repository.
 
 ### Reading the output
 
-Running the script above (verified identically from `v0.9.0` through `v0.10.0`) prints the two estimated differences:
+With `margot-rs 0.9.0` (and identical for `five_fam_xbart` in `v0.10.0`), the contrast table prints:
 
 ```text
   outcome   policy  estimate  std_error     ci_low   ci_high interval_status
@@ -225,8 +227,8 @@ Every estimation call in `margotrs` enforces four safeguards automatically:
 
 1. **Output isolation:** Results must be written outside a Git repository unless you pass `allow_in_repo = TRUE`.
 2. **Explicit survey-weight checks:** When you pass survey weights and request confidence intervals, `margotrs` verifies that every baseline covariate listed in `weight_dependencies` is included in `baseline`.
-3. **Stop on broken helper models:** If every non-average learner fails inside a fold for an exposure or dropout model, `margot-rs` stops with an error and reports why each learner failed (`fail_on_degraded_exposure_law = TRUE` and `fail_on_degraded_nuisance_law = TRUE`). In multi-outcome batches, `continue_on_outcome_error = TRUE` isolates single-outcome errors without discarding finished outcomes.
-4. **Explicit interval labels:** Every row in every results table carries an `interval_status`: `"nominal"` (untrimmed, or trimming affected at most `1%` of positive weights), `"approximate_binding_trim"` (trimming affected more than `1%` of positive weights), or `"unavailable"` (point estimate only). Note that `"nominal"` reports that trimming did not bind — not that model bias is zero (see [Statistical Contract, Trimming & Diagnostics](methods-and-diagnostics.qmd#trimming-trim_scope-and-interval-labels-interval_status)).
+3. **Stop on broken fitted models:** If every non-average learner fails inside a fold for an exposure or dropout model, `margot-rs` stops with an error and reports why each learner failed (`fail_on_degraded_exposure_law = TRUE` and `fail_on_degraded_nuisance_law = TRUE`). In multi-outcome batches, `continue_on_outcome_error = TRUE` isolates single-outcome errors without discarding finished outcomes.
+4. **Explicit interval labels:** Every row in every results table includes an `interval_status`: `"nominal"` (untrimmed, or trimming affected at most `1%` of positive weights), `"approximate_binding_trim"` (trimming affected more than `1%` of positive weights), or `"unavailable"` (point estimate only). Note that `"nominal"` reports that trimming did not bind — not that model bias is zero (see [Statistical Contract, Trimming & Diagnostics](methods-and-diagnostics.qmd#trimming-trim_scope-and-interval-labels-interval_status)).
 
 ## Why `margot-rs` stays fast and lean on large studies
 
@@ -236,7 +238,7 @@ Three design choices keep memory low and multi-outcome studies quick:
 2. **Shared-memory threading:** `margot-rs` holds one read-only copy of the dataset in memory and distributes folds and learners across threads inside one executable, keeping peak RAM around `0.3` to `2.5` GB even on 20,000–40,000-person studies.
 3. **Streaming transport and compact results:** `margotrs` streams wide tables from R to Rust column by column, writes compact `< 5 MB` disk-backed `margotrs_fit` objects, and loads individual influence functions (`unit_d`) lazily through `margotrs_eif()` only when requested.
 
-For timing, memory, and simulation-coverage tables across `v0.5.0` through `v0.11.0`, see the [Technical Appendix](validation.qmd).
+For timing, memory, and simulation-coverage tables across `v0.5.0` through `v0.10.0` (plus forthcoming `v0.11.0` heterogeneity calibration), see the [Technical Appendix](validation.qmd).
 
 ## Where to go next
 

@@ -138,12 +138,12 @@ Printing `pos$policies` reveals the contrast between the two policies before any
 
 ### How to interpret the support audit and revise a policy
 
-*Effective sample size* (ESS) tells you how many equally weighted people hold the same amount of information as your weighted cohort. Here, `capped_ess = 10.6` for `shift_up2` indicates that after weighting for the `+2` shift across three waves, the 1,200 participants provide about as much information as 11 unweighted people.
+*Effective sample size* (ESS, computed by Kish's weight-concentration formula) summarises how heavily the weights concentrate on a small subset of rows before accounting for clustering or outcome modelling. Here, `capped_ess = 10.6` for `shift_up2` signals severe weight concentration (equivalent in weight variance to roughly 11 equally weighted rows out of 1,200).
 
-Inspect three quantities before unblinding outcomes:
+A sampling unit's *contrast weight* measures how much that unit contributes to the shifted-minus-observed difference (aggregated by cluster whenever `cluster` is set — here across the `300` clusters). Inspect three quantities before unblinding outcomes:
 
 1. **Zero support (`blocking_reasons` or `zero_fitted_destination_mass_count > 0`):** The policy moves people to exposure levels that never appear among similar participants. Do not estimate this policy as written.
-2. **Low effective sample size and high concentration (`capped_ess`, `paired_top_1pct_d2_share`, `paired_n_var`):** `paired_top_1pct_d2_share` measures the share of total **squared** contrast weight concentrated in the top 1% of participants. Under `shift_up2`, just 1% of people account for `88.4%` of the squared contrast weight (`paired_n_var = 2.8`). Even under `shift_up` across all three waves in this `N = 1,200` cohort, the top 1% account for `54.4%`, suggesting that a one-wave or two-wave shift (or a larger sample) would give steadier estimates.
+2. **Low effective sample size and high concentration (`capped_ess`, `paired_top_1pct_d2_share`, `paired_n_var`):** `paired_top_1pct_d2_share` measures the share of total **squared** contrast weight concentrated in the top 1% of independent units (here, `3` of the `300` clusters). Under `shift_up2`, just three clusters account for `88.4%` of the squared contrast weight (`paired_n_var = 2.8`). Even under `shift_up` across all three waves in this `N = 1,200` cohort, the top three clusters account for `54.4%`, suggesting that a one-wave or two-wave shift (or a larger sample) would give steadier estimates.
 3. **Share of weights trimmed (`fraction_positive_above_cap`):** If more than `1%` of positive wave-level weights exceed the trim point under your chosen `trim` and `trim_scope`, estimation labels intervals `"approximate_binding_trim"`.
 
 When the audit shows weak support, revise the *causal question* before looking at outcomes: reduce the shift size (`+1` instead of `+2`), intervene on fewer waves (`waves = 1:2`), merge sparse exposure levels, or commit in advance to disclosing a binding trim with an untrimmed sensitivity check.
@@ -232,7 +232,7 @@ Here `boundary = "keep"` shifts each person's dose up by `+0.5` only when the sh
 
 ## 6. Stacked nested target trials (`margotrs_lmtp_nested_spec()`)
 
-In a longitudinal survey, the same person can qualify to start a target trial at several different waves (for example, starting at wave 1 and again at wave 2). Stacking those eligible person-trials into one table increases sample size, but rows belonging to the same person are correlated.
+A *target trial* frames an observational analysis to mirror a hypothetical randomised trial with a clear starting wave, eligibility rule, and follow-up window. In a multi-wave survey, the same person can qualify to start a new target trial at several different waves (for example, starting at wave 1 and again at wave 2; in the synthetic snippet below, each two-wave trial aligns its columns to `a1, a2, y_cont`, using `l3` as the end-of-trial outcome for trial 1 and `y_cont` for trial 2). Stacking those eligible person-trials into one table increases sample size, but rows belonging to the same person are correlated.
 
 `margotrs_lmtp_nested_spec()` handles this structure automatically: it checks that every `(person, trial)` combination is unique, keeps all trials for the same person inside the same cross-fitting fold and cluster standard-error unit, encodes the `trial` indicator into the baseline covariates (converting character or factor trial names into `0/1` columns automatically), and supports `"supplied"` weights (default) or `"equal_per_trial"` weighting across trials:
 

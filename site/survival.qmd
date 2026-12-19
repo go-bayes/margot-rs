@@ -311,21 +311,30 @@ surv_scores_fit <- margotrs_lmtp_survival(
   allow_in_repo = FALSE
 )
 
-# Horizon survival contrast or restricted mean survival time (RMST) contrast scores
+# extract horizon-4 survival and 4-interval RMST contrast scores
 sc_rmst <- margotrs_scores(surv_scores_fit, estimand = "rmst")
 sc_surv4 <- margotrs_scores(surv_scores_fit, estimand = "survival", horizon = 4L)
 
-# Prespecified baseline subgroups and continuous CATE curve with simultaneous sup-t bands
+# prespecified baseline subgroup (w1 below vs above 0) and continuous spline curve
 surv_df$risk_tier <- factor(ifelse(surv_df$w1 < 0, "lower", "higher"), levels = c("lower", "higher"))
-sg_rmst <- margotrs_subgroups(sc_rmst, surv_df, group = "risk_tier", id = "pid", weight = "wt", cluster = "cluster_id")
+sg_rmst <- margotrs_subgroups(
+  sc_rmst, surv_df, group = "risk_tier",
+  id = "pid", weight = "wt", cluster = "cluster_id"
+)
 cv_surv <- margotrs_curve(
   sc_surv4, surv_df, modifier = "w1", at = seq(-1.5, 1.5, length.out = 25L),
   basis = "ns", knots = c(-0.5, 0.5), boundary_knots = c(-2.0, 2.0),
   id = "pid", weight = "wt", cluster = "cluster_id"
 )
-plot(sg_rmst)
-plot(cv_surv)
+plot(sg_rmst, main = "RMST shift contrast by baseline risk tier")
+plot(cv_surv, main = "Horizon-4 survival contrast across baseline w1")
 ```
+
+In this 600-person synthetic cohort (`150` clusters), `plot(sg_rmst)` estimates a 4-interval RMST gain of `+0.146` (`SE = 0.131`, 95% CI `[-0.111, 0.403]`) in the `lower` baseline risk tier and `+0.446` (`SE = 0.183`, 95% CI `[0.088, 0.804]`) in the `higher` tier, with a between-tier difference of `+0.300` (`SE = 0.218`, omnibus $\chi^2(1) = 1.89$, $p = 0.169$). Across the continuous baseline covariate `w1`, `plot(cv_surv)` displays the natural-spline projection of the horizon-4 survival contrast with its 95% pointwise interval and 95% simultaneous sup-$t$ band (constancy test $\chi^2(3) = 5.73$, $p = 0.126$), showing how the same base-R `plot()` methods inspect both subgroup uncertainty and cluster variance concentration (`max var share`).
+
+![Monochrome base-R forest plot from plot(sg_rmst) showing 4-interval RMST shift contrasts across prespecified baseline risk tiers with 95% pointwise intervals, 95% simultaneous sup-t outer bars, zero line, and marginal ATE.](assets/fig_survival_het_rmst.png)
+
+![Monochrome base-R curve plot from plot(cv_surv) showing the horizon-4 survival shift contrast projected across baseline w1 with shaded 95% pointwise CI, dotted 95% simultaneous sup-t band, zero line, and marginal ATE.](assets/fig_survival_het_curve.png)
 
 For competing-risks fits, use `estimand = "cumulative_incidence"`, `"event_free"`, or `"rmtl"` (requesting `"survival"` or `"rmst"` stops with an error when competing events are declared). Even when `monotone_projection = TRUE` computes PAVA curves, participant scores always correspond to the unprojected horizon SDR curve.
 

@@ -5,6 +5,8 @@ subtitle: "Subgroup effects, continuous effect curves, targeting evaluation, pol
 
 Average longitudinal treatment effects describe how a policy shift changes the population-average outcome overall. Applied studies ask a second question: *for whom* does the shift help most, and how strongly does the expected effect vary across characteristics measured before the first exposure?
 
+When an intervention runs over several waves, we define subgroups and effect curves strictly by **baseline characteristics** measured *before* the first exposure — such as baseline age, sex, or baseline wellbeing — that cannot be changed by the intervention. Because the intervention cannot alter a baseline characteristic, every person belongs to the same subgroup under both the shifted policy and the observed-exposure arm. A variable measured after the first exposure (such as the wave-2 confounder `l2` below) can already be changed by `a1`; grouping people by `l2` could place different people into each subgroup across arms, hiding part of the policy's effect or creating post-treatment bias. Time-varying covariates still belong inside the longitudinal adjustment set (`time_varying`), just not as heterogeneity modifiers.
+
 `margotrs` answers both prespecified and data-adaptive heterogeneity questions using participant-level sequentially doubly robust (SDR) scores saved by setting `report_detail = "scores"` (or `"full"`). Each person's *score* is a noisy, individual-level estimate whose population average equals the true treatment effect; averaging these scores within a baseline group gives that group's *conditional average treatment effect* (CATE). The same workflow applies to end-of-follow-up fits (`margotrs_lmtp_paired()` and `margotrs_lmtp_policy_mean()`) and discrete-time survival or competing-risks fits (`margotrs_lmtp_survival()`). Every heterogeneity estimator checks that its weighted average matches the engine's marginal estimate and cluster-robust standard error, reports leverage summaries, and ships with a minimal monochrome base-R `plot()` method (five heterogeneity plot methods in total, requiring no extra plotting packages).
 
 For the underlying proofs, cluster-sandwich derivations, and identification conditions, see [Baseline Policy Heterogeneity Foundations](https://github.com/go-bayes/margot-rs/blob/main/docs/foundations/baseline-policy-heterogeneity.md).
@@ -41,19 +43,20 @@ simulate_het_cohort <- function(n = 2400L, seed = 2026L) {
   g_num <- c(-0.6, 0.0, 0.7)[grp_idx]
   wt <- exp(0.15 * pmin(pmax(age_z, -1.5), 1.5))
 
-  # wave 1 exposure (0..3) and informative still-in-study indicator
+  # wave 1 exposure (0..3) and still-in-study indicator for wave 2
   p1 <- expit(-0.15 + 0.35 * age_z + 0.25 * g_num)
   a1 <- rbinom(n, 3L, p1)
   r2 <- rbinom(n, 1L, expit(2.3 - 0.25 * age_z))
 
-  # wave 2 time-varying confounder, exposure, and still-in-study indicator
+  # wave 2 time-varying confounder, exposure, and still-in-study indicator for wave 3
+  # (*_safe replaces NA with 0 inside simulator formulas only; stored columns keep NA)
   l2 <- ifelse(r2 == 1L, 0.35 * age_z + 0.25 * (a1 - 1.5) + rnorm(n, 0, 0.7), NA_real_)
   l2_safe <- ifelse(r2 == 1L, l2, 0.0)
   p2 <- expit(-0.10 + 0.35 * l2_safe + 0.20 * (a1 - 1.5))
   a2 <- ifelse(r2 == 1L, rbinom(n, 3L, p2), NA_integer_)
   r3 <- ifelse(r2 == 1L, rbinom(n, 1L, expit(2.2 - 0.20 * l2_safe)), 0L)
 
-  # continuous outcome with nonlinear age_z and baseline_group moderation
+  # continuous outcome with nonlinear age_z and baseline_group effect modification
   a2_safe <- ifelse(r2 == 1L, a2, 0L)
   dose <- (a1 + a2_safe) / 2
   tau_mod <- 0.25 + 0.28 * age_z - 0.09 * (age_z^2) + 0.30 * g_num
@@ -282,8 +285,10 @@ Before fitting or evaluating any targeting rule, choose the **threshold** $\phi$
 Suppose we turn the finalised predictor into a binary targeting rule `assign_dev_ate` that assigns the policy shift whenever predicted benefit exceeds the development-cohort average effect (`threshold = sc_dev$marginal_point`, `threshold_source = "development_ate"`). `margotrs_policy_value()` compares the rule's net value against treating no one (`universal_control`) and against treating everyone (`universal_treated`), reports the direct held-out difference between treated and control leaves (`pv$between_leaf_contrast`), and splits both net-value gains into two exact pieces:
 
 $$
-\widehat{\Delta}_{\mathrm{ctrl}} = \underbrace{\widehat{p}(1-\widehat{p})(\widehat{\theta}_1 - \widehat{\theta}_0)}_{\text{heterogeneity component}} + \underbrace{\widehat{p}(\widehat{\theta}_E - \phi)}_{\text{threshold-gap component}}, \qquad
-\widehat{\Delta}_{\mathrm{trt}} = \underbrace{\widehat{p}(1-\widehat{p})(\widehat{\theta}_1 - \widehat{\theta}_0)}_{\text{heterogeneity component}} - \underbrace{(1-\widehat{p})(\widehat{\theta}_E - \phi)}_{\text{threshold-gap component}},
+\begin{aligned}
+\widehat{\Delta}_{\mathrm{ctrl}} &= \underbrace{\widehat{p}(1-\widehat{p})(\widehat{\theta}_1 - \widehat{\theta}_0)}_{\text{heterogeneity component}} + \underbrace{\widehat{p}(\widehat{\theta}_E - \phi)}_{\text{threshold-gap component}}, \\[6pt]
+\widehat{\Delta}_{\mathrm{trt}}  &= \underbrace{\widehat{p}(1-\widehat{p})(\widehat{\theta}_1 - \widehat{\theta}_0)}_{\text{heterogeneity component}} - \underbrace{(1-\widehat{p})(\widehat{\theta}_E - \phi)}_{\text{threshold-gap component}},
+\end{aligned}
 $$
 
 where $\widehat{p}$ is the weighted share of the evaluation cohort assigned to the shift, $\widehat{\theta}_1$ and $\widehat{\theta}_0$ are the held-out average policy effects inside the treated and control leaves on the **benefit scale** (matching the raw contrast when `direction = "higher"`, and negated when `direction = "lower"`), $\widehat{\theta}_E$ is the overall evaluation-cohort average effect on that same benefit scale, and $\phi$ is the fixed benefit threshold (`threshold`) in both directions. (On the raw-scale leaf forest plot, the vertical decision boundary is drawn at $+\phi$ when `direction = "higher"` and $-\phi$ when `direction = "lower"`.)

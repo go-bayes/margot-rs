@@ -7,27 +7,11 @@ The pure-R `margotrs` package separates describing your study cohort from estima
 
 If you are starting from a raw longitudinal spreadsheet, read [Data Preparation](data-preparation.qmd) first. For time-to-event outcomes and competing risks, see [Survival & Competing Risks](survival.qmd); for subgroup effects, continuous curves, and targeting rules, see [Baseline Policy Heterogeneity](heterogeneity.qmd).
 
-## 1. Describing your cohort without outcomes (`margotrs_lmtp_spec()`)
+## 1. Outcome-free cohort specification (`margotrs_lmtp_spec()`)
 
-Every ordinary LMTP call (support audits with `margotrs_lmtp_positivity()`, shifted-versus-observed estimation with `margotrs_lmtp_paired()`, and single-policy averages with `margotrs_lmtp_policy_mean()`) takes the same `"margotrs_lmtp_spec"` object built once from a wide table with one row per baseline person. To prevent outcome values from influencing design choices (*outcome blinding*), remove outcome columns from the data frame passed to `margotrs_lmtp_spec()` and pass them separately later via `outcome_data`. Holding `data` by reference avoids copying wide tables in R memory.
+Every ordinary LMTP workflow (support audits with `margotrs_lmtp_positivity()`, shifted-versus-observed estimation with `margotrs_lmtp_paired()`, and single-policy averages with `margotrs_lmtp_policy_mean()`) takes the same `"margotrs_lmtp_spec"` object built once from your prepared wide table. For the target-trial protocol, wide-table column ordering (`lmtp` convention), missingness handling, and why end-of-study fits split still-in-study indicators across `censoring` (length $T - 1$) and `final_masks` ($R_{T+1}$), see [Data Preparation](data-preparation.qmd).
 
-By convention, placing each wave's **still-in-study indicator** (`r`) at the right edge of that wave keeps the chronological order easy to inspect (matching `lmtp` and `margot`). For end-of-study outcomes, two arguments hold these indicators:
-
-- `censoring` in `margotrs_lmtp_spec()` holds the $T - 1$ shared still-in-study indicators before the final exposure wave (`r2`, `r3` when $T = 3$), or `NULL` when everyone stays observed through wave $T$. Note the naming trap: the argument is called `censoring`, yet `1` indicates that the person is *still observed* and `0` indicates that they left the study.
-- `final_masks` at estimation time holds the outcome-wave still-in-study indicator ($R_{T+1}$, here `r4`). Setting `final_masks = NULL` treats non-missing outcome values (`!is.na(y)`) as observed while verifying that nobody returns after leaving earlier.
-
-::: {.callout-note title="Survival workflows pass all still-in-study indicators at once"}
-In end-of-follow-up studies (`margotrs_lmtp_spec()`), `censoring` has length $T - 1$ (`r2`, `r3` for $T = 3$) and the outcome-wave indicator (`r4`) goes into `final_masks` when fitting. In discrete-time survival (`margotrs_lmtp_survival_spec()`), an event can happen in every interval, so `censoring` has full length $\tau$ (`r2..r5` for $\tau = 4$). Both layouts are shown below.
-:::
-
-![Wide-table chronological ordering and still-in-study indicator alignment for end-of-follow-up LMTP (Track A: T = 3, censoring has length T - 1 plus final_masks) and discrete-time survival or competing risks (Track B: tau = 4, censoring has length tau).](assets/fig_wave_layout.svg)
-
-| Wave | Columns (left to right) | Role in `margotrs_lmtp_spec()` and estimation |
-|---|---|---|
-| Wave 1 (baseline) | `pid`, `cluster_id`, `wt`, `w1`, `w2`, `a1`, **`r2`** | `baseline = c("w1", "w2")`, `exposures[1] = "a1"`, **`censoring[1] = "r2"`** |
-| Wave 2 | `l2`, `a2`, **`r3`** | `time_varying[[1]] = "l2"`, `exposures[2] = "a2"`, **`censoring[2] = "r3"`** |
-| Wave 3 | `l3`, `a3`, **`r4`** | `time_varying[[2]] = "l3"`, `exposures[3] = "a3"`, **`final_masks = "r4"`** |
-| Outcome wave | `y_cont`, `y_bin` | `outcomes = c("y_cont", "y_bin")` (in `outcome_data`, matched by `pid`) |
+To prevent outcome values from influencing policy choices (*outcome blinding*), remove outcome columns from the data frame passed to `margotrs_lmtp_spec()` and pass them later through `outcome_data` (matched 1-to-1 on `id`). Holding `data` by reference avoids copying wide tables in R memory.
 
 ## 2. Defining a modified treatment policy
 
@@ -37,17 +21,17 @@ Nine helper functions construct `"margotrs_lmtp_policy"` objects. Every policy e
 
 **Discrete-exposure policies (`exposure_type = "discrete"`, default):**
 
-1. **`margotrs_lmtp_policy_shift(delta, waves = NULL)`:** Adds an integer `delta` to each person's exposure and clamps at the ends of `exposure_domain`. Stops with an error if any clamped level falls outside `exposure_domain`.
-2. **`margotrs_lmtp_policy_static(level, waves = NULL)`:** Sets every person's exposure to a single integer `level` in `exposure_domain`.
-3. **`margotrs_lmtp_policy_map(images = NULL, by_occasion = NULL, waves = NULL)`:** Applies any custom deterministic lookup table over `exposure_domain`, either shared across waves (`images`) or varying by wave (`by_occasion`).
-4. **`margotrs_lmtp_policy_kernel(matrix = NULL, by_occasion = NULL, waves = NULL)`:** Applies a random transition matrix where each row gives probabilities for the new exposure given the observed level.
-5. **`margotrs_lmtp_policy_risk_ratio_ipsi(treated_level, delta, waves = NULL)`:** Binary Díaz–Williams risk-ratio incremental propensity score intervention (distinct from odds-ratio IPSI). When `delta > 1`, untreated probability scales by `1 / delta`; when `0 < delta < 1`, treated probability scales by `delta`; `delta = 1` leaves exposure unchanged.
+1. **`margotrs_lmtp_policy_shift()`:** Adds an integer `delta` to each person's exposure and clamps at the ends of `exposure_domain`. Stops with an error if any clamped level falls outside `exposure_domain`.
+2. **`margotrs_lmtp_policy_static()`:** Sets every person's exposure to a single integer `level` in `exposure_domain`.
+3. **`margotrs_lmtp_policy_map()`:** Applies any custom deterministic lookup table over `exposure_domain`, either shared across waves (`images`) or varying by wave (`by_occasion`).
+4. **`margotrs_lmtp_policy_kernel()`:** Applies a random transition matrix (`matrix` or `by_occasion`) where each row gives probabilities for the new exposure given the observed level.
+5. **`margotrs_lmtp_policy_risk_ratio_ipsi()`:** Binary Díaz–Williams risk-ratio incremental propensity score intervention (`treated_level`, `delta`; distinct from odds-ratio IPSI). When `delta > 1`, untreated probability scales by `1 / delta`; when `0 < delta < 1`, treated probability scales by `delta`; `delta = 1` leaves exposure unchanged.
 
 **Continuous-exposure policies (`exposure_type = "continuous"`):**
 
-6. **`margotrs_lmtp_policy_shift_continuous(delta, min = -Inf, max = Inf, boundary = c("keep", "clamp"), waves = NULL, allow_singular_shift = FALSE)`:** Adds a constant `delta` to a continuous exposure. Defaults to `boundary = "keep"`, which leaves rows unchanged when shifting would push them past `[min, max]` so participants do not pile up at the limit. Using `boundary = "clamp"` checks whether participants pile up at a boundary and stops unless you override it.
-7. **`margotrs_lmtp_policy_threshold(lower = -Inf, upper = Inf, waves = NULL, allow_singular_shift = FALSE)`:** Keeps continuous exposure inside `[lower, upper]` and assigns zero weight to rows outside those limits.
-8. **`margotrs_lmtp_policy_fn(fn, waves = NULL, allow_singular_shift = FALSE)`:** Accepts a row-by-row R function `fn(data, trt)` and verifies that each person's shifted value depends only on their own row (never on sample-wide summaries).
+6. **`margotrs_lmtp_policy_shift_continuous()`:** Adds a constant `delta` to a continuous exposure inside `[min, max]`. Defaults to `boundary = "keep"`, which leaves rows unchanged when shifting would push them past the limits so participants do not pile up at the edge; `boundary = "clamp"` checks for boundary pile-up and stops unless you pass `allow_singular_shift = TRUE`.
+7. **`margotrs_lmtp_policy_threshold()`:** Keeps continuous exposure inside `[lower, upper]` and assigns zero weight to rows outside those limits.
+8. **`margotrs_lmtp_policy_fn()`:** Accepts a row-by-row R function `fn(data, trt)` and verifies that each person's shifted value depends only on their own row (never on sample-wide summaries).
 9. **`margotrs_lmtp_policy_natural()`:** Leaves continuous exposure unchanged (takes no `waves` argument).
 
 ## 3. Choosing learner libraries (`margotrs_lmtp_learners()` and `margotrs_library()`)
@@ -181,16 +165,51 @@ When exposure is continuous (for example, hours per week or a blood biomarker), 
 ```r
 set.seed(2026L)
 n <- 1000L
+
+# helper converting linear predictors into probabilities
 expit <- function(z) 1 / (1 + exp(-z))
-w1 <- rnorm(n); w2 <- rbinom(n, 1L, 0.5)
+
+# baseline covariates (continuous w1, binary w2)
+w1 <- rnorm(n)
+w2 <- rbinom(n, 1L, 0.5)
+
+# wave 1 continuous exposure bounded in [0, 5] and wave-2 still-in-study indicator
 dose_1 <- pmin(pmax(2.4 + 0.4 * w1 + rnorm(n, 0, 0.8), 0), 5)
 r2 <- rbinom(n, 1L, expit(2.2 - 0.25 * w1))
+
+# wave 2 time-varying confounder (NA for participants who dropped out at r2 == 0)
 l2 <- ifelse(r2 == 1L, 0.3 * w1 + 0.2 * dose_1 + rnorm(n, 0, 0.7), NA_real_)
+# substitute 0 for NA inside simulator formulas only; stored l2 keeps NA
 l2_s <- ifelse(r2 == 1L, l2, 0.0)
-dose_2 <- ifelse(r2 == 1L, pmin(pmax(2.4 + 0.3 * l2_s + 0.2 * dose_1 + rnorm(n, 0, 0.8), 0), 5), NA_real_)
+
+# wave 2 continuous exposure and outcome-wave still-in-study indicator
+dose_2 <- ifelse(
+  r2 == 1L,
+  pmin(pmax(2.4 + 0.3 * l2_s + 0.2 * dose_1 + rnorm(n, 0, 0.8), 0), 5),
+  NA_real_
+)
 r3 <- ifelse(r2 == 1L, rbinom(n, 1L, expit(2.1 - 0.2 * l2_s)), 0L)
-y_cont <- ifelse(r3 == 1L, 0.4 * w1 + 0.3 * l2_s + 0.35 * (dose_1 + ifelse(r2 == 1L, dose_2, 0)) / 2 + rnorm(n, 0, 0.7), NA_real_)
-cont_df <- data.frame(pid = sprintf("p%04d", seq_len(n)), w1, w2, dose_1, r2, l2, dose_2, r3, y_cont)
+
+# end-of-study continuous outcome (NA whenever r3 == 0)
+avg_dose <- (dose_1 + ifelse(r2 == 1L, dose_2, 0.0)) / 2
+y_cont <- ifelse(
+  r3 == 1L,
+  0.4 * w1 + 0.3 * l2_s + 0.35 * avg_dose + rnorm(n, 0, 0.7),
+  NA_real_
+)
+
+# assemble wide table ordered chronologically across waves
+cont_df <- data.frame(
+  pid = sprintf("p%04d", seq_len(n)),
+  w1 = w1,
+  w2 = w2,
+  dose_1 = dose_1,
+  r2 = r2,
+  l2 = l2,
+  dose_2 = dose_2,
+  r3 = r3,
+  y_cont = y_cont
+)
 
 cont_spec <- margotrs_lmtp_spec(
   data = cont_df,
@@ -234,22 +253,29 @@ Here `boundary = "keep"` shifts each person's dose up by `+0.5` only when the sh
 
 A *target trial* frames an observational analysis to mirror a hypothetical randomised trial with a clear starting wave, eligibility rule, and follow-up window. In a multi-wave survey, the same person can qualify to start a new target trial at several different waves (for example, starting at wave 1 and again at wave 2; in the synthetic snippet below, each two-wave trial aligns its columns to `a1, a2, y_cont`, using `l3` as the end-of-trial outcome for trial 1 and `y_cont` for trial 2). Stacking those eligible person-trials into one table increases sample size, but rows belonging to the same person are correlated.
 
-`margotrs_lmtp_nested_spec()` handles this structure automatically: it checks that every `(person, trial)` combination is unique, keeps all trials for the same person inside the same cross-fitting fold and cluster standard-error unit, encodes the `trial` indicator into the baseline covariates (converting character or factor trial names into `0/1` columns automatically), and supports `"supplied"` weights (default) or `"equal_per_trial"` weighting across trials:
+`margotrs_lmtp_nested_spec()` handles this structure automatically: it checks that every `(person, trial)` combination is unique, keeps all trials for the same person inside the same cross-fitting fold and cluster standard-error unit, encodes the `trial` indicator into the baseline covariates (converting character or factor trial names into `0/1` columns automatically), and supports `"supplied"` weights (default) or `"equal_per_trial"` weighting across trials.
+
+![Monochrome schematic of stacked nested target trials: each participant (pid 17 in black, pid 42 in grey) observed across calendar waves 1 to 4 contributes two rows aligned to relative trial columns a1, a2, and y (Trial 1 from waves 1 to 3; Trial 2 from waves 2 to 4), with covariates and still-in-study indicators shifted in the same way. The left bracket marks both rows as one person assigned to the same cross-fitting fold and cluster.](assets/fig_nested_trials.svg)
 
 ```r
-# stack two 2-wave trial starts per person from a synthetic cohort
-# trial 1 uses l3 (observed iff r3 == 1) as its end-of-trial outcome; trial 2 uses y_cont (observed iff r4 == 1)
+# trial 1 (starts wave 1): exposures a1, a2 and outcome l3 (renamed y_cont)
 trial_a <- cohort_df[1:600, c("pid", "w1", "w2", "a1", "r2", "l2", "a2", "r3", "l3")]
 names(trial_a)[9] <- "y_cont"
 trial_a$trial_wave <- "trial_1"
+
+# trial 2 starts at wave 2: exposures a2, a3 and end-of-trial outcome y_cont,
+# renamed onto the same relative trial columns (a1, r2, l2, a2, r3, y_cont)
 trial_b <- cohort_df[1:600, c("pid", "w1", "w2", "a2", "r3", "l3", "a3", "r4", "y_cont")]
 names(trial_b) <- c("pid", "w1", "w2", "a1", "r2", "l2", "a2", "r3", "y_cont")
 trial_b$trial_wave <- "trial_2"
+
+# stack both trials, drop rows ineligible at trial start (missing a1), and dichotomise exposure
 person_trial_df <- rbind(trial_a, trial_b)
 person_trial_df <- person_trial_df[!is.na(person_trial_df$a1), ]
 person_trial_df$a1 <- as.integer(person_trial_df$a1 >= 2L)
 person_trial_df$a2 <- ifelse(person_trial_df$r2 == 1L, as.integer(person_trial_df$a2 >= 2L), NA_integer_)
 
+# build the nested specification clustered automatically by person ("pid")
 nested_spec <- margotrs_lmtp_nested_spec(
   data = person_trial_df,
   person = "pid",
@@ -262,6 +288,7 @@ nested_spec <- margotrs_lmtp_nested_spec(
   trial_weighting = "supplied"
 )
 
+# estimate the pooled effect of always treating versus observed exposure across both trials
 nested_fit <- margotrs_lmtp_paired(
   spec = nested_spec,
   outcomes = "y_cont",

@@ -1,69 +1,80 @@
 ---
-title: "Preparing longitudinal data for causal inference"
+title: "Preparing data for observational causal inference"
+subtitle: "From a target-trial question to the wide table margot-rs expects"
 ---
 
-Most mistakes in longitudinal causal inference happen before an estimator runs. If you drop participants who leave the study after baseline, impute missing exposures at later waves, or let outcome columns guide variable choices, the fitted estimate answers the wrong question regardless of how flexible the learners are.
+Causal inference with real-world data starts by asking a clear question. Every causal question names a **comparison** between two or more treatment regimes, an **outcome** measured at a defined time, and a **target population** for whom we want the answer. Only after those design choices are settled do we examine identification assumptions, structure the dataset, and choose an estimator. In a causal roadmap, *statistics come late*.
 
-This page explains how to turn a raw longitudinal table into a clean wide data frame that `margotrs_lmtp_spec()` and `margotrs_lmtp_survival_spec()` accept. We separate **study design decisions** (which depend on your research question and subject-matter knowledge) from **input rules** that `margot-rs` checks automatically before fitting.
+This page walks from a simplified target-trial protocol straight into the wide data structure that `margot-rs` and CRAN `lmtp` share, before separating **study design decisions** (which rely on subject-matter knowledge) from **input rules** that `margot-rs` checks automatically before fitting.
 
-## 1. Who belongs in the study?
+## 1. Start with a causal question (simplified TARGET protocol)
 
-Decide who belongs in the study using information recorded at baseline, before any transformation or imputation. Record how many people are excluded at each eligibility step so readers can judge whom the sample represents.
+Before touching a spreadsheet, write down the hypothetical experiment — the *target trial* — that your observational study emulates:
 
-For example, suppose your study tracks adults who completed the baseline survey and met your age rule. Keep every eligible person in the table even if they stop responding at a later wave:
-
-- **Keep participants who drop out after baseline.** A person who joins at baseline and stops responding at wave 2 still belongs to the baseline cohort. Keeping that person in the table and marking them as unobserved at wave 2 lets the estimator adjust for selective dropout.
-- **Define eligibility from baseline alone.** Missing a later questionnaire or lacking a later-wave observation is loss to the study, rather than ineligibility. Decide who is eligible from observed baseline criteria alone, before checking later waves.
-
-## 2. Whom does the sample represent?
-
-Keep three distinct kinds of weights and grouping apart in your mind and in your code:
-
-1. **Survey or post-stratification weights (provided by you).** These baseline weights adjust the eligible sample so that its baseline margins match a target population. Pass them through `weight = "wt"` in `margotrs_lmtp_spec()`, and leave them unimputed; every eligible participant must have a strictly positive, finite weight. Declare how the weights were constructed through `weight_mechanism`:
-   - `"known_baseline_rule"`: the weight is a known function of baseline covariates. Include every covariate on which the weight depends in `baseline` and list those columns in `weight_dependencies` (pass `character(0)` only when the weight is genuinely independent of baseline covariates; if the weight depends on variables omitted from `baseline`, use `"unknown"` instead). Analytical confidence intervals are available under the default `inference = "interval_required"`.
-   - `"unknown"`: the weight is external, with unknown covariate dependence (or depends on variables not included in `baseline`). `weight_dependencies` defaults to `character(0)`. Because analytical intervals are withheld when weight dependence is unknown, pass `inference = "point_allowed"` at estimation time to obtain point estimates without analytical intervals.
-   - `"estimated"`: the weights were themselves estimated from sample data. List every `baseline` column used in estimating the weights in `weight_dependencies` (or `character(0)` if none was used) and pass `inference = "point_allowed"` at estimation time, because weight-estimation variance is unmodelled and analytical intervals are withheld.
-2. **Exposure and observation weights (estimated inside `margot-rs`).** These inverse-probability weights adjust for confounding and selective dropout across waves. Keep them separate from your baseline survey weight; `margot-rs` estimates and combines them internally.
-3. **Clustering (optional).** When participants belong to households, schools, or repeated trials (`cluster = "cluster_id"`), `margot-rs` keeps whole clusters together when splitting data into folds for model fitting (cross-fitting) and computes standard errors that account for within-cluster correlation (cluster-robust standard errors). For independent individuals, leave `cluster = NULL`.
-
-## 3. What belongs in each wave?
-
-`margot-rs` expects a **wide table**: one row per participant (identified by a unique, non-empty `id`), with columns ordered chronologically across waves $t = 1, \dots, T$. If your raw dataset is in long format (one row per person-wave), reshape it to wide format first using `stats::reshape()` or `tidyr::pivot_wider()`.
-
-Think of the study timeline in four stages: baseline measurements taken at or before the start of the study ($L_1$, which can include pre-study exposure `a0` and pre-study outcome `y0`), followed by each intervention exposure ($A_1, \dots, A_T$) and its corresponding still-in-study indicator ($R_2, \dots, R_{T+1}$), ending with the terminal outcomes ($Y$). Every longitudinal specification uses these five kinds of columns:
-
-| Role | Example column names | Meaning |
+| Protocol element | Question to settle before looking at outcomes | How it maps to your table |
 |---|---|---|
-| Baseline history ($L_1$) | `age`, `group_b`, `a0`, `y0` | Measurements taken at or before the start of the study, including pre-study exposure and baseline measurements of every planned outcome. |
-| Exposures ($A_1, \dots, A_T$) | `a1`, `a2`, `a3` | The treatment or behaviour at each intervention wave. |
-| Time-varying covariates ($L_2, \dots, L_T$) | `l2`, `l3` | Confounders measured after $A_{t-1}$ and before $A_t$, passed as a list of character vectors of length $T - 1$. |
-| Still-in-study indicators ($R_2, \dots, R_{T+1}$) | `r2`, `r3`, `r4` | Binary indicators (`1` = still observed, `0` = lost to the study). Everyone is observed at wave 1 ($R_1 = 1$ implicitly). Pass shared indicators $R_2, \dots, R_T$ in `censoring` and the outcome-wave indicator $R_{T+1}$ in `final_masks`. |
-| Outcomes ($Y$) | `y_cont`, `y_bin` | Measurements taken at the end of the study and kept in a separate `outcome_data` table joined by `id`, so you can inspect exposure support before looking at outcomes. |
+| **Target population & eligibility** | Who would be invited to enrol at baseline (time zero)? | Decide who belongs in the cohort using observed baseline records alone, before any imputation or transformation. |
+| **Time zero & follow-up schedule** | When does assignment begin, how many waves run, and when is the outcome measured? | Fixes the left-to-right wave order of columns in your wide table. |
+| **Treatment regimes** | Which interventions are compared (for example, shifting exposure up by 1 vs no shift, or always high vs always low)? | Determines the exposure columns (`a1`, `a2`, ...) and policy constructors. |
+| **Complete observation** | How is loss to follow-up handled so estimates still describe the baseline population? | Keep people who leave after baseline in the table and mark their missingness with still-in-study indicators (`r2`, `r3`, ...). |
+| **Outcomes** | Which outcomes are measured, on what scale, and at which wave? | Kept in a separate `outcome_data` table joined by `id` so support checks stay blinded to outcomes. |
+| **Identification** | Which baseline and time-varying confounders make exposure and remaining in the study plausibly exchangeable? | Placed in `baseline` ($L_1$, including pre-study exposure `a0` and pre-study outcomes `y0`) and `time_varying` ($L_2, \dots, L_T$). |
+
+## 2. Wide-table layout (`lmtp` convention)
+
+`margot-rs` uses the **same wide data structure as CRAN `lmtp`**: one row per baseline person (identified by a unique non-empty `id`), with waves ordered chronologically from **earliest on the left** to **latest on the right**, and the **end-of-study outcome rightmost**. Within every wave, place the **still-in-study indicator** (`r`) at the rightmost column of that wave. If your raw dataset is in long format (one row per person-wave), reshape it to wide format first using `stats::reshape()` or `tidyr::pivot_wider()`.
+
+![Wide-table chronological ordering and still-in-study indicator alignment for end-of-study LMTP (Track A: T = 3, censoring has length T - 1 plus final_masks) and discrete-time survival or competing risks (Track B: tau = 4, censoring has length tau).](assets/fig_wave_layout.svg)
+
+| Wave | Columns (left to right) | Role in `margotrs_lmtp_spec()` and estimation |
+|---|---|---|
+| Baseline & Wave 1 | `pid`, `cluster_id`, `wt`, `w1`, `w2`, `a0`, `y0`, `a1`, **`r2`** | `baseline = c("w1", "w2", "a0", "y0")`, `exposures[1] = "a1"`, **`censoring[1] = "r2"`** |
+| Wave 2 | `l2`, `a2`, **`r3`** | `time_varying[[1]] = "l2"`, `exposures[2] = "a2"`, **`censoring[2] = "r3"`** |
+| Wave 3 | `l3`, `a3`, **`r4`** | `time_varying[[2]] = "l3"`, `exposures[3] = "a3"`, **`final_masks = "r4"`** |
+| Outcome wave | `y_cont`, `y_bin` | `outcomes = c("y_cont", "y_bin")` (in `outcome_data`, matched by `pid`) |
+
+### What is a still-in-study indicator, and why do end-of-study and survival studies pass it differently?
+
+A **still-in-study indicator** (often called a *censoring* or *observation* indicator in `lmtp`) is a binary column coded `1` if the participant remained observed through the next required measurement and `0` if they left the study. Note the naming trap: the R argument is named `censoring` to match `lmtp`, yet **`1` means still observed** and **`0` means lost to follow-up**. Everyone enrolled at baseline starts observed at wave 1 ($R_1 = 1$ implicitly).
+
+Because end-of-study and survival analyses observe outcomes at different times, they split these columns differently:
+
+- **End-of-study outcomes (`margotrs_lmtp_spec()`):** One shared cohort often feeds dozens of outcomes, and a participant may answer one final outcome question while skipping another. Therefore, `censoring` inside `margotrs_lmtp_spec()` holds only the $T - 1$ shared indicators between exposure waves (`r2`, `r3` for a three-wave exposure; `NULL` when $T = 1$ or nobody drops out before wave $T$). Each outcome's final indicator ($R_{T+1}$, here `r4`) is passed at estimation time through `final_masks`, so missingness on one outcome never discards observed records on another.
+- **Discrete-time survival (`margotrs_lmtp_survival_spec()`):** An event can occur inside *every* interval $t = 1, \dots, \tau$, so `censoring` takes all $\tau$ interval indicators at once (`r2`, `r3`, `r4`, `r5` for $\tau = 4$), and there is no separate `final_masks` argument.
 
 ::: {.callout-note title="Design choice: common baseline history and outcome blinding"}
-Including pre-study exposure (`a0`) and baseline measurements of all planned outcomes (`y0_1`, `y0_2`, ...) inside a common baseline history $L_1$ helps adjust for confounding and lets `margot-rs` reuse exposure and observation models across outcomes. Keeping terminal outcomes in a separate `outcome_data` table (hiding outcome values while you choose covariates and policies, known as *outcome blinding*) with per-outcome `final_masks` prevents missingness on one outcome from discarding observed records on another. These are study-design choices; `margot-rs` cannot check whether your chosen covariates remove all unmeasured confounding (causal exchangeability).
+Including pre-study exposure (`a0`) and baseline measurements of all planned outcomes (`y0_1`, `y0_2`, ...) inside a common baseline history $L_1$ helps adjust for confounding and lets `margot-rs` reuse fitted exposure and observation models across outcomes. Keeping terminal outcomes in a separate `outcome_data` table (hiding outcome values while you choose covariates and policies, known as *outcome blinding*) keeps support audits independent of outcome results. These are study-design choices; `margot-rs` cannot verify whether your chosen covariates remove all unmeasured confounding.
 :::
 
-## 4. What happens when information is missing?
+## 3. Eligibility, survey weights, and clustering
+
+1. **Define eligibility at baseline alone.** Record exclusion counts at each baseline step so readers know whom the sample represents. Never drop participants who leave the study after baseline: keeping them in the table and setting their still-in-study indicator to `0` lets the estimator adjust for selective loss to follow-up.
+2. **Keep survey weights separate from internal weights.** Baseline survey or post-stratification weights adjust your eligible sample to match a target population. Pass them via `weight = "wt"` (strictly positive, finite, never imputed), and keep them separate from the inverse-probability exposure and dropout weights that `margot-rs` estimates internally. Declare how survey weights were constructed through `weight_mechanism`:
+   - `"known_baseline_rule"`: the weight is a known function of baseline covariates. Include every covariate on which the weight depends in `baseline` and list those columns in `weight_dependencies` (pass `character(0)` only when the weight is genuinely independent of baseline covariates; if the weight depends on variables omitted from `baseline`, use `"unknown"` instead). Analytical confidence intervals are available under the default `inference = "interval_required"`.
+   - `"unknown"`: the weight is external, with unknown covariate dependence (or depends on variables omitted from `baseline`). `weight_dependencies` defaults to `character(0)`. Pass `inference = "point_allowed"` at estimation time, because analytical intervals are withheld.
+   - `"estimated"`: the weights were estimated from sample data. List every `baseline` column used in estimating the weights in `weight_dependencies` (or `character(0)` if none was used) and pass `inference = "point_allowed"`, because weight-estimation variance is unmodelled and analytical intervals are withheld.
+3. **Declare clustering when participants are grouped.** If people belong to households, schools, or stacked target trials (`cluster = "cluster_id"`), `margot-rs` keeps whole clusters together in cross-fitting and computes cluster-robust standard errors. For independent individuals, leave `cluster = NULL`.
+
+## 4. Handling missing values and categorical variables
 
 Before calling `margotrs_lmtp_spec()`, inspect missing values and item coding while blinded to terminal outcomes:
 
 1. **Audit zero versus blank coding.** Verify whether a missing entry on a questionnaire item (such as hours spent volunteering) means the question was skipped or means zero. Derive any zero-activity indicators before scaling covariates.
 2. **Create missingness indicators before imputing.** For any baseline or time-varying covariate with missing values, create a binary indicator (for example `group_na = as.integer(is.na(group))`) *before* completing the variable.
 3. **Complete categories before dummy coding.** `margotrs_lmtp_spec()` and `margotrs_lmtp_survival_spec()` require numeric covariates and numeric exposures; factors and character columns are rejected (except for automatic `trial` encoding in `margotrs_lmtp_nested_spec()`). Complete a categorical variable on its original labels first, then expand it into `0/1` dummy columns using a declared reference category. Completing dummy columns independently can leave a participant assigned to two categories at once.
-4. **Impute baseline covariates once; carry forward time-varying covariates from the past only.** Impute missing values in $L_1$ using baseline information alone. When a participant is still observed at wave $t$ (`r_t == 1`) with a missing covariate in $L_t$, carry forward their last observed value from an earlier wave (along with an `_na` indicator) rather than pulling information backward from future waves.
-5. **Leave exposures, weights, and outcomes unimputed.** Every included participant must have an observed baseline exposure $A_1$ (missing $A_1$ is handled during baseline eligibility, because everyone starts observed at wave 1). When a later exposure $A_t$ ($t \ge 2$) is missing, treat the participant as lost to the study from wave $t$ onward (`r_t = 0`, and every later `r` also `0`, because dropout must be monotone with no re-entry).
+4. **Impute baseline covariates once; carry forward time-varying covariates from the past only.** Impute missing values in $L_1$ using baseline information alone. When a participant is still observed at wave $t$ (`r_t == 1`) with a missing covariate in $L_t$, carry forward their last observed value from an earlier wave (with an `_na` indicator) rather than pulling information backward from future waves.
+5. **Leave exposures, weights, and outcomes unimputed.** Every included participant must have an observed baseline exposure $A_1$ (missing $A_1$ is handled during baseline eligibility, because everyone starts observed at wave 1). When a later exposure $A_t$ ($t \ge 2$) is missing, treat the participant as lost to follow-up from wave $t$ onward (`r_t = 0`, and every later `r` also `0`, because dropout must be monotone with no re-entry).
 6. **Mask post-dropout values to `NA`.** Once a participant has `r_t = 0` ($t \ge 2$), set their `a_t`, `l_t`, and all later exposures, time-varying covariates, and terminal outcome `y` to `NA`. For terminal outcomes, `margot-rs` requires an exact match: `y` must be `NA` whenever its `final_mask` is `0`, and finite non-`NA` whenever its `final_mask` is `1`.
 7. **Keep scaling disciplined.** Exclude exposures, still-in-study indicators, `_na` indicators, and weights from automatic standardisation. If you standardise terminal outcomes, compute standardisation constants only after unblinding.
 
 ## 5. A minimal worked example (messy to clean)
 
-The four-row dataset below illustrates eligibility, missingness indicators, categorical completion, dropout masking, and outcome separation. This toy example demonstrates data preparation alone; use a larger cohort (as in [Applied R Workflow](r-workflow.qmd)) for estimation.
+The four-row dataset below illustrates eligibility, missingness indicators, categorical completion, dropout masking, and outcome separation. Use a larger cohort (as in [Applied R Workflow](r-workflow.qmd)) for estimation.
 
 ```r
 library(margotrs)
 
-# Raw wide table for 4 participants across 1 intervention wave (a1) and 1 outcome (y)
+# raw wide table for 4 participants across 1 intervention wave (a1) and 1 outcome (y)
 raw <- data.frame(
   id       = c("p1", "p2", "p3", "p4"),
   eligible = c(1L,   1L,   1L,   NA_integer_),  # p4 lacks observed baseline eligibility
@@ -76,22 +87,22 @@ raw <- data.frame(
   stringsAsFactors = FALSE
 )
 
-# 1. Apply baseline eligibility first (p2 stays in the study even though r2 == 0; p4 is excluded)
+# 1. apply baseline eligibility first (p2 stays even though r2 == 0; p4 is excluded)
 d <- subset(raw, !is.na(eligible) & eligible == 1L)
 
-# 2. Record missingness indicator BEFORE completing the categorical baseline variable
+# 2. record missingness indicator before completing the categorical baseline variable
 d$group_na <- as.integer(is.na(d$group))
-d$group[is.na(d$group)] <- "A"   # illustrative completion to modal level; record in protocol
-d$group_b <- as.integer(d$group == "B")  # numeric 0/1 indicator with reference level "A"
+d$group[is.na(d$group)] <- "A"                  # illustrative modal completion; record in protocol
+d$group_b <- as.integer(d$group == "B")         # numeric 0/1 indicator with reference level "A"
 
-# 3. Separate terminal outcomes so exposure support can be audited before looking at y
+# 3. separate terminal outcomes so exposure support can be audited before looking at y
 outcomes <- d[, c("id", "y"), drop = FALSE]
 d$y <- NULL
 
-# 4. Verify the strict outcome-mask rule: y is NA if and only if r2 == 0
+# 4. verify the strict outcome-mask rule: y is NA if and only if r2 == 0
 stopifnot(identical(is.na(outcomes$y), d$r2 == 0L))
 
-# 5. Build an outcome-free LMTP specification (no cluster or weight needed for simple samples)
+# 5. build an outcome-free specification (no cluster or weight needed for simple samples)
 spec <- margotrs_lmtp_spec(
   data = d,
   id = "id",
@@ -106,9 +117,9 @@ Notice how each participant is handled:
 - `p2` stays in the cohort despite leaving before the outcome wave (`r2 == 0`, `y = NA`).
 - `p4` is excluded because baseline eligibility was unobserved.
 - `group` becomes numeric `group_b` and `group_na` before calling `margotrs_lmtp_spec()`, because the validator rejects character and factor covariates.
-- `r2` records whether each participant remained observed at the outcome wave ($R_{T+1}$ with $T = 1$). Pass it as `final_masks = "r2"` during estimation; `censoring` holds only the $T - 1$ shared indicators $R_2, \dots, R_T$, which is `NULL` when $T = 1$.
+- `r2` records whether each participant remained observed at the outcome wave ($R_{T+1}$ with $T = 1$), so it goes into `final_masks = "r2"` during estimation rather than `censoring` (which is `NULL` when $T = 1$).
 
-## 6. Automatic checks enforced before fitting
+## 6. Automatic rules checked before fitting
 
 Every rule below is checked automatically by `margotrs_lmtp_spec()`, `margotrs_lmtp_survival_spec()`, `margotrs_lmtp_nested_spec()`, and the Rust validator before any model runs:
 
@@ -118,12 +129,10 @@ Every rule below is checked automatically by `margotrs_lmtp_spec()`, `margotrs_l
 | **Reserved names** | Avoid naming covariates `A1`, `A2`, ..., `R1`, `R2`, ..., `Y`, `outcome`, `outcome_kind`, `terminal`, `stage_one`, `final_mask`, `observation_final`, `final_observation_reason`, `participant_id`, `cluster_id`, `baseline_population_weight`, or `__batch__`. |
 | **Weights** | Strictly positive and finite for every row. Declare `weight_mechanism`. For `"known_baseline_rule"`, include every weight determinant in `baseline` and list them in `weight_dependencies` (pass `character(0)` only when weights do not depend on baseline covariates); pass `weight_dependencies` explicitly for `"estimated"`, and pass `inference = "point_allowed"` at estimation time whenever `weight_mechanism` is `"unknown"` or `"estimated"`. |
 | **Numeric history** | All baseline covariates, reached time-varying covariates, and reached exposures (including $A_1$ for every participant) must be finite numeric vectors (excluding factors, characters, `NaN`, and `Inf`). Discrete exposures must be integers inside `exposure_domain`; continuous exposures set `exposure_type = "continuous"` and `exposure_domain = NULL`. |
-| **Still-in-study indicators** | Monotone `0/1` or logical columns (a `1` cannot appear after a `0`), complete without missing entries across all rows in ordinary LMTP fits and across all at-risk rows in survival fits (where masks may be `NA` after an absorbing event). Pass `censoring` of length $T - 1$, or `NULL` when everyone remains observed through wave $T$. |
+| **Still-in-study indicators** | Monotone `0/1` or logical columns (a `1` cannot appear after a `0`), complete without missing entries across all rows in ordinary LMTP fits and across all at-risk rows in survival fits (where masks may be `NA` after an absorbing event). Pass `censoring` of length $T - 1$ for end-of-study LMTP, or `NULL` when everyone remains observed through wave $T$. |
 | **Terminal outcomes** | `outcome_data` must match `spec` IDs exactly. Pass `final_masks` as a shared column name or a named vector per outcome. Each `y` must be `NA` when its `final_mask` is `0` and finite non-`NA` when `1`. Binary outcomes must be coded `0/1`. |
 | **Survival & competing risks** | Pass `censoring` of length $\tau$ (`r2..r_{tau+1}`) or `NULL`. Both `events` and optional `competing` indicators must be mutually exclusive, absorbing `0/1` columns (once an event occurs, it stays at `1`—for example death—and cannot happen twice). After an event occurs, later interval indicators may be `NA` or fixed at the absorbing state (`1` for that cause, `0` for the other). When a participant is censored before an event (`r_{t+1} = 0`), both `y_t` and `d_t` must be `NA`. |
 
-## 7. Inspect exposure support before looking at outcomes
+## 7. Next step: audit exposure support before looking at outcomes
 
-Once your specification passes `margotrs_lmtp_spec()`, run `margotrs_lmtp_positivity()` on your candidate policies **before** inspecting outcomes. This audit checks *exposure support* (positivity): whether people like each participant actually experienced the shifted exposure levels in the data. Pass `final_mask` for each distinct set of observed outcomes so that the audit accounts for selective dropout through the outcome wave, and keep `trim = 1.0` (untrimmed) during support screening so you see the full weight distribution before deciding on estimation settings.
-
-For survival and competing-risks designs, see [Survival & Competing Risks](survival.qmd) for how absorbing event indicators, interval widths, and competing events are structured in `margotrs_lmtp_survival_spec()`.
+Once your specification passes `margotrs_lmtp_spec()`, move to [Applied R Workflow](r-workflow.qmd) to run `margotrs_lmtp_positivity()` on your candidate policies **before** inspecting outcomes, or go straight to [Survival & Competing Risks](survival.qmd) for absorbing time-to-event outcomes.

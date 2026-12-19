@@ -1,7 +1,39 @@
-/* Clean horizontal scrolling for wide technical tables and crisp figure presentation */
+/* Clean typography, wrapped inline code, and crisp monochrome figure presentation */
 .table-responsive,
 main table {
   font-size: 0.92rem;
+}
+
+/* Quarto sets code { white-space: pre } globally and only overrides p code;
+   wrap inline code inside lists, headings, callouts, and tables so long
+   signatures never collide with the right-hand TOC or force horizontal scroll. */
+main :not(pre) > code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+main table code {
+  font-size: 0.84em;
+  white-space: normal;
+  overflow-wrap: break-word;
+  word-break: normal;
+}
+
+/* Wrap long snake_case identifiers cleanly inside the right-hand TOC */
+#TOC a,
+#TOC code {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+/* Prevent wide display equations from overflowing into the right-hand TOC */
+main mjx-container[display="true"] {
+  max-width: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-bottom: 0.2rem;
 }
 
 main .quarto-figure img,
@@ -18,11 +50,6 @@ main figure figcaption {
   font-size: 0.88rem;
   color: #4a5568;
   margin-top: 0.45rem;
-}
-
-main table code {
-  font-size: 0.84em;
-  white-space: nowrap;
 }
 
 .callout {

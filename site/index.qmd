@@ -3,16 +3,18 @@ title: "margot-rs"
 subtitle: "Fast longitudinal causal inference for modified treatment policies"
 ---
 
-> **Current release:** [`v0.10.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.10.0) · [Release history](changelog.qmd) · [Version DOI `10.5281/zenodo.25380059`](https://doi.org/10.5281/zenodo.25380059) ([Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)) · Responsible author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets, and R helpers may still evolve.
+> **Current release:** [`v0.10.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.10.0) · [Release history](changelog.qmd) · [Version DOI `10.5281/zenodo.25380059`](https://doi.org/10.5281/zenodo.25380059) ([Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)) · Contact author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets, and R helpers may still evolve.
 
 Suppose a survey measures exercise on a `0` to `3` scale across several waves, and then measures wellbeing at the end of the study. Suppose we ask: *if every person had exercised one level higher at each wave (without pushing anyone past `3`), and nobody had left the study early, how would average wellbeing differ from leaving everyone's exposure as it actually occurred, again with nobody leaving the study early?*
 
-`margot-rs` answers questions like this. It estimates causal effects for *longitudinal modified treatment policies* (LMTPs) — interventions that start from the exposure each person received and shift it by a stated rule inside the exposure scale (whether similar people actually experienced those shifted levels is an empirical support check you run before estimating effects). We compare two population averages:
+`margot-rs` answers questions like this by emulating a hypothetical experiment (a *target trial*) from observational data. Just as an experiment compares two or more treatment arms, a causal contrast compares two or more policies — for example, two fixed regimes (always high versus always low), two shifts (shifting up versus shifting down), or a *modified treatment policy* compared with leaving exposure unshifted. A modified treatment policy starts from the exposure each person received and shifts it by a stated rule inside the exposure scale (whether similar people actually experienced those shifted levels is an empirical support check you run before estimating effects). In the exercise example, we compare two population averages:
 
-1. the average outcome if exposures were shifted by the rule and nobody left the study early; and
+1. the average outcome if exposures were shifted up by one level and nobody left the study early; and
 2. the average outcome if exposures were left as they actually occurred and, again, nobody left the study early.
 
-In code and output, the observed-exposure arm is called `natural` (or `reference` in survival output), and *prevented dropout* ($\bar{R} = 1$) means estimating what would have happened had nobody left the study early.
+Both arms of our target trial include a second intervention: everyone stays in the study until the outcome is measured. People who leave a study often differ from people who stay, so an average taken only over people who remained describes a selected subset rather than the original cohort. Imagining complete observation in both arms recovers causal effect estimates for the whole population enrolled at baseline, provided measured history explains who left.
+
+In code and output, the observed-exposure arm is called `natural` (or `reference` in survival output), and *prevented dropout* ($\bar{R} = 1$) refers to this complete-observation intervention.
 
 ### A three-person picture
 
@@ -25,6 +27,8 @@ Imagine three people measured across two waves (`a1`, `a2`) on a `0` to `3` scal
 | Alice | `1`, left study | `2`, `NA` | `0` (lost to study) | `NA` |
 
 Notice two things. First, Sam is already at `3` in wave 2, so the shift leaves Sam at `3` rather than inventing an unobserved level `4`. Second, Alice stops responding after wave 1 (`r3 = 0`, `y = NA`). Rather than dropping Alice from the dataset, `margot-rs` keeps Alice in the table and adjusts for selective dropout using Alice's baseline and wave-1 characteristics.
+
+The same idea works for both discrete and continuous exposures. Panel A below shows a discrete category shift (`+1` on a `0` to `3` survey scale, clamped at `3`). Panel B shows a continuous shift (`+0.5` units on a continuous measure such as weekly exercise hours or income), leaving participants near the upper limit unchanged (`boundary = "keep"`) so observations do not pile up at the top edge.
 
 ![Observed versus shifted exposure distributions for a discrete shift of +1 clamped at the top level (Panel A) and a continuous shift of +0.5 keeping boundary observations unchanged (Panel B).](assets/fig_policy_shifts.png)
 
@@ -104,29 +108,35 @@ library(margotrs)
 # 1. simulate a 3-wave wide cohort (reused in Applied R Workflow)
 simulate_lmtp_cohort <- function(n = 1200L, seed = 2026L) {
   set.seed(seed)
+  # logistic helper mapping linear predictors to probabilities
   expit <- function(z) 1 / (1 + exp(-z))
 
+  # baseline covariates, survey weights, and 4-person clusters
   w1 <- rnorm(n)
   w2 <- rbinom(n, 1L, 0.45)
   wt <- exp(0.15 * pmin(pmax(w1, -2), 2))
   cluster_id <- sprintf("c%03d", rep(seq_len(n / 4L), each = 4L))
 
+  # wave 1 exposure (0..3) and still-in-study indicator for wave 2
   a1 <- rbinom(n, 3L, expit(0.0 + 0.35 * w1 + 0.20 * w2))
   r2 <- rbinom(n, 1L, expit(2.2 - 0.30 * w1 + 0.15 * a1))
 
-  # *_s variables replace NA with 0 only inside the simulator's next-wave formulas
+  # wave 2 confounder, exposure, and still-in-study indicator for wave 3
+  # (*_s substitutes 0 for NA inside the simulator formulas only; stored columns keep NA)
   l2 <- ifelse(r2 == 1L, 0.35 * w1 + 0.25 * (a1 - 1.5) + rnorm(n, 0, 0.7), NA_real_)
   l2_s <- ifelse(r2 == 1L, l2, 0.0)
   a2 <- ifelse(r2 == 1L, rbinom(n, 3L, expit(0.0 + 0.30 * l2_s + 0.20 * (a1 - 1.5))), NA_integer_)
   a2_s <- ifelse(r2 == 1L, a2, 0L)
   r3 <- ifelse(r2 == 1L, rbinom(n, 1L, expit(2.1 - 0.25 * l2_s + 0.10 * a2_s)), 0L)
 
+  # wave 3 confounder, exposure, and still-in-study indicator for the outcome wave
   l3 <- ifelse(r3 == 1L, 0.30 * l2_s + 0.25 * (a2_s - 1.5) + rnorm(n, 0, 0.7), NA_real_)
   l3_s <- ifelse(r3 == 1L, l3, 0.0)
   a3 <- ifelse(r3 == 1L, rbinom(n, 3L, expit(0.0 + 0.30 * l3_s + 0.20 * (a2_s - 1.5))), NA_integer_)
   a3_s <- ifelse(r3 == 1L, a3, 0L)
   r4 <- ifelse(r3 == 1L, rbinom(n, 1L, expit(2.0 - 0.25 * l3_s + 0.10 * a3_s)), 0L)
 
+  # end-of-study continuous and binary outcomes (NA whenever r4 == 0)
   dose <- (a1 + a2_s + a3_s) / 3
   y_cont <- ifelse(
     r4 == 1L,

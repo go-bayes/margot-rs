@@ -152,7 +152,7 @@ plot.margotrs_fit <- function(
   use_log_x <- FALSE
   if (identical(scale, "ratio")) {
     pos_vals <- c(df$estimate, if (any(ci_avail)) c(df$ci_low[ci_avail], df$ci_high[ci_avail]))
-    all_pos <- all(pos_vals > 0)
+    all_pos <- all(pos_vals > 0) && (is.null(xlim) || all(is.finite(xlim) & xlim > 0))
     if ("log" %in% names(dots)) {
       use_log_x <- grepl("x", as.character(dots$log), fixed = TRUE)
     } else {
@@ -233,7 +233,7 @@ plot.margotrs_fit <- function(
   }
   lev_note <- ""
   sup_df <- x$diagnostics$support
-  if (!identical(scale, "policy_mean") && is.data.frame(sup_df) &&
+  if (identical(scale, "difference") && is.data.frame(sup_df) &&
       "max_unit_contrast_variance_share" %in% names(sup_df)) {
     keep_sup <- rep(TRUE, nrow(sup_df))
     if ("outcome" %in% names(sup_df)) keep_sup <- keep_sup & as.character(sup_df$outcome) %in% outcomes
@@ -630,10 +630,10 @@ plot.margotrs_positivity <- function(
   occs <- sort(unique(as.integer(sup$occasion)))
   n_pol <- length(pol_order)
   pal <- .margotrs_plot_palette()
-  cols <- rep_len(c("#111111", "#555555", "#888888"), n_pol)
-  ltys <- rep_len(c(1L, 2L, 4L), n_pol)
-  pchs_exp <- rep_len(c(19L, 15L, 17L), n_pol)
-  pchs_ret <- rep_len(c(21L, 22L, 24L), n_pol)
+  cols <- rep_len(c("#111111", "#555555", "#111111", "#555555", "#111111", "#555555"), n_pol)
+  ltys <- rep_len(c(1L, 2L, 4L, 1L, 2L, 4L), n_pol)
+  pchs_exp <- rep_len(c(19L, 15L, 17L, 18L, 8L, 3L), n_pol)
+  pchs_ret <- rep_len(c(21L, 22L, 24L, 23L, 1L, 0L), n_pol)
 
   blocked_pols <- as.character(x$status$blocking_policies)
   if (nrow(pol_tab) && all(c("policy_name", "blocking_reasons") %in% names(pol_tab))) {
@@ -654,21 +654,34 @@ plot.margotrs_positivity <- function(
     main <- if (n_pol == 1L) paste0("Positivity support: ", pol_order) else "Positivity support across occasions"
   }
 
-  xlim <- if (length(occs) == 1L) c(occs[[1L]] - 0.4, occs[[1L]] + 0.4) else range(occs)
+  # Slight horizontal offset separates exposure-only and retention-adjusted markers when values coincide.
+  dx <- if (has_ret) 0.025 * max(1.0, diff(range(occs))) else 0.0
+  xlim <- if (length(occs) == 1L) {
+    c(occs[[1L]] - 0.4, occs[[1L]] + 0.4)
+  } else {
+    c(min(occs) - 2.0 * dx, max(occs) + 2.0 * dx)
+  }
+  user_ylim <- !missing(ylim) && !is.null(ylim)
   if (is.null(ylim)) {
     all_y <- c(exp_vals_all, if (has_ret) as.numeric(sup[[ret_col]]))
     ylim <- .margotrs_prob_ylim(all_y)
   }
+  # Reserve clean headroom above y = 1.0 for the policy legend when using the default [0, 1] scale.
+  headroom <- if (!user_ylim && ylim[[2L]] <= 1.0) 0.11 * min(n_pol, 4L) + 0.06 else 0.0
+  ylim_plot <- c(ylim[[1L]], ylim[[2L]] + headroom)
 
-  op <- graphics::par(mar = c(4.6, 4.8, 4.0, 1.4), tcl = -0.25)
+  op <- graphics::par(mar = c(4.6, 4.8, 3.8, 1.4), tcl = -0.25)
   on.exit(graphics::par(op), add = TRUE)
 
   graphics::plot(
-    NA, NA, xlim = xlim, ylim = ylim, xaxt = "n",
+    NA, NA, xlim = xlim, ylim = ylim_plot, xaxt = "n", yaxt = "n",
     xlab = xlab, ylab = ylab, main = main,
-    bty = "l", las = 1L, ...
+    bty = "l", ...
   )
   graphics::axis(1L, at = occs, labels = occs)
+  y_ticks <- pretty(ylim)
+  y_ticks <- y_ticks[y_ticks >= ylim[[1L]] - 1e-9 & y_ticks <= ylim[[2L]] + 1e-9]
+  graphics::axis(2L, at = y_ticks, las = 1L)
   graphics::abline(h = 1.0, col = "#DDDDDD", lty = 3L, lwd = 0.7)
 
   for (i in seq_len(n_pol)) {
@@ -678,49 +691,71 @@ plot.margotrs_positivity <- function(
     ye <- as.numeric(sub[[exp_col]])
     is_blk <- nm %in% blocked_pols
 
-    if (sum(is.finite(ye)) >= 2L) {
-      graphics::lines(occs, ye, col = cols[[i]], lty = ltys[[i]], lwd = 1.7)
-    }
-    if (any(is.finite(ye))) {
-      if (is_blk) {
-        graphics::points(occs, ye, pch = 4L, col = cols[[i]], cex = 1.05, lwd = 1.4)
-      } else {
-        graphics::points(occs, ye, pch = pchs_exp[[i]], col = cols[[i]], cex = 0.95)
-      }
-    }
     if (has_ret) {
       yr <- as.numeric(sub[[ret_col]])
+      xr <- occs + dx
       if (sum(is.finite(yr)) >= 2L) {
-        graphics::lines(occs, yr, col = cols[[i]], lty = 3L, lwd = 1.1)
+        graphics::lines(xr, yr, col = cols[[i]], lty = 3L, lwd = 1.0)
       }
       if (any(is.finite(yr))) {
         if (is_blk) {
-          graphics::points(occs, yr, pch = 4L, col = cols[[i]], cex = 0.95, lwd = 1.3)
+          graphics::points(xr, yr, pch = 4L, col = cols[[i]], cex = 0.90, lwd = 1.2)
         } else {
-          graphics::points(occs, yr, pch = pchs_ret[[i]], col = cols[[i]], bg = "white", cex = 0.95)
+          graphics::points(xr, yr, pch = pchs_ret[[i]], col = cols[[i]], bg = "white", cex = 0.92)
         }
+      }
+    }
+    xe <- occs - dx
+    if (sum(is.finite(ye)) >= 2L) {
+      graphics::lines(xe, ye, col = cols[[i]], lty = ltys[[i]], lwd = 1.7)
+    }
+    if (any(is.finite(ye))) {
+      if (is_blk) {
+        graphics::points(xe, ye, pch = 4L, col = cols[[i]], cex = 1.05, lwd = 1.4)
+      } else {
+        graphics::points(xe, ye, pch = pchs_exp[[i]], col = cols[[i]], cex = 0.95)
       }
     }
   }
 
-  leg_labels <- pol_order
-  leg_cols <- cols
-  leg_ltys <- ltys
-  leg_pchs <- ifelse(pol_order %in% blocked_pols, 4L, pchs_exp)
-  leg_bgs <- rep(NA, n_pol)
-  if (has_ret) {
-    leg_labels <- c(leg_labels, "filled: exposure-only", "hollow: + retention")
-    leg_cols <- c(leg_cols, pal$primary, pal$primary)
-    leg_ltys <- c(leg_ltys, 1L, 3L)
-    leg_pchs <- c(leg_pchs, 19L, 21L)
-    leg_bgs <- c(leg_bgs, pal$primary, "white")
-  }
+  # Attach compact per-policy metrics (matching trimmed or untrimmed basis) to legend labels.
+  leg_labels <- vapply(pol_order, function(nm) {
+    if (!nrow(pol_tab) || !"policy_name" %in% names(pol_tab)) return(nm)
+    row_i <- pol_tab[as.character(pol_tab$policy_name) == nm, , drop = FALSE]
+    if (!nrow(row_i)) return(nm)
+    bits <- character(0)
+    use_cap <- "capped_ess" %in% names(row_i) && is.finite(as.numeric(row_i$capped_ess[[1L]]))
+    if (use_cap) {
+      bits <- c(bits, sprintf("trimmed ESS %.0f", as.numeric(row_i$capped_ess[[1L]])))
+    }
+    nv_col <- if (use_cap && "capped_paired_n_var" %in% names(row_i) &&
+                  is.finite(as.numeric(row_i$capped_paired_n_var[[1L]]))) {
+      "capped_paired_n_var"
+    } else if ("paired_n_var" %in% names(row_i)) {
+      "paired_n_var"
+    } else NULL
+    if (!is.null(nv_col) && is.finite(as.numeric(row_i[[nv_col]][[1L]]))) {
+      bits <- c(bits, sprintf("N_var %.1f", as.numeric(row_i[[nv_col]][[1L]])))
+    }
+    top_col <- if (use_cap && "capped_paired_top_1pct_d2_share" %in% names(row_i) &&
+                   is.finite(as.numeric(row_i$capped_paired_top_1pct_d2_share[[1L]]))) {
+      "capped_paired_top_1pct_d2_share"
+    } else if ("paired_top_1pct_d2_share" %in% names(row_i)) {
+      "paired_top_1pct_d2_share"
+    } else NULL
+    if (!is.null(top_col) && is.finite(as.numeric(row_i[[top_col]][[1L]]))) {
+      bits <- c(bits, sprintf("top 1%% %.0f%%", 100 * as.numeric(row_i[[top_col]][[1L]])))
+    }
+    if (length(bits)) paste0(nm, " (", paste(bits, collapse = ", "), ")") else nm
+  }, character(1L), USE.NAMES = FALSE)
+
+  leg_pos <- if (headroom > 0) "topleft" else "bottomleft"
   graphics::legend(
-    "topright", legend = leg_labels, col = leg_cols, lty = leg_ltys,
-    pch = leg_pchs, pt.bg = leg_bgs, lwd = 1.4, bty = "n", cex = 0.80
+    leg_pos, legend = leg_labels, col = cols, lty = ltys,
+    pch = ifelse(pol_order %in% blocked_pols, 4L, pchs_exp),
+    lwd = 1.5, bty = "n", cex = 0.78
   )
 
-  # Compact subtitle summarizing sample size and policy-level capped ESS / contrast leverage
   notes <- character(0)
   s_df <- x$diagnostics$summary
   if (is.data.frame(s_df) && nrow(s_df) >= 1L && is.finite(s_df$n_participants[[1L]])) {
@@ -729,26 +764,8 @@ plot.margotrs_positivity <- function(
     } else ""
     notes <- c(notes, sprintf("n = %d%s", as.integer(s_df$n_participants[[1L]]), u_txt))
   }
-  if (nrow(pol_tab) && "policy_name" %in% names(pol_tab) && n_pol <= 3L) {
-    for (nm in pol_order) {
-      row_i <- pol_tab[as.character(pol_tab$policy_name) == nm, , drop = FALSE]
-      if (!nrow(row_i)) next
-      bits <- character(0)
-      if ("capped_ess" %in% names(row_i) && is.finite(as.numeric(row_i$capped_ess[[1L]]))) {
-        bits <- c(bits, sprintf("capped ESS %.0f", as.numeric(row_i$capped_ess[[1L]])))
-      }
-      nv_col <- if ("paired_n_var" %in% names(row_i)) "paired_n_var" else NULL
-      if (!is.null(nv_col) && is.finite(as.numeric(row_i[[nv_col]][[1L]]))) {
-        bits <- c(bits, sprintf("N_var %.1f", as.numeric(row_i[[nv_col]][[1L]])))
-      }
-      top_col <- if ("paired_top_1pct_d2_share" %in% names(row_i)) "paired_top_1pct_d2_share" else NULL
-      if (!is.null(top_col) && is.finite(as.numeric(row_i[[top_col]][[1L]]))) {
-        bits <- c(bits, sprintf("top 1%% %.0f%%", 100 * as.numeric(row_i[[top_col]][[1L]])))
-      }
-      if (length(bits)) notes <- c(notes, paste0(nm, ": ", paste(bits, collapse = ", ")))
-    }
-  }
-  if (length(blocked_pols)) notes <- c(notes, "x: blocked policy")
+  if (has_ret) notes <- c(notes, "filled = exposure-only, hollow = + retention")
+  if (length(blocked_pols)) notes <- c(notes, "x = blocked policy")
   .margotrs_plot_caption(notes, pal)
   invisible(x)
 }

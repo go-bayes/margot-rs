@@ -3087,6 +3087,8 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(isTRUE(graphics::par("xlog")))
   stopifnot(identical(plot(f_pair, scale = "ratio", policy = "up", log = ""), f_pair))
   stopifnot(!isTRUE(graphics::par("xlog")))
+  stopifnot(identical(plot(f_pair, scale = "ratio", policy = "up", xlim = c(0, 2)), f_pair))
+  stopifnot(!isTRUE(graphics::par("xlog")))
   stopifnot(identical(plot(f_pair, scale = "policy_mean"), f_pair))
   stopifnot(identical(plot(f_sa), f_sa))
 

@@ -3303,6 +3303,22 @@ test_simultaneous_bands_and_plots <- function() {
   pos_gt1$diagnostics$support$exposure_ess_ratio[[1L]] <- 1.25
   stopifnot(identical(plot(pos_gt1, policy = "shift_up"), pos_gt1))
   stopifnot(graphics::par("usr")[[4L]] > 1.4)
+  # Device-measured legend headroom stays above y = 1.0 even with 4 policies on a compact 7x4 device
+  local({
+    grDevices::pdf(NULL, width = 7, height = 4)
+    on.exit(grDevices::dev.off(), add = TRUE)
+    pos_4 <- pos_multi
+    s1 <- pos_4$diagnostics$support[pos_4$diagnostics$support$policy_name == "shift_up", , drop = FALSE]
+    pos_4$policies <- pos_4$policies[rep(1L, 4L), , drop = FALSE]
+    pos_4$policies$policy_name <- paste0("shift_", 1:4)
+    pos_4$diagnostics$support <- do.call(rbind, lapply(pos_4$policies$policy_name, function(nm) {
+      s1$policy_name <- nm
+      s1
+    }))
+    stopifnot(identical(plot(pos_4), pos_4))
+    leg4 <- graphics::legend("topleft", legend = pos_4$policies$policy_name, lwd = 1.5, pch = 19L, cex = 0.78, bty = "n", plot = FALSE)
+    stopifnot(min(leg4$text$y) - graphics::strheight("M", cex = 0.78) / 2 > 1.0)
+  })
   expect_error(plot(pos_1w, metric = "cluster_ess_ratio"), "no finite cluster_ess_ratio")
   expect_error(plot(pos_multi, policy = "missing_pol"), "policy not found")
   expect_error(plot(sf_p, estimand = "rmst", projected = TRUE), "projected")

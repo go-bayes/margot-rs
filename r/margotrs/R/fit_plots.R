@@ -673,13 +673,23 @@ plot.margotrs_positivity <- function(
     y_axis_top <- if (y_upper > 1.0) max(pretty(c(0.0, y_upper))) else 1.0
     ylim <- c(0.0, y_axis_top)
   }
-  # Reserve modest headroom above the data axis for the policy legend when using default limits.
-  y_span <- max(1e-6, diff(ylim))
-  headroom <- if (!user_ylim) y_span * (0.065 * min(n_pol, 4L) + 0.05) else 0.0
-  ylim_plot <- c(ylim[[1L]], ylim[[2L]] + headroom)
-
   op <- graphics::par(mar = c(4.6, 4.8, 3.8, 1.4), tcl = -0.25)
   on.exit(graphics::par(op), add = TRUE)
+
+  # Reserve device-measured headroom above the data axis for the policy legend when using default limits.
+  y_span <- max(1e-6, diff(ylim))
+  headroom <- 0.0
+  if (!user_ylim) {
+    pin_h <- graphics::par("pin")[[2L]]
+    csi <- graphics::par("csi")
+    if (is.finite(pin_h) && pin_h > 0 && is.finite(csi) && csi > 0) {
+      leg_frac <- min(0.55, ((n_pol + 0.75) * csi * 0.78) / max(pin_h, 0.5))
+      headroom <- y_span * leg_frac / (1.0 - leg_frac)
+    } else {
+      headroom <- y_span * (0.09 * min(n_pol, 4L) + 0.06)
+    }
+  }
+  ylim_plot <- c(ylim[[1L]], ylim[[2L]] + headroom)
 
   graphics::plot(
     NA, NA, xlim = xlim, ylim = ylim_plot, xaxt = "n", yaxt = "n",

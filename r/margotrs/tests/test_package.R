@@ -3065,7 +3065,15 @@ test_simultaneous_bands_and_plots <- function() {
           reference = if (identical(mode, "single_arm")) NA_character_ else "natural",
           outcomes = c("y1", "y2")
         ),
-        diagnostics = list(per_policy = list(up = list(outcomes = c("y1", "y2")), high = list(outcomes = c("y1", "y2")))),
+        diagnostics = list(
+          per_policy = list(up = list(outcomes = c("y1", "y2")), high = list(outcomes = c("y1", "y2"))),
+          support = data.frame(
+            outcome = c("y1", "y2", "y1", "y2"),
+            policy = c("up", "up", "high", "high"),
+            max_unit_contrast_variance_share = c(0.18, 0.04, 0.25, 0.09),
+            stringsAsFactors = FALSE
+          )
+        ),
         paths = list()
       ),
       class = "margotrs_fit"
@@ -3076,6 +3084,9 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(identical(plot(f_pair), f_pair))
   stopifnot(identical(plot(f_pair, policy = "up", sort = "estimate"), f_pair))
   stopifnot(identical(plot(f_pair, scale = "ratio", policy = "up"), f_pair))
+  stopifnot(isTRUE(graphics::par("xlog")))
+  stopifnot(identical(plot(f_pair, scale = "ratio", policy = "up", log = ""), f_pair))
+  stopifnot(!isTRUE(graphics::par("xlog")))
   stopifnot(identical(plot(f_pair, scale = "policy_mean"), f_pair))
   stopifnot(identical(plot(f_sa), f_sa))
 
@@ -3228,6 +3239,66 @@ test_simultaneous_bands_and_plots <- function() {
   expect_error(plot(sf_cr, estimand = "rmst"), "rmtl")
   expect_error(plot(sf_s, estimand = "difference"), "paired")
   expect_error(plot(sf_p, estimand = "difference", projected = TRUE), "projected")
+
+  # Offline tests for plot.margotrs_positivity()
+  mk_pos_fixture <- function(occasions = 1:3, with_retention = TRUE, with_cluster = TRUE, blocked = FALSE) {
+    n_occ <- length(occasions)
+    sup <- data.frame(
+      diagnostic = rep("policy", 2L * n_occ),
+      policy_name = rep(c("shift_up", "shift_up2"), each = n_occ),
+      occasion = rep(as.integer(occasions), 2L),
+      exposure_ess_ratio = c(seq(0.85, 0.35, length.out = n_occ), seq(0.55, 0.08, length.out = n_occ)),
+      exposure_cluster_ess_ratio = if (with_cluster) {
+        c(seq(0.80, 0.30, length.out = n_occ), seq(0.50, 0.06, length.out = n_occ))
+      } else {
+        rep(NA_real_, 2L * n_occ)
+      },
+      retention_ess_ratio = if (with_retention) {
+        c(seq(0.75, 0.25, length.out = n_occ), seq(0.45, 0.04, length.out = n_occ))
+      } else {
+        rep(NA_real_, 2L * n_occ)
+      },
+      retention_cluster_ess_ratio = if (with_retention && with_cluster) {
+        c(seq(0.70, 0.20, length.out = n_occ), seq(0.40, 0.03, length.out = n_occ))
+      } else {
+        rep(NA_real_, 2L * n_occ)
+      },
+      stringsAsFactors = FALSE
+    )
+    pol_tab <- data.frame(
+      policy_name = c("shift_up", "shift_up2"),
+      policy_kind = c("shift", "shift"),
+      blocking_reasons = c("", if (blocked) "zero_fitted_destination_mass" else ""),
+      capped_ess = c(97.1, 10.6),
+      paired_n_var = c(6.6, 2.8),
+      paired_top_1pct_d2_share = c(0.544, 0.884),
+      stringsAsFactors = FALSE
+    )
+    structure(
+      list(
+        policies = pol_tab,
+        status = list(
+          overall = "completed",
+          blocking_policies = if (blocked) "shift_up2" else character(0)
+        ),
+        diagnostics = list(
+          summary = data.frame(n_participants = 1200L, independent_units = 300L, occasions = n_occ),
+          support = sup
+        )
+      ),
+      class = "margotrs_positivity"
+    )
+  }
+  pos_multi <- mk_pos_fixture(1:3, TRUE, TRUE, FALSE)
+  pos_blk <- mk_pos_fixture(1:3, TRUE, TRUE, TRUE)
+  pos_1w <- mk_pos_fixture(1L, FALSE, FALSE, FALSE)
+  stopifnot(identical(plot(pos_multi), pos_multi))
+  stopifnot(identical(plot(pos_multi, policy = "shift_up", show_retention = FALSE), pos_multi))
+  stopifnot(identical(plot(pos_multi, metric = "cluster_ess_ratio"), pos_multi))
+  stopifnot(identical(plot(pos_blk), pos_blk))
+  stopifnot(identical(plot(pos_1w), pos_1w))
+  expect_error(plot(pos_1w, metric = "cluster_ess_ratio"), "no finite cluster_ess_ratio")
+  expect_error(plot(pos_multi, policy = "missing_pol"), "policy not found")
   expect_error(plot(sf_p, estimand = "rmst", projected = TRUE), "projected")
   sf_noproj <- sf_p
   sf_noproj$estimates$projected <- NA_real_

@@ -259,5 +259,5 @@ For timing, memory, and simulation-coverage tables across `v0.5.0` through `v0.1
 - **[CLI, Batches & Checkpoints](cli-and-checkpoints.qmd):** running `margot-rs` directly from the terminal, sharing saved models across shifts, and resuming interrupted batches.
 - **[Statistical Contract, Trimming & Diagnostics](methods-and-diagnostics.qmd):** target causal and statistical estimands, sequentially doubly robust estimation, wave-level weight trimming, interval labels, and reading `margotrs_diagnostics()`.
 - **[Technical Appendix: Validation & Performance](validation.qmd):** Monte Carlo interval coverage, concordance and workstation scaling with CRAN `lmtp`, and numerical stress checks.
-- **[CLI, Schema v2 & R Reference](reference.qmd):** lookup tables for all CLI commands, exit codes, report tiers, and all 37 exported `margotrs_*` R functions (plus 7 base-R `plot()` methods).
+- **[CLI, Schema v2 & R Reference](reference.qmd):** lookup tables for all CLI commands, exit codes, report tiers, and all 37 exported `margotrs_*` R functions (plus 8 base-R `plot()` methods).
 - **[For coding agents](https://raw.githubusercontent.com/go-bayes/margot-rs/v0.10.0/skills/margot-rs/SKILL.md):** installable `SKILL.md` operating manual and plain-text [`llms.txt`](llms.txt) index.

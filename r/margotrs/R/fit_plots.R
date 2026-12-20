@@ -146,20 +146,37 @@ plot.margotrs_fit <- function(
   y_pos <- match(as.character(df$outcome), outcomes) + offsets[match(as.character(df$policy), pols)]
   st_vec <- if ("interval_status" %in% names(df)) as.character(df$interval_status) else rep("nominal", nrow(df))
   st_vec[is.na(st_vec)] <- "nominal"
-  ci_avail <- !identical(st_vec, "unavailable") & st_vec != "unavailable" &
-    is.finite(df$ci_low) & is.finite(df$ci_high)
+  ci_avail <- st_vec != "unavailable" & is.finite(df$ci_low) & is.finite(df$ci_high)
+
+  dots <- list(...)
+  use_log_x <- FALSE
+  if (identical(scale, "ratio")) {
+    pos_vals <- c(df$estimate, if (any(ci_avail)) c(df$ci_low[ci_avail], df$ci_high[ci_avail]))
+    all_pos <- all(pos_vals > 0)
+    if ("log" %in% names(dots)) {
+      use_log_x <- grepl("x", as.character(dots$log), fixed = TRUE)
+    } else {
+      use_log_x <- isTRUE(all_pos)
+    }
+  } else if ("log" %in% names(dots)) {
+    use_log_x <- grepl("x", as.character(dots$log), fixed = TRUE)
+  }
 
   if (is.null(xlim)) {
     inc <- if (isTRUE(show_zero) && is.finite(ref_val)) ref_val else numeric(0)
-    xlim <- .margotrs_plot_range(
-      c(df$estimate, if (any(ci_avail)) c(df$ci_low[ci_avail], df$ci_high[ci_avail])),
-      include = inc
-    )
+    x_vals <- c(df$estimate, if (any(ci_avail)) c(df$ci_low[ci_avail], df$ci_high[ci_avail]))
+    if (isTRUE(use_log_x)) {
+      pos_x <- x_vals[is.finite(x_vals) & x_vals > 0]
+      pos_inc <- inc[is.finite(inc) & inc > 0]
+      xlim <- exp(.margotrs_plot_range(log(pos_x), include = log(pos_inc)))
+    } else {
+      xlim <- .margotrs_plot_range(x_vals, include = inc)
+    }
   }
   if (is.null(xlab)) {
     xlab <- switch(scale,
       difference = "Estimated difference (95% CI)",
-      ratio = "Estimated ratio (95% CI)",
+      ratio = if (isTRUE(use_log_x)) "Estimated ratio (95% CI, log scale)" else "Estimated ratio (95% CI)",
       policy_mean = "Estimated policy mean (95% CI)"
     )
   }
@@ -178,12 +195,17 @@ plot.margotrs_fit <- function(
   on.exit(graphics::par(op), add = TRUE)
 
   top_pad <- if (n_pol > 1L) 1.05 else 0.55
-  graphics::plot(
-    NA, NA,
-    xlim = xlim, ylim = c(0.45, n_out + top_pad),
-    xlab = xlab, ylab = "", main = main,
-    yaxt = "n", bty = "n", ...
+  plot_args <- c(
+    list(
+      x = NA, y = NA,
+      xlim = xlim, ylim = c(0.45, n_out + top_pad),
+      xlab = xlab, ylab = "", main = main,
+      xaxt = "n", yaxt = "n", bty = "n"
+    ),
+    if (isTRUE(use_log_x) && !("log" %in% names(dots))) list(log = "x") else list(),
+    dots
   )
+  do.call(graphics::plot, plot_args)
   graphics::axis(1L, lwd = 0.7, col = pal$primary)
   if (isTRUE(show_zero) && is.finite(ref_val)) {
     graphics::abline(v = ref_val, col = pal$ref, lty = 1L, lwd = 0.6)
@@ -209,7 +231,17 @@ plot.margotrs_fit <- function(
       horiz = TRUE, bty = "n", cex = 0.82
     )
   }
+  lev_note <- ""
+  sup_df <- x$diagnostics$support
+  if (!identical(scale, "policy_mean") && is.data.frame(sup_df) &&
+      "max_unit_contrast_variance_share" %in% names(sup_df)) {
+    keep_sup <- rep(TRUE, nrow(sup_df))
+    if ("outcome" %in% names(sup_df)) keep_sup <- keep_sup & as.character(sup_df$outcome) %in% outcomes
+    if ("policy" %in% names(sup_df)) keep_sup <- keep_sup & as.character(sup_df$policy) %in% pols
+    lev_note <- sub("^ \\| ", "", .margotrs_leverage_note(as.numeric(sup_df$max_unit_contrast_variance_share[keep_sup])))
+  }
   notes <- c(
+    if (nzchar(lev_note)) lev_note,
     if (has_approx) "hollow + dashed: approximate_binding_trim",
     if (has_unavail) "x: interval unavailable",
     if (n_dropped > 0L) sprintf("%d non-finite row(s) omitted", n_dropped)
@@ -323,7 +355,7 @@ plot.margotrs_lmtp_survival_fit <- function(
       graphics::plot(
         NA, NA, xlim = x_lim, ylim = c(0.5, nrow(rows) + 0.5),
         xlab = panel_xlab, ylab = "", main = panel_main,
-        yaxt = "n", bty = "n", ...
+        xaxt = "n", yaxt = "n", bty = "n", ...
       )
       graphics::axis(1L, lwd = 0.7, col = pal$primary)
       if (isTRUE(null_zero) && isTRUE(show_zero)) {
@@ -443,18 +475,18 @@ plot.margotrs_lmtp_survival_fit <- function(
     list(
       list(
         df = est_df[est_df$estimand == paste0(base_est, "_reference"), , drop = FALSE],
-        label = ref_lbl, col = ref_col, fill = NULL, outline_only = TRUE, lty = 2L, pch = 21L, lwd = 1.4
+        label = ref_lbl, col = ref_col, fill = NULL, outline_only = TRUE, lty = 1L, pch = 21L, lwd = 1.3
       ),
       list(
         df = est_df[est_df$estimand == paste0(base_est, "_shifted"), , drop = FALSE],
-        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, outline_only = FALSE, lty = 1L, pch = 19L, lwd = 1.7
+        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, outline_only = FALSE, lty = 1L, pch = 19L, lwd = 1.8
       )
     )
   } else {
     list(
       list(
         df = est_df[est_df$estimand == base_est, , drop = FALSE],
-        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, outline_only = FALSE, lty = 1L, pch = 19L, lwd = 1.7
+        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, outline_only = FALSE, lty = 1L, pch = 19L, lwd = 1.8
       )
     )
   }
@@ -500,10 +532,223 @@ plot.margotrs_lmtp_survival_fit <- function(
     leg_pos <- if (identical(estimand, "cumulative_incidence")) "topleft" else "bottomleft"
     graphics::legend(
       leg_pos, legend = c(pol_lbl, ref_lbl),
-      col = c(pal$primary, ref_col), lty = c(1L, 2L), pch = c(19L, 21L), pt.bg = c(pal$primary, "white"),
-      lwd = c(1.7, 1.4), bty = "n", cex = 0.84
+      col = c(pal$primary, ref_col), lty = c(1L, 1L), pch = c(19L, 21L), pt.bg = c(pal$primary, "white"),
+      lwd = c(1.8, 1.3), bty = "n", cex = 0.84
     )
   }
   .margotrs_plot_caption(note_parts, pal)
+  invisible(x)
+}
+
+#' Diagnostic support plot for an outcome-free LMTP positivity audit
+#'
+#' Draws a minimal monochrome base-R plot of effective sample size (ESS) ratio
+#' across exposure occasions for each candidate policy in a
+#' `"margotrs_positivity"` object returned by [margotrs_lmtp_positivity()].
+#' Solid filled points show exposure-only ESS ratios, hollow points show
+#' retention-adjusted ESS ratios when available, and `x` marks policies with
+#' blocking support failures. Restores modified graphical parameters on exit
+#' and uses zero third-party plotting dependencies.
+#'
+#' @param x A `"margotrs_positivity"` object.
+#' @param policy Optional character vector of policy names to include.
+#' @param metric ESS ratio metric to plot: `"ess_ratio"` (participant-level
+#'   Kish ESS ratio, default) or `"cluster_ess_ratio"` (cluster-level ESS ratio
+#'   when clustering was declared).
+#' @param show_retention Logical; overlay retention-adjusted ESS ratios when
+#'   present in the audit (default `TRUE`).
+#' @param main Optional plot title.
+#' @param xlab,ylab Optional axis labels.
+#' @param ylim Optional length-2 numeric y-axis limits (default `c(0, 1)`).
+#' @param ... Additional graphical arguments passed to [graphics::plot()].
+#' @return Invisibly returns `x`.
+#' @examples
+#' \donttest{
+#' run_dir <- file.path(tempdir(), "margotrs-positivity-run")
+#' if (dir.exists(run_dir)) {
+#'   pos <- margotrs_read(run_dir)
+#'   plot(pos)
+#' }
+#' }
+#' @export
+plot.margotrs_positivity <- function(
+  x,
+  policy = NULL,
+  metric = c("ess_ratio", "cluster_ess_ratio"),
+  show_retention = TRUE,
+  main = NULL,
+  xlab = NULL,
+  ylab = NULL,
+  ylim = c(0, 1),
+  ...
+) {
+  metric <- match.arg(metric)
+  .margotrs_flag(show_retention, "show_retention")
+
+  sup <- x$diagnostics$support
+  if (!is.data.frame(sup) || !nrow(sup)) {
+    stop("no support table available in positivity object", call. = FALSE)
+  }
+  if ("diagnostic" %in% names(sup)) {
+    sup <- sup[as.character(sup$diagnostic) == "policy", , drop = FALSE]
+  }
+  if (!nrow(sup)) {
+    stop("no policy-level support rows available to plot", call. = FALSE)
+  }
+
+  pol_tab <- if (is.data.frame(x$policies)) x$policies else data.frame(stringsAsFactors = FALSE)
+  pol_order <- if (nrow(pol_tab) && "policy_name" %in% names(pol_tab)) {
+    as.character(pol_tab$policy_name)
+  } else {
+    unique(as.character(sup$policy_name))
+  }
+  if (!is.null(policy)) {
+    policy <- as.character(policy)
+    missing_pol <- setdiff(policy, pol_order)
+    if (length(missing_pol)) {
+      stop("policy not found in positivity audit: ", paste(missing_pol, collapse = ", "), call. = FALSE)
+    }
+    pol_order <- policy
+    sup <- sup[as.character(sup$policy_name) %in% pol_order, , drop = FALSE]
+  }
+  if (!length(pol_order) || !nrow(sup)) {
+    stop("no matching policies available to plot", call. = FALSE)
+  }
+
+  exp_col <- if (identical(metric, "cluster_ess_ratio")) "exposure_cluster_ess_ratio" else "exposure_ess_ratio"
+  ret_col <- if (identical(metric, "cluster_ess_ratio")) "retention_cluster_ess_ratio" else "retention_ess_ratio"
+  if (!exp_col %in% names(sup)) {
+    stop("column '", exp_col, "' not found in positivity support table", call. = FALSE)
+  }
+  exp_vals_all <- as.numeric(sup[[exp_col]])
+  if (!any(is.finite(exp_vals_all))) {
+    stop("no finite ", metric, " values available to plot", call. = FALSE)
+  }
+  has_ret <- isTRUE(show_retention) && ret_col %in% names(sup) &&
+    any(is.finite(as.numeric(sup[[ret_col]])))
+
+  occs <- sort(unique(as.integer(sup$occasion)))
+  n_pol <- length(pol_order)
+  pal <- .margotrs_plot_palette()
+  cols <- rep_len(c("#111111", "#555555", "#888888"), n_pol)
+  ltys <- rep_len(c(1L, 2L, 4L), n_pol)
+  pchs_exp <- rep_len(c(19L, 15L, 17L), n_pol)
+  pchs_ret <- rep_len(c(21L, 22L, 24L), n_pol)
+
+  blocked_pols <- as.character(x$status$blocking_policies)
+  if (nrow(pol_tab) && all(c("policy_name", "blocking_reasons") %in% names(pol_tab))) {
+    br <- as.character(pol_tab$blocking_reasons)
+    blocked_pols <- union(blocked_pols, as.character(pol_tab$policy_name)[!is.na(br) & nzchar(br)])
+  }
+  blocked_pols <- intersect(blocked_pols, pol_order)
+
+  if (is.null(xlab)) xlab <- "Exposure occasion"
+  if (is.null(ylab)) {
+    ylab <- if (identical(metric, "cluster_ess_ratio")) {
+      "Cluster ESS / baseline clusters"
+    } else {
+      "Effective sample size / N"
+    }
+  }
+  if (is.null(main)) {
+    main <- if (n_pol == 1L) paste0("Positivity support: ", pol_order) else "Positivity support across occasions"
+  }
+
+  xlim <- if (length(occs) == 1L) c(occs[[1L]] - 0.4, occs[[1L]] + 0.4) else range(occs)
+  if (is.null(ylim)) {
+    all_y <- c(exp_vals_all, if (has_ret) as.numeric(sup[[ret_col]]))
+    ylim <- .margotrs_prob_ylim(all_y)
+  }
+
+  op <- graphics::par(mar = c(4.6, 4.8, 4.0, 1.4), tcl = -0.25)
+  on.exit(graphics::par(op), add = TRUE)
+
+  graphics::plot(
+    NA, NA, xlim = xlim, ylim = ylim, xaxt = "n",
+    xlab = xlab, ylab = ylab, main = main,
+    bty = "l", las = 1L, ...
+  )
+  graphics::axis(1L, at = occs, labels = occs)
+  graphics::abline(h = 1.0, col = "#DDDDDD", lty = 3L, lwd = 0.7)
+
+  for (i in seq_len(n_pol)) {
+    nm <- pol_order[[i]]
+    sub <- sup[as.character(sup$policy_name) == nm, , drop = FALSE]
+    sub <- sub[match(occs, as.integer(sub$occasion)), , drop = FALSE]
+    ye <- as.numeric(sub[[exp_col]])
+    is_blk <- nm %in% blocked_pols
+
+    if (sum(is.finite(ye)) >= 2L) {
+      graphics::lines(occs, ye, col = cols[[i]], lty = ltys[[i]], lwd = 1.7)
+    }
+    if (any(is.finite(ye))) {
+      if (is_blk) {
+        graphics::points(occs, ye, pch = 4L, col = cols[[i]], cex = 1.05, lwd = 1.4)
+      } else {
+        graphics::points(occs, ye, pch = pchs_exp[[i]], col = cols[[i]], cex = 0.95)
+      }
+    }
+    if (has_ret) {
+      yr <- as.numeric(sub[[ret_col]])
+      if (sum(is.finite(yr)) >= 2L) {
+        graphics::lines(occs, yr, col = cols[[i]], lty = 3L, lwd = 1.1)
+      }
+      if (any(is.finite(yr))) {
+        if (is_blk) {
+          graphics::points(occs, yr, pch = 4L, col = cols[[i]], cex = 0.95, lwd = 1.3)
+        } else {
+          graphics::points(occs, yr, pch = pchs_ret[[i]], col = cols[[i]], bg = "white", cex = 0.95)
+        }
+      }
+    }
+  }
+
+  leg_labels <- pol_order
+  leg_cols <- cols
+  leg_ltys <- ltys
+  leg_pchs <- ifelse(pol_order %in% blocked_pols, 4L, pchs_exp)
+  leg_bgs <- rep(NA, n_pol)
+  if (has_ret) {
+    leg_labels <- c(leg_labels, "filled: exposure-only", "hollow: + retention")
+    leg_cols <- c(leg_cols, pal$primary, pal$primary)
+    leg_ltys <- c(leg_ltys, 1L, 3L)
+    leg_pchs <- c(leg_pchs, 19L, 21L)
+    leg_bgs <- c(leg_bgs, pal$primary, "white")
+  }
+  graphics::legend(
+    "topright", legend = leg_labels, col = leg_cols, lty = leg_ltys,
+    pch = leg_pchs, pt.bg = leg_bgs, lwd = 1.4, bty = "n", cex = 0.80
+  )
+
+  # Compact subtitle summarizing sample size and policy-level capped ESS / contrast leverage
+  notes <- character(0)
+  s_df <- x$diagnostics$summary
+  if (is.data.frame(s_df) && nrow(s_df) >= 1L && is.finite(s_df$n_participants[[1L]])) {
+    u_txt <- if ("independent_units" %in% names(s_df) && is.finite(s_df$independent_units[[1L]])) {
+      sprintf(" (units = %d)", as.integer(s_df$independent_units[[1L]]))
+    } else ""
+    notes <- c(notes, sprintf("n = %d%s", as.integer(s_df$n_participants[[1L]]), u_txt))
+  }
+  if (nrow(pol_tab) && "policy_name" %in% names(pol_tab) && n_pol <= 3L) {
+    for (nm in pol_order) {
+      row_i <- pol_tab[as.character(pol_tab$policy_name) == nm, , drop = FALSE]
+      if (!nrow(row_i)) next
+      bits <- character(0)
+      if ("capped_ess" %in% names(row_i) && is.finite(as.numeric(row_i$capped_ess[[1L]]))) {
+        bits <- c(bits, sprintf("capped ESS %.0f", as.numeric(row_i$capped_ess[[1L]])))
+      }
+      nv_col <- if ("paired_n_var" %in% names(row_i)) "paired_n_var" else NULL
+      if (!is.null(nv_col) && is.finite(as.numeric(row_i[[nv_col]][[1L]]))) {
+        bits <- c(bits, sprintf("N_var %.1f", as.numeric(row_i[[nv_col]][[1L]])))
+      }
+      top_col <- if ("paired_top_1pct_d2_share" %in% names(row_i)) "paired_top_1pct_d2_share" else NULL
+      if (!is.null(top_col) && is.finite(as.numeric(row_i[[top_col]][[1L]]))) {
+        bits <- c(bits, sprintf("top 1%% %.0f%%", 100 * as.numeric(row_i[[top_col]][[1L]])))
+      }
+      if (length(bits)) notes <- c(notes, paste0(nm, ": ", paste(bits, collapse = ", ")))
+    }
+  }
+  if (length(blocked_pols)) notes <- c(notes, "x: blocked policy")
+  .margotrs_plot_caption(notes, pal)
   invisible(x)
 }

@@ -559,7 +559,8 @@ plot.margotrs_lmtp_survival_fit <- function(
 #'   present in the audit (default `TRUE`).
 #' @param main Optional plot title.
 #' @param xlab,ylab Optional axis labels.
-#' @param ylim Optional length-2 numeric y-axis limits (default `c(0, 1)`).
+#' @param ylim Optional length-2 numeric y-axis limits (default `NULL`, spanning
+#'   `0` to at least `1` and extending when observed ESS ratios exceed `1`).
 #' @param ... Additional graphical arguments passed to [graphics::plot()].
 #' @return Invisibly returns `x`.
 #' @examples
@@ -579,7 +580,7 @@ plot.margotrs_positivity <- function(
   main = NULL,
   xlab = NULL,
   ylab = NULL,
-  ylim = c(0, 1),
+  ylim = NULL,
   ...
 ) {
   metric <- match.arg(metric)
@@ -645,29 +646,36 @@ plot.margotrs_positivity <- function(
   if (is.null(xlab)) xlab <- "Exposure occasion"
   if (is.null(ylab)) {
     ylab <- if (identical(metric, "cluster_ess_ratio")) {
-      "Cluster ESS / baseline clusters"
+      "Cluster ESS / baseline cluster ESS"
     } else {
-      "Effective sample size / N"
+      "ESS / baseline ESS"
     }
   }
   if (is.null(main)) {
     main <- if (n_pol == 1L) paste0("Positivity support: ", pol_order) else "Positivity support across occasions"
   }
 
-  # Slight horizontal offset separates exposure-only and retention-adjusted markers when values coincide.
-  dx <- if (has_ret) 0.025 * max(1.0, diff(range(occs))) else 0.0
+  # Keep connecting lines centred on integer occasions and apply a small bounded
+  # horizontal offset to points only when retention overlays are drawn.
+  min_step <- if (length(occs) >= 2L) min(diff(occs)) else 1.0
+  dx <- if (has_ret) min(0.16 * min_step, 0.015 * max(1.0, diff(range(occs)))) else 0.0
   xlim <- if (length(occs) == 1L) {
     c(occs[[1L]] - 0.4, occs[[1L]] + 0.4)
   } else {
-    c(min(occs) - 2.0 * dx, max(occs) + 2.0 * dx)
+    x_pad <- max(2.0 * dx, 0.03 * diff(range(occs)))
+    c(min(occs) - x_pad, max(occs) + x_pad)
   }
-  user_ylim <- !missing(ylim) && !is.null(ylim)
-  if (is.null(ylim)) {
+  user_ylim <- !is.null(ylim)
+  if (!user_ylim) {
     all_y <- c(exp_vals_all, if (has_ret) as.numeric(sup[[ret_col]]))
-    ylim <- .margotrs_prob_ylim(all_y)
+    all_y <- all_y[is.finite(all_y)]
+    y_upper <- max(1.0, max(all_y))
+    y_axis_top <- if (y_upper > 1.0) max(pretty(c(0.0, y_upper))) else 1.0
+    ylim <- c(0.0, y_axis_top)
   }
-  # Reserve clean headroom above y = 1.0 for the policy legend when using the default [0, 1] scale.
-  headroom <- if (!user_ylim && ylim[[2L]] <= 1.0) 0.11 * min(n_pol, 4L) + 0.06 else 0.0
+  # Reserve modest headroom above the data axis for the policy legend when using default limits.
+  y_span <- max(1e-6, diff(ylim))
+  headroom <- if (!user_ylim) y_span * (0.065 * min(n_pol, 4L) + 0.05) else 0.0
   ylim_plot <- c(ylim[[1L]], ylim[[2L]] + headroom)
 
   op <- graphics::par(mar = c(4.6, 4.8, 3.8, 1.4), tcl = -0.25)
@@ -676,12 +684,12 @@ plot.margotrs_positivity <- function(
   graphics::plot(
     NA, NA, xlim = xlim, ylim = ylim_plot, xaxt = "n", yaxt = "n",
     xlab = xlab, ylab = ylab, main = main,
-    bty = "l", ...
+    bty = "n", ...
   )
-  graphics::axis(1L, at = occs, labels = occs)
+  graphics::axis(1L, at = occs, labels = occs, lwd = 0.7, col = pal$primary)
   y_ticks <- pretty(ylim)
   y_ticks <- y_ticks[y_ticks >= ylim[[1L]] - 1e-9 & y_ticks <= ylim[[2L]] + 1e-9]
-  graphics::axis(2L, at = y_ticks, las = 1L)
+  graphics::axis(2L, at = y_ticks, las = 1L, lwd = 0.7, col = pal$primary)
   graphics::abline(h = 1.0, col = "#DDDDDD", lty = 3L, lwd = 0.7)
 
   for (i in seq_len(n_pol)) {
@@ -695,7 +703,7 @@ plot.margotrs_positivity <- function(
       yr <- as.numeric(sub[[ret_col]])
       xr <- occs + dx
       if (sum(is.finite(yr)) >= 2L) {
-        graphics::lines(xr, yr, col = cols[[i]], lty = 3L, lwd = 1.0)
+        graphics::lines(occs, yr, col = cols[[i]], lty = 3L, lwd = 1.0)
       }
       if (any(is.finite(yr))) {
         if (is_blk) {
@@ -707,7 +715,7 @@ plot.margotrs_positivity <- function(
     }
     xe <- occs - dx
     if (sum(is.finite(ye)) >= 2L) {
-      graphics::lines(xe, ye, col = cols[[i]], lty = ltys[[i]], lwd = 1.7)
+      graphics::lines(occs, ye, col = cols[[i]], lty = ltys[[i]], lwd = 1.7)
     }
     if (any(is.finite(ye))) {
       if (is_blk) {

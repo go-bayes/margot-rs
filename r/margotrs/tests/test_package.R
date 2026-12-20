@@ -3299,6 +3299,10 @@ test_simultaneous_bands_and_plots <- function() {
   stopifnot(identical(plot(pos_multi, metric = "cluster_ess_ratio"), pos_multi))
   stopifnot(identical(plot(pos_blk), pos_blk))
   stopifnot(identical(plot(pos_1w), pos_1w))
+  pos_gt1 <- pos_multi
+  pos_gt1$diagnostics$support$exposure_ess_ratio[[1L]] <- 1.25
+  stopifnot(identical(plot(pos_gt1, policy = "shift_up"), pos_gt1))
+  stopifnot(graphics::par("usr")[[4L]] > 1.4)
   expect_error(plot(pos_1w, metric = "cluster_ess_ratio"), "no finite cluster_ess_ratio")
   expect_error(plot(pos_multi, policy = "missing_pol"), "policy not found")
   expect_error(plot(sf_p, estimand = "rmst", projected = TRUE), "projected")

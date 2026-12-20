@@ -12,7 +12,7 @@
   main = NULL,
   xlab = NULL,
   ylab = NULL,
-  ylim = c(0, 1),
+  ylim = NULL,
   ...
 )
 }
@@ -32,7 +32,8 @@ present in the audit (default \code{TRUE}).}
 
 \item{xlab, ylab}{Optional axis labels.}
 
-\item{ylim}{Optional length-2 numeric y-axis limits (default \code{c(0, 1)}).}
+\item{ylim}{Optional length-2 numeric y-axis limits (default \code{NULL}, spanning
+\code{0} to at least \code{1} and extending when observed ESS ratios exceed \code{1}).}
 
 \item{...}{Additional graphical arguments passed to \code{\link[graphics:plot]{graphics::plot()}}.}
 }

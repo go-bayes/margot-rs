@@ -3316,8 +3316,8 @@ test_simultaneous_bands_and_plots <- function() {
       s1
     }))
     stopifnot(identical(plot(pos_4), pos_4))
-    leg4 <- graphics::legend("topleft", legend = pos_4$policies$policy_name, lwd = 1.5, pch = 19L, cex = 0.78, bty = "n", plot = FALSE)
-    stopifnot(min(leg4$text$y) - graphics::strheight("M", cex = 0.78) / 2 > 1.0)
+    leg4 <- graphics::legend("topleft", legend = pos_4$policies$policy_name, lwd = 1.6, pch = 21L, cex = 0.80, bty = "n", plot = FALSE)
+    stopifnot(min(leg4$text$y) - graphics::strheight("M", cex = 0.80) / 2 > 1.0)
   })
   expect_error(plot(pos_1w, metric = "cluster_ess_ratio"), "no finite cluster_ess_ratio")
   expect_error(plot(pos_multi, policy = "missing_pol"), "policy not found")

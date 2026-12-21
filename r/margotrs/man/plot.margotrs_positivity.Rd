@@ -41,13 +41,14 @@ present in the audit (default \code{TRUE}).}
 Invisibly returns \code{x}.
 }
 \description{
-Draws a minimal monochrome base-R plot of effective sample size (ESS) ratio
+Draws a minimal base-R plot of effective sample size (ESS) ratio
 across exposure occasions for each candidate policy in a
 \code{"margotrs_positivity"} object returned by \code{\link[=margotrs_lmtp_positivity]{margotrs_lmtp_positivity()}}.
 Solid filled points show exposure-only ESS ratios, hollow points show
 retention-adjusted ESS ratios when available, and \code{x} marks policies with
-blocking support failures. Restores modified graphical parameters on exit
-and uses zero third-party plotting dependencies.
+blocking support failures. Uses a colourblind-safe policy palette backed by
+redundant shape and line-type distinctions, restores modified graphical
+parameters on exit, and uses zero third-party plotting dependencies.
 }
 \examples{
 \donttest{

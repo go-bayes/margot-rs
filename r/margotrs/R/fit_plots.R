@@ -1,31 +1,57 @@
 # Base-R diagnostic plot methods for LMTP and discrete-time survival fit objects.
 # Uses only base graphics and grDevices (zero third-party plotting dependencies)
-# in a unified minimal monochrome (Tufte) visual grammar shared with heterogeneity plots.
+# with a unified colourblind-safe policy palette on neutral ink scaffolding.
 
 .margotrs_fit_inks <- function(n) {
-  rep_len(c("#111111", "#444444", "#111111", "#444444", "#111111", "#444444"), n)
+  rep_len(.margotrs_plot_palette()$series, n)
 }
 
 .margotrs_plot_caption <- function(notes, pal) {
   if (length(notes)) {
-    graphics::mtext(paste(notes, collapse = " | "), side = 3L, line = 0.35, cex = 0.76, col = pal$muted)
+    graphics::mtext(paste(notes, collapse = " | "), side = 3L, line = 0.45, adj = 0, cex = 0.80, col = pal$muted)
   }
   invisible(NULL)
 }
 
-.margotrs_draw_ci_point <- function(est, lo, hi, y, col, pch = 19L, ci_avail = TRUE,
-                                    show_ci = TRUE, approx = FALSE, lwd = 1.8, cex = 1.0) {
+.margotrs_plot_header <- function(main, notes, pal) {
+  if (!is.null(main) && nzchar(main)) {
+    graphics::mtext(main, side = 3L, line = 1.65, adj = 0, font = 2L, cex = 1.05, col = pal$primary)
+  }
+  .margotrs_plot_caption(notes, pal)
+  invisible(NULL)
+}
+
+.margotrs_draw_ci_point <- function(est, lo, hi, y, col, pch = 21L, ci_avail = TRUE,
+                                    show_ci = TRUE, approx = FALSE,
+                                    band_lo = NA_real_, band_hi = NA_real_,
+                                    show_band = FALSE, band_col = col,
+                                    lwd = 2.2, cex = 1.65, cap_in = 0.055) {
+  # Draw optional simultaneous band as uncapped outer hairline tails so nothing bleeds through dashed CIs.
+  has_b <- isTRUE(show_band) && is.finite(band_lo) && is.finite(band_hi)
+  draw_ci <- isTRUE(ci_avail) && isTRUE(show_ci) && is.finite(lo) && is.finite(hi)
+  if (has_b) {
+    if (draw_ci) {
+      if (band_lo < lo) graphics::segments(band_lo, y, lo, y, col = band_col, lwd = 0.9, lend = 1L)
+      if (band_hi > hi) graphics::segments(hi, y, band_hi, y, col = band_col, lwd = 0.9, lend = 1L)
+    } else {
+      graphics::segments(band_lo, y, band_hi, y, col = band_col, lwd = 0.9, lend = 1L)
+    }
+  }
   if (isTRUE(ci_avail)) {
-    if (isTRUE(show_ci)) {
-      graphics::segments(lo, y, hi, y, col = col, lwd = lwd, lty = if (isTRUE(approx)) 2L else 1L)
+    if (draw_ci) {
+      cap <- graphics::yinch(cap_in)
+      graphics::segments(lo, y, hi, y, col = col, lwd = lwd, lty = if (isTRUE(approx)) 2L else 1L, lend = 1L)
+      graphics::segments(c(lo, hi), y - cap, c(lo, hi), y + cap, col = col, lwd = lwd, lend = 1L)
     }
     if (isTRUE(approx)) {
-      graphics::points(est, y, pch = 21L, col = col, bg = "white", cex = cex)
+      graphics::points(est, y, pch = pch, col = col, bg = "white", cex = cex, lwd = 1.9)
     } else {
-      graphics::points(est, y, pch = pch, col = col, cex = cex)
+      # Crisp white halo separates the filled point estimate cleanly from its interval bar.
+      graphics::points(est, y, pch = pch, col = "white", bg = "white", cex = cex + 0.40)
+      graphics::points(est, y, pch = pch, col = col, bg = col, cex = cex, lwd = 1.2)
     }
   } else {
-    graphics::points(est, y, pch = 4L, col = col, cex = cex, lwd = 1.3)
+    graphics::points(est, y, pch = 4L, col = col, cex = 1.35, lwd = 1.8)
   }
   invisible(NULL)
 }
@@ -139,10 +165,10 @@ plot.margotrs_fit <- function(
   n_pol <- length(pols)
   cols <- .margotrs_fit_inks(n_pol)
   pal <- .margotrs_plot_palette()
-  pchs <- rep_len(c(19L, 15L, 17L, 18L, 8L, 3L), n_pol)
+  pchs <- rep_len(c(21L, 22L, 24L, 23L, 25L), n_pol)
 
   # Top-to-bottom within-outcome dodging matches legend order left-to-right.
-  offsets <- if (n_pol == 1L) 0.0 else seq(0.20, -0.20, length.out = n_pol)
+  offsets <- if (n_pol == 1L) 0.0 else seq(0.24, -0.24, length.out = n_pol)
   y_pos <- match(as.character(df$outcome), outcomes) + offsets[match(as.character(df$policy), pols)]
   st_vec <- if ("interval_status" %in% names(df)) as.character(df$interval_status) else rep("nominal", nrow(df))
   st_vec[is.na(st_vec)] <- "nominal"
@@ -199,21 +225,24 @@ plot.margotrs_fit <- function(
     list(
       x = NA, y = NA,
       xlim = xlim, ylim = c(0.45, n_out + top_pad),
-      xlab = xlab, ylab = "", main = main,
+      xlab = xlab, ylab = "", main = "",
       xaxt = "n", yaxt = "n", bty = "n"
     ),
     if (isTRUE(use_log_x) && !("log" %in% names(dots))) list(log = "x") else list(),
     dots
   )
   do.call(graphics::plot, plot_args)
-  graphics::axis(1L, lwd = 0.7, col = pal$primary)
+  graphics::axis(1L, lwd = 0.75, col = pal$primary)
+  # Subtle row guides help the eye track outcome labels across to their estimates.
+  graphics::abline(h = seq_len(n_out), col = pal$guide, lwd = 0.75)
   if (isTRUE(show_zero) && is.finite(ref_val)) {
-    graphics::abline(v = ref_val, col = pal$ref, lty = 1L, lwd = 0.6)
+    graphics::abline(v = ref_val, col = pal$ref, lty = 1L, lwd = 0.85)
   }
   graphics::axis(2L, at = seq_len(n_out), labels = outcomes, las = 1L, tick = FALSE, lwd = 0)
 
   has_approx <- any(ci_avail & st_vec == "approximate_binding_trim")
   has_unavail <- any(!ci_avail)
+  pt_cex <- if (n_pol == 1L) 1.65 else 1.45
   for (i in seq_len(nrow(df))) {
     p_idx <- match(as.character(df$policy[[i]]), pols)
     .margotrs_draw_ci_point(
@@ -221,13 +250,13 @@ plot.margotrs_fit <- function(
       y = y_pos[[i]], col = cols[[p_idx]], pch = pchs[[p_idx]],
       ci_avail = ci_avail[[i]], show_ci = TRUE,
       approx = identical(st_vec[[i]], "approximate_binding_trim"),
-      lwd = 1.8, cex = 1.0
+      lwd = 2.2, cex = pt_cex
     )
   }
 
   if (n_pol > 1L) {
     graphics::legend(
-      "top", legend = pols, col = cols, pch = pchs, lwd = 1.8,
+      "top", legend = pols, col = cols, pch = pchs, pt.bg = cols, pt.cex = 1.25, lwd = 2.0,
       horiz = TRUE, bty = "n", cex = 0.82
     )
   }
@@ -246,7 +275,7 @@ plot.margotrs_fit <- function(
     if (has_unavail) "x: interval unavailable",
     if (n_dropped > 0L) sprintf("%d non-finite row(s) omitted", n_dropped)
   )
-  .margotrs_plot_caption(notes, pal)
+  .margotrs_plot_header(main, notes, pal)
   invisible(x)
 }
 
@@ -323,7 +352,7 @@ plot.margotrs_lmtp_survival_fit <- function(
   }
 
   pal <- .margotrs_plot_palette()
-  ref_col <- pal$secondary
+  ref_col <- pal$reference
   pol_lbl <- as.character(.margotrs_or(x$metadata$policy, if (paired) "shift" else "policy"))
   ref_lbl <- as.character(.margotrs_or(x$metadata$reference, if (paired) "natural" else NA_character_))
 
@@ -354,23 +383,24 @@ plot.margotrs_lmtp_survival_fit <- function(
       )
       graphics::plot(
         NA, NA, xlim = x_lim, ylim = c(0.5, nrow(rows) + 0.5),
-        xlab = panel_xlab, ylab = "", main = panel_main,
+        xlab = panel_xlab, ylab = "", main = "",
         xaxt = "n", yaxt = "n", bty = "n", ...
       )
-      graphics::axis(1L, lwd = 0.7, col = pal$primary)
+      graphics::axis(1L, lwd = 0.75, col = pal$primary)
+      graphics::abline(h = seq_len(nrow(rows)), col = pal$guide, lwd = 0.75)
       if (isTRUE(null_zero) && isTRUE(show_zero)) {
-        graphics::abline(v = 0.0, col = pal$ref, lty = 1L, lwd = 0.6)
+        graphics::abline(v = 0.0, col = pal$ref, lty = 1L, lwd = 0.85)
       }
       graphics::axis(2L, at = seq_len(nrow(rows)), labels = labels, las = 1L, tick = FALSE, lwd = 0)
       for (i in seq_len(nrow(rows))) {
         .margotrs_draw_ci_point(
           est = rows$estimate[[i]], lo = rows$ci_low[[i]], hi = rows$ci_high[[i]],
-          y = i, col = cols[[i]], pch = 19L,
+          y = i, col = cols[[i]], pch = if (identical(cols[[i]], ref_col)) 22L else 21L,
           ci_avail = ci_avail[[i]], show_ci = show_ci, approx = is_approx,
-          lwd = 2.0, cex = 1.05
+          lwd = 2.2, cex = 1.50
         )
       }
-      .margotrs_plot_caption(note_parts, pal)
+      .margotrs_plot_header(panel_main, note_parts, pal)
     }
 
     if (paired) {
@@ -379,7 +409,7 @@ plot.margotrs_lmtp_survival_fit <- function(
       op <- graphics::par(mfrow = c(1L, 2L), mar = c(4.6, 5.8, 3.6, 1.2))
       on.exit(graphics::par(op), add = TRUE)
       arm_lbls <- ifelse(grepl("_shifted$", arm_rows$summary), pol_lbl, ref_lbl)
-      arm_cols <- ifelse(grepl("_shifted$", arm_rows$summary), pal$primary, ref_col)
+      arm_cols <- ifelse(grepl("_shifted$", arm_rows$summary), pal$data, ref_col)
       draw_rt_panel(
         arm_rows, arm_lbls, arm_cols,
         paste0(lbl_upper, ci_suffix),
@@ -387,7 +417,7 @@ plot.margotrs_lmtp_survival_fit <- function(
       )
       if (nrow(diff_row) == 1L) {
         draw_rt_panel(
-          diff_row, "Difference", pal$primary,
+          diff_row, "Difference", pal$data,
           paste0(lbl_upper, " contrast", ci_suffix),
           paste0(pol_lbl, " - ", ref_lbl),
           null_zero = TRUE
@@ -397,7 +427,7 @@ plot.margotrs_lmtp_survival_fit <- function(
       op <- graphics::par(mar = c(4.6, 6.2, 3.6, 1.4))
       on.exit(graphics::par(op), add = TRUE)
       draw_rt_panel(
-        sub, pol_lbl, pal$primary,
+        sub, pol_lbl, pal$data,
         paste0(lbl_upper, ci_suffix),
         .margotrs_or(main, paste0(lbl_upper, ": ", pol_lbl))
       )
@@ -446,21 +476,23 @@ plot.margotrs_lmtp_survival_fit <- function(
         include = if (isTRUE(show_zero)) 0.0 else numeric(0)
       )
     }
+    diff_main <- .margotrs_or(main, paste0("Risk difference: ", pol_lbl, " - ", ref_lbl))
     graphics::plot(
       x_vals, yv, type = "n", ylim = ylim, xaxt = "n",
       xlab = xlab,
       ylab = .margotrs_or(ylab, "Cumulative incidence difference"),
-      main = .margotrs_or(main, paste0("Risk difference: ", pol_lbl, " - ", ref_lbl)),
+      main = "",
       bty = "l", las = 1L, ...
     )
     graphics::axis(1L, at = x_vals, labels = x_vals)
-    if (isTRUE(show_zero)) graphics::abline(h = 0.0, col = pal$ref, lty = 1L, lwd = 0.6)
+    if (isTRUE(show_zero)) graphics::abline(h = 0.0, col = pal$ref, lty = 1L, lwd = 0.85)
     if (draw_ci) {
-      .margotrs_draw_curve_ribbon(x_vals, sub$ci_low, sub$ci_high, pal$ci_fill, pal$primary, approx = is_approx)
+      .margotrs_draw_curve_ribbon(x_vals, sub$ci_low, sub$ci_high, pal$ci_fill, pal$data, approx = is_approx)
     }
-    graphics::lines(x_vals, yv, col = pal$primary, lwd = 1.6)
-    graphics::points(x_vals, yv, pch = if (is_approx) 21L else 19L, col = pal$primary, bg = "white", cex = 0.90)
-    .margotrs_plot_caption(note_parts, pal)
+    graphics::lines(x_vals, yv, col = pal$data, lwd = 2.0)
+    graphics::points(x_vals, yv, pch = 21L, col = if (is_approx) pal$data else "white",
+                     bg = if (is_approx) "white" else pal$data, cex = 1.25, lwd = if (is_approx) 1.7 else 1.1)
+    .margotrs_plot_header(diff_main, note_parts, pal)
     return(invisible(x))
   }
 
@@ -475,18 +507,18 @@ plot.margotrs_lmtp_survival_fit <- function(
     list(
       list(
         df = est_df[est_df$estimand == paste0(base_est, "_reference"), , drop = FALSE],
-        label = ref_lbl, col = ref_col, fill = NULL, outline_only = TRUE, lty = 1L, pch = 21L, lwd = 1.3
+        label = ref_lbl, col = ref_col, fill = NULL, outline_only = TRUE, lty = 1L, pch = 22L, lwd = 1.5
       ),
       list(
         df = est_df[est_df$estimand == paste0(base_est, "_shifted"), , drop = FALSE],
-        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, outline_only = FALSE, lty = 1L, pch = 19L, lwd = 1.8
+        label = pol_lbl, col = pal$data, fill = pal$ci_fill, outline_only = FALSE, lty = 1L, pch = 21L, lwd = 2.0
       )
     )
   } else {
     list(
       list(
         df = est_df[est_df$estimand == base_est, , drop = FALSE],
-        label = pol_lbl, col = pal$primary, fill = pal$ci_fill, outline_only = FALSE, lty = 1L, pch = 19L, lwd = 1.8
+        label = pol_lbl, col = pal$data, fill = pal$ci_fill, outline_only = FALSE, lty = 1L, pch = 21L, lwd = 2.0
       )
     )
   }
@@ -512,9 +544,10 @@ plot.margotrs_lmtp_survival_fit <- function(
   } else {
     paste0(pretty_est, ": ", pol_lbl)
   }
+  curve_main <- .margotrs_or(main, default_main)
   graphics::plot(
     x_vals, curves[[length(curves)]]$y, type = "n", ylim = ylim, xaxt = "n",
-    xlab = xlab, ylab = ylab, main = .margotrs_or(main, default_main),
+    xlab = xlab, ylab = ylab, main = "",
     bty = "l", las = 1L, ...
   )
   graphics::axis(1L, at = x_vals, labels = x_vals)
@@ -526,29 +559,38 @@ plot.margotrs_lmtp_survival_fit <- function(
   }
   for (crv in curves) {
     graphics::lines(x_vals, crv$y, col = crv$col, lwd = crv$lwd, lty = crv$lty)
-    graphics::points(x_vals, crv$y, pch = crv$pch, col = crv$col, bg = "white", cex = 0.90)
+  }
+  for (crv in curves) {
+    if (is_approx) {
+      graphics::points(x_vals, crv$y, pch = crv$pch, col = crv$col, bg = "white", cex = 1.15, lwd = 1.6)
+    } else {
+      graphics::points(x_vals, crv$y, pch = crv$pch, col = "white", bg = "white", cex = 1.35)
+      graphics::points(x_vals, crv$y, pch = crv$pch, col = crv$col, bg = crv$col, cex = 1.12, lwd = 1.1)
+    }
   }
   if (paired) {
     leg_pos <- if (identical(estimand, "cumulative_incidence")) "topleft" else "bottomleft"
     graphics::legend(
       leg_pos, legend = c(pol_lbl, ref_lbl),
-      col = c(pal$primary, ref_col), lty = c(1L, 1L), pch = c(19L, 21L), pt.bg = c(pal$primary, "white"),
-      lwd = c(1.8, 1.3), bty = "n", cex = 0.84
+      col = c(pal$data, ref_col), lty = c(1L, 1L), pch = c(21L, 22L),
+      pt.bg = if (is_approx) c("white", "white") else c(pal$data, ref_col),
+      pt.cex = 1.12, lwd = c(2.0, 1.5), bty = "n", cex = 0.84
     )
   }
-  .margotrs_plot_caption(note_parts, pal)
+  .margotrs_plot_header(curve_main, note_parts, pal)
   invisible(x)
 }
 
 #' Diagnostic support plot for an outcome-free LMTP positivity audit
 #'
-#' Draws a minimal monochrome base-R plot of effective sample size (ESS) ratio
+#' Draws a minimal base-R plot of effective sample size (ESS) ratio
 #' across exposure occasions for each candidate policy in a
 #' `"margotrs_positivity"` object returned by [margotrs_lmtp_positivity()].
 #' Solid filled points show exposure-only ESS ratios, hollow points show
 #' retention-adjusted ESS ratios when available, and `x` marks policies with
-#' blocking support failures. Restores modified graphical parameters on exit
-#' and uses zero third-party plotting dependencies.
+#' blocking support failures. Uses a colourblind-safe policy palette backed by
+#' redundant shape and line-type distinctions, restores modified graphical
+#' parameters on exit, and uses zero third-party plotting dependencies.
 #'
 #' @param x A `"margotrs_positivity"` object.
 #' @param policy Optional character vector of policy names to include.
@@ -631,10 +673,10 @@ plot.margotrs_positivity <- function(
   occs <- sort(unique(as.integer(sup$occasion)))
   n_pol <- length(pol_order)
   pal <- .margotrs_plot_palette()
-  cols <- rep_len(c("#111111", "#555555", "#111111", "#555555", "#111111", "#555555"), n_pol)
+  cols <- .margotrs_fit_inks(n_pol)
   ltys <- rep_len(c(1L, 2L, 4L, 1L, 2L, 4L), n_pol)
-  pchs_exp <- rep_len(c(19L, 15L, 17L, 18L, 8L, 3L), n_pol)
-  pchs_ret <- rep_len(c(21L, 22L, 24L, 23L, 1L, 0L), n_pol)
+  # Matching fillable shapes keep filled (exposure) and hollow (retention) markers paired and crisp.
+  pchs <- rep_len(c(21L, 22L, 24L, 23L, 25L), n_pol)
 
   blocked_pols <- as.character(x$status$blocking_policies)
   if (nrow(pol_tab) && all(c("policy_name", "blocking_reasons") %in% names(pol_tab))) {
@@ -658,11 +700,11 @@ plot.margotrs_positivity <- function(
   # Keep connecting lines centred on integer occasions and apply a small bounded
   # horizontal offset to points only when retention overlays are drawn.
   min_step <- if (length(occs) >= 2L) min(diff(occs)) else 1.0
-  dx <- if (has_ret) min(0.16 * min_step, 0.015 * max(1.0, diff(range(occs)))) else 0.0
+  dx <- if (has_ret) min(0.16 * min_step, 0.019 * max(1.0, diff(range(occs)))) else 0.0
   xlim <- if (length(occs) == 1L) {
     c(occs[[1L]] - 0.4, occs[[1L]] + 0.4)
   } else {
-    x_pad <- max(2.0 * dx, 0.03 * diff(range(occs)))
+    x_pad <- max(2.4 * dx, 0.04 * diff(range(occs)))
     c(min(occs) - x_pad, max(occs) + x_pad)
   }
   user_ylim <- !is.null(ylim)
@@ -683,7 +725,7 @@ plot.margotrs_positivity <- function(
     pin_h <- graphics::par("pin")[[2L]]
     csi <- graphics::par("csi")
     if (is.finite(pin_h) && pin_h > 0 && is.finite(csi) && csi > 0) {
-      leg_frac <- min(0.55, ((n_pol + 0.75) * csi * 0.78) / max(pin_h, 0.5))
+      leg_frac <- min(0.55, ((n_pol + 0.80) * csi * 0.80) / max(pin_h, 0.5))
       headroom <- y_span * leg_frac / (1.0 - leg_frac)
     } else {
       headroom <- y_span * (0.09 * min(n_pol, 4L) + 0.06)
@@ -693,45 +735,54 @@ plot.margotrs_positivity <- function(
 
   graphics::plot(
     NA, NA, xlim = xlim, ylim = ylim_plot, xaxt = "n", yaxt = "n",
-    xlab = xlab, ylab = ylab, main = main,
+    xlab = xlab, ylab = ylab, main = "",
     bty = "n", ...
   )
-  graphics::axis(1L, at = occs, labels = occs, lwd = 0.7, col = pal$primary)
+  graphics::axis(1L, at = occs, labels = occs, lwd = 0.75, col = pal$primary)
   y_ticks <- pretty(ylim)
   y_ticks <- y_ticks[y_ticks >= ylim[[1L]] - 1e-9 & y_ticks <= ylim[[2L]] + 1e-9]
-  graphics::axis(2L, at = y_ticks, las = 1L, lwd = 0.7, col = pal$primary)
-  graphics::abline(h = 1.0, col = "#DDDDDD", lty = 3L, lwd = 0.7)
+  graphics::axis(2L, at = y_ticks, las = 1L, lwd = 0.75, col = pal$primary)
+  guide_ticks <- y_ticks[y_ticks > ylim[[1L]] + 1e-9 & abs(y_ticks - 1.0) > 1e-9]
+  if (length(guide_ticks)) {
+    graphics::abline(h = guide_ticks, col = pal$guide, lwd = 0.65)
+  }
+  graphics::abline(h = 1.0, col = "#AAAAAA", lty = 3L, lwd = 0.9)
 
-  for (i in seq_len(n_pol)) {
+  # Draw exposure trajectories first, then paired markers on top (omitting a second
+  # retention stroke avoids doubled/ragged lines when retention closely tracks exposure).
+  series <- lapply(seq_len(n_pol), function(i) {
     nm <- pol_order[[i]]
     sub <- sup[as.character(sup$policy_name) == nm, , drop = FALSE]
     sub <- sub[match(occs, as.integer(sub$occasion)), , drop = FALSE]
-    ye <- as.numeric(sub[[exp_col]])
-    is_blk <- nm %in% blocked_pols
-
-    if (has_ret) {
-      yr <- as.numeric(sub[[ret_col]])
+    list(
+      ye = as.numeric(sub[[exp_col]]),
+      yr = if (has_ret) as.numeric(sub[[ret_col]]) else NULL,
+      is_blk = nm %in% blocked_pols
+    )
+  })
+  for (i in seq_len(n_pol)) {
+    si <- series[[i]]
+    if (sum(is.finite(si$ye)) >= 2L) {
+      graphics::lines(occs, si$ye, col = cols[[i]], lty = ltys[[i]], lwd = 2.1)
+    }
+  }
+  for (i in seq_len(n_pol)) {
+    si <- series[[i]]
+    if (has_ret && any(is.finite(si$yr))) {
       xr <- occs + dx
-      if (sum(is.finite(yr)) >= 2L) {
-        graphics::lines(occs, yr, col = cols[[i]], lty = 3L, lwd = 1.0)
-      }
-      if (any(is.finite(yr))) {
-        if (is_blk) {
-          graphics::points(xr, yr, pch = 4L, col = cols[[i]], cex = 0.90, lwd = 1.2)
-        } else {
-          graphics::points(xr, yr, pch = pchs_ret[[i]], col = cols[[i]], bg = "white", cex = 0.92)
-        }
-      }
-    }
-    xe <- occs - dx
-    if (sum(is.finite(ye)) >= 2L) {
-      graphics::lines(occs, ye, col = cols[[i]], lty = ltys[[i]], lwd = 1.7)
-    }
-    if (any(is.finite(ye))) {
-      if (is_blk) {
-        graphics::points(xe, ye, pch = 4L, col = cols[[i]], cex = 1.05, lwd = 1.4)
+      if (si$is_blk) {
+        graphics::points(xr, si$yr, pch = 4L, col = cols[[i]], cex = 1.15, lwd = 1.5)
       } else {
-        graphics::points(xe, ye, pch = pchs_exp[[i]], col = cols[[i]], cex = 0.95)
+        graphics::points(xr, si$yr, pch = pchs[[i]], col = cols[[i]], bg = "white", cex = 1.35, lwd = 1.8)
+      }
+    }
+    if (any(is.finite(si$ye))) {
+      xe <- occs - dx
+      if (si$is_blk) {
+        graphics::points(xe, si$ye, pch = 4L, col = cols[[i]], cex = 1.25, lwd = 1.7)
+      } else {
+        graphics::points(xe, si$ye, pch = pchs[[i]], col = "white", bg = "white", cex = 1.58)
+        graphics::points(xe, si$ye, pch = pchs[[i]], col = cols[[i]], bg = cols[[i]], cex = 1.35, lwd = 1.4)
       }
     }
   }
@@ -770,8 +821,9 @@ plot.margotrs_positivity <- function(
   leg_pos <- if (headroom > 0) "topleft" else "bottomleft"
   graphics::legend(
     leg_pos, legend = leg_labels, col = cols, lty = ltys,
-    pch = ifelse(pol_order %in% blocked_pols, 4L, pchs_exp),
-    lwd = 1.5, bty = "n", cex = 0.78
+    pch = ifelse(pol_order %in% blocked_pols, 4L, pchs),
+    pt.bg = cols, pt.cex = 1.25, pt.lwd = 1.4,
+    lwd = 2.0, seg.len = 2.8, bty = "n", cex = 0.80, xpd = NA
   )
 
   notes <- character(0)
@@ -784,6 +836,6 @@ plot.margotrs_positivity <- function(
   }
   if (has_ret) notes <- c(notes, "filled = exposure-only, hollow = + retention")
   if (length(blocked_pols)) notes <- c(notes, "x = blocked policy")
-  .margotrs_plot_caption(notes, pal)
+  .margotrs_plot_header(main, notes, pal)
   invisible(x)
 }

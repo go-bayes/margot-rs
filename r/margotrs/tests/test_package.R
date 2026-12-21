@@ -3295,6 +3295,7 @@ test_simultaneous_bands_and_plots <- function() {
   pos_blk <- mk_pos_fixture(1:3, TRUE, TRUE, TRUE)
   pos_1w <- mk_pos_fixture(1L, FALSE, FALSE, FALSE)
   stopifnot(identical(plot(pos_multi), pos_multi))
+  stopifnot(identical(plot(pos_multi, xlim = c(0.5, 3.5)), pos_multi))
   stopifnot(identical(plot(pos_multi, policy = "shift_up", show_retention = FALSE), pos_multi))
   stopifnot(identical(plot(pos_multi, metric = "cluster_ess_ratio"), pos_multi))
   stopifnot(identical(plot(pos_blk), pos_blk))

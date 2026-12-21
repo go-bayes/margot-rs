@@ -601,6 +601,7 @@ plot.margotrs_lmtp_survival_fit <- function(
 #'   present in the audit (default `TRUE`).
 #' @param main Optional plot title.
 #' @param xlab,ylab Optional axis labels.
+#' @param xlim Optional length-2 numeric x-axis limits.
 #' @param ylim Optional length-2 numeric y-axis limits (default `NULL`, spanning
 #'   `0` to at least `1` and extending when observed ESS ratios exceed `1`).
 #' @param ... Additional graphical arguments passed to [graphics::plot()].
@@ -622,6 +623,7 @@ plot.margotrs_positivity <- function(
   main = NULL,
   xlab = NULL,
   ylab = NULL,
+  xlim = NULL,
   ylim = NULL,
   ...
 ) {
@@ -701,11 +703,13 @@ plot.margotrs_positivity <- function(
   # horizontal offset to points only when retention overlays are drawn.
   min_step <- if (length(occs) >= 2L) min(diff(occs)) else 1.0
   dx <- if (has_ret) min(0.16 * min_step, 0.019 * max(1.0, diff(range(occs)))) else 0.0
-  xlim <- if (length(occs) == 1L) {
-    c(occs[[1L]] - 0.4, occs[[1L]] + 0.4)
-  } else {
-    x_pad <- max(2.4 * dx, 0.04 * diff(range(occs)))
-    c(min(occs) - x_pad, max(occs) + x_pad)
+  if (is.null(xlim)) {
+    xlim <- if (length(occs) == 1L) {
+      c(occs[[1L]] - 0.4, occs[[1L]] + 0.4)
+    } else {
+      x_pad <- max(2.4 * dx, 0.04 * diff(range(occs)))
+      c(min(occs) - x_pad, max(occs) + x_pad)
+    }
   }
   user_ylim <- !is.null(ylim)
   if (!user_ylim) {
@@ -797,22 +801,12 @@ plot.margotrs_positivity <- function(
     if (use_cap) {
       bits <- c(bits, sprintf("trimmed ESS %.0f", as.numeric(row_i$capped_ess[[1L]])))
     }
-    nv_col <- if (use_cap && "capped_paired_n_var" %in% names(row_i) &&
-                  is.finite(as.numeric(row_i$capped_paired_n_var[[1L]]))) {
-      "capped_paired_n_var"
-    } else if ("paired_n_var" %in% names(row_i)) {
-      "paired_n_var"
-    } else NULL
-    if (!is.null(nv_col) && is.finite(as.numeric(row_i[[nv_col]][[1L]]))) {
+    nv_col <- if (use_cap) "capped_paired_n_var" else "paired_n_var"
+    if (nv_col %in% names(row_i) && is.finite(as.numeric(row_i[[nv_col]][[1L]]))) {
       bits <- c(bits, sprintf("N_var %.1f", as.numeric(row_i[[nv_col]][[1L]])))
     }
-    top_col <- if (use_cap && "capped_paired_top_1pct_d2_share" %in% names(row_i) &&
-                   is.finite(as.numeric(row_i$capped_paired_top_1pct_d2_share[[1L]]))) {
-      "capped_paired_top_1pct_d2_share"
-    } else if ("paired_top_1pct_d2_share" %in% names(row_i)) {
-      "paired_top_1pct_d2_share"
-    } else NULL
-    if (!is.null(top_col) && is.finite(as.numeric(row_i[[top_col]][[1L]]))) {
+    top_col <- if (use_cap) "capped_paired_top_1pct_d2_share" else "paired_top_1pct_d2_share"
+    if (top_col %in% names(row_i) && is.finite(as.numeric(row_i[[top_col]][[1L]]))) {
       bits <- c(bits, sprintf("top 1%% %.0f%%", 100 * as.numeric(row_i[[top_col]][[1L]])))
     }
     if (length(bits)) paste0(nm, " (", paste(bits, collapse = ", "), ")") else nm

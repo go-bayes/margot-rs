@@ -12,6 +12,7 @@
   main = NULL,
   xlab = NULL,
   ylab = NULL,
+  xlim = NULL,
   ylim = NULL,
   ...
 )
@@ -31,6 +32,8 @@ present in the audit (default \code{TRUE}).}
 \item{main}{Optional plot title.}
 
 \item{xlab, ylab}{Optional axis labels.}
+
+\item{xlim}{Optional length-2 numeric x-axis limits.}
 
 \item{ylim}{Optional length-2 numeric y-axis limits (default \code{NULL}, spanning
 \code{0} to at least \code{1} and extending when observed ESS ratios exceed \code{1}).}

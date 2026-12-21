@@ -106,6 +106,7 @@ pos <- margotrs_lmtp_positivity(
   law_store_dir = law_store
 )
 print(pos)
+plot(pos)
 pos$policies[, c("policy_name", "capped_ess", "paired_sqrt_d2_sum",
                  "paired_top_1pct_d2_share", "paired_n_var")]
 ```
@@ -376,6 +377,6 @@ lmtp::lmtp_contrast(lmtp_up, ref = lmtp_nat)
 ctr_lmtp <- margotrs_as_lmtp_contrast(fit, scale = "difference", outcome = "y_cont", policy = "shift_up")
 ```
 
-`margotrs` keeps manuscript tables and prose templates outside the package while providing seven lean base-R `plot()` methods (two for main fits and five for heterogeneity objects). Downstream packages such as `margot` read `margotrs_fit` objects and the tidy `margotrs_effects()` / `margotrs_contrast()` tables directly.
+`margotrs` keeps manuscript tables and prose templates outside the package while providing eight lean base-R `plot()` methods (three for positivity/main fits and five for heterogeneity objects). Downstream packages such as `margot` read `margotrs_fit` objects and the tidy `margotrs_effects()` / `margotrs_contrast()` tables directly.
 
 One technical detail helps when comparing `margotrs_as_lmtp()` against a fresh run of CRAN `lmtp`: `margot-rs` computes cluster standard errors from centred unit influence functions (`unit_d`), and `margotrs_as_lmtp()` passes those centred scores into `ife` so `lmtp::lmtp_contrast()` matches `margot-rs` standard errors to machine precision (`< 3e-17`). A native `lmtp::lmtp_sdr()` fit uses an uncentred weighted-score variance formula, which can differ slightly when baseline weights or cluster sizes vary.

@@ -1007,7 +1007,6 @@ print.margotrs_tree_eval <- function(x, ...) {
 
     has_band <- any(is.finite(leaves$band_low) & is.finite(leaves$band_high))
     approx_vec <- .margotrs_is_approx(leaves$interval_status)
-    cap_h <- 0.09
 
     for (i in seq_len(n_leaves)) {
       yi <- as.numeric(n_leaves - i + 1L)
@@ -1016,22 +1015,19 @@ print.margotrs_tree_eval <- function(x, ...) {
       }
       is_ap <- isTRUE(approx_vec[[i]])
       is_unav <- identical(leaves$interval_status[[i]], "unavailable")
-      if (is.finite(leaves$band_low[[i]]) && is.finite(leaves$band_high[[i]])) {
-        bx1 <- map_x(leaves$band_low[[i]])
-        bx2 <- map_x(leaves$band_high[[i]])
-        graphics::segments(bx1, yi, bx2, yi, col = pal$secondary, lwd = 0.9,
-                           lty = if (is_ap) 2L else 1L)
-        graphics::segments(bx1, yi - cap_h, bx1, yi + cap_h, col = pal$secondary, lwd = 0.9)
-        graphics::segments(bx2, yi - cap_h, bx2, yi + cap_h, col = pal$secondary, lwd = 0.9)
-      }
-      if (is.finite(leaves$ci_low[[i]]) && is.finite(leaves$ci_high[[i]])) {
-        graphics::segments(map_x(leaves$ci_low[[i]]), yi, map_x(leaves$ci_high[[i]]), yi,
-                           col = pal$primary, lwd = 2.2, lty = if (is_ap) 2L else 1L)
-      }
-      pt_pch <- if (is_unav) 4L else if (is_ap) 21L else 19L
-      pt_bg <- if (pt_pch == 21L) "white" else pal$primary
-      graphics::points(map_x(leaves$estimate[[i]]), yi, pch = pt_pch,
-                       col = pal$primary, bg = pt_bg, cex = 0.95)
+      ci_ok <- !is_unav && is.finite(leaves$ci_low[[i]]) && is.finite(leaves$ci_high[[i]])
+      b_ok <- !is_unav && is.finite(leaves$band_low[[i]]) && is.finite(leaves$band_high[[i]])
+      .margotrs_draw_ci_point(
+        est = map_x(leaves$estimate[[i]]),
+        lo = if (ci_ok) map_x(leaves$ci_low[[i]]) else NA_real_,
+        hi = if (ci_ok) map_x(leaves$ci_high[[i]]) else NA_real_,
+        y = yi, col = pal$data, pch = 21L,
+        ci_avail = !is_unav, show_ci = ci_ok, approx = is_ap,
+        band_lo = if (b_ok) map_x(leaves$band_low[[i]]) else NA_real_,
+        band_hi = if (b_ok) map_x(leaves$band_high[[i]]) else NA_real_,
+        show_band = b_ok, band_col = pal$data,
+        lwd = 2.0, cex = 1.25, cap_in = 0.045
+      )
     }
 
     # Open Tufte x-axis spanning strictly the forest zone (character-height scaled spacing)
@@ -1074,8 +1070,8 @@ print.margotrs_tree_eval <- function(x, ...) {
     }
 
     # Compact bottom key encoding treated shading + interval symbols (auto-fitted to device width)
-    key_bits <- c("Shaded row = treated leaf", "Thick = pointwise CI")
-    if (has_band) key_bits <- c(key_bits, "Capped = simultaneous sup-t")
+    key_bits <- c("Shaded row = treated leaf", "Capped = pointwise CI")
+    if (has_band) key_bits <- c(key_bits, "Tails = simultaneous sup-t")
     if (any(approx_vec)) key_bits <- c(key_bits, "Hollow = approx CI")
     if (any(leaves$interval_status == "unavailable" & leaves$n > 0L)) key_bits <- c(key_bits, "x = unavail")
     key_txt <- paste(key_bits, collapse = "  |  ")
@@ -1210,7 +1206,7 @@ print.margotrs_tree_eval <- function(x, ...) {
       is_ap <- isTRUE(approx_vec[[i]])
       if (is.finite(leaf_rows$ci_low[[i]]) && is.finite(leaf_rows$ci_high[[i]])) {
         graphics::rect(x_lo[[i]], leaf_rows$ci_low[[i]], x_hi[[i]], leaf_rows$ci_high[[i]],
-                       col = pal$ci_fill, border = if (is_ap) pal$primary else NA,
+                       col = pal$ci_fill, border = if (is_ap) pal$data else NA,
                        lty = if (is_ap) 2L else 1L, lwd = 0.8)
       }
       if (is.finite(leaf_rows$band_low[[i]]) && is.finite(leaf_rows$band_high[[i]])) {
@@ -1221,11 +1217,11 @@ print.margotrs_tree_eval <- function(x, ...) {
       }
       if (is.finite(leaf_rows$estimate[[i]])) {
         graphics::segments(x_lo[[i]], leaf_rows$estimate[[i]], x_hi[[i]], leaf_rows$estimate[[i]],
-                           col = pal$primary, lwd = 2.0)
-        pt_pch <- if (identical(leaf_rows$interval_status[[i]], "unavailable")) 4L else if (is_ap) 21L else 19L
+                           col = pal$data, lwd = 2.0)
+        pt_pch <- if (identical(leaf_rows$interval_status[[i]], "unavailable")) 4L else 21L
         graphics::points(0.5 * (x_lo[[i]] + x_hi[[i]]), leaf_rows$estimate[[i]],
-                         pch = pt_pch, col = pal$primary,
-                         bg = if (pt_pch == 21L) "white" else pal$primary, cex = 0.85)
+                         pch = pt_pch, col = pal$data,
+                         bg = if (is_ap) "white" else pal$data, cex = 1.05, lwd = if (is_ap) 1.5 else 1.0)
       }
       # Bottom action strip (clearly separated from #D9D9D9 CI rectangles)
       s_y0 <- y_plot_lo

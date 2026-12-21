@@ -3,7 +3,7 @@ title: "CLI, Schema v2 & R Reference"
 subtitle: "Lookup tables for margot-rs commands, exit codes, report tiers, and R functions"
 ---
 
-Use this page as a compact reference for `margot-rs` (`v0.10.0` release plus forthcoming `v0.11.0` policy-tree helpers on `main`), covering all CLI commands, options, exported tables, and all 37 exported `margotrs_*` R functions (plus 7 base-R S3 `plot()` methods). In R, run `?margotrs_install_engine`, `?margotrs_lmtp_spec`, `?margotrs_lmtp_survival_spec`, `?margotrs_lmtp_nested_spec`, `?margotrs_lmtp_paired`, `?margotrs_lmtp_survival`, `?margotrs_lmtp_policy_mean`, `?margotrs_contrast`, `?margotrs_subgroups`, `?margotrs_curve`, `?margotrs_targeting`, `?margotrs_policy_value`, `?margotrs_tree_evaluate`, or `?margotrs_plot_policy_tree` for full argument details.
+Use this page as a compact reference for `margot-rs` (`v0.10.0` release plus forthcoming `v0.11.0` policy-tree and positivity-plot helpers on `main`), covering all CLI commands, options, exported tables, and all 37 exported `margotrs_*` R functions (plus 8 base-R S3 `plot()` methods). In R, run `?margotrs_install_engine`, `?margotrs_lmtp_spec`, `?margotrs_lmtp_survival_spec`, `?margotrs_lmtp_nested_spec`, `?margotrs_lmtp_paired`, `?margotrs_lmtp_survival`, `?margotrs_lmtp_policy_mean`, `?margotrs_contrast`, `?margotrs_subgroups`, `?margotrs_curve`, `?margotrs_targeting`, `?margotrs_policy_value`, `?margotrs_tree_evaluate`, or `?margotrs_plot_policy_tree` for full argument details.
 
 ## 1. CLI subcommands
 
@@ -54,9 +54,9 @@ See [`docs/design/v1-api-contract.md`](https://github.com/go-bayes/margot-rs/blo
 
 Use `margot-rs --source-digest` or `margotrs_version(include_source_digest = TRUE)` to check the source digest of the installed engine. Use the archive checksum (`SHA256SUMS.txt`) to verify a downloaded binary.
 
-## 4. Exported R functions (37 exports + 7 base-R `plot()` methods)
+## 4. Exported R functions (37 exports + 8 base-R `plot()` methods)
 
-All 35 functions from `v0.10.0` plus the two policy-tree helpers (`margotrs_tree_evaluate()` and `margotrs_plot_policy_tree()`, marked *dev / `v0.11.0`* below) are exported on `main`. Base-R `plot()` methods are registered for `margotrs_fit`, `margotrs_lmtp_survival_fit`, `margotrs_subgroups`, `margotrs_curve`, `margotrs_targeting`, `margotrs_policy_value`, and `margotrs_tree_eval`.
+All 35 functions from `v0.10.0` plus the two policy-tree helpers (`margotrs_tree_evaluate()` and `margotrs_plot_policy_tree()`, marked *dev / `v0.11.0`* below) are exported on `main`. Base-R `plot()` methods are registered for `margotrs_positivity`, `margotrs_fit`, `margotrs_lmtp_survival_fit`, `margotrs_subgroups`, `margotrs_curve`, `margotrs_targeting`, `margotrs_policy_value`, and `margotrs_tree_eval`.
 
 | Group | Function | Role |
 |---|---|---|

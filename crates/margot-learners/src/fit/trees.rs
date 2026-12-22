@@ -698,18 +698,20 @@ impl TreeTraining<'_> {
         }
     }
 
-    /// Run independent jobs on this thread and on any idle ones it can borrow. The jobs start
-    /// in order, so the failure returned is the one that a serial run would meet first.
+    /// Run independent jobs on this thread and on any idle ones it can borrow. A helper stops
+    /// between jobs when its thread is needed elsewhere. The jobs start in order, so the failure
+    /// returned is the one that a serial run would meet first.
     fn run<J: Send>(
         &self,
         jobs: impl ExactSizeIterator<Item = J> + Send,
         growers: &mut Vec<Grower>,
         work: impl Fn(J, &mut Grower) -> Result<(), Failure> + Sync,
     ) -> Result<(), Failure> {
-        struct Borrowed<'a>(&'a dyn SpareThreads, usize);
+        // one helper's thread, returned when the helper ends.
+        struct Borrowed<'a>(&'a dyn SpareThreads);
         impl Drop for Borrowed<'_> {
             fn drop(&mut self) {
-                self.0.release(self.1);
+                self.0.release(1);
             }
         }
         // starting a thread costs about as much as scanning this many cells.
@@ -720,40 +722,40 @@ impl TreeTraining<'_> {
         } else {
             self.helpers.min(jobs.len() - 1)
         };
-        let borrowed = self
-            .r
-            .spare
-            .filter(|_| wanted > 0)
-            .map(|spare| Borrowed(spare, spare.reserve(wanted)));
-        let helpers = borrowed.as_ref().map_or(0, |b| b.1);
-        while growers.len() <= helpers {
+        let mut borrowed = Vec::new();
+        if let Some(spare) = self.r.spare.filter(|_| wanted > 0) {
+            borrowed.extend((0..spare.reserve(wanted)).map(|_| Borrowed(spare)));
+        }
+        while growers.len() <= borrowed.len() {
             growers.push(self.grower());
         }
         let queue = Mutex::new(jobs.enumerate());
-        let drain = |grower: &mut Grower| -> Result<(), (usize, Failure)> {
-            loop {
+        let drain = |grower: &mut Grower, thread: Option<Borrowed<'_>>| {
+            while !thread.as_ref().is_some_and(|t| t.0.needed_back()) {
                 let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
                 let Some((index, job)) = next else {
-                    return Ok(());
+                    break;
                 };
                 self.r
                     .active()
                     .and_then(|()| work(job, grower))
                     .map_err(|failure| (index, failure))?;
             }
+            Ok(())
         };
         let (own, others) = growers.split_first_mut().expect("this thread's grower");
         thread::scope(|scope| {
-            let threads: Vec<_> = others[..helpers]
+            let threads: Vec<_> = others
                 .iter_mut()
-                .filter_map(|grower| {
+                .zip(borrowed)
+                .filter_map(|(grower, thread)| {
                     let drain = &drain;
                     thread::Builder::new()
-                        .spawn_scoped(scope, move || drain(grower))
+                        .spawn_scoped(scope, move || drain(grower, Some(thread)))
                         .ok()
                 })
                 .collect();
-            let mut first = drain(own).err();
+            let mut first: Option<(usize, Failure)> = drain(own, None).err();
             for thread in threads {
                 match thread.join() {
                     Ok(Err(e)) if first.as_ref().is_none_or(|f| e.0 < f.0) => first = Some(e),
@@ -1043,7 +1045,11 @@ mod tests {
         limit: usize,
         lent: AtomicUsize,
         most: AtomicUsize,
+        granted: AtomicUsize,
         cancel: Option<AtomicBool>,
+        // helpers may take this many jobs before every thread is needed elsewhere.
+        jobs: Option<AtomicUsize>,
+        recalled: AtomicUsize,
     }
 
     impl SpareThreads for Spare {
@@ -1052,11 +1058,22 @@ mod tests {
                 flag.store(true, Ordering::SeqCst);
             }
             let count = wanted.min(self.limit);
+            self.granted.fetch_add(count, Ordering::SeqCst);
             let lent = self.lent.fetch_add(count, Ordering::SeqCst) + count;
             self.most.fetch_max(lent, Ordering::SeqCst);
             count
         }
+        fn needed_back(&self) -> bool {
+            let needed = self.jobs.as_ref().is_some_and(|jobs| {
+                let take = |left: usize| left.checked_sub(1);
+                jobs.fetch_update(Ordering::SeqCst, Ordering::SeqCst, take)
+                    .is_err()
+            });
+            self.recalled.fetch_add(needed.into(), Ordering::SeqCst);
+            needed
+        }
         fn release(&self, count: usize) {
+            assert_eq!(count, 1, "each helper returns its own thread");
             self.lent.fetch_sub(count, Ordering::SeqCst);
         }
     }
@@ -1113,6 +1130,19 @@ mod tests {
                 assert_eq!(trees(learner, request.with_spare_threads(&spare)), alone);
                 assert_eq!(spare.lent.load(Ordering::SeqCst), 0);
                 assert_eq!(spare.most.load(Ordering::SeqCst) > 0, limit > 0);
+            }
+            // helpers that must leave after a few jobs, or at once, also change nothing.
+            for jobs in [0, 1, 4] {
+                let spare = Spare {
+                    limit: 3,
+                    jobs: Some(AtomicUsize::new(jobs)),
+                    ..Default::default()
+                };
+                assert_eq!(trees(learner, request.with_spare_threads(&spare)), alone);
+                assert_eq!(spare.lent.load(Ordering::SeqCst), 0);
+                let [granted, recalled] =
+                    [&spare.granted, &spare.recalled].map(|n| n.load(Ordering::SeqCst));
+                assert!(granted > 0 && (jobs > 0 || recalled == granted));
             }
             // cancel once threads are borrowed, so that every worker stops early.
             let spare = Spare {

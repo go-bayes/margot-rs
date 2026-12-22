@@ -128,6 +128,8 @@ struct CutTable {
     // the marginal likelihood's normalising constant.
     scale: Vec<f64>,
     admitted: usize,
+    // score the cuts of this node through logarithms.
+    in_logs: bool,
     sums: CutScan,
 }
 
@@ -144,6 +146,15 @@ impl CutTable {
         }
     }
 
+    /// Begin a node whose rows have weight `node_h`.
+    fn begin_node(&mut self, gaussian: &Gaussian, node_h: f64) {
+        self.admitted = 0;
+        // between these bounds no product in `score_cuts` can overflow or underflow, and
+        // every normalising constant exceeds 1e-12.
+        let ridge = gaussian.variance / gaussian.prior_variance;
+        self.in_logs = !((1e-100..=1e100).contains(&ridge) && ridge >= 1e-12 * node_h);
+    }
+
     /// Score the cuts of the feature whose histogram begins at `start`.
     fn score_feature(
         &mut self,
@@ -158,7 +169,7 @@ impl CutTable {
         // residuals cancels between the stop and cut options.
         let ridge = gaussian.variance / gaussian.prior_variance;
         let half_precision = 0.5 / gaussian.variance;
-        let admitted = &mut self.admitted;
+        let (admitted, in_logs) = (&mut self.admitted, self.in_logs);
         let mut scored = 0;
         let admits = |child: Totals| child.count >= min_rows;
         self.sums.visit(bins, admits, |sums| {
@@ -167,7 +178,11 @@ impl CutTable {
             scored = sums.first + sums.left.len();
             let range = sums.first..scored;
             let (weight, scale) = (&mut weight[range.clone()], &mut scale[range]);
-            *admitted += score_cuts(&sums, ridge, half_precision, weight, scale)?;
+            *admitted += if in_logs {
+                score_cuts_in_logs(&sums, gaussian, weight, scale)?
+            } else {
+                score_cuts(&sums, ridge, half_precision, weight, scale)?
+            };
             Ok(())
         })?;
         weight[scored..].fill(f64::NEG_INFINITY);
@@ -252,11 +267,35 @@ fn score_cuts(
     }
 }
 
+/// The same scores with each normalising constant inside its exponent, for extreme priors.
+fn score_cuts_in_logs(
+    sums: &CutSums<'_>,
+    gaussian: &Gaussian,
+    weight: &mut [f64],
+    scale: &mut [f64],
+) -> Result<usize, Failure> {
+    let log_marginal = |[g, h]: [f64; 2]| gaussian.log_marginal(Totals::row(g, h));
+    let mut count = 0;
+    for cut in 0..sums.left.len() {
+        if sums.left_rows[cut] == sums.before[cut] {
+            (weight[cut], scale[cut]) = (f64::NEG_INFINITY, 0.0);
+            continue;
+        }
+        let value = log_marginal(sums.left[cut]) + log_marginal(sums.right[cut]);
+        if value.is_nan() || value == f64::INFINITY {
+            return Err(Failure::NumericalFailure);
+        }
+        (weight[cut], scale[cut]) = (value, 1.0);
+        count += 1;
+    }
+    Ok(count)
+}
+
 /// Turn a block of exponents into weights and return their sum.
 // out of line, so that the coefficients stay in registers.
 #[inline(never)]
 fn posterior_weights(weights: &mut [f64], scales: &[f64], shift: f64) -> f64 {
-    // the stop option or one cut has a weight near one, so smaller terms cannot register.
+    // the stop option or one cut has a weight above 1e-12, so smaller terms cannot register.
     const NEGLIGIBLE: f64 = -80.0;
     if largest(weights) + shift < NEGLIGIBLE {
         weights.fill(0.0);
@@ -310,7 +349,7 @@ impl Sampler<'_> {
             return Ok(None);
         }
         let cuts = &mut self.scratch.cuts;
-        cuts.admitted = 0;
+        cuts.begin_node(&self.gaussian, total.h);
         for offsets in self.bins.offsets.windows(2) {
             let bins = &hist[offsets[0]..offsets[1]];
             cuts.score_feature(offsets[0], bins, self.config.min_node_size, &self.gaussian)?;
@@ -368,13 +407,23 @@ impl Sampler<'_> {
             return self.draw_leaf(tree, rows, total, fitted);
         }
         let mut hist = self.scratch.histograms.pop().unwrap_or_default();
-        self.bins.root_histogram(
-            rows,
-            self.terms,
-            self.request,
-            &mut hist,
-            &mut self.scratch.root_pairs,
-        )?;
+        if self.bins.counts_roots() {
+            self.bins.root_histogram(
+                rows,
+                self.terms,
+                self.request,
+                &mut hist,
+                &mut self.scratch.root_pairs,
+            )?;
+        } else {
+            self.bins.histogram_with_scratch(
+                rows,
+                self.terms,
+                self.request,
+                &mut hist,
+                &mut self.scratch.block_gh,
+            )?;
+        }
         let node = self.grow_with_hist(tree, rows, &mut hist, total, fitted, 0, total.h)?;
         self.scratch.histograms.push(hist);
         Ok(node)
@@ -808,10 +857,12 @@ mod tests {
     fn cut_table_draws_the_same_cut_as_the_plain_posterior() {
         let mut rng = SplitMix64::for_tree(21, 0);
         let (mut stops, mut cuts) = (0, 0);
-        for trial in 0..400 {
+        for trial in 0..600 {
+            // half the priors are too extreme for products of curvatures.
+            let extreme = [1e-300, 1e-105, 1e11, 1e60, 1e200, 1e300][trial / 4 % 6];
             let gaussian = Gaussian {
                 variance: [1.0, 0.03, 1e-4][trial % 3],
-                prior_variance: [0.008, 0.25][trial % 2],
+                prior_variance: [0.008, 0.25, extreme, extreme][trial % 4],
             };
             let signal = [0.0, 0.2, 2.0][trial % 5 % 3];
             let rows: Vec<_> = (0..300)
@@ -835,7 +886,10 @@ mod tests {
                 })
                 .collect();
             let min_rows = 1 + trial % 9;
+            let node = features[0][0];
             let mut table = CutTable::new(features.iter().map(Vec::len).sum());
+            table.begin_node(&gaussian, node.h);
+            assert_eq!(table.in_logs, trial % 4 > 1, "trial {trial}");
             let mut start = 0;
             for bins in &features {
                 table
@@ -843,7 +897,6 @@ mod tests {
                     .unwrap();
                 start += bins.len();
             }
-            let node = features[0][0];
             let log_split = 0.95_f64.ln() - 1.25 * ((trial % 4) as f64).ln_1p();
             let log_stop = (-log_split.exp()).ln_1p() + gaussian.log_marginal(node);
             let log_prior = log_split - (table.admitted as f64).ln();

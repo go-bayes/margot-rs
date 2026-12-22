@@ -961,10 +961,13 @@ impl Drop for LentPermit<'_> {
     }
 }
 
-/// A fit borrows threads between its own steps, so they return within milliseconds.
+/// Tree fits borrow threads. Each goes back after its current tree when a lender needs it.
 impl SpareThreads for ThreadBudget {
     fn reserve(&self, wanted: usize) -> usize {
         self.take(wanted)
+    }
+    fn needed_back(&self) -> bool {
+        self.is_in_debt()
     }
     fn release(&self, count: usize) {
         ThreadBudget::release(self, count);
@@ -1528,11 +1531,14 @@ pub(crate) fn map_ordered_budgeted<J: Send, T: Send>(
         lent: budget.lend(base_threads.max(1) - own),
         run,
     };
-    thread::scope(|scope| {
-        for _ in 1..own {
-            pool.start(scope, false);
+    let started = thread::scope(|scope| {
+        let started = (1..own).try_for_each(|_| pool.start(scope, false));
+        if started.is_err() {
+            // no result will be used, so leave nothing for the workers that did start.
+            pool.lock_queue().jobs.by_ref().for_each(drop);
         }
         pool.work(scope, false);
+        started
     });
     let (mut results, panic) = pool
         .done
@@ -1541,6 +1547,7 @@ pub(crate) fn map_ordered_budgeted<J: Send, T: Send>(
     if let Some(payload) = panic {
         std::panic::resume_unwind(payload);
     }
+    started.map_err(|e| EngineError::Invalid(format!("could not start fit worker: {e}")))?;
     results.sort_unstable_by_key(|(i, _)| *i);
     Ok(results.into_iter().map(|(_, result)| result).collect())
 }
@@ -1562,13 +1569,17 @@ struct Pool<'a, J, T, F> {
 }
 
 impl<J: Send, T: Send, F: Fn(J) -> T + Sync> Pool<'_, J, T, F> {
-    fn start<'s>(&'s self, scope: &'s thread::Scope<'s, '_>, borrowed: bool) {
+    fn start<'s>(
+        &'s self,
+        scope: &'s thread::Scope<'s, '_>,
+        borrowed: bool,
+    ) -> std::io::Result<()> {
         let work = move || self.work(scope, borrowed);
-        // the workers already running can finish the queue without this one.
-        if thread::Builder::new().spawn_scoped(scope, work).is_err() {
+        let started = thread::Builder::new().spawn_scoped(scope, work);
+        started.map(drop).inspect_err(|_| {
             self.lock_queue().starting -= 1;
             self.stop(borrowed);
-        }
+        })
     }
 
     fn work<'s>(&'s self, scope: &'s thread::Scope<'s, '_>, borrowed: bool) {
@@ -1586,7 +1597,8 @@ impl<J: Send, T: Send, F: Fn(J) -> T + Sync> Pool<'_, J, T, F> {
             queue.starting += usize::from(grow);
             drop(queue);
             if grow {
-                self.start(scope, true);
+                // the workers already running can finish the queue without this one.
+                let _ = self.start(scope, true);
             }
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.run)(job)));
             let mut done = self

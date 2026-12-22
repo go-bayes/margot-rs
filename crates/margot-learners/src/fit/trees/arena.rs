@@ -77,10 +77,7 @@ impl<'a> BinnedFeatures<'a> {
             .clone()
             .try_fold(scratch, |sum, k| {
                 let column = (2usize).checked_mul(n)?.checked_add(
-                    (k - 1) * size_of::<f64>()
-                        + size_of::<Vec<f64>>()
-                        + 2 * size_of::<usize>()
-                        + k * size_of::<u32>(),
+                    (k - 1) * size_of::<f64>() + size_of::<Vec<f64>>() + 2 * size_of::<usize>(),
                 )?;
                 sum.checked_add(p.checked_mul(column)?)?
                     .checked_add(size_of::<usize>() + size_of::<HistogramBinner>())
@@ -92,6 +89,9 @@ impl<'a> BinnedFeatures<'a> {
         }
         let mut sizes = Vec::with_capacity(count);
         sizes.extend(resolutions);
+        // the counts at the root save time but are optional, so they never cause a refusal.
+        let count_bytes = p * sizes.iter().sum::<usize>() * size_of::<u32>();
+        let count_roots = count_bytes <= r.workspace_bytes - bytes;
         let weights = Weights::new(r.case_weights, n)?;
         let mut positive = Vec::with_capacity(n);
         positive.extend(
@@ -104,7 +104,7 @@ impl<'a> BinnedFeatures<'a> {
         drop(weights);
         Ok(Self {
             features: r.features,
-            layouts: HistogramBinner::fit_many(r, &positive, &sizes)?,
+            layouts: HistogramBinner::fit_many(r, &positive, &sizes, count_roots)?,
             positive,
         })
     }
@@ -262,14 +262,12 @@ pub(super) struct HistogramBinner {
     codes: Vec<u8>,
     row_codes: Vec<u8>,
     non_constant: Vec<usize>,
-    // rows per bin over every positive-weight row. trees that start from all of them
-    // (boosting and XBART) reuse these counts at each root.
-    root_counts: Vec<u32>,
+    // rows per bin over every positive-weight row, or empty. trees that start from all of
+    // them (boosting and XBART) reuse these counts at each root.
+    root_counts: Box<[u32]>,
     smallest_feature: Option<usize>,
     n: usize,
-    p: usize,
     max_bins: usize,
-    has_constant: bool,
 }
 
 impl HistogramBinner {
@@ -283,16 +281,19 @@ impl HistogramBinner {
         if let Some(binned) = shared {
             return binned.layout(r, positive, max_bins);
         }
-        Ok(local.insert(Self::fit_many(r, positive, &[max_bins])?.pop().unwrap()))
+        let own = Self::fit_many(r, positive, &[max_bins], true)?.pop();
+        Ok(local.insert(own.unwrap()))
     }
 
     fn fit_many(
         r: &FitRequest<'_>,
         positive: &[usize],
         sizes: &[usize],
+        count_roots: bool,
     ) -> Result<Vec<Self>, Failure> {
         let n = r.features.rows();
         let p = r.features.names().len();
+        let count_roots = count_roots && u32::try_from(positive.len()).is_ok();
         let mut layouts: Vec<_> = sizes
             .iter()
             .map(|&max_bins| {
@@ -304,12 +305,10 @@ impl HistogramBinner {
                     codes: vec![0; n * p],
                     row_codes: Vec::new(),
                     non_constant: Vec::with_capacity(p),
-                    root_counts: Vec::with_capacity(p * max_bins),
+                    root_counts: Box::default(),
                     smallest_feature: None,
                     n,
-                    p,
                     max_bins,
-                    has_constant: false,
                 }
             })
             .collect();
@@ -324,13 +323,7 @@ impl HistogramBinner {
             values.sort_unstable_by(f64::total_cmp);
             for layout in &mut layouts {
                 let thresholds = Self::thresholds(&values, layout.max_bins);
-                let first_bin = layout.offsets[j];
-                layout
-                    .root_counts
-                    .resize(first_bin + thresholds.len() + 1, 0);
-                if thresholds.is_empty() {
-                    layout.has_constant = true;
-                } else {
+                if !thresholds.is_empty() {
                     layout.non_constant.push(j);
                     let n_bins = thresholds.len() + 1;
                     let update_smallest = layout
@@ -340,11 +333,8 @@ impl HistogramBinner {
                         layout.smallest_feature = Some(j);
                     }
                     let column = &mut layout.codes[j * n..(j + 1) * n];
-                    let counts = &mut layout.root_counts[first_bin..];
                     for (&i, &value) in positive.iter().zip(&col_vals) {
-                        let code = thresholds.partition_point(|&cut| cut < value);
-                        column[i] = code as u8;
-                        counts[code] += 1;
+                        column[i] = thresholds.partition_point(|&cut| cut < value) as u8;
                     }
                 }
                 layout
@@ -354,6 +344,16 @@ impl HistogramBinner {
             }
         }
         for layout in &mut layouts {
+            if count_roots {
+                layout.root_counts = vec![0; layout.offsets[p]].into_boxed_slice();
+                for &j in &layout.non_constant {
+                    let counts = &mut layout.root_counts[layout.offsets[j]..];
+                    let column = &layout.codes[j * n..(j + 1) * n];
+                    for &i in positive {
+                        counts[usize::from(column[i])] += 1;
+                    }
+                }
+            }
             if layout.offsets[p] * size_of::<Totals>() <= MAX_ROW_MAJOR_HIST_BYTES {
                 let mut row_codes = vec![0u8; n * p];
                 for &j in &layout.non_constant {
@@ -483,10 +483,10 @@ impl HistogramBinner {
         }
         if !self.row_codes.is_empty() && total_bins * size_of::<Totals>() <= ROW_MAJOR_SCALAR_LIMIT
         {
-            let p = self.p;
+            let p = self.cuts.len();
             let offsets = &self.offsets[..p];
             let row_codes = &self.row_codes;
-            if !self.has_constant {
+            if self.non_constant.len() == p {
                 let (off_chunks, off_rem) = offsets.as_chunks::<4>();
                 for block in rows.chunks(256) {
                     r.active()?;
@@ -566,6 +566,11 @@ impl HistogramBinner {
         Ok(())
     }
 
+    /// Whether `root_histogram` can be used in place of the general histogram.
+    pub(super) fn counts_roots(&self) -> bool {
+        !self.root_counts.is_empty()
+    }
+
     /// Histogram of every positive-weight row, each present once in ascending order.
     /// The bin counts are already known, so only gradient and curvature are summed.
     pub(super) fn root_histogram(
@@ -588,7 +593,7 @@ impl HistogramBinner {
         // the fixed stride needs up to 64 cells per feature. close to 64 bins, the table and
         // the bin counts fit within the one histogram that the admitted workspace never uses.
         if !self.row_codes.is_empty() && (52..=ROOT_STRIDE).contains(&self.max_bins) {
-            let p = self.p;
+            let p = self.cuts.len();
             pairs.resize(p * ROOT_STRIDE, [0.0; 2]);
             let (tables, _) = pairs.as_chunks_mut::<ROOT_STRIDE>();
             for block in rows.chunks(256) {
@@ -1541,6 +1546,13 @@ impl ClassScan {
         // scale. a cut can improve only if its first two terms exceed this bound. the slack
         // covers the roundoff of both forms and of a sum over every row.
         let slack = (1e-8 + 8.0 * f64::EPSILON * parent.count as f64) * mass;
+        // cuts with a smaller side are always scored in full. in a node this light, that is
+        // every cut, since the products below could underflow.
+        let smallest = if mass > 1e-80 {
+            1e-4 * mass
+        } else {
+            f64::INFINITY
+        };
         let bound = |best: &Option<Split>| {
             squares / mass + best.map_or(0.0, |s| s.gain) / GAIN_SCALE * parent.h - slack
         };
@@ -1561,7 +1573,7 @@ impl ClassScan {
             }
             let (left_mass, left_squares, cross) = moments(left_classes, node);
             let right_mass = mass - left_mass;
-            if left_mass.min(right_mass) > 1e-4 * mass {
+            if left_mass.min(right_mass) > smallest {
                 let right_squares = squares - 2.0 * cross + left_squares;
                 if left_squares * right_mass + right_squares * left_mass
                     <= needed * (left_mass * right_mass)
@@ -1774,7 +1786,7 @@ impl TreeBuilder<'_> {
         }
         let hist_bytes = bins * size_of::<Totals>() + bins * k * size_of::<ClassCell>();
         if !self.bins.row_codes.is_empty() && hist_bytes <= ROW_MAJOR_CAT_LIMIT {
-            let p = self.bins.p;
+            let p = self.bins.cuts.len();
             let offsets = &self.bins.offsets;
             let row_codes = &self.bins.row_codes;
             for block in rows.chunks(256) {
@@ -1913,7 +1925,7 @@ impl TreeBuilder<'_> {
             return Ok(());
         }
         let mut hist = self.scratch.histograms.pop().unwrap_or_default();
-        if all_rows && self.classes.is_none() {
+        if all_rows && self.classes.is_none() && self.bins.counts_roots() {
             self.bins.root_histogram(
                 rows,
                 self.terms,
@@ -2801,10 +2813,12 @@ mod tests {
                 let mut scan = ClassScan::default();
                 let (mut best, mut plain) = (None, None);
                 // every feature splits the same rows.
+                // small weights, alone or mixed, and a rare class test the bound that skips cuts.
+                let scale = [1.0, 1e-75, 1e-120][trial / 3 % 3];
+                let kinds = [1.0, 1e-7, 1e-300 / scale];
                 let rows: Vec<_> = (0..150)
                     .map(|_| {
-                        // small weights and a rare class test the bound that skips cuts.
-                        let mass = rng.uniform() * [1.0, 1e-7, 1e-300][rng.index(trial % 3 + 1)];
+                        let mass = rng.uniform() * kinds[rng.index(trial % 3 + 1)] * scale;
                         (rng.index(k).min(rng.index(k)), mass)
                     })
                     .collect();
@@ -2917,6 +2931,44 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn root_counts_are_kept_only_where_they_fit_and_change_no_tree() {
+        let (n, p) = (200, 3);
+        let mut rng = SplitMix64::for_tree(14, 0);
+        let x = DesignMatrix::new(
+            (0..n).map(|i| i.to_string()).collect(),
+            (0..p).map(|j| format!("x{j}")).collect(),
+            (0..n * p).map(|_| rng.uniform()).collect(),
+        )
+        .unwrap();
+        let y: Vec<_> = (0..n).map(|i| x.row(i)[0] * x.row(i)[1]).collect();
+        let weights = vec![1.0; n];
+        let r = FitRequest::unchecked_for_benchmark("roots", &ResponseKind::Real, &x, &y, &weights);
+        let bins = |bytes| BinnedFeatures::from_training(&r.with_workspace_bytes(bytes));
+        // sorting, then codes, cuts and offsets for each feature, then the layout itself.
+        let required = n * 24 + p * (2 * n + 63 * 8 + 40) + 8 + size_of::<HistogramBinner>() + 8;
+        assert!(matches!(
+            bins(required - 1),
+            Err(Failure::WorkspaceExceeded)
+        ));
+        let counted = required + p * 64 * 4;
+        let [none, without, with] = [required, counted - 1, counted].map(|b| bins(b).unwrap());
+        assert!(!none.layouts[0].counts_roots() && !without.layouts[0].counts_roots());
+        assert!(with.layouts[0].counts_roots());
+        let boosting = crate::WeightedHistGbmLearner::default();
+        let xbart = crate::WeightedXbartLearner::default();
+        let trees = |fit: crate::FitOutcome| match fit.unwrap().form {
+            crate::ModelForm::Trees(model) => serde_json::to_string(&model).unwrap(),
+            _ => panic!("expected trees"),
+        };
+        for (a, b) in [
+            (boosting.fit_binned(r, &with), boosting.fit_binned(r, &none)),
+            (xbart.fit_binned(r, &with), xbart.fit_binned(r, &none)),
+        ] {
+            assert_eq!(trees(a), trees(b));
         }
     }
 
@@ -3540,7 +3592,7 @@ mod tests {
         let r =
             FitRequest::unchecked_for_benchmark("collapse", &ResponseKind::Real, &x, &y_scalar, &w);
         let weights = crate::fit::Weights::new(&w, n).unwrap();
-        let binners = HistogramBinner::fit_many(&r, &positive, &[32]).unwrap();
+        let binners = HistogramBinner::fit_many(&r, &positive, &[32], true).unwrap();
         let binner = &binners[0];
         let growth = Growth {
             depth: 7,
@@ -3794,7 +3846,7 @@ mod tests {
             let w = vec![1.0; n];
             let req = FitRequest::unchecked_for_benchmark("b", &ResponseKind::Real, &x, &y, &w);
             let positive: Vec<usize> = (0..n).collect();
-            let binner = HistogramBinner::fit_many(&req, &positive, &[max_bins])
+            let binner = HistogramBinner::fit_many(&req, &positive, &[max_bins], true)
                 .unwrap()
                 .pop()
                 .unwrap();
@@ -3889,7 +3941,7 @@ mod tests {
             let kind = ResponseKind::Categorical((0..k as i32).collect());
             let req = FitRequest::unchecked_for_benchmark("b", &kind, &x, &y, &w);
             let positive: Vec<usize> = (0..n).collect();
-            let binner = HistogramBinner::fit_many(&req, &positive, &[max_bins])
+            let binner = HistogramBinner::fit_many(&req, &positive, &[max_bins], true)
                 .unwrap()
                 .pop()
                 .unwrap();

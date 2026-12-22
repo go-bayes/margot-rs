@@ -1351,7 +1351,21 @@ fn axpy_sub_fixed<const N: usize>(dst: &mut [f64], rows: &[(&[f64], f64); N]) {
 
 /// Subtract scaled rows from `dst`. Every element takes the rows in the order given, so the
 /// result equals `axpy_sub` called once for each row.
-fn axpy_sub_rows(dst: &mut [f64], rows: &[(&[f64], f64)]) {
+fn axpy_sub_rows<'a>(dst: &mut [f64], rows: impl Iterator<Item = (&'a [f64], f64)>) {
+    let mut block: [(&[f64], f64); SWEEP_BLOCK] = [(&[], 0.0); SWEEP_BLOCK];
+    let mut len = 0;
+    for row in rows {
+        block[len] = row;
+        len += 1;
+        if len == SWEEP_BLOCK {
+            axpy_sub_block(dst, &block);
+            len = 0;
+        }
+    }
+    axpy_sub_block(dst, &block[..len]);
+}
+
+fn axpy_sub_block(dst: &mut [f64], rows: &[(&[f64], f64)]) {
     let (fours, rest) = rows.as_chunks::<4>();
     for rows in fours {
         axpy_sub_fixed(dst, rows);
@@ -1372,13 +1386,23 @@ fn axpy_sub_rows(dst: &mut [f64], rows: &[(&[f64], f64)]) {
 /// same order as it would without blocks.
 #[inline(always)]
 fn sweep_blocks<'a>(
-    coordinates: &[usize],
+    mut coordinates: impl Iterator<Item = usize>,
     gradient: &mut [f64],
     row_of: impl Fn(usize) -> &'a [f64],
     mut change: impl FnMut(usize, f64) -> f64,
 ) {
     let len = gradient.len();
-    for block in coordinates.chunks(SWEEP_BLOCK) {
+    loop {
+        let mut block = [0; SWEEP_BLOCK];
+        let mut size = 0;
+        for (slot, a) in block.iter_mut().zip(&mut coordinates) {
+            *slot = a;
+            size += 1;
+        }
+        if size == 0 {
+            return;
+        }
+        let block = &block[..size];
         let mut own = [0.0; SWEEP_BLOCK];
         for (own, &a) in own.iter_mut().zip(block) {
             *own = gradient[a];
@@ -1396,7 +1420,7 @@ fn sweep_blocks<'a>(
                 changed += 1;
             }
         }
-        axpy_sub_rows(gradient, &rows[..changed]);
+        axpy_sub_block(gradient, &rows[..changed]);
     }
 }
 
@@ -1546,7 +1570,6 @@ fn solve_gaussian_path(
         }
         charge_capacity(&mut live_bytes, &mut wr_lut_cap_bytes, lut_bytes, r.workspace_bytes)?;
     }
-    let all_coordinates: Vec<usize> = (0..m).collect();
     let mut nz_init: Vec<(usize, f64)> = Vec::new();
     let mut sub_gram: Vec<f64> = Vec::new();
     let mut sub_g: Vec<f64> = Vec::new();
@@ -1674,11 +1697,9 @@ fn solve_gaussian_path(
                 intercept_delta = (wr_orig_sum - w_beta_dot) / w_total;
                 g_act.clear();
                 g_act.extend_from_slice(&gram_cache.y_dot[..active_n]);
-                let rows: Vec<(&[f64], f64)> = nz_init
-                    .iter()
-                    .map(|&(b, bb)| (&gram_cache.gram[b][..active_n], bb))
-                    .collect();
-                axpy_sub_rows(&mut g_act, &rows);
+                let gram = &gram_cache.gram;
+                let rows = nz_init.iter().map(|&(b, bb)| (&gram[b][..active_n], bb));
+                axpy_sub_rows(&mut g_act, rows);
 
                 let inner_limit = (max_iter.saturating_mul(6)).clamp(300, 2400);
                 let mut sweep = 0usize;
@@ -1690,9 +1711,8 @@ fn solve_gaussian_path(
                     let mut max_step = 0.0_f64;
                     let mut max_abs_beta = intercept_delta.abs();
                     nz_pos.clear();
-                    let gram = &gram_cache.gram;
                     sweep_blocks(
-                        &all_coordinates[..active_n],
+                        0..active_n,
                         &mut g_act,
                         |a| &gram[a],
                         |a, g| {
@@ -1767,7 +1787,7 @@ fn solve_gaussian_path(
                             let mut sub_step = 0.0_f64;
                             let mut sub_max_b = intercept_delta.abs();
                             sweep_blocks(
-                                &all_coordinates[..s],
+                                0..s,
                                 &mut sub_g,
                                 |i| &sub_gram[i * s..(i + 1) * s],
                                 |i, g| {
@@ -1792,17 +1812,11 @@ fn solve_gaussian_path(
                             }
                         }
                         // Flush net deltas back to full g_act once, then restore exact sub_g on nz_pos.
-                        let mut rows: Vec<(&[f64], f64)> = Vec::with_capacity(s);
+                        let rows = nz_pos.iter().zip(&sub_beta).zip(&sub_snap);
+                        let rows = rows.map(|((&a, new_b), old_b)| (&gram[a][..], new_b - old_b));
+                        axpy_sub_rows(&mut g_act, rows.filter(|&(_, delta)| delta != 0.0));
                         for (i, &a) in nz_pos.iter().enumerate() {
-                            let new_b = sub_beta[i];
-                            beta[gram_cache.cols[a]] = new_b;
-                            let net_delta = new_b - sub_snap[i];
-                            if net_delta != 0.0 {
-                                rows.push((&gram[a][..active_n], net_delta));
-                            }
-                        }
-                        axpy_sub_rows(&mut g_act, &rows);
-                        for (i, &a) in nz_pos.iter().enumerate() {
+                            beta[gram_cache.cols[a]] = sub_beta[i];
                             g_act[a] = sub_g[i];
                         }
                     } else if s > 0 && s * 4 < active_n * 3 {
@@ -1816,7 +1830,7 @@ fn solve_gaussian_path(
                             let mut sub_step = 0.0_f64;
                             let mut sub_max_b = intercept_delta.abs();
                             sweep_blocks(
-                                &nz_pos,
+                                nz_pos.iter().copied(),
                                 &mut g_act,
                                 |a| &gram[a],
                                 |a, g| {
@@ -2057,7 +2071,6 @@ fn solve_logistic_path(
     let mut work_b: Vec<f64> = Vec::new();
     let mut work_init_b: Vec<f64> = Vec::new();
     let mut work_nz: Vec<usize> = Vec::new();
-    let all_coordinates: Vec<usize> = (0..m).collect();
     let mut live_bytes = base_bytes;
     let mut lut_cap_bytes = 0usize;
     let mut work_gram_cap_bytes = 0usize;
@@ -2420,7 +2433,7 @@ fn solve_logistic_path(
                     let mut max_abs_b = (intercept + d0).abs();
                     work_nz.clear();
                     sweep_blocks(
-                        &all_coordinates[..s],
+                        0..s,
                         &mut work_r,
                         |a| &work_gram[a * s..(a + 1) * s],
                         |a, g| {
@@ -2458,7 +2471,7 @@ fn solve_logistic_path(
                             let mut sub_delta = 0.0_f64;
                             let mut sub_max_b = (intercept + d0).abs();
                             let row = |a| &work_gram[a * s..(a + 1) * s];
-                            sweep_blocks(&work_nz, &mut work_r, row, |a, g| {
+                            sweep_blocks(work_nz.iter().copied(), &mut work_r, row, |a, g| {
                                 let cur_b = work_b[a];
                                 let ha = work_h_diag[a];
                                 let z = (g - ha * d0) + ha * cur_b;
@@ -2682,7 +2695,8 @@ mod tests {
             let start: Vec<_> = (0..m).map(|a| (a as f64 * 1.7).sin()).collect();
             let (mut blocked, mut plain) = (start.clone(), start);
             for _ in 0..3 {
-                sweep_blocks(&coordinates, &mut blocked, |a| &gram[a], change);
+                let visited = coordinates.iter().copied();
+                sweep_blocks(visited, &mut blocked, |a| &gram[a], change);
                 for &a in &coordinates {
                     let delta = change(a, plain[a]);
                     if delta != 0.0 {

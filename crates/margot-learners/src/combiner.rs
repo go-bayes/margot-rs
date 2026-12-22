@@ -382,7 +382,7 @@ impl NormalisedNnlsCombiner {
         y: &[f64],
         weights: &[f64],
     ) -> Result<Combination, Failure> {
-        self.fit_dense(&x.dense(), x.names().len(), y, weights)
+        self.fit_dense(&x.values.dense(), x.names().len(), y, weights)
     }
     /// Fit to row-major candidate predictions in the supplied validation order.
     pub fn fit_dense(
@@ -405,7 +405,7 @@ impl SimplexCombiner {
         y: &[f64],
         weights: &[f64],
     ) -> Result<Combination, Failure> {
-        self.fit_dense(&x.dense(), x.names().len(), y, weights)
+        self.fit_dense(&x.values.dense(), x.names().len(), y, weights)
     }
     /// Fit to row-major candidate predictions in the supplied validation order.
     pub fn fit_dense(

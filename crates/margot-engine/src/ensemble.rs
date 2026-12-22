@@ -2714,16 +2714,24 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             Ok(())
         };
 
-        // Folds share one copy of the predictors, whatever the size of a chunk. Each adds bin codes
-        // in two layouts, with a byte per value in each. It also keeps about 100 bytes per row for
-        // the ID, response, weight and several lists of row positions.
-        const ROW_BYTES: u64 = 100;
+        // Folds share one copy of the predictors, whatever the size of a chunk. For each number of
+        // bins, a fold adds codes in two layouts, with a byte per value in each, and up to 12 bytes
+        // per bin and 32 per feature for cut points and counts. It also keeps about 100 bytes per
+        // row for the ID, response, weight and several lists of row positions.
         let bin_counts: BTreeSet<_> = spec
             .library
             .iter()
             .filter_map(|c| c.algorithm.bin_count())
             .collect();
-        let bin_counts = bin_counts.len().max(1) as u64;
+        let fold_bytes = |rows: u64, features: u64| {
+            let per_feature: u64 = bin_counts
+                .iter()
+                .map(|&bins| 2 * rows + 12 * bins as u64 + 32)
+                .sum();
+            features
+                .saturating_mul(per_feature)
+                .saturating_add(100 * rows)
+        };
         let mut prepared_folds: Vec<PreparedInner<'a, C>> = Vec::new();
         let mut chunk_bytes = 0u64;
         let mut prepare_failed: Option<(String, String)> = None;
@@ -2744,9 +2752,8 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                     break;
                 }
             };
-            let features = views.train.predictors().names().len() as u64;
-            let est_bytes = (views.train.predictors().len() as u64)
-                .saturating_mul(features.saturating_mul(2 * bin_counts) + ROW_BYTES);
+            let predictors = views.train.predictors();
+            let est_bytes = fold_bytes(predictors.len() as u64, predictors.names().len() as u64);
             let max_chunk_bytes = if views.train.is_paired_exposure() {
                 MAX_FLATTENED_PAIRED_INNER_BYTES / outer_workers
             } else {

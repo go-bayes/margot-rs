@@ -97,7 +97,7 @@ Both arms share the exposure and observation fits for each partition and occasio
 
 ## Catalogue by crate
 
-The catalogue covers 223 functions marked with `#[test]` and five compile-fail doctests. Each entry describes an assertion in the source. Run `cargo test --workspace --locked` to execute the suite.
+The catalogue covers 224 functions marked with `#[test]` and five compile-fail doctests. Each entry describes an assertion in the source. Run `cargo test --workspace --locked` to execute the suite.
 
 ### `margot-core` (27)
 
@@ -155,7 +155,7 @@ Cohort construction restricts predictors to information available at each occasi
 | `stage_one_targets_require_the_same_ids_in_the_same_order` | The training view rejects dense targets with the wrong row count or a different ordering of participant IDs. |
 | `multi_wave_type_seven_includes_structural_zeros_and_identity_mass` | With 99 raw steps, including three zeros after dropout, the threshold lies between the 98th and 99th values. An identity law with zero fitted mass retains a ratio of 1. |
 
-### `margot-learners` (75)
+### `margot-learners` (76)
 
 Binary and multinomial ridge fits use damped Newton steps for up to 64 coefficients. Larger fits use limited-memory BFGS (L-BFGS), as do proportional-odds fits with more than 24 coefficients. For example, income around 80,000 and survey ratings from 1 to 7 give slopes with different curvatures. L-BFGS centres the search coordinates and scales updates by the curvature of each coordinate at the initial fit. The ridge penalty applies to slopes in those original units. Analytic solutions, score equations and constrained optima provide independent comparisons for the fitted models. The suite also covers access to cohort partitions and input to the learner binary. [Numerics](../../crates/margot-learners/tests/numerics.rs) · [Partition views](../../crates/margot-learners/tests/partition.rs) and [CLI](../../crates/margot-learners/tests/runner.rs)
 
@@ -233,15 +233,16 @@ For `ResponseKind::Categorical`, histogram boosting (`HistGbm`) fits a separate 
 | `shared_bins_reject_another_design_weight_support_or_resolution` | Reuse fails for another design, a different set of positive-weight rows or an unavailable resolution. |
 | `root_histogram_equals_the_general_histogram` | With few or many predictors and 2 to 256 bins, the faster histogram for a tree’s first node matches the general one in every bit. |
 | `root_counts_are_kept_only_where_they_fit_and_change_no_tree` | The row counts behind that histogram never raise the least workspace that shared bins accept, and the trees are the same without them. |
+| `a_fitted_tree_holds_no_more_nodes_than_admission_allows` | A forest and a boosted ensemble fitted to five rows allocate room for at most nine nodes per tree. |
 | `cut_scan_chooses_the_split_of_a_plain_scan` | Scanning cuts in blocks selects the same split as testing them one at a time, including across empty bins and constant predictors. |
 | `class_scan_chooses_the_split_of_a_scan_that_skips_nothing` | With 2 to 10 classes and weights as small as 10⁻³⁰⁰, alone or mixed with larger ones, skipping cuts that cannot win leaves the selected split unchanged. |
 | `class_scan_keeps_a_small_gain_beside_a_dominant_class` | One row outweighs 20,701 others, each in its own class. The scan must still select the slightly better of two cuts, although squaring the small weights loses them to rounding. |
 | `softmax_by_class_matches_each_row_bit_for_bit` | Computing boosting probabilities for many rows at once matches the calculation for one row in every bit. |
 | `sampling_exponential_is_accurate_and_stops_at_its_floor` | The exponential used for XBART cut weights agrees with the system function to within four units of rounding error. |
-| `cut_table_draws_the_same_cut_as_the_plain_posterior` | In 600 simulated nodes, XBART draws the same cut as a direct calculation of the posterior. The prior variances range from 10⁻³⁰⁰ to 10³⁰⁰. |
+| `cut_table_draws_the_same_cut_as_the_plain_posterior` | In 600 simulated nodes, XBART draws the same cut as a direct calculation of the posterior. The prior variances range from 10⁻³⁰⁰ to 10³⁰⁶, and some priors are large enough to hide the differences between cuts. |
 | `a_nonfinite_cut_score_is_a_numerical_failure` | A cut whose score overflows stops the fit with a numerical failure. |
 | `borrowed_threads_change_no_tree_and_are_always_returned` | Forests and categorical boosting fit the same trees with 0, 1 or 6 borrowed threads. Each thread goes back separately, whether the fit succeeds, is cancelled or is asked to return it early. |
-| `a_recalled_helper_takes_no_further_job` | A helper asked for its thread after 0 to 3 jobs stops there and returns it. The main thread finishes the remaining jobs. |
+| `a_recalled_helper_takes_no_further_job` | A helper asked for its thread after 0 to 3 jobs stops there and returns it, even if the request comes while it waits for its next job. The main thread finishes the remaining jobs. |
 | `mixed_resolutions_retain_quantiles_signed_zero_and_rare_levels` | Shared bin layouts reproduce the cut points and bin indices for each requested resolution. |
 
 ### `margot-sdr` (11)

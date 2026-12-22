@@ -693,14 +693,18 @@ fn drain<J>(
     helper: Option<Borrowed<'_>>,
     mut work: impl FnMut(J) -> Result<(), Failure>,
 ) -> Result<(), (usize, Failure)> {
-    while !helper.as_ref().is_some_and(|thread| thread.0.needed_back()) {
-        let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
-        let Some((index, job)) = next else {
-            break;
+    loop {
+        let mut jobs = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // its thread can be recalled while a helper waits for the queue, so check after that.
+        if helper.as_ref().is_some_and(|thread| thread.0.needed_back()) {
+            return Ok(());
+        }
+        let Some((index, job)) = jobs.next() else {
+            return Ok(());
         };
+        drop(jobs);
         work(job).map_err(|failure| (index, failure))?;
     }
-    Ok(())
 }
 
 struct Trained {
@@ -714,12 +718,21 @@ struct Trained {
 impl TreeTraining<'_> {
     fn grower(&self) -> Grower {
         let n = self.weights.values.len();
+        // admission allows a scalar tree this many nodes, and the last tree keeps the buffer. a
+        // probability tree has storage of its own.
+        let probabilities =
+            self.growth.forest && matches!(self.r.response_kind, ResponseKind::Categorical(_));
+        let nodes = if probabilities {
+            0
+        } else {
+            self.growth.max_nodes(self.draws)
+        };
         Grower {
             scratch: TreeScratch::default(),
             terms: vec![Totals::default(); n],
             counts: vec![0; if self.growth.forest { n } else { 0 }],
             rows: Vec::with_capacity(self.draws),
-            tree: FlatTree::with_capacity(0),
+            tree: FlatTree::with_capacity(nodes),
         }
     }
 
@@ -1175,13 +1188,33 @@ mod tests {
 
     #[test]
     fn a_recalled_helper_takes_no_further_job() {
+        struct Recall<'a, I> {
+            queue: &'a Mutex<I>,
+            jobs: AtomicUsize,
+            lent: AtomicUsize,
+        }
+        impl<I: Send> SpareThreads for Recall<'_, I> {
+            fn reserve(&self, _: usize) -> usize {
+                0
+            }
+            fn needed_back(&self) -> bool {
+                // checked any earlier, it would miss a recall made while the helper waits.
+                assert!(self.queue.try_lock().is_err(), "the helper has yet to wait");
+                let take = |left: usize| left.checked_sub(1);
+                let (set, fetch) = (Ordering::SeqCst, Ordering::SeqCst);
+                self.jobs.fetch_update(set, fetch, take).is_err()
+            }
+            fn release(&self, count: usize) {
+                self.lent.fetch_sub(count, Ordering::SeqCst);
+            }
+        }
         for jobs in 0..4 {
-            let spare = Spare {
-                lent: AtomicUsize::new(1),
-                jobs: Some(AtomicUsize::new(jobs)),
-                ..Default::default()
-            };
             let queue = Mutex::new((0..6).enumerate());
+            let spare = Recall {
+                queue: &queue,
+                jobs: AtomicUsize::new(jobs),
+                lent: AtomicUsize::new(1),
+            };
             let mut done = Vec::new();
             let mut take = |helper| {
                 let result = drain(&queue, helper, |job| {

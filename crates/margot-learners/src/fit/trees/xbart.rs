@@ -198,9 +198,16 @@ impl CutTable {
         log_prior_per_cut: f64,
         rng: &mut SplitMix64,
     ) -> Result<Option<usize>, Failure> {
+        let mut prior = log_prior_per_cut;
+        if self.in_logs {
+            // a huge prior can round away each cut's own score. add it before taking the largest,
+            // so that some option keeps a weight of one.
+            self.weight.iter_mut().for_each(|weight| *weight += prior);
+            prior = 0.0;
+        }
         // the largest exponent is zero, so no weight overflows and the total is positive.
-        let largest = (largest(&self.weight) + log_prior_per_cut).max(log_stop);
-        let shift = log_prior_per_cut - largest;
+        let largest = (largest(&self.weight) + prior).max(log_stop);
+        let shift = prior - largest;
         let stop = (log_stop - largest).exp();
         let mut total = stop;
         let blocks = self.weight.chunks_mut(Self::BLOCK);
@@ -859,12 +866,6 @@ mod tests {
         let mut rng = SplitMix64::for_tree(21, 0);
         let (mut stops, mut cuts) = (0, 0);
         for trial in 0..600 {
-            // half the priors are too extreme for products of curvatures.
-            let extreme = [1e-300, 1e-105, 1e11, 1e60, 1e200, 1e300][trial / 4 % 6];
-            let gaussian = Gaussian {
-                variance: [1.0, 0.03, 1e-4][trial % 3],
-                prior_variance: [0.008, 0.25, extreme, extreme][trial % 4],
-            };
             let signal = [0.0, 0.2, 2.0][trial % 5 % 3];
             let rows: Vec<_> = (0..300)
                 .map(|_| {
@@ -888,6 +889,20 @@ mod tests {
                 .collect();
             let min_rows = 1 + trial % 9;
             let node = features[0][0];
+            // half the priors are too extreme for products of curvatures. in a quarter of those,
+            // the stop option underflows and the prior on a cut hides every cut's own score.
+            let hidden = trial % 8 == 7;
+            let extreme = [1e-300, 1e-105, 1e11, 1e60, 1e200, 1e300][trial / 4 % 6];
+            let variance = [1.0, 0.03, 1e-4][trial % 3];
+            let gaussian = Gaussian {
+                variance,
+                prior_variance: match trial % 4 {
+                    _ if hidden => variance * (1.000_001 * (f64::MAX / node.h)),
+                    0 => 0.008,
+                    1 => 0.25,
+                    _ => extreme,
+                },
+            };
             let mut table = CutTable::new(features.iter().map(Vec::len).sum());
             table.begin_node(&gaussian, node.h);
             assert_eq!(table.in_logs, trial % 4 > 1, "trial {trial}");
@@ -898,7 +913,8 @@ mod tests {
                     .unwrap();
                 start += bins.len();
             }
-            let log_split = 0.95_f64.ln() - 1.25 * ((trial % 4) as f64).ln_1p();
+            let prior_beta = if hidden { 1e20 } else { 1.25 };
+            let log_split = 0.95_f64.ln() - prior_beta * ((trial % 4) as f64).ln_1p();
             let log_stop = (-log_split.exp()).ln_1p() + gaussian.log_marginal(node);
             let log_prior = log_split - (table.admitted as f64).ln();
             let uniform = SplitMix64::for_tree(trial as u64, 1).uniform();

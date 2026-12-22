@@ -2708,7 +2708,7 @@ impl TreeBuilder<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DesignMatrix, ResponseKind};
+    use crate::{fit::trees::TreeModel, DesignMatrix, Learner, ResponseKind};
 
     // bins from a random table with empty bins, rare rows and a wide range of weights.
     fn random_bins(rng: &mut SplitMix64, len: usize) -> Vec<Totals> {
@@ -3020,6 +3020,46 @@ mod tests {
             (xbart.fit_binned(r, &with), xbart.fit_binned(r, &none)),
         ] {
             assert_eq!(trees(a), trees(b));
+        }
+    }
+
+    #[test]
+    fn a_fitted_tree_holds_no_more_nodes_than_admission_allows() {
+        let x: Vec<_> = (0..5).map(f64::from).collect();
+        let ids = (0..5).map(|i| i.to_string()).collect();
+        let design = DesignMatrix::new(ids, vec!["x".into()], x.clone()).unwrap();
+        let weights = [1.0; 5];
+        let r = FitRequest::unchecked_for_benchmark(
+            "nodes",
+            &ResponseKind::Real,
+            &design,
+            &x,
+            &weights,
+        );
+        let boosting = crate::WeightedHistGbmLearner {
+            config: crate::HistGbmConfig {
+                n_rounds: 2,
+                l2_leaf: 0.0,
+                min_child_weight: 0.0,
+                ..Default::default()
+            },
+        };
+        let forest = crate::WeightedForestLearner {
+            config: crate::ForestConfig {
+                n_trees: 2,
+                min_node_size: 1,
+                ..Default::default()
+            },
+        };
+        // five rows give at most five leaves, and so nine nodes.
+        for (fitted, full) in [(boosting.fit(r), true), (forest.fit(r), false)] {
+            let crate::ModelForm::Trees(TreeModel::Scalar(ensemble)) = fitted.unwrap().form else {
+                panic!("expected scalar trees");
+            };
+            for tree in &ensemble.trees {
+                assert!(tree.nodes.capacity() <= 9);
+                assert!(!full || tree.nodes.len() == 9);
+            }
         }
     }
 

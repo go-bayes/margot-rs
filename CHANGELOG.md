@@ -20,8 +20,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
   - Folds of one cohort share a single copy of its predictors.
   - Forests and categorical boosting use threads that other fits leave idle. The number of threads does not change the result.
   - Histograms, split searches, regressions and HAL updates process several values at once in the original order of operations.
-  - XBART calculates cut probabilities with a faster exponential. A random draw within rounding error of a boundary could therefore select a neighbouring cut. No check so far has found a difference.
+  - XBART scores candidate splits with faster arithmetic that rounds differently, so on rare occasions it could draw a different split from `v0.10.0`. On seven of these workloads we put the chance between 1 in 50,000 and 1 in 1.8 million per run. For a very large analysis, such as 12 outcomes over six waves with 250 covariates, we estimate about 1 in 1,000. Either split is a valid draw. In 42 runs with one split changed on purpose, no estimate moved by more than 2.24% of its standard error.
   - Full-detail reports record a smaller `workspace_bound_bytes` for proportional-odds fits, which no longer store a scaled copy of the training rows.
+  - We recommend updating. If an analysis must repeat the earlier arithmetic exactly, keep the tagged [`v0.10.0`](https://github.com/go-bayes/margot-rs/releases/tag/v0.10.0) engine.
 - Unified all 8 base-R `plot()` methods on a restrained colourblind-safe 4-hue policy palette with redundant shapes and line types, larger white-haloed nominal points, capped pointwise 95% CIs, uncapped simultaneous band hairline tails, and automatic log x-axes for ratio forest plots.
 
 ## [0.10.0] - 2026-12-18

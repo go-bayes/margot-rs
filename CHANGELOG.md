@@ -16,7 +16,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `cargo run -p margot-engine` now selects the `margot-rs` executable.
 - The development R client requires engine 0.10.0 or later. The default outcome learner preset is `five_fam_xbart`. See the [R package NEWS](https://github.com/go-bayes/margot-rs/blob/main/r/margotrs/NEWS.md) for changes to argument order and survival output columns.
-- Estimation is faster and uses less memory. On nine synthetic workloads run with 16 threads on an Apple M1 Ultra, wall time fell by 17% to 37% and peak memory by 5% to 36%, with byte-identical reports.
+- Estimation is faster and uses less memory. On nine synthetic workloads run with 16 threads on an Apple M1 Ultra, wall time fell by 16% to 38% and peak memory by 3% to 40%, with byte-identical reports.
   - Folds of one cohort share a single copy of its predictors.
   - Forests and categorical boosting use threads that other fits leave idle. The number of threads does not change the result.
   - Histograms, split searches, regressions and HAL updates process several values at once in the original order of operations.

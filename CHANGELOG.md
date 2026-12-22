@@ -17,14 +17,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - `cargo run -p margot-engine` now selects the `margot-rs` executable.
 - The development R client requires engine 0.10.0 or later. The default outcome learner preset is `five_fam_xbart`. See the [R package NEWS](https://github.com/go-bayes/margot-rs/blob/main/r/margotrs/NEWS.md) for changes to argument order and survival output columns.
 - The engine version is now `0.11.0`, so a report shows whether this engine or `v0.10.0` produced it.
-- Estimation is faster and uses less memory. On nine synthetic workloads, each run twice with 16 threads on an Apple M1 Ultra, the better wall time fell by 16% to 38% and the better peak memory by 3% to 40%. Apart from the engine version, the reports are byte-identical.
+- Estimation is faster and uses less memory. On nine synthetic workloads, each run twice with 16 threads on an Apple M1 Ultra, the better wall time fell by 16% to 38% and the better peak memory by 8% to 38%. Apart from the engine version, the reports are byte-identical.
   - Folds of one cohort share a single copy of its predictors.
   - Forests and categorical boosting use threads that other fits leave idle. The number of threads does not change the result.
   - Histograms, split searches, regressions and HAL updates process several values at once in the original order of operations.
   - XBART scores candidate splits with faster arithmetic that rounds differently, so on rare occasions it could draw a different split from `v0.10.0`. On seven of these workloads we put the chance between 1 in 50,000 and 1 in 1.8 million per run. For a very large analysis, such as 12 outcomes over six waves with 250 covariates, we estimate about 1 in 1,000. Either split is a valid draw. In 42 runs with one split changed on purpose, no estimate moved by more than 2.24% of its standard error.
   - Full-detail reports record a smaller `workspace_bound_bytes` for proportional-odds fits, which no longer store a scaled copy of the training rows.
   - We recommend updating. If an analysis must repeat the earlier arithmetic exactly, keep the tagged [`v0.10.0`](https://github.com/go-bayes/margot-rs/releases/tag/v0.10.0) engine.
-- Checkpoints and stored exposure fits now also record the processor features that the engine was compiled for. A build with different features refuses the checkpoint and refits the exposure models.
+- Checkpoints and stored exposure fits now also record the processor features that the engine was compiled for. A build with different features stops with an error instead of resuming the checkpoint, and it refits exposure models instead of reusing the stored fits.
 - Unified all 8 base-R `plot()` methods on a restrained colourblind-safe 4-hue policy palette with redundant shapes and line types, larger white-haloed nominal points, capped pointwise 95% CIs, uncapped simultaneous band hairline tails, and automatic log x-axes for ratio forest plots.
 
 ## [0.10.0] - 2026-12-18

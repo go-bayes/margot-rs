@@ -183,8 +183,8 @@ impl PredictionView<'_> {
                 Some(complete - 1)
             })
             .collect();
-        // incomplete rows leave spare room, which is never written and so uses no memory. do not
-        // shrink the vector: once freed, it would be too small to reuse for the next copy.
+        // keep the spare room that incomplete rows leave, so that the allocator can reuse the
+        // buffer for the next full-size copy.
         (values, positions)
     }
 }

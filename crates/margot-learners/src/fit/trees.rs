@@ -1028,7 +1028,7 @@ impl TreeTraining<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
     #[test]
     fn probability_leaf_sums_repeated_subnormal_draws_before_normalising() {
@@ -1072,7 +1072,7 @@ mod tests {
         granted: AtomicUsize,
         cancel: Option<AtomicBool>,
         // helpers may take this many jobs before every thread is needed elsewhere.
-        jobs: Option<AtomicUsize>,
+        jobs: Option<AtomicIsize>,
         recalled: AtomicUsize,
     }
 
@@ -1088,11 +1088,8 @@ mod tests {
             count
         }
         fn needed_back(&self) -> bool {
-            let needed = self.jobs.as_ref().is_some_and(|jobs| {
-                let take = |left: usize| left.checked_sub(1);
-                jobs.fetch_update(Ordering::SeqCst, Ordering::SeqCst, take)
-                    .is_err()
-            });
+            let jobs = self.jobs.as_ref();
+            let needed = jobs.is_some_and(|jobs| jobs.fetch_sub(1, Ordering::SeqCst) <= 0);
             self.recalled.fetch_add(needed.into(), Ordering::SeqCst);
             needed
         }
@@ -1159,7 +1156,7 @@ mod tests {
             for jobs in [0, 1, 4] {
                 let spare = Spare {
                     limit: 3,
-                    jobs: Some(AtomicUsize::new(jobs)),
+                    jobs: Some(AtomicIsize::new(jobs)),
                     ..Default::default()
                 };
                 assert_eq!(trees(learner, request.with_spare_threads(&spare)), alone);
@@ -1190,7 +1187,7 @@ mod tests {
     fn a_recalled_helper_takes_no_further_job() {
         struct Recall<'a, I> {
             queue: &'a Mutex<I>,
-            jobs: AtomicUsize,
+            jobs: AtomicIsize,
             lent: AtomicUsize,
         }
         impl<I: Send> SpareThreads for Recall<'_, I> {
@@ -1200,9 +1197,7 @@ mod tests {
             fn needed_back(&self) -> bool {
                 // checked any earlier, it would miss a recall made while the helper waits.
                 assert!(self.queue.try_lock().is_err(), "the helper has yet to wait");
-                let take = |left: usize| left.checked_sub(1);
-                let (set, fetch) = (Ordering::SeqCst, Ordering::SeqCst);
-                self.jobs.fetch_update(set, fetch, take).is_err()
+                self.jobs.fetch_sub(1, Ordering::SeqCst) <= 0
             }
             fn release(&self, count: usize) {
                 self.lent.fetch_sub(count, Ordering::SeqCst);
@@ -1212,7 +1207,7 @@ mod tests {
             let queue = Mutex::new((0..6).enumerate());
             let spare = Recall {
                 queue: &queue,
-                jobs: AtomicUsize::new(jobs),
+                jobs: AtomicIsize::new(jobs as isize),
                 lent: AtomicUsize::new(1),
             };
             let mut done = Vec::new();

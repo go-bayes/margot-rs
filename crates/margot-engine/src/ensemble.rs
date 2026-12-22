@@ -1010,12 +1010,22 @@ impl ThreadBudget {
 
     /// Borrow up to `max` threads and return how many were free. The caller releases them.
     fn take(&self, max: usize) -> usize {
-        let taken = |free: isize| (free.max(0) as usize).min(max);
-        self.extra
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |free| {
-                Some(free - taken(free) as isize)
-            })
-            .map_or(0, taken)
+        let mut free = self.extra.load(Ordering::Acquire);
+        loop {
+            let taken = (free.max(0) as usize).min(max);
+            if taken == 0 {
+                return 0;
+            }
+            match self.extra.compare_exchange_weak(
+                free,
+                free - taken as isize,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return taken,
+                Err(now) => free = now,
+            }
+        }
     }
 }
 

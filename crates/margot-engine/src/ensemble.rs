@@ -2732,6 +2732,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             .library
             .iter()
             .filter_map(|c| c.algorithm.bin_count())
+            .filter(|k| (2..=256).contains(k))
             .collect();
         let fold_bytes = |rows: u64, features: u64| {
             let per_feature: u64 = bin_counts

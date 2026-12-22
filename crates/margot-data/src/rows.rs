@@ -183,6 +183,8 @@ impl PredictionView<'_> {
                 Some(complete - 1)
             })
             .collect();
+        // incomplete rows leave spare room, which would otherwise last as long as the copy.
+        values.shrink_to_fit();
         (values, positions)
     }
 }

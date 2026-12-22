@@ -82,7 +82,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         return Err("rustc -V failed".into());
     }
     println!("cargo:rustc-env=MARGOT_SOURCE_DIGEST={:x}", hash.finalize());
-    println!("cargo:rustc-env=MARGOT_TARGET={}", env::var("TARGET")?);
+    // some arithmetic is fused only where the target has the instruction, so builds with
+    // different features must not share a checkpoint.
+    println!(
+        "cargo:rustc-env=MARGOT_TARGET={} {}",
+        env::var("TARGET")?,
+        env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default()
+    );
     println!(
         "cargo:rustc-env=MARGOT_RUSTC_VERSION={}",
         std::str::from_utf8(&rustc.stdout)?.trim()

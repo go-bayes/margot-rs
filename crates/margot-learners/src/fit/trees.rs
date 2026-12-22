@@ -928,6 +928,7 @@ impl TreeTraining<'_> {
             )?;
             if need_scores {
                 for tree in &trees {
+                    r.active()?;
                     for &i in positive {
                         scores[i] += tree.predict(r.features.row(i))?;
                         super::finite(&[scores[i]])?;

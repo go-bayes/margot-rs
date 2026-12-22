@@ -5,6 +5,7 @@ mod exposure;
 mod factors;
 pub mod multi_wave;
 mod policy;
+mod rows;
 pub mod survival;
 pub use cohort::*;
 pub use exposure::*;

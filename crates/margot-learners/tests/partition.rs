@@ -43,6 +43,12 @@ fn prediction_and_scoring_use_the_same_held_out_ids_and_training_feature_order()
     let role = Role::Outcome(Stage::Second);
     let train = p.training(role, None).unwrap();
     let x = DesignMatrix::from_view(train.predictors()).unwrap();
+    let again = DesignMatrix::from_view(train.predictors()).unwrap();
+    for i in 0..x.rows() {
+        assert_eq!(x.row(i), train.predictors().features(i).unwrap());
+        // both designs read the cohort's one copy.
+        assert!(std::ptr::eq(x.row(i), again.row(i)));
+    }
     let model = WeightedRidgeLearner
         .fit(
             FitRequest::from_training("outer/0/Q2", &ResponseKind::Real, &x, &train)

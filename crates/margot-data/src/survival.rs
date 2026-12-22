@@ -6,6 +6,7 @@ use crate::multi_wave::{
     build_paired_ids, canonicalise_continuous_exposures, reserved_exposure_name, MultiWaveCovariate,
     MultiWaveRole, MAX_OCCASIONS,
 };
+use crate::rows::SharedRows;
 use crate::*;
 use margot_core::encoding::ordered_digest;
 use serde::{Deserialize, Serialize};
@@ -73,6 +74,7 @@ pub struct SurvivalCohort {
     event_observed: Vec<Vec<u8>>,
     /// Validated 0/1 competing-event indicator on `completed[t]` (0 otherwise).
     competing_observed: Vec<Vec<u8>>,
+    shared_rows: SharedRows,
 }
 
 pub struct SurvivalRow<'a> {
@@ -385,6 +387,7 @@ impl SurvivalCohort {
             states,
             event_observed,
             competing_observed,
+            shared_rows: SharedRows::default(),
         })
     }
 
@@ -583,6 +586,7 @@ impl<'a> Partition<'a, SurvivalCohort> {
             columns,
             rows,
             mode: ViewMode::Standard,
+            shared: Some(&self.cohort.shared_rows),
         })
     }
 

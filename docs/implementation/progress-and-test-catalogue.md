@@ -81,7 +81,7 @@ Accelerated Bayesian additive regression trees (XBART) sample a split or a leaf 
 
 Both `margot-rs run` and `margot-rs run-batch` accept `--report-detail full|compact`. A compact fit scores validation rows in batches. Candidates share the predictor matrix for each batch. Dense predictions determine weights in the same participant order as a full fit. The compact report retains estimates, available intervals, support summaries and learner weights. A resumed `run` can use full checkpoints for a compact report. A full report requires a refit for each component saved in compact format. [Ensemble fitting](../../crates/margot-engine/src/ensemble.rs) · [Recovery](../../crates/margot-engine/tests/checkpoint.rs)
 
-Forest, histogram boosting and XBART can use the same training features to construct bins at each requested resolution. Reuse requires the same design and positive-weight rows. The tree learners reuse buffers for histograms and split searches. Boosting updates scores at the leaves when each positive-weight training row appears once in the tree’s sample. The engine assigns spare threads within an outer fold to candidate fits and to the two arms after preparing their first-stage targets. Refit failures take effect in candidate order. [Tree fitting](../../crates/margot-learners/src/fit/trees.rs) · [Fold scheduling](../../crates/margot-engine/src/pipeline.rs)
+Forest, histogram boosting and XBART can use the same training features to construct bins at each requested resolution. Reuse requires the same design and positive-weight rows. Folds of one cohort read a single row-major copy of its predictors, which is freed when no design uses it. The tree learners reuse buffers for histograms and split searches. Boosting updates scores at the leaves. The engine assigns spare threads within an outer fold to candidate fits and to the two arms after preparing their first-stage targets. A fit can also borrow idle threads to grow the trees of a forest, or the class trees of one boosting round. Each of those trees has its own random stream, so the number of threads does not change the result. Refit failures take effect in candidate order. [Tree fitting](../../crates/margot-learners/src/fit/trees.rs) · [Shared predictors](../../crates/margot-data/src/rows.rs) · [Fold scheduling](../../crates/margot-engine/src/ensemble.rs)
 
 Both batch schemas assign outer folds once across the baseline cohort. Each outcome retains its own final observation mask. For example, a participant who reports wellbeing but skips the anxiety measure contributes an observed wellbeing score. Both analyses include that participant at baseline. For three exposure occasions, the runner shares the three exposure laws and the first two observation laws. Reuse requires the same task, prediction sides, training and validation participants, and learner settings. The runner fits the final observation law and regressions separately for each outcome. [Batch implementation](../../crates/margot-engine/src/batch.rs) · [Standalone comparisons](../../crates/margot-engine/tests/batch.rs)
 
@@ -97,7 +97,7 @@ Both arms share the exposure and observation fits for each partition and occasio
 
 ## Catalogue by crate
 
-The workspace contains 203 functions marked with `#[test]` and four compile-fail doctests. Each entry describes an assertion in the source. Run `cargo test --workspace --locked` to execute the suite.
+The catalogue covers 219 functions marked with `#[test]` and four compile-fail doctests. Each entry describes an assertion in the source. Run `cargo test --workspace --locked` to execute the suite.
 
 ### `margot-core` (27)
 
@@ -133,7 +133,7 @@ The planner suite covers the metadata contract, execution graph and messages ret
 | `unknown_command_is_a_structured_failure` | An unsupported command returns machine-readable failure and a nonzero exit status. |
 | `split_identity_matches_the_canonical_digest` | Streaming the split identity gives the same digest as the canonical encoding. |
 
-### `margot-data` (10)
+### `margot-data` (14)
 
 Cohort construction restricts predictors to information available at each occasion. Policy arithmetic distinguishes exposure probabilities, observation probabilities and trimming thresholds. [Cohorts](../../crates/margot-data/tests/cohort.rs) and [policy arithmetic](../../crates/margot-data/tests/factors.rs)
 
@@ -147,10 +147,14 @@ Cohort construction restricts predictors to information available at each occasi
 | `complete_preimages_and_ordered_division` | Policy ratios sum the mass of every value mapped to the observed exposure and distinguish identity and structural zero from undefined division. |
 | `pooled_type7_includes_all_zeros_and_keeps_raw_factors` | Reference quantiles include structural zeros, retain raw values and reject thresholds from another arm or partition. |
 | `row_membership_digest_matches_the_canonical_digest` | Hashing participant, unit and fold in order gives the canonical membership digest. |
+| `shared_rows_equal_each_view_row_bit_for_bit` | The shared copy of the predictors matches every row of standard and paired views. |
+| `folds_share_one_copy_until_the_last_is_dropped` | Folds over the same predictors use one copy, and dropping the last one frees it. |
+| `a_row_without_every_value_finite_is_never_shared` | A view that includes a missing or nonfinite predictor gets no shared copy. |
+| `shifts_that_differ_only_in_the_sign_of_zero_are_kept_apart` | Two shifted exposures share a copy only if every bit agrees. |
 | `stage_one_targets_require_the_same_ids_in_the_same_order` | The training view rejects dense targets with the wrong row count or a different ordering of participant IDs. |
 | `multi_wave_type_seven_includes_structural_zeros_and_identity_mass` | With 99 raw steps, including three zeros after dropout, the threshold lies between the 98th and 99th values. An identity law with zero fitted mass retains a ratio of 1. |
 
-### `margot-learners` (62)
+### `margot-learners` (72)
 
 Binary and multinomial ridge fits use damped Newton steps for up to 64 coefficients. Larger fits use limited-memory BFGS (L-BFGS), as do proportional-odds fits with more than 24 coefficients. For example, income around 80,000 and survey ratings from 1 to 7 give slopes with different curvatures. L-BFGS centres the search coordinates and scales updates by the curvature of each coordinate at the initial fit. The ridge penalty applies to slopes in those original units. Analytic solutions, score equations and constrained optima provide independent comparisons for the fitted models. The suite also covers access to cohort partitions and input to the learner binary. [Numerics](../../crates/margot-learners/tests/numerics.rs) · [Partition views](../../crates/margot-learners/tests/partition.rs) and [CLI](../../crates/margot-learners/tests/runner.rs)
 
@@ -181,6 +185,9 @@ Binary and multinomial ridge fits use damped Newton steps for up to 64 coefficie
 | `log_loss_uses_logits_even_if_a_probability_underflows` | Loss computed from logits stays finite for an observed class whose reported probability rounds to zero. |
 | `ordinal_underflow_allows_zero_mass_away_from_the_observed_denominator` | An extreme ordinal predictor can produce a valid zero mass while a policy division by an observed zero denominator still fails. |
 | `prediction_and_scoring_use_the_same_held_out_ids_and_training_feature_order` | Training matrices must match their validated views and scoring keeps predictions in participant order, preventing swapped responses or predictors. |
+| `blocks_add_rows_in_the_order_of_a_plain_loop` | The regression kernels take four rows at a time and match a loop over single rows in every bit, for any number of rows. |
+| `scaling_a_row_handles_constant_features_and_scales_without_a_finite_reciprocal` | Standardisation sets constant predictors to zero and divides by scales too small to invert. |
+| `blocked_sweeps_match_one_coordinate_at_a_time_bit_for_bit` | Updating HAL coefficients four at a time gives the same gradient bits as updating them singly. |
 | `quoted_csv_and_invalid_records` | Quoted CSV fields parse correctly and malformed records fail, preventing silent column shifts. |
 | `stdin_json_predicts_every_held_out_row_in_source_order` | The binary emits twelve normalised probability vectors and changing a held-out response leaves its fold’s fitted coefficients unchanged. |
 | `csv_file_runs_a_weighted_ridge_on_realised_folds` | The CSV entry point returns both ridge fits and the four expected row identities, detecting lost folds or reordered output. |
@@ -223,7 +230,14 @@ For `ResponseKind::Categorical`, histogram boosting (`HistGbm`) fits a separate 
 | `shared_training_bins_preserve_tree_parameters_and_prediction_bits` | All three tree families must reproduce fitted parameters and predictions with shared and independently constructed bins. |
 | `boosting_training_loss_matches_rescoring_the_finished_trees_bit_for_bit` | Scoring the finished ensemble reproduces the training objective and gradient from the leaf updates. |
 | `shared_bins_reject_another_design_weight_support_or_resolution` | Reuse fails for another design, a different set of positive-weight rows or an unavailable resolution. |
-| `leaf_updates_require_one_visit_to_each_positive_row` | The guard accepts any ordering of the positive-weight rows and rejects repeated, missing or substituted rows. |
+| `root_histogram_equals_the_general_histogram` | With few or many predictors and 2 to 256 bins, the faster histogram for a tree’s first node matches the general one in every bit. |
+| `cut_scan_chooses_the_split_of_a_plain_scan` | Scanning cuts in blocks selects the same split as testing them one at a time, including across empty bins and constant predictors. |
+| `class_scan_chooses_the_split_of_a_scan_that_skips_nothing` | With 2 to 10 classes and weights as small as 10⁻³⁰⁰, skipping cuts that cannot win leaves the selected split unchanged. |
+| `softmax_by_class_matches_each_row_bit_for_bit` | Computing boosting probabilities for many rows at once matches the calculation for one row in every bit. |
+| `sampling_exponential_is_accurate_and_stops_at_its_floor` | The exponential used for XBART cut weights agrees with the system function to within four units of rounding error. |
+| `cut_table_draws_the_same_cut_as_the_plain_posterior` | In 400 simulated nodes, XBART draws the same cut as a direct calculation of the posterior. |
+| `a_nonfinite_cut_score_is_a_numerical_failure` | A cut whose score overflows stops the fit with a numerical failure. |
+| `borrowed_threads_change_no_tree_and_are_always_returned` | Forests and categorical boosting fit the same trees with 0, 1 or 6 borrowed threads. The fit returns the threads after success or cancellation. |
 | `mixed_resolutions_retain_quantiles_signed_zero_and_rare_levels` | Shared bin layouts reproduce the cut points and bin indices for each requested resolution. |
 
 ### `margot-sdr` (11)
@@ -244,9 +258,9 @@ Known nuisance predictions isolate the sequentially doubly robust (SDR) recursio
 | `indexed_two_wave_sdr_matches_paired_arithmetic` | The two SDR interfaces agree on participant contributions, unit totals and inference. |
 | `three_and_four_wave_dropout_and_paired_log_influences` | With dropout at each transition, the row contributions give a known weighted contrast, standard error on the log scale and interval for the risk ratio. |
 
-### `margot-engine` (93)
+### `margot-engine` (95)
 
-The next table lists 80 engine tests. The 13 command-line tests in the interface section bring the crate total to 93. Generated cohorts exercise the public engine and its binary. A separate comparison distinguishes eligible learners with different validation losses. [Pipeline](../../crates/margot-engine/tests/pipeline.rs) · [Ensembles](../../crates/margot-engine/src/ensemble.rs)
+The next table lists 82 engine tests. The 13 command-line tests in the interface section bring the crate total to 95. Generated cohorts exercise the public engine and its binary. A separate comparison distinguishes eligible learners with different validation losses. [Pipeline](../../crates/margot-engine/tests/pipeline.rs) · [Ensembles](../../crates/margot-engine/src/ensemble.rs)
 
 | Function | Invariant and failure detected |
 |---|---|
@@ -313,6 +327,8 @@ The next table lists 80 engine tests. The 13 command-line tests in the interface
 | `five_family_reports_are_byte_identical_across_nested_thread_budgets` | Five candidate families produce the same untimed report with 1, 2, 3, 8 and 10 threads. |
 | `parallel_binary_candidate_failure_preserves_the_untimed_report` | The serial and parallel reports record the same candidate failure for an unsupported binary response. |
 | `every_algorithm_predicts_the_same_bits_in_one_row_uneven_and_full_batches` | Every learner gives the same predictions when the validation design is split into batches of different sizes. |
+| `a_pool_takes_up_threads_freed_while_it_runs` | A pool with one thread grows to three when two become free, and returns them afterwards. |
+| `a_pool_passes_on_a_panic_and_returns_its_threads` | A panic in one job reaches the caller with its message, and every borrowed or lent thread is accounted for. |
 | `refit_failure_reselects_before_recording_later_candidates` | After a refit fails, the engine selects again and records only fits that the serial procedure would use. |
 | `final_laws_follow_the_supplied_baseline_order` | Assembly uses the participant ID to retrieve each row’s laws and identifies missing IDs. |
 | `shared_law_hits_require_the_same_rows_prediction_sides_and_fit_spec` | Cache reuse requires matching partitions, prediction sides and fit settings. The compact cache omits each candidate’s validation predictions and detects predictions bound to other rows. |

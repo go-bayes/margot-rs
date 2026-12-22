@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! Fixed-penalty, single-threaded learners on explicitly materialised partitions.
+//! Fixed-penalty learners on explicit training partitions. Tree learners may borrow idle
+//! threads. Results never depend on how many they get.
 mod combiner;
 mod fit;
 mod numeric;
@@ -17,8 +18,12 @@ use margot_data::{check_probabilities, PredictionView, Role, TrainingView};
 use numeric::{dot, softmax};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     collections::BTreeSet,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,12 +34,14 @@ pub enum ResponseKind {
     Categorical(Vec<i32>),
 }
 
-/// Dense row-major materialisation. The caller owns the matrix and its budget.
+/// Dense row-major predictor values, which designs for different rows may share.
 #[derive(Clone, Debug)]
 pub struct DesignMatrix {
     ids: Vec<String>,
     names: Vec<String>,
-    data: Vec<f64>,
+    values: Arc<Vec<f64>>,
+    // the row of `values` at each position, when several designs share them.
+    index: Option<Vec<usize>>,
     rows: usize,
 }
 impl DesignMatrix {
@@ -54,7 +61,8 @@ impl DesignMatrix {
         Ok(Self {
             ids,
             names,
-            data,
+            values: Arc::new(data),
+            index: None,
             rows,
         })
     }
@@ -70,25 +78,33 @@ impl DesignMatrix {
         Ok(Self {
             ids: Vec::new(),
             names,
-            data,
+            values: Arc::new(data),
+            index: None,
             rows,
         })
     }
+    /// Rows of a cohort's shared values where it keeps them, and a copy otherwise.
     pub fn from_view(view: &PredictionView<'_>) -> Result<Self, Failure> {
         let rows = view.len();
         let names = view.names().to_vec();
-        let mut ids = Vec::with_capacity(rows);
-        let mut values = Vec::with_capacity(rows * names.len());
-        for i in 0..rows {
-            ids.push(view.row_id(i).ok_or(Failure::InvalidDesign)?.to_owned());
-            view.push_features_into(i, &mut values)
-                .ok_or(Failure::InvalidDesign)?;
-        }
-        if rows.checked_mul(names.len()) != Some(values.len())
-            || values.iter().any(|v| !v.is_finite())
-        {
-            return Err(Failure::InvalidDesign);
-        }
+        let ids = (0..rows)
+            .map(|i| Some(view.row_id(i)?.to_owned()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Failure::InvalidDesign)?;
+        let (values, index) = match view.shared_values() {
+            Some((values, index)) => (values, Some(index)),
+            None => {
+                let mut values = Vec::with_capacity(rows * names.len());
+                for i in 0..rows {
+                    view.push_features_into(i, &mut values)
+                        .ok_or(Failure::InvalidDesign)?;
+                }
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(Failure::InvalidDesign);
+                }
+                (Arc::new(values), None)
+            }
+        };
         debug_assert!(
             names.iter().all(|s| !s.is_empty())
                 && names.iter().collect::<BTreeSet<_>>().len() == names.len()
@@ -100,7 +116,8 @@ impl DesignMatrix {
         Ok(Self {
             ids,
             names,
-            data: values,
+            values,
+            index,
             rows,
         })
     }
@@ -112,7 +129,18 @@ impl DesignMatrix {
     }
     pub fn row(&self, i: usize) -> &[f64] {
         let p = self.names.len();
-        &self.data[i * p..(i + 1) * p]
+        let i = self.position(i);
+        &self.values[i * p..(i + 1) * p]
+    }
+    fn position(&self, i: usize) -> usize {
+        self.index.as_ref().map_or(i, |index| index[i])
+    }
+    /// The values in row order, copied only when this design shares them with others.
+    fn dense(&self) -> Cow<'_, [f64]> {
+        match &self.index {
+            None => Cow::Borrowed(self.values.as_slice()),
+            Some(_) => (0..self.rows).flat_map(|i| self.row(i)).copied().collect(),
+        }
     }
     pub fn rows(&self) -> usize {
         self.rows
@@ -137,6 +165,15 @@ impl Default for Controls {
         }
     }
 }
+/// Threads that a fit may borrow while they would otherwise be idle.
+///
+/// A fit returns the same model, whatever it is granted.
+pub trait SpareThreads: Sync {
+    /// Reserve up to `wanted` threads and return how many were granted.
+    fn reserve(&self, wanted: usize) -> usize;
+    /// Return threads granted by [`SpareThreads::reserve`].
+    fn release(&self, count: usize);
+}
 /// Training responses and weights remain bound to their validated design.
 /// ```compile_fail
 /// use margot_learners::FitRequest;
@@ -155,6 +192,7 @@ pub struct FitRequest<'a> {
     /// Budget for the solver's numeric workspace, excluding caller-owned input.
     workspace_bytes: usize,
     cancel: Option<&'a AtomicBool>,
+    spare: Option<&'a dyn SpareThreads>,
     compute_training_diagnostics: bool,
 }
 impl<'a> FitRequest<'a> {
@@ -177,6 +215,7 @@ impl<'a> FitRequest<'a> {
             random_stream: 0,
             workspace_bytes: 256 * 1024 * 1024,
             cancel: None,
+            spare: None,
             compute_training_diagnostics: true,
         }
     }
@@ -248,26 +287,23 @@ impl<'a> FitRequest<'a> {
             }
             seen[i] = true;
         }
-        let p = self.features.names().len();
-        let mut data = Vec::with_capacity(rows.len().saturating_mul(p));
-        let mut response = Vec::with_capacity(rows.len());
-        let mut case_weights = Vec::with_capacity(rows.len());
-        for &i in rows {
-            data.extend_from_slice(self.features.row(i));
-            response.push(self.response[i]);
-            case_weights.push(self.case_weights[i]);
-        }
-        let features = if scoring_only || self.features.ids.len() != n {
-            DesignMatrix::new_scoring(self.features.names().to_vec(), rows.len(), data)?
+        let parent = self.features;
+        let ids = if scoring_only || parent.ids.len() != n {
+            Vec::new()
         } else {
-            let ids: Vec<String> = rows.iter().map(|&i| self.features.ids[i].clone()).collect();
-            DesignMatrix::new(ids, self.features.names().to_vec(), data)?
+            rows.iter().map(|&i| parent.ids[i].clone()).collect()
         };
         Ok(FitSubsplit {
             parent: *self,
-            features,
-            response,
-            case_weights,
+            features: DesignMatrix {
+                ids,
+                names: parent.names.clone(),
+                values: Arc::clone(&parent.values),
+                index: Some(rows.iter().map(|&i| parent.position(i)).collect()),
+                rows: rows.len(),
+            },
+            response: rows.iter().map(|&i| self.response[i]).collect(),
+            case_weights: rows.iter().map(|&i| self.case_weights[i]).collect(),
         })
     }
     pub fn with_controls(mut self, controls: Controls) -> Self {
@@ -284,6 +320,12 @@ impl<'a> FitRequest<'a> {
     }
     pub fn with_cancellation(mut self, cancellation: &'a AtomicBool) -> Self {
         self.cancel = Some(cancellation);
+        self
+    }
+    /// Let learners that grow independent trees borrow idle threads. Their buffers stay
+    /// within the request's workspace budget.
+    pub fn with_spare_threads(mut self, spare: &'a dyn SpareThreads) -> Self {
+        self.spare = Some(spare);
         self
     }
     /// Skip training-row diagnostic rescoring when the caller omits fit audit records.
@@ -354,6 +396,7 @@ impl<'a> FitSubsplit<'a> {
             request_source: self.parent.request_source,
             random_stream: self.parent.random_stream,
             cancel: self.parent.cancel,
+            spare: self.parent.spare,
             compute_training_diagnostics: self.parent.compute_training_diagnostics,
         }
     }

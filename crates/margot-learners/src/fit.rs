@@ -2,6 +2,7 @@ use super::*;
 mod elastic;
 mod hal;
 mod ordinal;
+mod rows;
 pub(crate) mod trees;
 use crate::numeric::{
     cholesky, factor_cholesky, finite, inner, norm, relative_norm, solve_factored, Weights,
@@ -9,6 +10,7 @@ use crate::numeric::{
 pub use elastic::{CvPenaltyGrid, WeightedElasticNetLearner};
 pub use hal::{HalConfig, HalDiagnostics, HalModel, HalTerm, WeightedHalLearner};
 pub(crate) use ordinal::probabilities as ordinal_probabilities;
+use rows::{RowBlock, ROWS};
 use std::{collections::BTreeMap, time::Instant};
 
 #[derive(Clone, Copy, Debug)]
@@ -340,7 +342,7 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
         (Method::Multinomial, ResponseKind::Categorical(domain)) => Some(domain.as_slice()),
         _ => None,
     };
-    let mut bound = admit_workspace(&r, bound, required_domain)?;
+    let bound = admit_workspace(&r, bound, required_domain)?;
     let weights = Weights::new(r.case_weights, n)?;
     let classes = Classes::new(&r, &weights)?;
     let missing = missing_classes(&classes.domain, &classes.counts);
@@ -379,12 +381,7 @@ fn fit(r: FitRequest<'_>, method: Method<'_>) -> Result<FittedModel, Failure> {
     let solver_classes = reduced_classes.as_ref().unwrap_or(&classes);
     let mut solution = match method {
         Method::Mean => mean(&r, &weights, &classes)?,
-        Method::Ordinal => {
-            let (sol, extra_bytes) =
-                ordinal::solve(&r, &weights, solver_classes, limited_memory, bound)?;
-            bound = bound.saturating_add(extra_bytes);
-            sol
-        }
+        Method::Ordinal => ordinal::solve(&r, &weights, solver_classes, limited_memory)?,
         Method::Elastic {
             alpha,
             standardize,
@@ -527,6 +524,9 @@ pub(super) struct FeatureStandardizer {
     delta_means: Vec<f64>,
     scales: Vec<f64>,
     inv_scales: Vec<f64>,
+    // some scale is so small that its reciprocal overflows.
+    #[serde(skip)]
+    divides: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -570,7 +570,7 @@ impl FeatureStandardizer {
         finite(&anchors)?;
         finite(&delta_means)?;
         finite(&scales)?;
-        let inv_scales = scales
+        let inv_scales: Vec<f64> = scales
             .iter()
             .map(|&s| {
                 if s > 0.0 {
@@ -585,11 +585,16 @@ impl FeatureStandardizer {
                 }
             })
             .collect();
+        let divides = scales
+            .iter()
+            .zip(&inv_scales)
+            .any(|(&s, &inv)| s > 0.0 && inv == 0.0);
         Ok(Self {
             anchors,
             delta_means,
             scales,
             inv_scales,
+            divides,
         })
     }
 
@@ -615,22 +620,22 @@ impl FeatureStandardizer {
     }
 
     pub(super) fn scale_row(&self, raw: &[f64], out: &mut [f64]) {
-        for (((((dst, &x), &a), &dm), &s), &inv) in out
+        let columns = out
             .iter_mut()
             .zip(raw)
             .zip(&self.anchors)
-            .zip(&self.delta_means)
-            .zip(&self.scales)
-            .zip(&self.inv_scales)
-        {
-            let centered = (x - a) - dm;
-            *dst = if inv > 0.0 {
-                centered * inv
-            } else if s > 0.0 {
-                centered / s
-            } else {
-                0.0
-            };
+            .zip(&self.delta_means);
+        for ((((dst, &x), &a), &dm), &inv) in columns.zip(&self.inv_scales) {
+            // a mask, not a branch, so that the loop can take several features at once.
+            let used = u64::from(inv > 0.0).wrapping_neg();
+            *dst = f64::from_bits((((x - a) - dm) * inv).to_bits() & used);
+        }
+        if self.divides {
+            for (j, (&s, &inv)) in self.scales.iter().zip(&self.inv_scales).enumerate() {
+                if s > 0.0 && inv == 0.0 {
+                    out[j] = ((raw[j] - self.anchors[j]) - self.delta_means[j]) / s;
+                }
+            }
         }
     }
 
@@ -692,34 +697,19 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
     let stdz = FeatureStandardizer::from_request(r, w)?;
     let (y_anchor, y_delta_mean) = anchored_response_moments(r.response, w)?;
     let p = r.features.names.len() + 1;
-    let q = p - 1;
     let mut gram = vec![0.0; p * p];
     let mut rhs = vec![0.0; p];
-    let mut scaled = vec![0.0; if stdz.is_some() { q } else { 0 }];
-    for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
-        if i.is_multiple_of(256) {
-            r.active()?;
-        }
-        let raw = r.features.row(i);
-        let x = if let Some(s) = &stdz {
-            s.scale_row(raw, &mut scaled);
-            scaled.as_slice()
-        } else {
-            raw
-        };
-        let dy = (r.response[i] - y_anchor) - y_delta_mean;
-        rhs[0] += weight * dy;
-        gram[0] += weight;
-        for j in 1..p {
-            let wx = weight * x[j - 1];
-            rhs[j] += wx * dy;
-            let g_row = &mut gram[j * p..j * p + j + 1];
-            g_row[0] += wx;
-            for (cell, &xl) in g_row[1..].iter_mut().zip(&x[..j]) {
-                *cell += wx * xl;
+    let centred = |i: usize| (r.response[i] - y_anchor) - y_delta_mean;
+    RowBlock::each(r, w, stdz.as_ref(), |block| {
+        for (j, rhs) in rhs.iter_mut().enumerate() {
+            let weights = block.weighted_column(j);
+            for (&(i, _), wx) in block.rows().iter().zip(weights) {
+                *rhs += wx * centred(i);
             }
+            block.add(&mut gram[j * p..j * p + j + 1], &weights);
         }
-    }
+        Ok(())
+    })?;
     for j in 1..p {
         gram[j * p + j] += r.controls.penalty;
     }
@@ -730,30 +720,20 @@ fn ridge(r: &FitRequest<'_>, w: &Weights) -> Result<Solution, Failure> {
         gradient[0] = 0.0;
         let mut scales: Vec<_> = gradient.iter().map(|g| g.abs()).collect();
         let mut loss = 0.5 * r.controls.penalty * inner(&beta[1..], &beta[1..]);
-        let mut scaled_eval = vec![0.0; if stdz.is_some() { q } else { 0 }];
-        for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
-            if i.is_multiple_of(256) {
-                r.active()?;
+        RowBlock::each(r, w, stdz.as_ref(), |block| {
+            let scores = block.scores(&beta[1..]);
+            let mut residuals = [[0.0]; ROWS];
+            for (at, &(i, weight)) in block.rows().iter().enumerate() {
+                let residual = (beta[0] + scores[at]) - centred(i);
+                loss += 0.5 * weight * residual * residual;
+                let wr = weight * residual;
+                gradient[0] += wr;
+                scales[0] += wr.abs();
+                residuals[at] = [wr];
             }
-            let raw = r.features.row(i);
-            let x = if let Some(s) = &stdz {
-                s.scale_row(raw, &mut scaled_eval);
-                scaled_eval.as_slice()
-            } else {
-                raw
-            };
-            let dy = (r.response[i] - y_anchor) - y_delta_mean;
-            let residual = dot(beta, x) - dy;
-            loss += 0.5 * weight * residual * residual;
-            let wr = weight * residual;
-            gradient[0] += wr;
-            scales[0] += wr.abs();
-            for ((g, s), &xj) in gradient[1..].iter_mut().zip(&mut scales[1..]).zip(x) {
-                let term = wr * xj;
-                *g += term;
-                *s += term.abs();
-            }
-        }
+            block.add_gradient(&mut gradient[1..], &mut scales[1..], &residuals);
+            Ok(())
+        })?;
         let relative = relative_norm(&gradient, &scales)?;
         Ok((gradient, loss, relative))
     };
@@ -838,7 +818,6 @@ impl<'a> Classification<'a> {
         let w = self.w;
         let classes = self.classes;
         let p = self.p;
-        let q = p - 1;
         let k = self.k;
         let d = self.d;
         let mut loss = 0.0;
@@ -846,98 +825,75 @@ impl<'a> Classification<'a> {
         let mut gradient = vec![0.0; d];
         let mut scales = vec![0.0; d];
         let mut hessian = vec![0.0; if with_hessian { d * d } else { 0 }];
-        let mut logits = vec![0.0; k];
-        let mut scaled = vec![0.0; if self.stdz.is_some() { q } else { 0 }];
-        for (i, &weight) in w.values.iter().enumerate().filter(|(_, w)| **w > 0.0) {
-            if i.is_multiple_of(256) {
-                r.active()?;
+        // one row of class probabilities for each row in the block.
+        let mut probabilities = vec![0.0; ROWS * k];
+        let mut covariance = vec![[0.0; ROWS]; if with_hessian { k - 1 } else { 0 }];
+        RowBlock::each(r, w, self.stdz.as_ref(), |block| {
+            for (a, beta) in beta.chunks_exact(p).enumerate() {
+                for (at, score) in block.scores(&beta[1..]).into_iter().enumerate() {
+                    probabilities[at * k + a] = beta[0] + score;
+                }
             }
-            let raw = r.features.row(i);
-            let x = if let Some(s) = &self.stdz {
-                s.scale_row(raw, &mut scaled);
-                scaled.as_slice()
-            } else {
-                raw
-            };
-            for (v, block) in logits.iter_mut().zip(beta.chunks_exact(p)) {
-                *v = dot(block, x);
+            for (&(i, weight), logits) in block.rows().iter().zip(probabilities.chunks_mut(k)) {
+                logits[k - 1] = 0.0;
+                let nll = softmax(logits, classes.labels[i])?;
+                // Armijo compares losses near machine precision even on long training partitions.
+                let increment = weight * nll - rounding;
+                let next_loss = loss + increment;
+                rounding = (next_loss - loss) - increment;
+                loss = next_loss;
             }
-            let label = classes.labels[i];
-            logits[k - 1] = 0.0;
-            let nll = softmax(&mut logits, label)?;
-            let prob = &logits;
-            // Armijo compares losses near machine precision even on long training partitions.
-            let increment = weight * nll - rounding;
-            let next_loss = loss + increment;
-            rounding = (next_loss - loss) - increment;
-            loss = next_loss;
-
             for a in 0..k - 1 {
-                let other_mass = if prob[a] > 0.5 {
-                    prob.iter()
-                        .enumerate()
-                        .filter(|(j, _)| *j != a)
-                        .map(|(_, v)| v)
-                        .sum()
-                } else {
-                    1.0 - prob[a]
-                };
-                let error = if a == label { -other_mass } else { prob[a] };
                 let offset = a * p;
-                let residual = weight * error;
-                gradient[offset] += residual;
-                scales[offset] += residual.abs();
-                let g = &mut gradient[offset + 1..offset + p];
-                let scale = &mut scales[offset + 1..offset + p];
-                for ((g, s), feature) in g.iter_mut().zip(scale).zip(x) {
-                    let term = residual * feature;
-                    *g += term;
-                    *s += term.abs();
-                }
-                if !with_hessian {
-                    continue;
-                }
-                // j = 0 (intercept row)
-                let row0 = offset * d;
-                for b in 0..=a {
-                    let covariance = if a == b {
-                        prob[a] * other_mass
+                let mut residuals = [[0.0]; ROWS];
+                for (at, &(i, weight)) in block.rows().iter().enumerate() {
+                    let prob = &probabilities[at * k..(at + 1) * k];
+                    let other_mass = if prob[a] > 0.5 {
+                        prob.iter()
+                            .enumerate()
+                            .filter(|(j, _)| *j != a)
+                            .map(|(_, v)| v)
+                            .sum()
                     } else {
-                        -prob[a] * prob[b]
+                        1.0 - prob[a]
                     };
-                    let wxc = weight * covariance;
-                    let b_off = row0 + b * p;
-                    hessian[b_off] += wxc;
-                    if b < a {
-                        for (cell, &xl) in hessian[b_off + 1..b_off + p].iter_mut().zip(x) {
-                            *cell += wxc * xl;
-                        }
-                    }
-                }
-                // j = 1..p (feature rows)
-                for j in 1..p {
-                    let row_off = (offset + j) * d;
-                    let wx = weight * x[j - 1];
-                    for b in 0..=a {
-                        let covariance = if a == b {
+                    let error = if a == classes.labels[i] {
+                        -other_mass
+                    } else {
+                        prob[a]
+                    };
+                    let residual = weight * error;
+                    gradient[offset] += residual;
+                    scales[offset] += residual.abs();
+                    residuals[at] = [residual];
+                    for (b, covariance) in covariance.iter_mut().take(a + 1).enumerate() {
+                        covariance[at] = if a == b {
                             prob[a] * other_mass
                         } else {
                             -prob[a] * prob[b]
                         };
-                        let wxc = wx * covariance;
-                        let b_off = row_off + b * p;
-                        let end = if b == a { j + 1 } else { p };
-                        hessian[b_off] += wxc;
-                        for (cell, &xl) in hessian[b_off + 1..b_off + end]
-                            .iter_mut()
-                            .zip(&x[..end - 1])
-                        {
-                            *cell += wxc * xl;
-                        }
+                    }
+                }
+                block.add_gradient(
+                    &mut gradient[offset + 1..offset + p],
+                    &mut scales[offset + 1..offset + p],
+                    &residuals,
+                );
+                if !with_hessian {
+                    continue;
+                }
+                for j in 0..p {
+                    let weights = block.weighted_column(j);
+                    for (b, covariance) in covariance.iter().take(a + 1).enumerate() {
+                        let terms = std::array::from_fn(|at| weights[at] * covariance[at]);
+                        let start = (offset + j) * d + b * p;
+                        let end = start + if b == a { j + 1 } else { p };
+                        block.add(&mut hessian[start..end], &terms);
                     }
                 }
             }
-        }
+            Ok(())
+        })?;
         let multinomial = matches!(r.response_kind, ResponseKind::Categorical(_));
         let lambda = r.controls.penalty;
         for j in 1..p {
@@ -1308,6 +1264,35 @@ impl Lbfgs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scaling_a_row_handles_constant_features_and_scales_without_a_finite_reciprocal() {
+        let tiny = f64::from_bits(3);
+        let scales = [2.0, 0.0, tiny, 0.3, 5.0];
+        let anchors = [1.0, 7.0, 0.0, -0.5, 3.0];
+        let delta_means = [0.25, 0.0, 0.0, 0.125, -1.0];
+        let raw = [4.0, 7.5, 5.0 * tiny, -2.0, 3.0];
+        let standardizer = FeatureStandardizer::from_anchored_moments(
+            anchors.to_vec(),
+            delta_means.to_vec(),
+            scales.to_vec(),
+        )
+        .unwrap();
+        let mut out = [f64::NAN; 5];
+        standardizer.scale_row(&raw, &mut out);
+        for j in 0..5 {
+            let centred = (raw[j] - anchors[j]) - delta_means[j];
+            let expected = if scales[j] == 0.0 {
+                0.0
+            } else if scales[j].recip().is_finite() {
+                centred * scales[j].recip()
+            } else {
+                centred / scales[j]
+            };
+            assert_eq!(out[j].to_bits(), expected.to_bits(), "feature {j}");
+        }
+        assert_eq!(out[2], 5.0);
+    }
 
     #[test]
     fn large_multinomial_matches_dense_newton_under_linear_workspace_budget() {

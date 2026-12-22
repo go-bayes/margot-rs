@@ -16,6 +16,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - `cargo run -p margot-engine` now selects the `margot-rs` executable.
 - The development R client requires engine 0.10.0 or later. The default outcome learner preset is `five_fam_xbart`. See the [R package NEWS](https://github.com/go-bayes/margot-rs/blob/main/r/margotrs/NEWS.md) for changes to argument order and survival output columns.
+- Estimation is faster and uses less memory. On nine synthetic workloads run with 16 threads on an Apple M1 Ultra, wall time fell by 17% to 37% and peak memory by 5% to 36%, with byte-identical reports.
+  - Folds of one cohort share a single copy of its predictors.
+  - Forests and categorical boosting use threads that other fits leave idle. The number of threads does not change the result.
+  - Histograms, split searches, regressions and HAL updates process several values at once in the original order of operations.
+  - XBART calculates cut probabilities with a faster exponential. A random draw within rounding error of a boundary could therefore select a neighbouring cut. No check so far has found a difference.
+  - Full-detail reports record a smaller `workspace_bound_bytes` for proportional-odds fits, which no longer store a scaled copy of the training rows.
 - Unified all 8 base-R `plot()` methods on a restrained colourblind-safe 4-hue policy palette with redundant shapes and line types, larger white-haloed nominal points, capped pointwise 95% CIs, uncapped simultaneous band hairline tails, and automatic log x-axes for ratio forest plots.
 
 ## [0.10.0] - 2026-12-18

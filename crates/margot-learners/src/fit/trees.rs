@@ -678,6 +678,31 @@ struct Grower {
     tree: FlatTree,
 }
 
+/// One helper's thread, returned when the helper ends.
+struct Borrowed<'a>(&'a dyn SpareThreads);
+
+impl Drop for Borrowed<'_> {
+    fn drop(&mut self) {
+        self.0.release(1);
+    }
+}
+
+/// Take jobs until none is left or, on a helper, until its thread is needed elsewhere.
+fn drain<J>(
+    queue: &Mutex<impl Iterator<Item = (usize, J)>>,
+    helper: Option<Borrowed<'_>>,
+    mut work: impl FnMut(J) -> Result<(), Failure>,
+) -> Result<(), (usize, Failure)> {
+    while !helper.as_ref().is_some_and(|thread| thread.0.needed_back()) {
+        let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let Some((index, job)) = next else {
+            break;
+        };
+        work(job).map_err(|failure| (index, failure))?;
+    }
+    Ok(())
+}
+
 struct Trained {
     model: TreeModel,
     nodes: usize,
@@ -707,13 +732,6 @@ impl TreeTraining<'_> {
         growers: &mut Vec<Grower>,
         work: impl Fn(J, &mut Grower) -> Result<(), Failure> + Sync,
     ) -> Result<(), Failure> {
-        // one helper's thread, returned when the helper ends.
-        struct Borrowed<'a>(&'a dyn SpareThreads);
-        impl Drop for Borrowed<'_> {
-            fn drop(&mut self) {
-                self.0.release(1);
-            }
-        }
         // starting a thread costs about as much as scanning this many cells.
         const MIN_CELLS: usize = 1 << 17;
         let cells = self.positive.len() * self.r.features.names().len();
@@ -731,17 +749,10 @@ impl TreeTraining<'_> {
         }
         let queue = Mutex::new(jobs.enumerate());
         let drain = |grower: &mut Grower, thread: Option<Borrowed<'_>>| {
-            while !thread.as_ref().is_some_and(|t| t.0.needed_back()) {
-                let next = queue.lock().unwrap_or_else(PoisonError::into_inner).next();
-                let Some((index, job)) = next else {
-                    break;
-                };
-                self.r
-                    .active()
-                    .and_then(|()| work(job, grower))
-                    .map_err(|failure| (index, failure))?;
-            }
-            Ok(())
+            drain(&queue, thread, |job| {
+                self.r.active()?;
+                work(job, grower)
+            })
         };
         let (own, others) = growers.split_first_mut().expect("this thread's grower");
         thread::scope(|scope| {
@@ -755,7 +766,7 @@ impl TreeTraining<'_> {
                         .ok()
                 })
                 .collect();
-            let mut first: Option<(usize, Failure)> = drain(own, None).err();
+            let mut first = drain(own, None).err();
             for thread in threads {
                 match thread.join() {
                     Ok(Err(e)) if first.as_ref().is_none_or(|f| e.0 < f.0) => first = Some(e),
@@ -1159,6 +1170,32 @@ mod tests {
             );
             assert_eq!(spare.lent.load(Ordering::SeqCst), 0);
             assert!(spare.most.load(Ordering::SeqCst) > 0);
+        }
+    }
+
+    #[test]
+    fn a_recalled_helper_takes_no_further_job() {
+        for jobs in 0..4 {
+            let spare = Spare {
+                lent: AtomicUsize::new(1),
+                jobs: Some(AtomicUsize::new(jobs)),
+                ..Default::default()
+            };
+            let queue = Mutex::new((0..6).enumerate());
+            let mut done = Vec::new();
+            let mut take = |helper| {
+                let result = drain(&queue, helper, |job| {
+                    done.push(job);
+                    Ok(())
+                });
+                result.unwrap();
+                done.len()
+            };
+            assert_eq!(take(Some(Borrowed(&spare))), jobs);
+            assert_eq!(spare.lent.load(Ordering::SeqCst), 0);
+            // the calling thread is never recalled, so it finishes the queue.
+            assert_eq!(take(None), 6);
+            assert_eq!(done, [0, 1, 2, 3, 4, 5]);
         }
     }
 

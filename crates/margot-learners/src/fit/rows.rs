@@ -109,7 +109,8 @@ impl RowBlock {
 #[inline(never)]
 fn scores(slopes: &[f64], x: [&[f64]; ROWS]) -> [f64; ROWS] {
     let x = x.map(|x| &x[..slopes.len()]);
-    let mut sums = [0.0; ROWS];
+    // an iterator's sum also starts here, which decides the sign of a zero.
+    let mut sums = [-0.0; ROWS];
     for (j, slope) in slopes.iter().enumerate() {
         for (sum, x) in sums.iter_mut().zip(x) {
             *sum += slope * x[j];
@@ -153,7 +154,7 @@ fn add_gradient<const N: usize, const TERMS: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DesignMatrix, ResponseKind};
+    use crate::{numeric::inner, DesignMatrix, ResponseKind};
 
     // sums taken in another order round differently, so equal bits show that the order is kept.
     #[test]
@@ -177,7 +178,8 @@ mod tests {
                 &weights,
             );
             let w = Weights::new(&weights, n).unwrap();
-            let slopes: Vec<_> = (0..p).map(|j| value(j + 500)).collect();
+            // slopes of zero give scores that are zero with either sign.
+            let slopes: Vec<_> = (0..p).map(|j| value(j + 500) * (n % 3) as f64).collect();
             let terms_of = |i: usize| [value(i + 70), -value(i + 90)];
 
             let (mut order, mut scores) = (Vec::new(), Vec::new());
@@ -204,17 +206,15 @@ mod tests {
             let mut plain_sums = vec![0.0; p + 1];
             let (mut plain_gradient, mut plain_scale) = (vec![0.0; p], vec![0.0; p]);
             for (&(i, _), score) in expected.iter().zip(scores) {
-                let mut plain = 0.0;
+                assert_eq!(score.to_bits(), inner(&slopes, x.row(i)).to_bits());
                 plain_sums[0] += terms_of(i)[0];
                 for (j, &x) in x.row(i).iter().enumerate() {
-                    plain += slopes[j] * x;
                     plain_sums[j + 1] += terms_of(i)[0] * x;
                     for term in terms_of(i) {
                         plain_gradient[j] += term * x;
                         plain_scale[j] += (term * x).abs();
                     }
                 }
-                assert_eq!(score.to_bits(), plain.to_bits());
             }
             assert_eq!(bits(&sums), bits(&plain_sums));
             assert_eq!(bits(&gradient), bits(&plain_gradient));

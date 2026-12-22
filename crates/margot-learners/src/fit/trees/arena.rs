@@ -1280,6 +1280,9 @@ pub(super) struct CutScan {
 }
 
 impl CutScan {
+    // the most cuts that one feature can have.
+    const MAX_CUTS: usize = 255;
+
     /// Sum the bins of one feature from both ends, then visit the cuts whose children are
     /// both admitted. Bins hold no negative curvature, so these cuts are consecutive.
     #[inline(always)]
@@ -1293,11 +1296,10 @@ impl CutScan {
         if cuts == 0 {
             return Ok(());
         }
-        if self.right.len() < cuts {
-            let chunk = cuts.min(CUT_CHUNK);
-            self.left.resize(chunk, [0.0; 2]);
-            self.rows.resize(chunk + 1, 0);
-            self.right.resize(cuts, [0.0; 2]);
+        if self.right.is_empty() {
+            self.left = vec![[0.0; 2]; CUT_CHUNK];
+            self.rows = vec![0; CUT_CHUNK + 1];
+            self.right = vec![[0.0; 2]; Self::MAX_CUTS];
         }
         let right = &mut self.right[..cuts];
         let from_right = right.iter_mut().zip(&bins[1..]).rev();
@@ -1544,8 +1546,10 @@ impl ClassScan {
         let (mass, squares, _) = moments(node, node);
         // the gain equals sum(left^2)/left + sum(right^2)/right - sum(node^2)/node, up to
         // scale. a cut can improve only if its first two terms exceed this bound. the slack
-        // covers the roundoff of both forms and of a sum over every row.
-        let slack = (1e-8 + 8.0 * f64::EPSILON * parent.count as f64) * mass;
+        // covers the roundoff of a sum over every row, and of sums over the classes that are
+        // then divided by the mass of one side, at least 1e-4 of the node's.
+        let roundoff = f64::EPSILON * (8.0 * parent.count as f64 + 4e4 * k as f64);
+        let slack = (1e-8 + roundoff) * mass;
         // cuts with a smaller side are always scored in full. in a node this light, that is
         // every cut, since the products below could underflow.
         let smallest = if mass > 1e-80 {
@@ -1582,8 +1586,9 @@ impl ClassScan {
                 }
             }
             if !suffix_ready {
-                self.right
-                    .resize(self.right.len().max(occupied.len() * k), 0.0);
+                let more = (occupied.len() * k).saturating_sub(self.right.len());
+                self.right.reserve_exact(more);
+                self.right.resize(self.right.len() + more, 0.0);
                 self.right_totals.resize(256, Totals::default());
                 sum_from_right::<K, M>(
                     k,
@@ -2796,95 +2801,138 @@ mod tests {
         }
     }
 
+    // offer every cut of each feature to the scan under test and to one that skips nothing.
+    fn compare_class_scans(k: usize, min_size: usize, features: &[(Vec<Totals>, Vec<f64>)]) {
+        let growth = Growth {
+            depth: 3,
+            min_size,
+            mtry: 1,
+            l2: 0.0,
+            min_h: 0.0,
+            min_gain: 0.0,
+            forest: true,
+        };
+        let mut scan = ClassScan::default();
+        let (mut best, mut plain) = (None, None);
+        for (feature, (totals, cells)) in features.iter().enumerate() {
+            let bins = totals.len();
+            let parent = sum(totals.iter().copied());
+            let mut buffer = [0; 256];
+            let occupied = occupied_bins(totals, &mut buffer);
+            let masses = cells.iter().enumerate().map(|(at, &mass)| (at % k, mass));
+            scan.begin_node(k, masses);
+            scan.scan(&growth, parent, feature, occupied, totals, cells, &mut best)
+                .unwrap();
+            for cut in (0..bins - 1).filter(|&cut| totals[cut].count > 0) {
+                let class_sums = |bins: &mut dyn Iterator<Item = usize>| {
+                    let mut sums = vec![0.0; k];
+                    for bin in bins {
+                        for (sum, cell) in sums.iter_mut().zip(&cells[bin * k..]) {
+                            *sum += cell;
+                        }
+                    }
+                    sums
+                };
+                let left = sum(totals[..=cut].iter().copied());
+                let right = sum(totals[cut + 1..].iter().rev().copied());
+                if growth.admits(left) && growth.admits(right) {
+                    let (gain, roundoff) = gini_gain(
+                        &class_sums(&mut (0..=cut)),
+                        &class_sums(&mut (cut + 1..bins).rev()),
+                        parent.h,
+                    );
+                    let left_count = left.count;
+                    offer(
+                        &mut plain,
+                        Split {
+                            feature,
+                            cut,
+                            gain,
+                            roundoff,
+                            left_count,
+                        },
+                    );
+                }
+            }
+            assert_eq!(
+                split_bits(best),
+                split_bits(plain),
+                "{k} classes, {feature}"
+            );
+        }
+    }
+
+    // bins and class masses of one feature, given each row's bin, class and mass.
+    fn class_bins(
+        bins: usize,
+        k: usize,
+        rows: impl Iterator<Item = (usize, usize, f64)>,
+    ) -> (Vec<Totals>, Vec<f64>) {
+        let (mut totals, mut cells) = (vec![Totals::default(); bins], vec![0.0; bins * k]);
+        for (bin, class, mass) in rows {
+            totals[bin].add(Totals::row(0.0, mass));
+            cells[bin * k + class] += mass;
+        }
+        (totals, cells)
+    }
+
     #[test]
     fn class_scan_chooses_the_split_of_a_scan_that_skips_nothing() {
         let mut rng = SplitMix64::for_tree(12, 0);
         for k in 2..=10 {
             for trial in 0..60 {
-                let growth = Growth {
-                    depth: 3,
-                    min_size: 1 + trial % 3,
-                    mtry: 1,
-                    l2: 0.0,
-                    min_h: 0.0,
-                    min_gain: 0.0,
-                    forest: true,
-                };
-                let mut scan = ClassScan::default();
-                let (mut best, mut plain) = (None, None);
-                // every feature splits the same rows.
                 // small weights, alone or mixed, and a rare class test the bound that skips cuts.
                 let scale = [1.0, 1e-75, 1e-120][trial / 3 % 3];
                 let kinds = [1.0, 1e-7, 1e-300 / scale];
+                // every feature splits the same rows.
                 let rows: Vec<_> = (0..150)
                     .map(|_| {
                         let mass = rng.uniform() * kinds[rng.index(trial % 3 + 1)] * scale;
                         (rng.index(k).min(rng.index(k)), mass)
                     })
                     .collect();
-                for feature in 0..6 {
-                    let bins = [2, 9, 64][feature % 3];
-                    let mut totals = vec![Totals::default(); bins];
-                    let mut cells = vec![0.0; bins * k];
-                    for &(class, mass) in &rows {
-                        // some features follow the class and some do not.
-                        let noise = rng.index(bins);
-                        let bin = if feature < 3 {
-                            noise.min(class % bins)
-                        } else {
-                            noise
-                        };
-                        totals[bin].add(Totals::row(0.0, mass));
-                        cells[bin * k + class] += mass;
-                    }
-                    let parent = sum(totals.iter().copied());
-                    let mut buffer = [0; 256];
-                    let occupied = occupied_bins(&totals, &mut buffer);
-                    let masses = cells.iter().enumerate().map(|(at, &mass)| (at % k, mass));
-                    scan.begin_node(k, masses);
-                    scan.scan(
-                        &growth, parent, feature, occupied, &totals, &cells, &mut best,
-                    )
-                    .unwrap();
-                    for cut in (0..bins - 1).filter(|&cut| totals[cut].count > 0) {
-                        let class_sums = |bins: &mut dyn Iterator<Item = usize>| {
-                            let mut sums = vec![0.0; k];
-                            for bin in bins {
-                                for (sum, cell) in sums.iter_mut().zip(&cells[bin * k..]) {
-                                    *sum += cell;
-                                }
-                            }
-                            sums
-                        };
-                        let left = sum(totals[..=cut].iter().copied());
-                        let right = sum(totals[cut + 1..].iter().rev().copied());
-                        if growth.admits(left) && growth.admits(right) {
-                            let (gain, roundoff) = gini_gain(
-                                &class_sums(&mut (0..=cut)),
-                                &class_sums(&mut (cut + 1..bins).rev()),
-                                parent.h,
-                            );
-                            let left_count = left.count;
-                            offer(
-                                &mut plain,
-                                Split {
-                                    feature,
-                                    cut,
-                                    gain,
-                                    roundoff,
-                                    left_count,
-                                },
-                            );
-                        }
-                    }
-                    assert_eq!(
-                        split_bits(best),
-                        split_bits(plain),
-                        "{k} classes, {feature}"
-                    );
-                }
+                let features: Vec<_> = (0..6)
+                    .map(|feature| {
+                        let bins = [2, 9, 64][feature % 3];
+                        let rows = rows.iter().map(|&(class, mass)| {
+                            // some features follow the class and some do not.
+                            let noise = rng.index(bins);
+                            let bin = if feature < 3 {
+                                noise.min(class % bins)
+                            } else {
+                                noise
+                            };
+                            (bin, class, mass)
+                        });
+                        class_bins(bins, k, rows)
+                    })
+                    .collect();
+                compare_class_scans(k, 1 + trial % 3, &features);
             }
         }
+    }
+
+    #[test]
+    fn class_scan_keeps_a_small_gain_beside_a_dominant_class() {
+        // the square of each small mass is just under half a unit in the last place of one, so
+        // the node's sum of squares is exactly one and subtraction leaves nothing on the right.
+        // the second feature is still slightly better. classes with odd numbers are absent,
+        // since the even ones are summed together.
+        let rows = 20_702;
+        let mass = |row| match row {
+            0 => 1.0,
+            1 => 2e-10,
+            _ => 1.045e-8,
+        };
+        let k = 2 * rows;
+        let feature = |left| {
+            class_bins(
+                2,
+                k,
+                (0..rows).map(|row| (usize::from(row >= left), 2 * row, mass(row))),
+            )
+        };
+        compare_class_scans(k, 1, &[feature(2), feature(1)]);
     }
 
     #[test]
@@ -2949,7 +2997,10 @@ mod tests {
         let r = FitRequest::unchecked_for_benchmark("roots", &ResponseKind::Real, &x, &y, &weights);
         let bins = |bytes| BinnedFeatures::from_training(&r.with_workspace_bytes(bytes));
         // sorting, then codes, cuts and offsets for each feature, then the layout itself.
-        let required = n * 24 + p * (2 * n + 63 * 8 + 40) + 8 + size_of::<HistogramBinner>() + 8;
+        let word = size_of::<usize>();
+        let codes_and_cuts = p * (2 * n + 63 * 8 + 5 * word);
+        let layout = size_of::<HistogramBinner>() + 2 * word;
+        let required = n * (16 + word) + codes_and_cuts + layout;
         assert!(matches!(
             bins(required - 1),
             Err(Failure::WorkspaceExceeded)

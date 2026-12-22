@@ -182,10 +182,10 @@ impl TreeTraining<'_> {
             *margin -= centre;
         }
         // margins and probabilities hold one column of n rows per class.
-        let mut margins: Vec<f64> = base_margins
-            .iter()
-            .flat_map(|&margin| std::iter::repeat_n(margin, n))
-            .collect();
+        let mut margins = Vec::with_capacity(n * k);
+        for &margin in &base_margins {
+            margins.resize(margins.len() + n, margin);
+        }
         let mut probabilities = vec![0.0; n * k];
         let mut others = vec![0.0; n];
         let mut growers = Vec::new();

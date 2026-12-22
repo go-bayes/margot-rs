@@ -57,10 +57,14 @@ impl FeatureRows {
 
     /// These rows alone, copied only when others share the values.
     pub fn dense(&self) -> Cow<'_, [f64]> {
-        match &self.index {
-            None => Cow::Borrowed(self.values.as_slice()),
-            Some(_) => (0..self.len).flat_map(|i| self.row(i)).copied().collect(),
+        if self.index.is_none() {
+            return Cow::Borrowed(self.values.as_slice());
         }
+        let mut values = Vec::with_capacity(self.len * self.width);
+        for i in 0..self.len {
+            values.extend_from_slice(self.row(i));
+        }
+        Cow::Owned(values)
     }
 
     #[inline]

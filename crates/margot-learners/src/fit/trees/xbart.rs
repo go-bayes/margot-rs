@@ -134,7 +134,8 @@ struct CutTable {
 }
 
 impl CutTable {
-    const BYTES_PER_BIN: usize = 3 * size_of::<f64>();
+    // admission charges a feature, a bin and a weight for each cut. both columns fit within that.
+    const BYTES_PER_BIN: usize = 2 * size_of::<usize>() + size_of::<f64>();
     // weights are summed in blocks, so finding a draw adds up only one block cut by cut.
     const BLOCK: usize = 64;
 

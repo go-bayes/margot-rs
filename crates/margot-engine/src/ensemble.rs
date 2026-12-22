@@ -2714,7 +2714,10 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             Ok(())
         };
 
-        // Folds share their design. Each adds bin codes in two layouts, a byte per value in each.
+        // Folds share one copy of the predictors, whatever the size of a chunk. Each adds bin codes
+        // in two layouts, with a byte per value in each. It also keeps about 100 bytes per row for
+        // the ID, response, weight and several lists of row positions.
+        const ROW_BYTES: u64 = 100;
         let bin_counts: BTreeSet<_> = spec
             .library
             .iter()
@@ -2741,9 +2744,9 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                     break;
                 }
             };
+            let features = views.train.predictors().names().len() as u64;
             let est_bytes = (views.train.predictors().len() as u64)
-                .saturating_mul(views.train.predictors().names().len().max(1) as u64)
-                .saturating_mul(2 * bin_counts);
+                .saturating_mul(features.saturating_mul(2 * bin_counts) + ROW_BYTES);
             let max_chunk_bytes = if views.train.is_paired_exposure() {
                 MAX_FLATTENED_PAIRED_INNER_BYTES / outer_workers
             } else {

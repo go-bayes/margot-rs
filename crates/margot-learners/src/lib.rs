@@ -452,6 +452,8 @@ pub struct FitDiagnostics {
     /// Original training weight total equals weight_scale times scaled_weight_total.
     pub weight_scale: f64,
     pub scaled_weight_total: f64,
+    /// For the fit's own thread. A tree fit may borrow more threads, each with its own buffers.
+    /// Their number varies between runs, so neither this bound nor `threads` includes them.
     pub workspace_bound_bytes: usize,
     pub elapsed_seconds: f64,
     pub random_stream: u64,

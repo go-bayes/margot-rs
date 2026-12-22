@@ -981,7 +981,6 @@ impl ThreadBudget {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn available(&self) -> usize {
         self.extra.load(Ordering::Acquire).max(0) as usize
     }
@@ -2465,7 +2464,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         && !candidates.iter().any(|c| {
             c.candidate.uses_penalty_cv() || (recursive_targets && c.candidate.uses_auto_hal_path())
         })
-        && (threads > 1 || budget.is_some());
+        && (threads > 1 || budget.as_deref().is_some_and(|b| b.available() > 0));
     if can_flatten_inner {
         // Prepare inner folds in memory-bounded chunks (<= 256 MiB ordinarily, or <= 128 MiB
         // for paired 2n continuous exposure stacks), dispatching all (chunk_fold × active_candidate)

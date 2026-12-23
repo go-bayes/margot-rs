@@ -60,7 +60,7 @@ margotrs::margotrs_install_engine()
 margotrs::margotrs_version(include_source_digest = TRUE)
 ```
 
-`margotrs_install_engine()` checks the download against `SHA256SUMS.txt`, runs `margot-rs --version`, and places the executable in `tools::R_user_dir("margotrs", "cache")/bin`, where future R sessions find it automatically. To replace an engine installed this way earlier, pass `overwrite = TRUE`.
+`margotrs_install_engine()` checks the download against `SHA256SUMS.txt`, runs `margot-rs --version`, and places the executable in `tools::R_user_dir("margotrs", "cache")/bin`, where future R sessions find it, unless `MARGOT_RS_BIN` or your `PATH` leads to another engine. To replace an engine installed this way earlier, pass `overwrite = TRUE`. In a new R session, `margotrs::margotrs_version()` shows which engine R uses.
 
 ::: {.callout-note title="Building the Rust engine from source (optional)" collapse="true"}
 If you prefer to compile the `v0.11.0` engine yourself (requires Rust 1.89 or later):

@@ -41,7 +41,7 @@ or \code{"binned"}.}
 Invisibly returns \code{x}.
 }
 \description{
-Draws a minimal black-and-white Tufte diagnostic figure for a
+Draws a minimal diagnostic figure for a
 \code{"margotrs_tree_eval"} object produced by \code{\link[=margotrs_tree_evaluate]{margotrs_tree_evaluate()}}, using
 only base \code{graphics} and \code{grDevices}.
 }

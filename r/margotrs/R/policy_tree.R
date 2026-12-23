@@ -1,4 +1,4 @@
-# Zero-dependency policy-tree evaluation and minimal monochrome Tufte plotting.
+# Zero-dependency policy-tree evaluation and plotting.
 # Duck-types externally fitted policytree::policy_tree objects (or equivalent
 # plain lists with $nodes, $columns, $action.names) without adding policytree
 # to Imports. All plots use base graphics and grDevices only.
@@ -688,7 +688,7 @@ print.margotrs_tree_eval <- function(x, ...) {
 }
 
 # ---------------------------------------------------------------------------
-# Internal Tufte monochrome policy-tree plotting helpers
+# Internal policy-tree plotting helpers
 # ---------------------------------------------------------------------------
 
 .margotrs_wquant <- function(x, w, probs) {
@@ -1655,7 +1655,7 @@ print.margotrs_tree_eval <- function(x, ...) {
 
 #' Plot a margotrs policy-tree evaluation
 #'
-#' Draws a minimal black-and-white Tufte diagnostic figure for a
+#' Draws a minimal diagnostic figure for a
 #' `"margotrs_tree_eval"` object produced by [margotrs_tree_evaluate()], using
 #' only base `graphics` and `grDevices`.
 #'
@@ -1729,7 +1729,7 @@ plot.margotrs_tree_eval <- function(
   invisible(x)
 }
 
-#' Plot a policy tree in minimal black-and-white Tufte style
+#' Plot a policy tree
 #'
 #' Plots either an evaluated `"margotrs_tree_eval"` object (from
 #' [margotrs_tree_evaluate()]) with held-out leaf contrasts and whole-rule

@@ -693,7 +693,7 @@ print.margotrs_lmtp_survival_spec <- function(x, ...) {
 #' @param nesting_depth_limit Optional nested cross-fitting depth limit.
 #' @param inference `"interval_required"`, `"point_allowed"`, or `"point_only"`.
 #' @param combiner `"simplex"` or `"normalised_nnls"`.
-#' @param seed Positive integer seed.
+#' @param seed Explicit non-negative integer seed.
 #' @param threads Optional positive integer thread count.
 #' @param out_dir External output directory for `manifest.json` and `report.json`.
 #' @param report_detail `"eif"` (default), `"scores"`, `"compact"`, or `"full"`.

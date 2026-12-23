@@ -332,9 +332,9 @@ plot(cv_surv, main = "Horizon-4 survival contrast across baseline w1")
 
 In this 600-person synthetic cohort (`150` clusters), `plot(sg_rmst)` estimates a 4-interval RMST gain of `+0.146` (`SE = 0.131`, 95% CI `[-0.111, 0.403]`) in the `lower` baseline risk tier and `+0.446` (`SE = 0.183`, 95% CI `[0.088, 0.804]`) in the `higher` tier, with a between-tier difference of `+0.300` (`SE = 0.218`, omnibus $\chi^2(1) = 1.89$, $p = 0.169$). Across the continuous baseline covariate `w1`, `plot(cv_surv)` displays the natural-spline projection of the horizon-4 survival contrast with its 95% pointwise interval and 95% simultaneous sup-$t$ band (constancy test $\chi^2(3) = 5.73$, $p = 0.126$), showing how the same base-R `plot()` methods inspect both subgroup uncertainty and cluster variance concentration (`max var share`).
 
-![Monochrome base-R forest plot from plot(sg_rmst) showing 4-interval RMST shift contrasts across prespecified baseline risk tiers with 95% pointwise intervals, 95% simultaneous sup-t outer bars, zero line, and marginal ATE.](assets/fig_survival_het_rmst.png)
+![Base-R forest plot from plot(sg_rmst) showing 4-interval RMST shift contrasts across prespecified baseline risk tiers with capped 95% pointwise intervals, thin tails for the 95% simultaneous sup-t bands, zero line, and marginal ATE.](assets/fig_survival_het_rmst.png)
 
-![Monochrome base-R curve plot from plot(cv_surv) showing the horizon-4 survival shift contrast projected across baseline w1 with shaded 95% pointwise CI, dotted 95% simultaneous sup-t band, zero line, and marginal ATE.](assets/fig_survival_het_curve.png)
+![Base-R curve plot from plot(cv_surv) showing the horizon-4 survival shift contrast projected across baseline w1 with shaded 95% pointwise CI, dotted 95% simultaneous sup-t band, zero line, and marginal ATE.](assets/fig_survival_het_curve.png)
 
 For competing-risks fits, use `estimand = "cumulative_incidence"`, `"event_free"`, or `"rmtl"` (requesting `"survival"` or `"rmst"` stops with an error when competing events are declared). Even when `monotone_projection = TRUE` computes PAVA curves, participant scores always correspond to the unprojected horizon SDR curve.
 

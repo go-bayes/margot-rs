@@ -36,7 +36,7 @@ margotrs::margotrs_install_engine()
 margotrs::margotrs_version(include_source_digest = TRUE)
 ```
 
-To replace an engine installed this way earlier, run `margotrs::margotrs_install_engine(overwrite = TRUE)`.
+To replace an engine installed this way earlier, run `margotrs::margotrs_install_engine(overwrite = TRUE)`. In a new R session, `margotrs` looks for an engine in `MARGOT_RS_BIN`, then on your `PATH`, then where the installer put it. `margotrs::margotrs_version()` shows which one it uses.
 
 Or build `v0.11.0` from source with Rust 1.89 or later:
 

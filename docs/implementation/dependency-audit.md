@@ -1,6 +1,6 @@
 # Dependencies in the Rust workspace
 
-All five workspace crates use Rust. For JSON and SHA-256, the planner uses Serde and RustCrypto. Numerical solvers use the Rust standard library. Cargo resolves the same dependency versions for all four binaries (`margot`, `margot-run`, `margot-plan` and `margot-bench-learner`) through the workspace lockfile.
+All five workspace crates use Rust. For JSON and SHA-256, the planner uses Serde and RustCrypto. Numerical solvers use the Rust standard library. Cargo resolves the same dependency versions for all four binaries (`margot-rs`, `margot-run`, `margot-plan` and `margot-bench-learner`) through the workspace lockfile.
 
 The workspace enables `serde_json`’s `float_roundtrip` feature so every JSON reader recovers finite binary64 values exactly, including in standalone planner and learner builds. The engine also enables `raw_value` to verify checkpoint payloads. Both features use the existing 21 registry packages.
 
@@ -10,11 +10,11 @@ Every workspace library and binary declares `#![forbid(unsafe_code)]`. The last 
 
 | Package | Locked version | Enabled features | Role in the Rust build | Library attribute |
 |---|---|---|---|---|
-| `margot-core` | 0.1.0 | — | Planner and shared split algorithm | `forbid` |
-| `margot-data` | 0.1.0 | — | Cohort, views and policy arithmetic | `forbid` |
-| `margot-learners` | 0.1.0 | — | Solvers and comparison runner | `forbid` |
-| `margot-engine` | 0.1.0 | — | Nested ensembles, checkpoints and 2-to-64-occasion estimation | `forbid` |
-| `margot-sdr` | 0.1.0 | — | Multi-occasion SDR recursion and inference for contrasts within the cohort | `forbid` |
+| `margot-core` | 0.11.0 | — | Planner and shared split algorithm | `forbid` |
+| `margot-data` | 0.11.0 | — | Cohort, views and policy arithmetic | `forbid` |
+| `margot-learners` | 0.11.0 | — | Solvers and comparison runner | `forbid` |
+| `margot-engine` | 0.11.0 | — | Nested ensembles, checkpoints and 2-to-64-occasion estimation | `forbid` |
+| `margot-sdr` | 0.11.0 | — | Multi-occasion SDR recursion and inference for contrasts within the cohort | `forbid` |
 | `serde` | 1.0.228 | default, derive, serde_derive, std | Serialisation traits | `unset` |
 | `serde_json` | 1.0.149 | default, float_roundtrip, raw_value, std | Encodes and decodes JSON | `unset` |
 | `sha2` | 0.10.9 | force-soft, std | Software SHA-256 for the planner and for identifying engine builds | `unset` |

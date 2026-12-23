@@ -213,7 +213,7 @@ On nine synthetic workloads, `v0.11.0` cut wall time by 16% to 38% and peak memo
 | 3,000 people, `six_fam_hal` | 200.95 → 169.28 | −15.76% | 510.50 → 440.90 | −13.63% |
 | 40,000 people, 120 survey items | 55.39 → 36.80 | −33.56% | 1297.80 → 966.50 | −25.53% |
 
-One extreme test used more memory. With a survival cohort that shrank from 50,000 people to 491, `v0.11.0` needed 12% more (1602.10 → 1792.80 MiB), in about the same time.
+One extreme test used more memory. With a survival cohort that shrank from 50,000 people to 491 over six waves, fitted with linear learners only at 20 threads, `v0.11.0` needed 12% more (1602.10 → 1792.80 MiB), in about the same time.
 
 XBART now computes its split scores with faster arithmetic that rounds differently, so on rare occasions it could draw a different split from `v0.10.0`. The [Release history](changelog.qmd) gives the estimated chances and our advice on updating. [Pull request 46](https://github.com/go-bayes/margot-rs/pull/46) describes the checks.
 

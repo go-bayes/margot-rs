@@ -1,7 +1,7 @@
 //! Class indices always follow the declared exposure domain, including unordered codes.
 use super::{
-    link, Failure, FlatTree, LearningRate, ProbabilityTree, SplitMix64, Totals, Trained,
-    TreeBuilder, TreeModel, TreeScratch, TreeTraining,
+    link, Failure, FlatTree, Grower, LearningRate, ProbabilityTree, SplitMix64, Totals, Trained,
+    TreeBuilder, TreeModel, TreeTraining,
 };
 use serde::Serialize;
 
@@ -181,73 +181,94 @@ impl TreeTraining<'_> {
         for margin in &mut base_margins {
             *margin -= centre;
         }
-        let mut margins = base_margins.repeat(n);
+        // margins and probabilities hold one column of n rows per class.
+        let mut margins = Vec::with_capacity(n * k);
+        for &margin in &base_margins {
+            margins.resize(margins.len() + n, margin);
+        }
         let mut probabilities = vec![0.0; n * k];
-        let mut terms = vec![Totals::default(); n];
-        let mut rows = Vec::with_capacity(self.positive.len());
-        let mut scratch = TreeScratch::default();
+        let mut others = vec![0.0; n];
+        let mut growers = Vec::new();
         let tree_count = self.count * k;
         let mut trees = Vec::with_capacity(tree_count);
-        let mut tree = FlatTree::with_capacity(self.growth.max_nodes(self.draws));
         for round in 0..self.count {
             self.r.active()?;
-            for &i in self.positive {
-                let row = i * k..(i + 1) * k;
-                link::softmax(&margins[row.clone()], &mut probabilities[row])?;
-            }
-            for class in 0..k {
-                self.r.active()?;
-                rows.clear();
-                rows.extend_from_slice(self.positive);
-                let mut root_h = 0.0;
-                for &i in &rows {
-                    let row = &probabilities[i * k..(i + 1) * k];
-                    let p = row[class];
-                    let w = self.weights.values[i];
-                    let g = logit_gradient(row, class, classes.labels[i]);
-                    let h = w * (2.0 * p * (1.0 - p)).max(1e-12);
-                    terms[i] = Totals::row(w * g, h.max(f64::from_bits(1)));
-                    root_h += terms[i].h;
-                }
-                let growth = self.growth.relative_to_root(root_h);
-                let mut rng = SplitMix64::for_tree(self.r.random_stream, round * k + class);
-                let mut builder = TreeBuilder {
-                    scratch: &mut scratch,
-                    bins: self.binner,
-                    terms: &terms,
-                    classes: None,
-                    growth: &growth,
-                    rng: &mut rng,
-                    request: self.r,
-                };
-                builder.build_scored(
-                    &mut rows,
-                    &mut tree,
-                    self.positive,
-                    |v| rate.increment(v),
-                    |i, step| {
-                        let margin = &mut margins[i * k + class];
-                        *margin += step;
-                        super::super::finite(&[*margin])
-                    },
-                )?;
-                trees.push(tree.retain_nodes(trees.len() + 1 == tree_count));
-            }
+            link::softmax_by_class(&margins, &classes.labels, &mut probabilities, &mut others)?;
+            // every class uses the probabilities from the start of the round, so its tree does
+            // not depend on the others.
+            let first = trees.len();
+            trees.resize_with(first + k, || FlatTree::with_capacity(0));
+            let jobs = margins
+                .chunks_exact_mut(n)
+                .zip(probabilities.chunks_exact(n))
+                .zip(&mut trees[first..])
+                .enumerate();
+            self.run(
+                jobs,
+                &mut growers,
+                |(class, ((margins, p), tree)), grower| {
+                    let Grower {
+                        scratch,
+                        terms,
+                        rows,
+                        ..
+                    } = grower;
+                    rows.clear();
+                    rows.extend_from_slice(self.positive);
+                    let mut root_h = 0.0;
+                    for &i in &*rows {
+                        // the true-class probability can round to one while others retain mass.
+                        let g = if classes.labels[i] == class {
+                            -others[i]
+                        } else {
+                            p[i]
+                        };
+                        let w = self.weights.values[i];
+                        let h = w * (2.0 * p[i] * (1.0 - p[i])).max(1e-12);
+                        terms[i] = Totals::row(w * g, h.max(f64::from_bits(1)));
+                        root_h += terms[i].h;
+                    }
+                    let growth = self.growth.relative_to_root(root_h);
+                    let mut rng = SplitMix64::for_tree(self.r.random_stream, round * k + class);
+                    let mut builder = TreeBuilder {
+                        scratch,
+                        bins: self.binner,
+                        terms,
+                        classes: None,
+                        growth: &growth,
+                        rng: &mut rng,
+                        request: self.r,
+                    };
+                    builder.build_from_all(rows, &mut grower.tree, |rows, value| {
+                        let step = rate.increment(value);
+                        for &i in rows {
+                            margins[i] += step;
+                            super::super::finite(&[margins[i]])?;
+                        }
+                        Ok(())
+                    })?;
+                    *tree = grower
+                        .tree
+                        .retain_nodes(round * k + class + 1 == tree_count);
+                    Ok(())
+                },
+            )?;
         }
 
         let mut loss = 0.0;
         let mut gradient = 0.0_f64;
+        let (mut f, mut p) = (vec![0.0; k], vec![0.0; k]);
         for &i in self.positive {
-            let row = i * k..(i + 1) * k;
-            let f = &margins[row.clone()];
-            let p = &mut probabilities[row];
-            let sum_exp = link::softmax(f, p)?;
+            for (f, column) in f.iter_mut().zip(margins.chunks_exact(n)) {
+                *f = column[i];
+            }
+            let sum_exp = link::softmax(&f, &mut p)?;
             let label = classes.labels[i];
             let w = self.weights.values[i];
             let max = f.iter().copied().fold(f64::NEG_INFINITY, f64::max);
             loss += w * ((max - f[label]) + link::log_positive(sum_exp));
             for class in 0..k {
-                gradient = gradient.max((w * logit_gradient(p, class, label)).abs());
+                gradient = gradient.max((w * logit_gradient(&p, class, label)).abs());
             }
         }
         Ok(Trained {
@@ -266,39 +287,18 @@ impl TreeTraining<'_> {
 
     pub(super) fn probability_forest(&self) -> Result<Trained, Failure> {
         let k = self.classes.domain.len();
-        let n = self.weights.values.len();
-        let mut terms = vec![Totals::default(); n];
-        let mut counts = vec![0u32; n];
-        let mut rows = Vec::with_capacity(self.draws);
-        let mut scratch = TreeScratch::default();
-        let mut trees = Vec::with_capacity(self.count);
-        for t in 0..self.count {
-            self.r.active()?;
-            let mut rng = SplitMix64::for_tree(self.r.random_stream, t);
-            self.bootstrap_collapsed(&mut counts, &mut rows, &mut rng);
-            // Keep each draw's full weight until the class totals are summed in the leaf,
-            // collapsing duplicate bootstrap draws via multiplicity in ascending row order.
-            for &i in &rows {
-                let mult = counts[i];
-                terms[i] = Totals::weighted_row(
-                    0.0,
-                    f64::from(mult) * self.weights.values[i],
-                    mult as usize,
-                );
-            }
-            trees.push(
-                TreeBuilder {
-                    scratch: &mut scratch,
-                    bins: self.binner,
-                    terms: &terms,
-                    classes: Some(self.classes),
-                    growth: &self.growth,
-                    rng: &mut rng,
-                    request: self.r,
+        let trees = self.forest(
+            || ProbabilityTree::with_capacity(0),
+            // keep each draw's full weight until the class totals are summed in the leaf.
+            |rows, counts, terms| {
+                for &i in rows {
+                    let mult = counts[i];
+                    let mass = f64::from(mult) * self.weights.values[i];
+                    terms[i] = Totals::weighted_row(0.0, mass, mult as usize);
                 }
-                .build_probabilities(&mut rows)?,
-            );
-        }
+            },
+            |builder, rows, _, _| builder.build_probabilities(rows),
+        )?;
         let nodes = trees.iter().map(ProbabilityTree::node_count).sum();
         let model = CategoricalModel(Ensemble::ProbabilityForest { classes: k, trees });
         let mut loss = 0.0;

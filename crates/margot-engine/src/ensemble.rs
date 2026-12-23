@@ -14,7 +14,7 @@ use margot_data::{
 use margot_learners::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
@@ -60,8 +60,10 @@ impl Algorithm {
 
     /// Relative scheduling cost for longest-processing-time-first dispatch in parallel
     /// ensemble pools. Higher values start first so fast models backfill the tail.
-    pub(crate) fn scheduling_priority(self) -> u8 {
+    pub(crate) fn scheduling_priority(self, kind: &ResponseKind) -> u8 {
         match self {
+            // boosting grows a tree per class in each round.
+            Self::HistGbm(_) if matches!(kind, ResponseKind::Categorical(_)) => 5,
             Self::Mean => 0,
             Self::Ridge | Self::Logistic | Self::Multinomial | Self::ProportionalOdds => 1,
             Self::Lasso { .. } | Self::ElasticNet { .. } => 2,
@@ -936,62 +938,39 @@ pub(crate) struct ThreadBudget {
     extra: AtomicIsize,
 }
 
-pub(crate) struct ThreadPermit<'a> {
-    budget: &'a ThreadBudget,
-    extra: AtomicUsize,
-}
-
 /// RAII guard lending blocked or idle worker thread tokens back to the shared `ThreadBudget`.
 /// Uses signed `AtomicIsize` so reclaiming tokens on wakeup can never leak or inflate total
 /// concurrency even if a borrower is still finishing a short job.
 pub(crate) struct LentPermit<'a> {
     budget: &'a ThreadBudget,
-    count: usize,
+    count: AtomicUsize,
+}
+
+impl LentPermit<'_> {
+    fn add_one(&self) {
+        self.count.fetch_add(1, Ordering::AcqRel);
+        self.budget.release(1);
+    }
 }
 
 impl Drop for LentPermit<'_> {
     fn drop(&mut self) {
-        if self.count > 0 {
-            self.budget
-                .extra
-                .fetch_sub(self.count as isize, Ordering::AcqRel);
-        }
+        self.budget
+            .extra
+            .fetch_sub(*self.count.get_mut() as isize, Ordering::AcqRel);
     }
 }
 
-impl ThreadPermit<'_> {
-    pub(crate) fn extra(&self) -> usize {
-        self.extra.load(Ordering::Acquire)
+/// Tree fits borrow threads. Each goes back after its current tree when a lender needs it.
+impl SpareThreads for ThreadBudget {
+    fn reserve(&self, wanted: usize) -> usize {
+        self.take(wanted)
     }
-
-    /// Return one borrowed helper token to the shared pool as soon as a helper finishes.
-    pub(crate) fn release_one(&self) {
-        let mut cur = self.extra.load(Ordering::Acquire);
-        while cur > 0 {
-            match self.extra.compare_exchange_weak(
-                cur,
-                cur - 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    self.budget.extra.fetch_add(1, Ordering::Release);
-                    return;
-                }
-                Err(next) => cur = next,
-            }
-        }
+    fn needed_back(&self) -> bool {
+        self.is_in_debt()
     }
-}
-
-impl Drop for ThreadPermit<'_> {
-    fn drop(&mut self) {
-        let remaining = self.extra.swap(0, Ordering::AcqRel);
-        if remaining > 0 {
-            self.budget
-                .extra
-                .fetch_add(remaining as isize, Ordering::Release);
-        }
+    fn release(&self, count: usize) {
+        ThreadBudget::release(self, count);
     }
 }
 
@@ -1017,12 +996,10 @@ impl ThreadBudget {
     }
 
     pub(crate) fn lend(&self, count: usize) -> LentPermit<'_> {
-        if count > 0 {
-            self.extra.fetch_add(count as isize, Ordering::Release);
-        }
+        self.release(count);
         LentPermit {
             budget: self,
-            count,
+            count: AtomicUsize::new(count),
         }
     }
 
@@ -1030,35 +1007,22 @@ impl ThreadBudget {
         self.lend(1)
     }
 
-    pub(crate) fn acquire_up_to(&self, max_extra: usize) -> ThreadPermit<'_> {
-        if max_extra == 0 {
-            return ThreadPermit {
-                budget: self,
-                extra: AtomicUsize::new(0),
-            };
-        }
-        let mut cur = self.extra.load(Ordering::Acquire);
+    /// Borrow up to `max` threads and return how many were free. The caller releases them.
+    fn take(&self, max: usize) -> usize {
+        let mut free = self.extra.load(Ordering::Acquire);
         loop {
-            if cur <= 0 {
-                return ThreadPermit {
-                    budget: self,
-                    extra: AtomicUsize::new(0),
-                };
+            let taken = (free.max(0) as usize).min(max);
+            if taken == 0 {
+                return 0;
             }
-            let take = (cur as usize).min(max_extra);
             match self.extra.compare_exchange_weak(
-                cur,
-                cur - take as isize,
+                free,
+                free - taken as isize,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => {
-                    return ThreadPermit {
-                        budget: self,
-                        extra: AtomicUsize::new(take),
-                    };
-                }
-                Err(next) => cur = next,
+                Ok(_) => return taken,
+                Err(now) => free = now,
             }
         }
     }
@@ -1551,109 +1515,130 @@ pub(crate) fn map_ordered_with_worker_shares<J: Send, T: Send>(
     })
 }
 
-/// Like `map_ordered`, but acquires extra helper threads from `budget`, returns each
-/// borrowed helper's token as soon as it drains the queue (or cooperatively after its
-/// current job when `budget` is in debt from a reclaiming lender), and lends idle
-/// `base_threads` cores (unused slots, exited own helpers, and the caller while joining)
-/// to `budget` for the duration of the pool using signed-`AtomicIsize` reclaim accounting.
+/// Like `map_ordered`, but the pool also borrows threads from `budget`. Whenever a worker takes
+/// a job and others wait, it starts one more worker if a thread is free, so the pool grows as
+/// threads fall idle elsewhere. A borrowed thread goes back when the queue is empty, or after
+/// its current job when a lender needs it. The pool's own threads (`base_threads`, including
+/// the caller) are lent to `budget` while they have no job.
 pub(crate) fn map_ordered_budgeted<J: Send, T: Send>(
     jobs: Vec<J>,
     base_threads: usize,
     budget: Option<&ThreadBudget>,
     run: impl Fn(J) -> T + Sync,
 ) -> Result<Vec<T>> {
-    let base = base_threads.max(1);
-    let needed = jobs.len().saturating_sub(base);
-    let permit = budget.map(|b| b.acquire_up_to(needed));
-    let extra = permit.as_ref().map_or(0, ThreadPermit::extra);
-    let workers = (base + extra).min(jobs.len());
-    if workers <= 1 {
-        let unused_base = base.saturating_sub(workers.max(1));
-        let _lent = budget
-            .filter(|_| unused_base > 0)
-            .map(|b| b.lend(unused_base));
-        return Ok(jobs.into_iter().map(run).collect());
-    }
-    struct ScopeLender<'a> {
-        budget: &'a ThreadBudget,
-        lent: AtomicUsize,
-    }
-    impl<'a> ScopeLender<'a> {
-        fn new(budget: &'a ThreadBudget, initial: usize) -> Self {
-            if initial > 0 {
-                budget.extra.fetch_add(initial as isize, Ordering::Release);
-            }
-            Self {
-                budget,
-                lent: AtomicUsize::new(initial),
-            }
+    let Some(budget) = budget else {
+        return map_ordered(jobs, base_threads, run);
+    };
+    let own = base_threads.min(jobs.len()).max(1);
+    let pool = Pool {
+        queue: Mutex::new(Queue {
+            jobs: jobs.into_iter().enumerate().rev(),
+            starting: own,
+        }),
+        done: Mutex::new((Vec::new(), None)),
+        budget,
+        lent: budget.lend(base_threads.max(1) - own),
+        run,
+    };
+    let started = thread::scope(|scope| {
+        let started = (1..own).try_for_each(|_| pool.start(scope, false));
+        if started.is_err() {
+            // no result will be used, so leave nothing for the workers that did start.
+            pool.lock_queue().jobs.by_ref().for_each(drop);
         }
-        fn lend_one(&self) {
-            self.budget.extra.fetch_add(1, Ordering::Release);
-            self.lent.fetch_add(1, Ordering::AcqRel);
-        }
+        pool.work(scope, false);
+        started
+    });
+    let (mut results, panic) = pool
+        .done
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(payload) = panic {
+        std::panic::resume_unwind(payload);
     }
-    impl Drop for ScopeLender<'_> {
-        fn drop(&mut self) {
-            let n = *self.lent.get_mut();
-            if n > 0 {
-                self.budget.extra.fetch_sub(n as isize, Ordering::AcqRel);
-            }
-        }
+    started.map_err(|e| EngineError::Invalid(format!("could not start fit worker: {e}")))?;
+    results.sort_unstable_by_key(|(i, _)| *i);
+    Ok(results.into_iter().map(|(_, result)| result).collect())
+}
+
+struct Queue<J> {
+    jobs: std::iter::Rev<std::iter::Enumerate<std::vec::IntoIter<J>>>,
+    // workers that have yet to look for their first job.
+    starting: usize,
+}
+
+type Done<T> = (Vec<(usize, T)>, Option<Box<dyn std::any::Any + Send>>);
+
+struct Pool<'a, J, T, F> {
+    queue: Mutex<Queue<J>>,
+    done: Mutex<Done<T>>,
+    budget: &'a ThreadBudget,
+    lent: LentPermit<'a>,
+    run: F,
+}
+
+impl<J: Send, T: Send, F: Fn(J) -> T + Sync> Pool<'_, J, T, F> {
+    fn start<'s>(
+        &'s self,
+        scope: &'s thread::Scope<'s, '_>,
+        borrowed: bool,
+    ) -> std::io::Result<()> {
+        let work = move || self.work(scope, borrowed);
+        let started = thread::Builder::new().spawn_scoped(scope, work);
+        started.map(drop).inspect_err(|_| {
+            self.lock_queue().starting -= 1;
+            self.stop(borrowed);
+        })
     }
-    let helper_count = workers - 1;
-    let borrowed_helpers = extra.min(helper_count);
-    let own_helpers = helper_count - borrowed_helpers;
-    let unused_base = base.saturating_sub(1 + own_helpers);
-    let lender = budget.map(|b| ScopeLender::new(b, unused_base));
-    let queue = Mutex::new(jobs.into_iter().enumerate().rev());
-    let run_loop = |is_borrowed: bool, lend_on_exit: bool| {
-        let mut results = Vec::new();
+
+    fn work<'s>(&'s self, scope: &'s thread::Scope<'s, '_>, borrowed: bool) {
+        let mut first = true;
         loop {
-            if is_borrowed && budget.is_some_and(ThreadBudget::is_in_debt) {
+            let mut queue = self.lock_queue();
+            queue.starting -= usize::from(std::mem::take(&mut first));
+            if borrowed && self.budget.is_in_debt() {
                 break;
             }
-            let job = queue
+            let Some((i, job)) = queue.jobs.next() else {
+                break;
+            };
+            let grow = queue.jobs.len() > queue.starting && self.budget.take(1) == 1;
+            queue.starting += usize::from(grow);
+            drop(queue);
+            if grow {
+                // the workers already running can finish the queue without this one.
+                let _ = self.start(scope, true);
+            }
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.run)(job)));
+            let mut done = self
+                .done
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .next();
-            let Some((i, job)) = job else { break };
-            results.push((i, run(job)));
-        }
-        if is_borrowed {
-            if let Some(p) = &permit {
-                p.release_one();
-            }
-        } else if lend_on_exit {
-            if let Some(l) = &lender {
-                l.lend_one();
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match result {
+                Ok(result) => done.0.push((i, result)),
+                Err(payload) => {
+                    done.1.get_or_insert(payload);
+                    break;
+                }
             }
         }
-        results
-    };
-    let run_ref = &run_loop;
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(helper_count);
-        for helper_idx in 0..helper_count {
-            let is_borrowed = helper_idx < borrowed_helpers;
-            handles.push(
-                thread::Builder::new()
-                    .spawn_scoped(scope, move || run_ref(is_borrowed, !is_borrowed))
-                    .map_err(|e| {
-                        EngineError::Invalid(format!("could not start fit worker: {e}"))
-                    })?,
-            );
+        self.stop(borrowed);
+    }
+
+    /// Hand this worker's thread to the rest of the run.
+    fn stop(&self, borrowed: bool) {
+        if borrowed {
+            self.budget.release(1);
+        } else {
+            self.lent.add_one();
         }
-        let mut results = run_loop(false, true);
-        for handle in handles {
-            match handle.join() {
-                Ok(batch) => results.extend(batch),
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
-        results.sort_unstable_by_key(|(i, _)| *i);
-        Ok(results.into_iter().map(|(_, result)| result).collect())
-    })
+    }
+
+    fn lock_queue(&self) -> std::sync::MutexGuard<'_, Queue<J>> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
 // Each worker takes another independent fit as soon as it finishes. The calling
@@ -1729,6 +1714,7 @@ struct TrainingSplit<'s, 'a, C: CohortIdentity> {
     spec: EnsembleSpec<'s>,
     detail: ReportDetail,
     cancel: Option<&'s AtomicBool>,
+    budget: Option<&'s ThreadBudget>,
     recursive_targets: bool,
     inputs: OnceLock<std::result::Result<FitInputs<'s>, Failure>>,
 }
@@ -1744,6 +1730,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
         task: &'s str,
         context: &'s str,
         cancel: Option<&'s AtomicBool>,
+        budget: Option<&'s ThreadBudget>,
         recursive_targets: bool,
     ) -> Self {
         Self {
@@ -1755,6 +1742,7 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
             spec,
             detail,
             cancel,
+            budget,
             recursive_targets,
             inputs: OnceLock::new(),
         }
@@ -1776,6 +1764,9 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
                         .with_training_diagnostics(keep_audit);
                 if let Some(flag) = self.cancel {
                     request = request.with_cancellation(flag);
+                }
+                if let Some(budget) = self.budget {
+                    request = request.with_spare_threads(budget);
                 }
                 let counts: Vec<_> = self
                     .spec
@@ -1822,7 +1813,13 @@ impl<'s, 'a, C: CohortIdentity> TrainingSplit<'s, 'a, C> {
         // Longest-processing-time-first: `map_ordered_budgeted` pops from the back (`.rev()`),
         // so ascending priority launches heavier learners first while fast models backfill tails.
         prepared.sort_by_key(|&(orig_pos, candidate, _, _)| {
-            (candidate.candidate.algorithm.scheduling_priority(), orig_pos)
+            (
+                candidate
+                    .candidate
+                    .algorithm
+                    .scheduling_priority(self.spec.kind),
+                orig_pos,
+            )
         });
         let raw_results = map_ordered_budgeted(
             prepared,
@@ -2515,6 +2512,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                         &pf.label,
                         &pf.child_context,
                         cancel_ref,
+                        budget.as_deref(),
                         false,
                     )
                 })
@@ -2540,7 +2538,10 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             // while fast GLMs/Mean backfill the tail. Replay below restores exact `(fold, cand)` order.
             flat_jobs.sort_by_key(|&(fold_idx, cand_pos, cand_idx)| {
                 (
-                    candidates[cand_idx].candidate.algorithm.scheduling_priority(),
+                    candidates[cand_idx]
+                        .candidate
+                        .algorithm
+                        .scheduling_priority(spec.kind),
                     fold_idx,
                     cand_pos,
                 )
@@ -2722,6 +2723,25 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
             Ok(())
         };
 
+        // Folds share one copy of the predictors, whatever the size of a chunk. For each number of
+        // bins, a fold adds codes in two layouts, with a byte per value in each, and up to 12 bytes
+        // per bin and 32 per feature for cut points and counts. It also keeps about 100 bytes per
+        // row for the ID, response, weight and several lists of row positions.
+        let bin_counts: BTreeSet<_> = spec
+            .library
+            .iter()
+            .filter_map(|c| c.algorithm.bin_count())
+            .filter(|k| (2..=256).contains(k))
+            .collect();
+        let fold_bytes = |rows: u64, features: u64| {
+            let per_feature: u64 = bin_counts
+                .iter()
+                .map(|&bins| 2 * rows + 12 * bins as u64 + 32)
+                .sum();
+            features
+                .saturating_mul(per_feature)
+                .saturating_add(100 * rows)
+        };
         let mut prepared_folds: Vec<PreparedInner<'a, C>> = Vec::new();
         let mut chunk_bytes = 0u64;
         let mut prepare_failed: Option<(String, String)> = None;
@@ -2742,9 +2762,8 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                     break;
                 }
             };
-            let est_bytes = (views.train.predictors().len() as u64)
-                .saturating_mul(views.train.predictors().names().len().max(1) as u64)
-                .saturating_mul(10);
+            let predictors = views.train.predictors();
+            let est_bytes = fold_bytes(predictors.len() as u64, predictors.names().len() as u64);
             let max_chunk_bytes = if views.train.is_paired_exposure() {
                 MAX_FLATTENED_PAIRED_INNER_BYTES / outer_workers
             } else {
@@ -2830,6 +2849,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
                     &label,
                     &child_context,
                     cancel_ref,
+                    budget.as_deref(),
                     recursive_targets,
                 );
                 let mut jobs: Vec<_> = candidates
@@ -2966,6 +2986,7 @@ pub(crate) fn fit_with<'a, C: CohortIdentity>(
         task,
         split_context,
         cancel_ref,
+        budget.as_deref(),
         recursive_targets,
     );
     let keep_audit = detail.keeps_audit();
@@ -3344,6 +3365,47 @@ mod tests {
             } else {
                 assert_eq!(budget.available(), 0);
             }
+        }
+    }
+
+    #[test]
+    fn a_pool_takes_up_threads_freed_while_it_runs() {
+        use std::{sync::Condvar, time::Duration};
+        let budget = ThreadBudget::new(0);
+        let (running, changed) = (Mutex::new(0), Condvar::new());
+        // jobs start from the last. it frees two threads, and no other ends until three run at once.
+        let out = map_ordered_budgeted((0..4).collect(), 1, Some(&budget), |job| {
+            if job == 3 {
+                budget.release(2);
+                return job;
+            }
+            let mut count = running.lock().unwrap();
+            *count += 1;
+            changed.notify_all();
+            let (_count, wait) = changed
+                .wait_timeout_while(count, Duration::from_secs(60), |count| *count < 3)
+                .unwrap();
+            assert!(!wait.timed_out(), "the pool did not grow");
+            job
+        })
+        .unwrap();
+        assert_eq!(out, [0, 1, 2, 3]);
+        assert_eq!(budget.available(), 2);
+    }
+
+    #[test]
+    fn a_pool_passes_on_a_panic_and_returns_its_threads() {
+        for (base, extra) in [(1, 0), (1, 3), (4, 0), (2, 1)] {
+            let budget = ThreadBudget::new(extra);
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                map_ordered_budgeted((0..6).collect(), base, Some(&budget), |job| {
+                    assert!(job != 3, "job three failed");
+                    job
+                })
+            }));
+            let payload = caught.unwrap_err();
+            assert_eq!(payload.downcast_ref(), Some(&"job three failed"));
+            assert_eq!(budget.available(), extra);
         }
     }
 

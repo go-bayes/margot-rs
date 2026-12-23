@@ -657,33 +657,16 @@ fn fill_nibble_lut(values: &[f64], out: &mut Vec<[f64; 16]>) {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn dot_word_lut(m: u64, base_g: usize, lut: &[[f64; 16]]) -> f64 {
+    let groups: &[[f64; 16]; 16] = lut[base_g..base_g + 16].try_into().unwrap();
     let mut s0 = 0.0;
     let mut s1 = 0.0;
-    let l0 = m & 0xFFFF;
-    if l0 != 0 {
-        let g = &lut[base_g..base_g + 4];
-        s0 += g[0][(l0 & 0xF) as usize] + g[1][((l0 >> 4) & 0xF) as usize];
-        s1 += g[2][((l0 >> 8) & 0xF) as usize] + g[3][((l0 >> 12) & 0xF) as usize];
-    }
-    let l1 = (m >> 16) & 0xFFFF;
-    if l1 != 0 {
-        let g = &lut[base_g + 4..base_g + 8];
-        s0 += g[0][(l1 & 0xF) as usize] + g[1][((l1 >> 4) & 0xF) as usize];
-        s1 += g[2][((l1 >> 8) & 0xF) as usize] + g[3][((l1 >> 12) & 0xF) as usize];
-    }
-    let l2 = (m >> 32) & 0xFFFF;
-    if l2 != 0 {
-        let g = &lut[base_g + 8..base_g + 12];
-        s0 += g[0][(l2 & 0xF) as usize] + g[1][((l2 >> 4) & 0xF) as usize];
-        s1 += g[2][((l2 >> 8) & 0xF) as usize] + g[3][((l2 >> 12) & 0xF) as usize];
-    }
-    let l3 = m >> 48;
-    if l3 != 0 {
-        let g = &lut[base_g + 12..base_g + 16];
-        s0 += g[0][(l3 & 0xF) as usize] + g[1][((l3 >> 4) & 0xF) as usize];
-        s1 += g[2][((l3 >> 8) & 0xF) as usize] + g[3][((l3 >> 12) & 0xF) as usize];
+    // an empty group adds zero, so all sixteen are read without testing for one.
+    for (group, tables) in groups.as_chunks::<4>().0.iter().enumerate() {
+        let bits = (m >> (16 * group)) as usize;
+        s0 += tables[0][bits & 15] + tables[1][(bits >> 4) & 15];
+        s1 += tables[2][(bits >> 8) & 15] + tables[3][(bits >> 12) & 15];
     }
     s0 + s1
 }
@@ -1340,6 +1323,107 @@ fn dot_bitset_and_uniform(a: &[u64], b: &[u64], uw: f64) -> f64 {
     (c0 + c1 + c2 + c3) as f64 * uw
 }
 
+// coordinates visited together before their changes reach the rest of the gradient. four rows
+// at a time keep the gradient in registers without outrunning the level-two cache.
+const SWEEP_BLOCK: usize = 4;
+
+/// Subtract N scaled rows from `dst`, one after another at each element.
+#[inline(always)]
+fn axpy_sub_fixed<const N: usize>(dst: &mut [f64], rows: &[(&[f64], f64); N]) {
+    let len = dst.len();
+    let rows = rows.map(|(row, scale)| (row[..len].as_chunks::<8>(), scale));
+    let (d_chunks, d_rem) = dst.as_chunks_mut::<8>();
+    for (at, chunk) in d_chunks.iter_mut().enumerate() {
+        let mut lanes = *chunk;
+        for ((s_chunks, _), scale) in &rows {
+            for (lane, &s) in lanes.iter_mut().zip(&s_chunks[at]) {
+                *lane -= s * scale;
+            }
+        }
+        *chunk = lanes;
+    }
+    for (at, d) in d_rem.iter_mut().enumerate() {
+        for ((_, s_rem), scale) in &rows {
+            *d -= s_rem[at] * scale;
+        }
+    }
+}
+
+/// Subtract scaled rows from `dst`. Every element takes the rows in the order given, so the
+/// result equals `axpy_sub` called once for each row.
+fn axpy_sub_rows<'a>(dst: &mut [f64], rows: impl Iterator<Item = (&'a [f64], f64)>) {
+    let mut block: [(&[f64], f64); SWEEP_BLOCK] = [(&[], 0.0); SWEEP_BLOCK];
+    let mut len = 0;
+    for row in rows {
+        block[len] = row;
+        len += 1;
+        if len == SWEEP_BLOCK {
+            axpy_sub_block(dst, &block);
+            len = 0;
+        }
+    }
+    axpy_sub_block(dst, &block[..len]);
+}
+
+fn axpy_sub_block(dst: &mut [f64], rows: &[(&[f64], f64)]) {
+    let (fours, rest) = rows.as_chunks::<4>();
+    for rows in fours {
+        axpy_sub_fixed(dst, rows);
+    }
+    let (twos, rest) = rest.as_chunks::<2>();
+    for rows in twos {
+        axpy_sub_fixed(dst, rows);
+    }
+    for &(row, scale) in rest {
+        axpy_sub(dst, row, scale);
+    }
+}
+
+/// Visit `coordinates` in order. `change` receives a coordinate and its current gradient and
+/// returns the coefficient change, whose multiple of the coordinate's Gram row is subtracted
+/// from the gradient. Changes reach the rest of the block at once and other coordinates when
+/// the block ends. Each element of the gradient therefore takes the same subtractions in the
+/// same order as it would without blocks.
+#[inline(always)]
+fn sweep_blocks<'a>(
+    mut coordinates: impl Iterator<Item = usize>,
+    gradient: &mut [f64],
+    row_of: impl Fn(usize) -> &'a [f64],
+    mut change: impl FnMut(usize, f64) -> f64,
+) {
+    let len = gradient.len();
+    loop {
+        let mut block = [0; SWEEP_BLOCK];
+        let mut size = 0;
+        for (slot, a) in block.iter_mut().zip(&mut coordinates) {
+            *slot = a;
+            size += 1;
+        }
+        if size == 0 {
+            return;
+        }
+        let block = &block[..size];
+        let mut own = [0.0; SWEEP_BLOCK];
+        for (own, &a) in own.iter_mut().zip(block) {
+            *own = gradient[a];
+        }
+        let mut rows: [(&[f64], f64); SWEEP_BLOCK] = [(&[], 0.0); SWEEP_BLOCK];
+        let mut changed = 0;
+        for (position, &a) in block.iter().enumerate() {
+            let delta = change(a, own[position]);
+            if delta != 0.0 {
+                let row = &row_of(a)[..len];
+                for (own, &b) in own.iter_mut().zip(block) {
+                    *own -= row[b] * delta;
+                }
+                rows[changed] = (row, delta);
+                changed += 1;
+            }
+        }
+        axpy_sub_block(gradient, &rows[..changed]);
+    }
+}
+
 struct ActiveGram {
     in_set: Vec<bool>,
     cols: Vec<usize>,
@@ -1613,9 +1697,9 @@ fn solve_gaussian_path(
                 intercept_delta = (wr_orig_sum - w_beta_dot) / w_total;
                 g_act.clear();
                 g_act.extend_from_slice(&gram_cache.y_dot[..active_n]);
-                for &(b, bb) in &nz_init {
-                    axpy_sub(&mut g_act[..active_n], &gram_cache.gram[b][..active_n], bb);
-                }
+                let gram = &gram_cache.gram;
+                let rows = nz_init.iter().map(|&(b, bb)| (&gram[b][..active_n], bb));
+                axpy_sub_rows(&mut g_act, rows);
 
                 let inner_limit = (max_iter.saturating_mul(6)).clamp(300, 2400);
                 let mut sweep = 0usize;
@@ -1627,29 +1711,34 @@ fn solve_gaussian_path(
                     let mut max_step = 0.0_f64;
                     let mut max_abs_beta = intercept_delta.abs();
                     nz_pos.clear();
-                    for a in 0..active_n {
-                        let ka = gram_cache.cols[a];
-                        let old_b = beta[ka];
-                        let wa = gram_cache.w_sum[a];
-                        let grad_a = g_act[a] - wa * intercept_delta;
-                        if old_b == 0.0 && grad_a.abs() <= lambda {
-                            continue;
-                        }
-                        let z = grad_a + wa * old_b;
-                        let next_b = soft_threshold_update(z, lambda, wa + l2);
-                        let delta = next_b - old_b;
-                        if delta != 0.0 {
-                            beta[ka] = next_b;
-                            let d_int = -(wa * delta) / w_total;
-                            intercept_delta += d_int;
-                            max_step = max_step.max(delta.abs()).max(d_int.abs());
-                            axpy_sub(&mut g_act[..active_n], &gram_cache.gram[a][..active_n], delta);
-                        }
-                        if next_b != 0.0 {
-                            nz_pos.push(a);
-                            max_abs_beta = max_abs_beta.max(next_b.abs());
-                        }
-                    }
+                    sweep_blocks(
+                        0..active_n,
+                        &mut g_act,
+                        |a| &gram[a],
+                        |a, g| {
+                            let ka = gram_cache.cols[a];
+                            let old_b = beta[ka];
+                            let wa = gram_cache.w_sum[a];
+                            let grad_a = g - wa * intercept_delta;
+                            if old_b == 0.0 && grad_a.abs() <= lambda {
+                                return 0.0;
+                            }
+                            let z = grad_a + wa * old_b;
+                            let next_b = soft_threshold_update(z, lambda, wa + l2);
+                            let delta = next_b - old_b;
+                            if delta != 0.0 {
+                                beta[ka] = next_b;
+                                let d_int = -(wa * delta) / w_total;
+                                intercept_delta += d_int;
+                                max_step = max_step.max(delta.abs()).max(d_int.abs());
+                            }
+                            if next_b != 0.0 {
+                                nz_pos.push(a);
+                                max_abs_beta = max_abs_beta.max(next_b.abs());
+                            }
+                            delta
+                        },
+                    );
                     sweep += 1;
                     if max_step <= tol * 0.02 * (1.0 + max_abs_beta) {
                         break;
@@ -1697,45 +1786,37 @@ fn solve_gaussian_path(
                             }
                             let mut sub_step = 0.0_f64;
                             let mut sub_max_b = intercept_delta.abs();
-                            for i in 0..s {
-                                let old_b = sub_beta[i];
-                                let wa = sub_w[i];
-                                let z = (sub_g[i] - wa * intercept_delta) + wa * old_b;
-                                let next_b = soft_threshold_update(z, lambda, wa + l2);
-                                let delta = next_b - old_b;
-                                if delta != 0.0 {
-                                    sub_beta[i] = next_b;
-                                    let d_int = -(wa * delta) / w_total;
-                                    intercept_delta += d_int;
-                                    sub_step = sub_step.max(delta.abs()).max(d_int.abs());
-                                    axpy_sub(
-                                        &mut sub_g[..s],
-                                        &sub_gram[i * s..(i + 1) * s],
-                                        delta,
-                                    );
-                                }
-                                sub_max_b = sub_max_b.max(next_b.abs());
-                            }
+                            sweep_blocks(
+                                0..s,
+                                &mut sub_g,
+                                |i| &sub_gram[i * s..(i + 1) * s],
+                                |i, g| {
+                                    let old_b = sub_beta[i];
+                                    let wa = sub_w[i];
+                                    let z = (g - wa * intercept_delta) + wa * old_b;
+                                    let next_b = soft_threshold_update(z, lambda, wa + l2);
+                                    let delta = next_b - old_b;
+                                    if delta != 0.0 {
+                                        sub_beta[i] = next_b;
+                                        let d_int = -(wa * delta) / w_total;
+                                        intercept_delta += d_int;
+                                        sub_step = sub_step.max(delta.abs()).max(d_int.abs());
+                                    }
+                                    sub_max_b = sub_max_b.max(next_b.abs());
+                                    delta
+                                },
+                            );
                             sweep += 1;
                             if sub_step <= tol * 0.02 * (1.0 + sub_max_b) {
                                 break;
                             }
                         }
                         // Flush net deltas back to full g_act once, then restore exact sub_g on nz_pos.
+                        let rows = nz_pos.iter().zip(&sub_beta).zip(&sub_snap);
+                        let rows = rows.map(|((&a, new_b), old_b)| (&gram[a][..], new_b - old_b));
+                        axpy_sub_rows(&mut g_act, rows.filter(|&(_, delta)| delta != 0.0));
                         for (i, &a) in nz_pos.iter().enumerate() {
-                            let ka = gram_cache.cols[a];
-                            let new_b = sub_beta[i];
-                            beta[ka] = new_b;
-                            let net_delta = new_b - sub_snap[i];
-                            if net_delta != 0.0 {
-                                axpy_sub(
-                                    &mut g_act[..active_n],
-                                    &gram_cache.gram[a][..active_n],
-                                    net_delta,
-                                );
-                            }
-                        }
-                        for (i, &a) in nz_pos.iter().enumerate() {
+                            beta[gram_cache.cols[a]] = sub_beta[i];
                             g_act[a] = sub_g[i];
                         }
                     } else if s > 0 && s * 4 < active_n * 3 {
@@ -1748,26 +1829,27 @@ fn solve_gaussian_path(
                             }
                             let mut sub_step = 0.0_f64;
                             let mut sub_max_b = intercept_delta.abs();
-                            for &a in &nz_pos {
-                                let ka = gram_cache.cols[a];
-                                let old_b = beta[ka];
-                                let wa = gram_cache.w_sum[a];
-                                let z = (g_act[a] - wa * intercept_delta) + wa * old_b;
-                                let next_b = soft_threshold_update(z, lambda, wa + l2);
-                                let delta = next_b - old_b;
-                                if delta != 0.0 {
-                                    beta[ka] = next_b;
-                                    let d_int = -(wa * delta) / w_total;
-                                    intercept_delta += d_int;
-                                    sub_step = sub_step.max(delta.abs()).max(d_int.abs());
-                                    axpy_sub(
-                                        &mut g_act[..active_n],
-                                        &gram_cache.gram[a][..active_n],
-                                        delta,
-                                    );
-                                }
-                                sub_max_b = sub_max_b.max(next_b.abs());
-                            }
+                            sweep_blocks(
+                                nz_pos.iter().copied(),
+                                &mut g_act,
+                                |a| &gram[a],
+                                |a, g| {
+                                    let ka = gram_cache.cols[a];
+                                    let old_b = beta[ka];
+                                    let wa = gram_cache.w_sum[a];
+                                    let z = (g - wa * intercept_delta) + wa * old_b;
+                                    let next_b = soft_threshold_update(z, lambda, wa + l2);
+                                    let delta = next_b - old_b;
+                                    if delta != 0.0 {
+                                        beta[ka] = next_b;
+                                        let d_int = -(wa * delta) / w_total;
+                                        intercept_delta += d_int;
+                                        sub_step = sub_step.max(delta.abs()).max(d_int.abs());
+                                    }
+                                    sub_max_b = sub_max_b.max(next_b.abs());
+                                    delta
+                                },
+                            );
                             sweep += 1;
                             if sub_step <= tol * 0.02 * (1.0 + sub_max_b) {
                                 break;
@@ -2350,28 +2432,33 @@ fn solve_logistic_path(
                     let mut max_delta = 0.0_f64;
                     let mut max_abs_b = (intercept + d0).abs();
                     work_nz.clear();
-                    for a in 0..s {
-                        let cur_b = work_b[a];
-                        let ha = work_h_diag[a];
-                        let grad_a = work_r[a] - ha * d0;
-                        if cur_b == 0.0 && grad_a.abs() <= lambda {
-                            continue;
-                        }
-                        let z = grad_a + ha * cur_b;
-                        let next_b = soft_threshold_update(z, lambda, (ha + l2).max(1e-12));
-                        let delta = next_b - cur_b;
-                        if delta != 0.0 {
-                            work_b[a] = next_b;
-                            let d_int = -(ha * delta) * inv_h_sum;
-                            d0 += d_int;
-                            max_delta = max_delta.max(delta.abs()).max(d_int.abs());
-                            axpy_sub(&mut work_r[..s], &work_gram[a * s..(a + 1) * s], delta);
-                        }
-                        if next_b != 0.0 {
-                            work_nz.push(a);
-                            max_abs_b = max_abs_b.max(next_b.abs());
-                        }
-                    }
+                    sweep_blocks(
+                        0..s,
+                        &mut work_r,
+                        |a| &work_gram[a * s..(a + 1) * s],
+                        |a, g| {
+                            let cur_b = work_b[a];
+                            let ha = work_h_diag[a];
+                            let grad_a = g - ha * d0;
+                            if cur_b == 0.0 && grad_a.abs() <= lambda {
+                                return 0.0;
+                            }
+                            let z = grad_a + ha * cur_b;
+                            let next_b = soft_threshold_update(z, lambda, (ha + l2).max(1e-12));
+                            let delta = next_b - cur_b;
+                            if delta != 0.0 {
+                                work_b[a] = next_b;
+                                let d_int = -(ha * delta) * inv_h_sum;
+                                d0 += d_int;
+                                max_delta = max_delta.max(delta.abs()).max(d_int.abs());
+                            }
+                            if next_b != 0.0 {
+                                work_nz.push(a);
+                                max_abs_b = max_abs_b.max(next_b.abs());
+                            }
+                            delta
+                        },
+                    );
                     sweep += 1;
                     if max_delta <= inner_tol * (1.0 + max_abs_b) {
                         break;
@@ -2383,10 +2470,11 @@ fn solve_logistic_path(
                             }
                             let mut sub_delta = 0.0_f64;
                             let mut sub_max_b = (intercept + d0).abs();
-                            for &a in &work_nz {
+                            let row = |a| &work_gram[a * s..(a + 1) * s];
+                            sweep_blocks(work_nz.iter().copied(), &mut work_r, row, |a, g| {
                                 let cur_b = work_b[a];
                                 let ha = work_h_diag[a];
-                                let z = (work_r[a] - ha * d0) + ha * cur_b;
+                                let z = (g - ha * d0) + ha * cur_b;
                                 let next_b = soft_threshold_update(z, lambda, (ha + l2).max(1e-12));
                                 let delta = next_b - cur_b;
                                 if delta != 0.0 {
@@ -2394,14 +2482,10 @@ fn solve_logistic_path(
                                     let d_int = -(ha * delta) * inv_h_sum;
                                     d0 += d_int;
                                     sub_delta = sub_delta.max(delta.abs()).max(d_int.abs());
-                                    axpy_sub(
-                                        &mut work_r[..s],
-                                        &work_gram[a * s..(a + 1) * s],
-                                        delta,
-                                    );
                                 }
                                 sub_max_b = sub_max_b.max(next_b.abs());
-                            }
+                                delta
+                            });
                             sweep += 1;
                             if sub_delta <= inner_tol * (1.0 + sub_max_b) {
                                 break;
@@ -2597,6 +2681,33 @@ mod tests {
             }
         }
         sum
+    }
+
+    #[test]
+    fn blocked_sweeps_match_one_coordinate_at_a_time_bit_for_bit() {
+        for m in [1usize, 3, 4, 7, 8, 9, 21] {
+            let gram: Vec<Vec<f64>> = (0..m)
+                .map(|a| (0..m).map(|b| ((a * b + a + b) as f64).cos()).collect())
+                .collect();
+            // a sweep need not visit every coordinate, and some do not change.
+            let coordinates: Vec<_> = (0..m).filter(|a| a % 6 != 5).collect();
+            let change = |a: usize, gradient: f64| if a % 5 == 2 { 0.0 } else { 0.3 * gradient };
+            let start: Vec<_> = (0..m).map(|a| (a as f64 * 1.7).sin()).collect();
+            let (mut blocked, mut plain) = (start.clone(), start);
+            for _ in 0..3 {
+                let visited = coordinates.iter().copied();
+                sweep_blocks(visited, &mut blocked, |a| &gram[a], change);
+                for &a in &coordinates {
+                    let delta = change(a, plain[a]);
+                    if delta != 0.0 {
+                        axpy_sub(&mut plain, &gram[a], delta);
+                    }
+                }
+            }
+            for (a, (blocked, plain)) in blocked.iter().zip(&plain).enumerate() {
+                assert_eq!(blocked.to_bits(), plain.to_bits(), "{m} {a}");
+            }
+        }
     }
 
     #[test]

@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    rows::{RowBlock, ROWS},
+    *,
+};
 
 // log(sigmoid(x)), including either tail without overflow.
 fn log_cdf(x: f64) -> f64 {
@@ -90,8 +93,7 @@ pub(super) fn solve(
     w: &Weights,
     classes: &Classes,
     limited: bool,
-    admitted_bound: usize,
-) -> Result<(Solution, usize), Failure> {
+) -> Result<Solution, Failure> {
     let m = classes.mass.len() - 1;
     let d = m + r.features.names().len();
     let mut theta = vec![0.0; d];
@@ -117,33 +119,6 @@ pub(super) fn solve(
     let memory = limited
         .then(|| initial_memory(r, w, &classes.mass, &theta, stdz.as_ref()))
         .transpose()?;
-    let p_cov = r.features.names().len();
-    let active_count = w.values.iter().filter(|&&wi| wi > 0.0).count();
-    // Pre-scale active rows once before Newton/L-BFGS iterations only when the buffer
-    // fits within the remaining admitted workspace budget.
-    let prescaled_bytes = active_count
-        .checked_mul(p_cov)
-        .and_then(|n| n.checked_mul(std::mem::size_of::<f64>()));
-    let (prescaled, extra_bound): (Option<Vec<f64>>, usize) = match (&stdz, prescaled_bytes) {
-        (Some(s), Some(bytes))
-            if p_cov > 0
-                && bytes <= r.workspace_bytes / 4
-                && admitted_bound
-                    .checked_add(bytes)
-                    .is_some_and(|total| total <= r.workspace_bytes) =>
-        {
-            let mut buf = vec![0.0; active_count * p_cov];
-            let mut pos = 0usize;
-            for (i, &wi) in w.values.iter().enumerate() {
-                if wi > 0.0 {
-                    s.scale_row(r.features.row(i), &mut buf[pos * p_cov..(pos + 1) * p_cov]);
-                    pos += 1;
-                }
-            }
-            (Some(buf), bytes)
-        }
-        _ => (None, 0),
-    };
     let mut solution = minimise(r, theta, memory, true, |params, dense| {
         let cuts = cutpoints(params, m)?;
         let gaps: Vec<_> = params[..m]
@@ -151,94 +126,82 @@ pub(super) fn solve(
             .enumerate()
             .map(|(j, v)| if j == 0 { 1.0 } else { v.exp() })
             .collect();
+        // a middle class's own terms are the same for every row in it.
+        let middle: Vec<_> = gaps
+            .iter()
+            .map(|gap| {
+                let denom = -(-gap).exp_m1();
+                (denom.ln(), gap * (-gap).exp() / denom, gap / denom - 1.0)
+            })
+            .collect();
         let mut grad = vec![0.0; d];
         let mut scale = vec![0.0; d];
         let mut hess = vec![0.0; if dense { d * d } else { 0 }];
-        let mut jac = vec![0.0; d];
-        let mut scaled = vec![0.0; if stdz.is_some() && prescaled.is_none() { p_cov } else { 0 }];
+        let mut jac = vec![0.0; if dense { d } else { 0 }];
         let mut loss = 0.0;
         let mut correction = 0.0;
-        let mut pos = 0usize;
-        for (i, &wi) in w.values.iter().enumerate().filter(|(_, v)| **v > 0.0) {
-            if i.is_multiple_of(256) {
-                r.active()?;
-            }
-            let x = if let Some(buf) = &prescaled {
-                let slice = &buf[pos * p_cov..(pos + 1) * p_cov];
-                pos += 1;
-                slice
-            } else if let Some(s) = &stdz {
-                s.scale_row(r.features.row(i), &mut scaled);
-                scaled.as_slice()
-            } else {
-                r.features.row(i)
-            };
-            let eta = inner(&params[m..], x);
-            let c = classes.labels[i];
-            let mut nll = 0.0;
-            // Middle-class NLL = softplus(-upper) + softplus(lower) - log(1-exp(-gap)).
-            for (cut, sign) in [(Some(c).filter(|&j| j < m), -1.0), (c.checked_sub(1), 1.0)] {
-                let Some(j) = cut else { continue };
-                let z = sign * (cuts[j] - eta);
-                let tail = (-z.abs()).exp();
-                let denom = 1.0 + tail;
-                nll += z.max(0.0) + tail.ln_1p();
-                let first = wi * sign * if z >= 0.0 { 1.0 } else { tail } / denom;
-                let second = wi * tail / (denom * denom);
-                jac[..=j].copy_from_slice(&gaps[..=j]);
-                for (a, &v) in jac[m..].iter_mut().zip(x) {
-                    *a = -v;
-                }
-                // Active cut Jacobian entries live strictly in 0..=j and m..d (j+1..m are identically zero).
-                for a in 0..=j {
-                    let v = jac[a];
-                    let fv = first * v;
-                    grad[a] += fv;
-                    scale[a] += fv.abs();
-                    if dense {
-                        let sv = second * v;
-                        let row_off = a * d;
-                        for b in 0..=a {
-                            hess[row_off + b] += sv * jac[b];
-                        }
-                        if a > 0 {
-                            hess[row_off + a] += fv;
-                        }
+        RowBlock::each(r, w, stdz.as_ref(), |block| {
+            let eta = block.scores(&params[m..]);
+            // a class at either end has one cut. the other adds zero.
+            let mut slopes = [[0.0; 2]; ROWS];
+            for (at, &(i, wi)) in block.rows().iter().enumerate() {
+                let c = classes.labels[i];
+                let mut nll = 0.0;
+                // Middle-class NLL = softplus(-upper) + softplus(lower) - log(1-exp(-gap)).
+                let ends = [(Some(c).filter(|&j| j < m), -1.0), (c.checked_sub(1), 1.0)];
+                for ((cut, sign), slope) in ends.into_iter().zip(&mut slopes[at]) {
+                    let Some(j) = cut else { continue };
+                    let z = sign * (cuts[j] - eta[at]);
+                    let tail = (-z.abs()).exp();
+                    let denom = 1.0 + tail;
+                    nll += z.max(0.0) + tail.ln_1p();
+                    let first = wi * sign * if z >= 0.0 { 1.0 } else { tail } / denom;
+                    *slope = -first;
+                    for a in 0..=j {
+                        let fv = first * gaps[a];
+                        grad[a] += fv;
+                        scale[a] += fv.abs();
                     }
-                }
-                for a in m..d {
-                    let v = jac[a];
-                    let fv = first * v;
-                    grad[a] += fv;
-                    scale[a] += fv.abs();
-                    if dense {
-                        let sv = second * v;
-                        let row_off = a * d;
-                        for b in 0..=j {
-                            hess[row_off + b] += sv * jac[b];
+                    if !dense {
+                        continue;
+                    }
+                    let second = wi * tail / (denom * denom);
+                    jac[..=j].copy_from_slice(&gaps[..=j]);
+                    for (a, &v) in jac[m..].iter_mut().zip(block.x(at)) {
+                        *a = -v;
+                    }
+                    // Active cut Jacobian entries live strictly in 0..=j and m..d (j+1..m are identically zero).
+                    for a in (0..=j).chain(m..d) {
+                        let sv = second * jac[a];
+                        let row = &mut hess[a * d..a * d + a + 1];
+                        for b in 0..=j.min(a) {
+                            row[b] += sv * jac[b];
                         }
                         for b in m..=a {
-                            hess[row_off + b] += sv * jac[b];
+                            row[b] += sv * jac[b];
+                        }
+                        if a > 0 && a < m {
+                            row[a] += first * jac[a];
                         }
                     }
                 }
-            }
-            if c > 0 && c < m {
-                let gap = gaps[c];
-                let denom = -(-gap).exp_m1();
-                nll -= denom.ln();
-                let ratio = gap * (-gap).exp() / denom;
-                grad[c] -= wi * ratio;
-                scale[c] += wi * ratio;
-                if dense {
-                    hess[c * d + c] += wi * ratio * (gap / denom - 1.0);
+                if c > 0 && c < m {
+                    let (log_mass, ratio, curvature) = middle[c];
+                    nll -= log_mass;
+                    grad[c] -= wi * ratio;
+                    scale[c] += wi * ratio;
+                    if dense {
+                        hess[c * d + c] += wi * ratio * curvature;
+                    }
                 }
+                let increment = wi * nll - correction;
+                let next = loss + increment;
+                correction = (next - loss) - increment;
+                loss = next;
             }
-            let increment = wi * nll - correction;
-            let next = loss + increment;
-            correction = (next - loss) - increment;
-            loss = next;
-        }
+            block.add_gradient(&mut grad[m..], &mut scale[m..], &slopes);
+            Ok(())
+        })?;
         for j in m..d {
             let term = r.controls.penalty * params[j];
             loss += 0.5 * params[j] * term;
@@ -263,7 +226,7 @@ pub(super) fn solve(
         s.unscale_ordinal(&mut solution.coefficients, m);
         solution.standardized = Some(s.into_prediction(scaled));
     }
-    Ok((solution, extra_bound))
+    Ok(solution)
 }
 
 #[cfg(test)]

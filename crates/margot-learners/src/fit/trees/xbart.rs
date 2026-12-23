@@ -2,7 +2,10 @@
 //! one on the standardised scale. Binary predictions average the retained probabilities.
 #![forbid(unsafe_code)]
 use super::{
-    arena::{subtract_totals_per_feature, FlatTree, Growth, HistogramBinner, SplitMix64, Totals},
+    arena::{
+        largest, subtract_totals_per_feature, CutScan, CutSums, FlatTree, Growth, HistogramBinner,
+        SplitMix64, Totals,
+    },
     link, training_rows, Aggregation, BinnedFeatures, TreeDiagnostics, TreeEnsemble, TreeSettings,
 };
 use crate::{
@@ -114,16 +117,222 @@ impl Gaussian {
 struct Cut {
     feature: usize,
     bin: usize,
-    log_weight: f64,
+}
+
+/// Every cut at one node, in histogram order. A cut that leaves too few rows on one side,
+/// and the last bin of each feature, have zero posterior weight.
+#[derive(Default)]
+struct CutTable {
+    // half the explained quadratic form, then the unnormalised posterior weight.
+    weight: Vec<f64>,
+    // the marginal likelihood's normalising constant.
+    scale: Vec<f64>,
+    admitted: usize,
+    // score the cuts of this node through logarithms.
+    in_logs: bool,
+    sums: CutScan,
+}
+
+impl CutTable {
+    // admission charges a feature, a bin and a weight for each cut. both columns fit within that.
+    const BYTES_PER_BIN: usize = 2 * size_of::<usize>() + size_of::<f64>();
+    // weights are summed in blocks, so finding a draw adds up only one block cut by cut.
+    const BLOCK: usize = 64;
+
+    fn new(bins: usize) -> Self {
+        Self {
+            weight: vec![0.0; bins],
+            scale: vec![0.0; bins],
+            ..Self::default()
+        }
+    }
+
+    /// Begin a node whose rows have weight `node_h`.
+    fn begin_node(&mut self, gaussian: &Gaussian, node_h: f64) {
+        self.admitted = 0;
+        // between these bounds no product in `score_cuts` can overflow or underflow, and
+        // every normalising constant exceeds 1e-12.
+        let ridge = gaussian.variance / gaussian.prior_variance;
+        self.in_logs = !((1e-100..=1e100).contains(&ridge) && ridge >= 1e-12 * node_h);
+    }
+
+    /// Score the cuts of the feature whose histogram begins at `start`.
+    fn score_feature(
+        &mut self,
+        start: usize,
+        bins: &[Totals],
+        min_rows: usize,
+        gaussian: &Gaussian,
+    ) -> Result<(), Failure> {
+        let weight = &mut self.weight[start..start + bins.len()];
+        let scale = &mut self.scale[start..start + bins.len()];
+        // integrate the leaf mean out of both children. the common sum of squared
+        // residuals cancels between the stop and cut options.
+        let ridge = gaussian.variance / gaussian.prior_variance;
+        let half_precision = 0.5 / gaussian.variance;
+        let (admitted, in_logs) = (&mut self.admitted, self.in_logs);
+        let mut scored = 0;
+        let admits = |child: Totals| child.count >= min_rows;
+        self.sums.visit(bins, admits, |sums| {
+            weight[scored..sums.first].fill(f64::NEG_INFINITY);
+            scale[scored..sums.first].fill(0.0);
+            scored = sums.first + sums.left.len();
+            let range = sums.first..scored;
+            let (weight, scale) = (&mut weight[range.clone()], &mut scale[range]);
+            *admitted += if in_logs {
+                score_cuts_in_logs(&sums, gaussian, weight, scale)?
+            } else {
+                score_cuts(&sums, ridge, half_precision, weight, scale)?
+            };
+            Ok(())
+        })?;
+        weight[scored..].fill(f64::NEG_INFINITY);
+        scale[scored..].fill(0.0);
+        Ok(())
+    }
+
+    /// Draw the stop option or one cut in proportion to its posterior weight.
+    fn sample(
+        &mut self,
+        log_stop: f64,
+        log_prior_per_cut: f64,
+        rng: &mut SplitMix64,
+    ) -> Result<Option<usize>, Failure> {
+        let mut prior = log_prior_per_cut;
+        if self.in_logs {
+            // a huge prior can round away each cut's own score. add it before taking the largest,
+            // so that some option keeps a weight of one.
+            self.weight.iter_mut().for_each(|weight| *weight += prior);
+            prior = 0.0;
+        }
+        // the largest exponent is zero, so no weight overflows and the total is positive.
+        let largest = (largest(&self.weight) + prior).max(log_stop);
+        let shift = prior - largest;
+        let stop = (log_stop - largest).exp();
+        let mut total = stop;
+        let blocks = self.weight.chunks_mut(Self::BLOCK);
+        for (weights, scales) in blocks.zip(self.scale.chunks(Self::BLOCK)) {
+            total += posterior_weights(weights, scales, shift);
+        }
+        finite(&[total])?;
+        let draw = rng.uniform() * total;
+        if draw < stop {
+            return Ok(None);
+        }
+        let mut below = stop;
+        for (block, weights) in self.weight.chunks(Self::BLOCK).enumerate() {
+            let through = below + block_sum(weights);
+            if through > draw {
+                let drawn = weights.iter().position(|&weight| {
+                    below += weight;
+                    below > draw
+                });
+                let last = || weights.iter().rposition(|&weight| weight > 0.0);
+                return Ok(drawn.or_else(last).map(|at| block * Self::BLOCK + at));
+            }
+            below = through;
+        }
+        Ok(self.weight.iter().rposition(|&weight| weight > 0.0))
+    }
+}
+
+/// Score consecutive cuts and count those above an occupied bin; the others have no weight.
+// out of line, so that the compiler knows the slices are distinct.
+#[inline(never)]
+fn score_cuts(
+    sums: &CutSums<'_>,
+    ridge: f64,
+    half_precision: f64,
+    weight: &mut [f64],
+    scale: &mut [f64],
+) -> Result<usize, Failure> {
+    let len = sums.left.len();
+    let (left, right) = (sums.left, &sums.right[..len]);
+    let (before, left_rows) = (&sums.before[..len], &sums.left_rows[..len]);
+    let (weight, scale) = (&mut weight[..len], &mut scale[..len]);
+    let mut count = 0u64;
+    let mut invalid = 0u64;
+    for cut in 0..len {
+        let ([left_g, left_h], [right_g, right_h]) = (left[cut], right[cut]);
+        let (left_h, right_h) = (left_h + ridge, right_h + ridge);
+        let inverse = 1.0 / (left_h * right_h);
+        let explained = left_g * left_g * right_h + right_g * right_g * left_h;
+        let value = half_precision * (explained * inverse);
+        let occupied = left_rows[cut] > before[cut];
+        count += u64::from(occupied);
+        invalid |= u64::from(!value.is_finite());
+        weight[cut] = if occupied { value } else { f64::NEG_INFINITY };
+        scale[cut] = if occupied {
+            ridge * inverse.sqrt()
+        } else {
+            0.0
+        };
+    }
+    if invalid == 0 {
+        Ok(count as usize)
+    } else {
+        Err(Failure::NumericalFailure)
+    }
+}
+
+/// The same scores with each normalising constant inside its exponent, for extreme priors.
+fn score_cuts_in_logs(
+    sums: &CutSums<'_>,
+    gaussian: &Gaussian,
+    weight: &mut [f64],
+    scale: &mut [f64],
+) -> Result<usize, Failure> {
+    let log_marginal = |[g, h]: [f64; 2]| gaussian.log_marginal(Totals::row(g, h));
+    let mut count = 0;
+    for cut in 0..sums.left.len() {
+        if sums.left_rows[cut] == sums.before[cut] {
+            (weight[cut], scale[cut]) = (f64::NEG_INFINITY, 0.0);
+            continue;
+        }
+        let value = log_marginal(sums.left[cut]) + log_marginal(sums.right[cut]);
+        if value.is_nan() || value == f64::INFINITY {
+            return Err(Failure::NumericalFailure);
+        }
+        (weight[cut], scale[cut]) = (value, 1.0);
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Turn a block of exponents into weights and return their sum.
+// out of line, so that the coefficients stay in registers.
+#[inline(never)]
+fn posterior_weights(weights: &mut [f64], scales: &[f64], shift: f64) -> f64 {
+    // the stop option or one cut has a weight above 1e-12, so smaller terms cannot register.
+    const NEGLIGIBLE: f64 = -80.0;
+    if largest(weights) + shift < NEGLIGIBLE {
+        weights.fill(0.0);
+        return 0.0;
+    }
+    for (weight, &scale) in weights.iter_mut().zip(scales) {
+        *weight = link::exp_nonpositive(*weight + shift) * scale;
+    }
+    block_sum(weights)
+}
+
+fn block_sum(values: &[f64]) -> f64 {
+    let (chunks, rest) = values.as_chunks::<8>();
+    let mut lanes = [0.0; 8];
+    for chunk in chunks {
+        for (lane, &value) in lanes.iter_mut().zip(chunk) {
+            *lane += value;
+        }
+    }
+    lanes.iter().chain(rest).sum()
 }
 
 #[derive(Default)]
 struct Scratch {
     histograms: Vec<Vec<Totals>>,
     recount_features: Vec<usize>,
-    cuts: Vec<Cut>,
-    suffix: Vec<Totals>,
+    cuts: CutTable,
     block_gh: Vec<Totals>,
+    root_pairs: Vec<[f64; 2]>,
 }
 
 struct Sampler<'a> {
@@ -147,64 +356,29 @@ impl Sampler<'_> {
         if depth == self.config.max_depth || row_count / 2 < self.config.min_node_size {
             return Ok(None);
         }
-        let Scratch { cuts, suffix, .. } = &mut *self.scratch;
-        cuts.clear();
-        for (feature, offsets) in self.bins.offsets.windows(2).enumerate() {
+        let cuts = &mut self.scratch.cuts;
+        cuts.begin_node(&self.gaussian, total.h);
+        for offsets in self.bins.offsets.windows(2) {
             let bins = &hist[offsets[0]..offsets[1]];
-            if bins.len() == 1 {
-                continue;
-            }
-            let mut right = Totals::default();
-            suffix.clear();
-            for &bin in bins.iter().rev() {
-                suffix.push(right);
-                right.add(bin);
-            }
-            let mut left = Totals::default();
-            for (bin, (&cell, &right)) in bins.iter().zip(suffix.iter().rev()).enumerate() {
-                left.add(cell);
-                if cell.count > 0
-                    && left.count >= self.config.min_node_size
-                    && right.count >= self.config.min_node_size
-                {
-                    cuts.push(Cut {
-                        feature,
-                        bin,
-                        log_weight: self.gaussian.log_marginal(left)
-                            + self.gaussian.log_marginal(right),
-                    });
-                }
-            }
+            cuts.score_feature(offsets[0], bins, self.config.min_node_size, &self.gaussian)?;
         }
-        if cuts.is_empty() {
+        if cuts.admitted == 0 {
             return Ok(None);
         }
 
         // Split prior mass is shared uniformly among the admissible cuts at this node.
         let log_split =
             self.config.prior_alpha.ln() - self.config.prior_beta * (depth as f64).ln_1p();
-        let stop = (-log_split.exp()).ln_1p() + self.gaussian.log_marginal(total);
-        let log_prior_per_cut = log_split - (cuts.len() as f64).ln();
-        let mut largest = stop;
-        for cut in cuts.iter_mut() {
-            cut.log_weight += log_prior_per_cut;
-            largest = largest.max(cut.log_weight);
-        }
-        let stop_mass = (stop - largest).exp();
-        let mut sum = stop_mass;
-        for cut in cuts.iter_mut() {
-            sum += (cut.log_weight - largest).exp();
-            cut.log_weight = sum;
-        }
-        finite(&[sum])?;
-        let draw = self.rng.uniform() * sum;
-        if draw < stop_mass {
-            return Ok(None);
-        }
-        let index = cuts
-            .partition_point(|cut| cut.log_weight <= draw)
-            .min(cuts.len() - 1);
-        Ok(Some(cuts.swap_remove(index)))
+        let log_stop = (-log_split.exp()).ln_1p() + self.gaussian.log_marginal(total);
+        let log_prior_per_cut = log_split - (cuts.admitted as f64).ln();
+        let drawn = cuts.sample(log_stop, log_prior_per_cut, self.rng)?;
+        Ok(drawn.map(|at| {
+            let feature = self.bins.offsets.partition_point(|&start| start <= at) - 1;
+            Cut {
+                feature,
+                bin: at - self.bins.offsets[feature],
+            }
+        }))
     }
 
     fn draw_leaf(
@@ -241,13 +415,23 @@ impl Sampler<'_> {
             return self.draw_leaf(tree, rows, total, fitted);
         }
         let mut hist = self.scratch.histograms.pop().unwrap_or_default();
-        self.bins.histogram_with_scratch(
-            rows,
-            self.terms,
-            self.request,
-            &mut hist,
-            &mut self.scratch.block_gh,
-        )?;
+        if self.bins.counts_roots() {
+            self.bins.root_histogram(
+                rows,
+                self.terms,
+                self.request,
+                &mut hist,
+                &mut self.scratch.root_pairs,
+            )?;
+        } else {
+            self.bins.histogram_with_scratch(
+                rows,
+                self.terms,
+                self.request,
+                &mut hist,
+                &mut self.scratch.block_gh,
+            )?;
+        }
         let node = self.grow_with_hist(tree, rows, &mut hist, total, fitted, 0, total.h)?;
         self.scratch.histograms.push(hist);
         Ok(node)
@@ -420,7 +604,9 @@ pub(super) fn fit(
             .checked_mul(n)?
             .checked_mul(size_of::<f64>())?;
         let vectors = c.n_trees.checked_mul(size_of::<Vec<f64>>())?;
-        let cuts = p.checked_mul(c.max_bins)?.checked_mul(size_of::<Cut>())?;
+        let cuts = p
+            .checked_mul(c.max_bins)?
+            .checked_mul(CutTable::BYTES_PER_BIN)?;
         columns.checked_add(vectors)?.checked_add(cuts)
     })();
     let bound = extra
@@ -476,8 +662,7 @@ pub(super) fn fit(
         let mut variance = 1.0;
         let prior_variance = c.leaf_prior_scale / c.n_trees as f64;
         let mut scratch = Scratch {
-            cuts: Vec::with_capacity(bins.cuts.iter().map(Vec::len).sum()),
-            suffix: Vec::with_capacity(c.max_bins),
+            cuts: CutTable::new(bins.offsets[p]),
             ..Default::default()
         };
         for sweep in 0..sweeps {
@@ -623,4 +808,142 @@ pub(super) fn fit(
             threads: 1,
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // the posterior written with one marginal likelihood per child, summed cut by cut.
+    fn plain_draw(
+        features: &[Vec<Totals>],
+        gaussian: &Gaussian,
+        min_rows: usize,
+        log_split: f64,
+        uniform: f64,
+    ) -> Option<usize> {
+        let sum = |bins: &mut dyn Iterator<Item = &Totals>| {
+            bins.fold(Totals::default(), |mut sum, &bin| {
+                sum.add(bin);
+                sum
+            })
+        };
+        let mut logs = Vec::new();
+        for bins in features {
+            for cut in 0..bins.len() {
+                let left = sum(&mut bins[..=cut].iter());
+                let right = sum(&mut bins[cut + 1..].iter().rev());
+                let candidate = bins[cut].count > 0 && left.count.min(right.count) >= min_rows;
+                logs.push(
+                    candidate.then(|| gaussian.log_marginal(left) + gaussian.log_marginal(right)),
+                );
+            }
+        }
+        let admitted = logs.iter().flatten().count();
+        let node = sum(&mut features[0].iter());
+        let stop = (-log_split.exp()).ln_1p() + gaussian.log_marginal(node);
+        let prior = log_split - (admitted as f64).ln();
+        let largest = logs.iter().flatten().fold(stop, |a, b| a.max(b + prior));
+        let weight = |log: f64| (log - largest).exp();
+        let total: f64 = weight(stop)
+            + logs
+                .iter()
+                .flatten()
+                .map(|l| weight(l + prior))
+                .sum::<f64>();
+        let mut below = weight(stop);
+        if uniform * total < below {
+            return None;
+        }
+        logs.iter().position(|log| {
+            below += log.map_or(0.0, |log| weight(log + prior));
+            log.is_some() && below > uniform * total
+        })
+    }
+
+    #[test]
+    fn cut_table_draws_the_same_cut_as_the_plain_posterior() {
+        let mut rng = SplitMix64::for_tree(21, 0);
+        let (mut stops, mut cuts) = (0, 0);
+        for trial in 0..600 {
+            let signal = [0.0, 0.2, 2.0][trial % 5 % 3];
+            let rows: Vec<_> = (0..300)
+                .map(|_| {
+                    let h = rng.uniform();
+                    (rng.uniform(), h, h * (rng.uniform() - 0.5))
+                })
+                .collect();
+            // the first feature is constant and the last is unrelated to the response.
+            let features: Vec<Vec<Totals>> = [1, 2, 64, 7, 200, 33]
+                .into_iter()
+                .enumerate()
+                .map(|(feature, len)| {
+                    let mut bins = vec![Totals::default(); len];
+                    for &(x, h, g) in &rows {
+                        let x = if feature == 5 { rng.uniform() } else { x * x };
+                        let shift = if x > 0.4 { signal * h } else { 0.0 };
+                        bins[(x * len as f64) as usize % len].add(Totals::row(g + shift, h));
+                    }
+                    bins
+                })
+                .collect();
+            let min_rows = 1 + trial % 9;
+            let node = features[0][0];
+            // half the priors are too extreme for products of curvatures. in a quarter of those,
+            // the stop option underflows and the prior on a cut hides every cut's own score.
+            let hidden = trial % 8 == 7;
+            let extreme = [1e-300, 1e-105, 1e11, 1e60, 1e200, 1e300][trial / 4 % 6];
+            let variance = [1.0, 0.03, 1e-4][trial % 3];
+            let gaussian = Gaussian {
+                variance,
+                prior_variance: match trial % 4 {
+                    _ if hidden => variance * (1.000_001 * (f64::MAX / node.h)),
+                    0 => 0.008,
+                    1 => 0.25,
+                    _ => extreme,
+                },
+            };
+            let mut table = CutTable::new(features.iter().map(Vec::len).sum());
+            table.begin_node(&gaussian, node.h);
+            assert_eq!(table.in_logs, trial % 4 > 1, "trial {trial}");
+            let mut start = 0;
+            for bins in &features {
+                table
+                    .score_feature(start, bins, min_rows, &gaussian)
+                    .unwrap();
+                start += bins.len();
+            }
+            let prior_beta = if hidden { 1e20 } else { 1.25 };
+            let log_split = 0.95_f64.ln() - prior_beta * ((trial % 4) as f64).ln_1p();
+            let log_stop = (-log_split.exp()).ln_1p() + gaussian.log_marginal(node);
+            let log_prior = log_split - (table.admitted as f64).ln();
+            let uniform = SplitMix64::for_tree(trial as u64, 1).uniform();
+            let drawn = table
+                .sample(
+                    log_stop,
+                    log_prior,
+                    &mut SplitMix64::for_tree(trial as u64, 1),
+                )
+                .unwrap();
+            let plain = plain_draw(&features, &gaussian, min_rows, log_split, uniform);
+            assert_eq!(drawn, plain, "trial {trial}");
+            stops += usize::from(drawn.is_none());
+            cuts += usize::from(drawn.is_some());
+        }
+        assert!(stops > 20 && cuts > 20, "{stops} {cuts}");
+    }
+
+    #[test]
+    fn a_nonfinite_cut_score_is_a_numerical_failure() {
+        let gaussian = Gaussian {
+            variance: 1.0,
+            prior_variance: 0.01,
+        };
+        let bins = [Totals::row(1e200, 1.0), Totals::row(1.0, 1.0)];
+        let mut table = CutTable::new(2);
+        assert_eq!(
+            table.score_feature(0, &bins, 1, &gaussian),
+            Err(Failure::NumericalFailure)
+        );
+    }
 }

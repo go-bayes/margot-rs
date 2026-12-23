@@ -4,6 +4,7 @@ use crate::cohort::{
     ViewMode,
 };
 use crate::policy::canonical_f64;
+use crate::rows::SharedRows;
 use crate::*;
 use margot_core::encoding::{ordered_digest, OrderedHasher};
 use serde::{Deserialize, Serialize};
@@ -58,6 +59,7 @@ pub(crate) struct ExposurePrefix<'a> {
     pub terminal_mask: Option<&'a [bool]>,
     pub original_missingness: &'a BTreeMap<String, Vec<Missingness>>,
     pub observation_reason: &'a [Vec<ObservationReason>],
+    pub shared_rows: Option<&'a SharedRows>,
 }
 
 pub(crate) fn canonicalise_continuous_exposures(cols: &mut Option<Vec<Vec<Option<f64>>>>) {
@@ -371,6 +373,7 @@ impl<'a> ExposurePrefix<'a> {
             columns,
             rows,
             mode: ViewMode::Standard,
+            shared: self.shared_rows,
         })
     }
 
@@ -480,6 +483,7 @@ impl MultiWaveCohortColumns {
             terminal_mask: None,
             original_missingness: &self.original_missingness,
             observation_reason: &self.observation_reason,
+            shared_rows: None,
         }
     }
 }
@@ -505,6 +509,7 @@ struct SharedMultiWavePrefix {
     paired_ids: [Vec<String>; 2],
     exposure_digest: OnceLock<String>,
     content_prefix: OnceLock<OrderedHasher>,
+    shared_rows: SharedRows,
 }
 
 impl SharedMultiWavePrefix {
@@ -529,6 +534,7 @@ impl SharedMultiWavePrefix {
             terminal_mask,
             original_missingness: &self.original_missingness,
             observation_reason: &self.observation_reason,
+            shared_rows: Some(&self.shared_rows),
         }
     }
 
@@ -707,6 +713,7 @@ impl MultiWaveCohort {
                 paired_ids,
                 exposure_digest: OnceLock::new(),
                 content_prefix: OnceLock::new(),
+                shared_rows: SharedRows::default(),
             }),
             terminal: MultiWaveTerminal {
                 observed,

@@ -178,7 +178,10 @@ fn outer_holdout_and_post_decision_mutations_cannot_reach_training() {
     let f2 = assign_folds(&c2, 3, 23).unwrap();
     let p2 = f2.partition(1).unwrap();
     assert_eq!(f.digest(), f2.digest());
-    assert_eq!(before, snapshot(&p2.training(role, None).unwrap()));
+    let training = p2.training(role, None).unwrap();
+    assert_eq!(before, snapshot(&training));
+    let shared = training.predictors().shared_rows().unwrap();
+    assert!(!format!("{shared:?}").contains("-999"));
     let held_out = p2.prediction(role).unwrap();
     assert_eq!(held_out.names(), &["W"]);
     assert_eq!(held_out.features(0).unwrap(), vec![-999.0]);

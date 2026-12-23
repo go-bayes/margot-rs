@@ -5,12 +5,14 @@ mod exposure;
 mod factors;
 pub mod multi_wave;
 mod policy;
+mod rows;
 pub mod survival;
 pub use cohort::*;
 pub use exposure::*;
 pub use factors::*;
 pub use multi_wave::*;
 pub use policy::*;
+pub use rows::FeatureRows;
 pub use survival::*;
 
 #[derive(Debug, Clone, PartialEq, Eq)]

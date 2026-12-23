@@ -2,8 +2,9 @@
 //! The build script hashes every workspace source file, including the stage-one target cache
 //! in pipeline.rs. A change to its on-disk layout changes the manifest compatibility digest.
 //! Opening an older directory returns IncompatibleCheckpoint before any component is decoded.
-//! The stamp identifies the compilation target and rustc version. It omits the OS math
-//! library (libm) version, so a system update can change the last bits of recomputed results.
+//! The stamp identifies the compilation target, its enabled features and the rustc version.
+//! It omits the OS math library (libm) version, so a system update can change the last bits
+//! of recomputed results.
 use crate::report_export::{save_private_json, sync_directory};
 use crate::{EngineError, MultiWaveRunConfig, PipelineConfig, PolicyImages, ReportDetail, Result};
 use margot_core::{encoding::ordered_digest, TrimScope};

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! Fixed-penalty, single-threaded learners on explicitly materialised partitions.
+//! Fixed-penalty learners on explicit training partitions. Tree learners may borrow idle
+//! threads. Results never depend on how many they get.
 mod combiner;
 mod fit;
 mod numeric;
@@ -13,7 +14,7 @@ pub use fit::{
     WeightedHalLearner, WeightedLogisticRidgeLearner, WeightedMeanLearner,
     WeightedMultinomialRidgeLearner, WeightedProportionalOddsLearner, WeightedRidgeLearner,
 };
-use margot_data::{check_probabilities, PredictionView, Role, TrainingView};
+use margot_data::{check_probabilities, FeatureRows, PredictionView, Role, TrainingView};
 use numeric::{dot, softmax};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -29,21 +30,19 @@ pub enum ResponseKind {
     Categorical(Vec<i32>),
 }
 
-/// Dense row-major materialisation. The caller owns the matrix and its budget.
+/// Dense row-major predictor values, which designs for different rows may share.
 #[derive(Clone, Debug)]
 pub struct DesignMatrix {
     ids: Vec<String>,
     names: Vec<String>,
-    data: Vec<f64>,
-    rows: usize,
+    values: FeatureRows,
 }
 impl DesignMatrix {
     pub fn new(ids: Vec<String>, names: Vec<String>, data: Vec<f64>) -> Result<Self, Failure> {
-        let rows = ids.len();
-        if rows.checked_mul(names.len()) != Some(data.len()) || data.iter().any(|v| !v.is_finite())
-        {
+        if data.iter().any(|v| !v.is_finite()) {
             return Err(Failure::InvalidDesign);
         }
+        let values = FeatureRows::new(data, ids.len(), names.len());
         for values in [&ids, &names] {
             if values.iter().any(String::is_empty)
                 || values.iter().collect::<BTreeSet<_>>().len() != values.len()
@@ -54,14 +53,12 @@ impl DesignMatrix {
         Ok(Self {
             ids,
             names,
-            data,
-            rows,
+            values: values.ok_or(Failure::InvalidDesign)?,
         })
     }
     /// Construct a scoring-only design matrix without cloning row IDs or building an ID set.
     pub fn new_scoring(names: Vec<String>, rows: usize, data: Vec<f64>) -> Result<Self, Failure> {
-        if rows.checked_mul(names.len()) != Some(data.len())
-            || data.iter().any(|v| !v.is_finite())
+        if data.iter().any(|v| !v.is_finite())
             || names.iter().any(String::is_empty)
             || names.iter().collect::<BTreeSet<_>>().len() != names.len()
         {
@@ -69,26 +66,32 @@ impl DesignMatrix {
         }
         Ok(Self {
             ids: Vec::new(),
+            values: FeatureRows::new(data, rows, names.len()).ok_or(Failure::InvalidDesign)?,
             names,
-            data,
-            rows,
         })
     }
+    /// Rows of a cohort's shared values where it keeps them, and a copy otherwise.
     pub fn from_view(view: &PredictionView<'_>) -> Result<Self, Failure> {
         let rows = view.len();
         let names = view.names().to_vec();
-        let mut ids = Vec::with_capacity(rows);
-        let mut values = Vec::with_capacity(rows * names.len());
-        for i in 0..rows {
-            ids.push(view.row_id(i).ok_or(Failure::InvalidDesign)?.to_owned());
-            view.push_features_into(i, &mut values)
-                .ok_or(Failure::InvalidDesign)?;
-        }
-        if rows.checked_mul(names.len()) != Some(values.len())
-            || values.iter().any(|v| !v.is_finite())
-        {
-            return Err(Failure::InvalidDesign);
-        }
+        let ids = (0..rows)
+            .map(|i| Some(view.row_id(i)?.to_owned()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or(Failure::InvalidDesign)?;
+        let values = match view.shared_rows() {
+            Some(values) => values,
+            None => {
+                let mut values = Vec::with_capacity(rows * names.len());
+                for i in 0..rows {
+                    view.push_features_into(i, &mut values)
+                        .ok_or(Failure::InvalidDesign)?;
+                }
+                if values.iter().any(|v| !v.is_finite()) {
+                    return Err(Failure::InvalidDesign);
+                }
+                FeatureRows::new(values, rows, names.len()).ok_or(Failure::InvalidDesign)?
+            }
+        };
         debug_assert!(
             names.iter().all(|s| !s.is_empty())
                 && names.iter().collect::<BTreeSet<_>>().len() == names.len()
@@ -97,12 +100,7 @@ impl DesignMatrix {
             ids.iter().all(|s| !s.is_empty())
                 && ids.iter().collect::<BTreeSet<_>>().len() == ids.len()
         );
-        Ok(Self {
-            ids,
-            names,
-            data: values,
-            rows,
-        })
+        Ok(Self { ids, names, values })
     }
     pub fn row_ids(&self) -> &[String] {
         &self.ids
@@ -110,12 +108,12 @@ impl DesignMatrix {
     pub fn names(&self) -> &[String] {
         &self.names
     }
+    #[inline]
     pub fn row(&self, i: usize) -> &[f64] {
-        let p = self.names.len();
-        &self.data[i * p..(i + 1) * p]
+        self.values.row(i)
     }
     pub fn rows(&self) -> usize {
-        self.rows
+        self.values.len()
     }
 }
 
@@ -137,6 +135,17 @@ impl Default for Controls {
         }
     }
 }
+/// Threads that a fit may borrow while they would otherwise be idle.
+///
+/// A fit returns the same model, whatever it is granted.
+pub trait SpareThreads: Sync {
+    /// Reserve up to `wanted` threads and return how many were granted.
+    fn reserve(&self, wanted: usize) -> usize;
+    /// Whether a lender is waiting for a thread. A fit checks this between jobs.
+    fn needed_back(&self) -> bool;
+    /// Return threads granted by [`SpareThreads::reserve`].
+    fn release(&self, count: usize);
+}
 /// Training responses and weights remain bound to their validated design.
 /// ```compile_fail
 /// use margot_learners::FitRequest;
@@ -155,6 +164,7 @@ pub struct FitRequest<'a> {
     /// Budget for the solver's numeric workspace, excluding caller-owned input.
     workspace_bytes: usize,
     cancel: Option<&'a AtomicBool>,
+    spare: Option<&'a dyn SpareThreads>,
     compute_training_diagnostics: bool,
 }
 impl<'a> FitRequest<'a> {
@@ -177,6 +187,7 @@ impl<'a> FitRequest<'a> {
             random_stream: 0,
             workspace_bytes: 256 * 1024 * 1024,
             cancel: None,
+            spare: None,
             compute_training_diagnostics: true,
         }
     }
@@ -248,26 +259,21 @@ impl<'a> FitRequest<'a> {
             }
             seen[i] = true;
         }
-        let p = self.features.names().len();
-        let mut data = Vec::with_capacity(rows.len().saturating_mul(p));
-        let mut response = Vec::with_capacity(rows.len());
-        let mut case_weights = Vec::with_capacity(rows.len());
-        for &i in rows {
-            data.extend_from_slice(self.features.row(i));
-            response.push(self.response[i]);
-            case_weights.push(self.case_weights[i]);
-        }
-        let features = if scoring_only || self.features.ids.len() != n {
-            DesignMatrix::new_scoring(self.features.names().to_vec(), rows.len(), data)?
+        let parent = self.features;
+        let ids = if scoring_only || parent.ids.len() != n {
+            Vec::new()
         } else {
-            let ids: Vec<String> = rows.iter().map(|&i| self.features.ids[i].clone()).collect();
-            DesignMatrix::new(ids, self.features.names().to_vec(), data)?
+            rows.iter().map(|&i| parent.ids[i].clone()).collect()
         };
         Ok(FitSubsplit {
             parent: *self,
-            features,
-            response,
-            case_weights,
+            features: DesignMatrix {
+                ids,
+                names: parent.names.clone(),
+                values: parent.values.select(rows),
+            },
+            response: rows.iter().map(|&i| self.response[i]).collect(),
+            case_weights: rows.iter().map(|&i| self.case_weights[i]).collect(),
         })
     }
     pub fn with_controls(mut self, controls: Controls) -> Self {
@@ -284,6 +290,12 @@ impl<'a> FitRequest<'a> {
     }
     pub fn with_cancellation(mut self, cancellation: &'a AtomicBool) -> Self {
         self.cancel = Some(cancellation);
+        self
+    }
+    /// Let learners that grow independent trees borrow idle threads. Their buffers stay
+    /// within the request's workspace budget.
+    pub fn with_spare_threads(mut self, spare: &'a dyn SpareThreads) -> Self {
+        self.spare = Some(spare);
         self
     }
     /// Skip training-row diagnostic rescoring when the caller omits fit audit records.
@@ -354,6 +366,7 @@ impl<'a> FitSubsplit<'a> {
             request_source: self.parent.request_source,
             random_stream: self.parent.random_stream,
             cancel: self.parent.cancel,
+            spare: self.parent.spare,
             compute_training_diagnostics: self.parent.compute_training_diagnostics,
         }
     }
@@ -439,6 +452,8 @@ pub struct FitDiagnostics {
     /// Original training weight total equals weight_scale times scaled_weight_total.
     pub weight_scale: f64,
     pub scaled_weight_total: f64,
+    /// For the fit's own thread. A tree fit may borrow more threads, each with its own buffers.
+    /// Their number varies between runs, so neither this bound nor `threads` includes them.
     pub workspace_bound_bytes: usize,
     pub elapsed_seconds: f64,
     pub random_stream: u64,

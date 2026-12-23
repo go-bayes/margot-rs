@@ -1,4 +1,4 @@
-use crate::{DataError, Result, TransitionKernel};
+use crate::{rows::SharedRows, DataError, Result, TransitionKernel};
 use margot_core::{
     encoding::{ordered_digest, ordered_sequence},
     partitions::assign_units,
@@ -84,6 +84,7 @@ pub struct CohortColumns {
 pub struct PreparedCohort {
     columns: CohortColumns,
     canonical_rows: Vec<usize>,
+    shared_rows: SharedRows,
 }
 
 /// Baseline row indices in lexicographic participant-ID order.
@@ -358,6 +359,7 @@ impl PreparedCohort {
         Ok(Self {
             columns: c,
             canonical_rows,
+            shared_rows: SharedRows::default(),
         })
     }
     /// Retain validated histories, row order and weights when advancing to another endpoint.
@@ -549,6 +551,7 @@ pub struct Partition<'a, C = PreparedCohort> {
     train: Vec<usize>,
     validation: Vec<usize>,
 }
+#[derive(Clone, Copy)]
 pub(crate) enum Column<'a> {
     Real(&'a [Option<f64>]),
     Exposure(&'a [Option<i32>]),
@@ -603,6 +606,7 @@ pub struct PredictionView<'a> {
     pub(crate) columns: Vec<Column<'a>>,
     pub(crate) names: Vec<String>,
     pub(crate) mode: ViewMode<'a>,
+    pub(crate) shared: Option<&'a SharedRows>,
 }
 impl<'a> PredictionView<'a> {
     pub fn row_indices(&self) -> &[usize] {
@@ -918,6 +922,7 @@ impl<'a> Partition<'a> {
             columns: cols,
             names,
             mode: ViewMode::Standard,
+            shared: Some(&self.cohort.shared_rows),
         })
     }
     pub fn prediction(&self, role: Role) -> Result<PredictionView<'a>> {

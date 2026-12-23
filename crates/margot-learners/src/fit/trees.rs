@@ -12,11 +12,15 @@ use self::arena::{
 use super::{admit_workspace, missing_classes, validate_request, Classes, Weights};
 use crate::{
     Failure, FitDiagnostics, FitError, FitOutcome, FitRequest, FittedModel, Learner, ModelForm,
-    ResponseKind,
+    ResponseKind, SpareThreads,
 };
 pub use arena::BinnedFeatures;
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+use std::{
+    sync::{Mutex, PoisonError},
+    thread,
+    time::Instant,
+};
 pub use xbart::{WeightedXbartLearner, XbartConfig};
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -499,19 +503,6 @@ fn fit_tree(
     })
 }
 
-// training_rows returns the positive indices in ascending order.
-fn covers_positive_once(rows: &[usize], positive: &[usize]) -> bool {
-    if rows.len() != positive.len() {
-        return false;
-    }
-    if rows == positive {
-        return true;
-    }
-    let mut ordered = rows.to_vec();
-    ordered.sort_unstable();
-    ordered == positive
-}
-
 fn fit(
     r: FitRequest<'_>,
     settings: TreeSettings,
@@ -589,6 +580,8 @@ fn fit(
     let mut local = None;
     let binner = HistogramBinner::for_fit(&r, &positive, max_bins, binned, &mut local)?;
     let training = TreeTraining {
+        // each thread's buffers are part of what one fit is admitted for.
+        helpers: (r.workspace_bytes / bound.max(1)).saturating_sub(1),
         r: &r,
         weights: &weights,
         classes: &classes,
@@ -665,6 +658,7 @@ fn fit(
 }
 
 struct TreeTraining<'a> {
+    helpers: usize,
     r: &'a FitRequest<'a>,
     weights: &'a Weights,
     classes: &'a Classes,
@@ -673,6 +667,44 @@ struct TreeTraining<'a> {
     growth: Growth,
     count: usize,
     draws: usize,
+}
+
+/// The buffers one thread needs to grow trees.
+struct Grower {
+    scratch: TreeScratch,
+    terms: Vec<Totals>,
+    counts: Vec<u32>,
+    rows: Vec<usize>,
+    tree: FlatTree,
+}
+
+/// One helper's thread, returned when the helper ends.
+struct Borrowed<'a>(&'a dyn SpareThreads);
+
+impl Drop for Borrowed<'_> {
+    fn drop(&mut self) {
+        self.0.release(1);
+    }
+}
+
+/// Take jobs until none is left or, on a helper, until its thread is needed elsewhere.
+fn drain<J>(
+    queue: &Mutex<impl Iterator<Item = (usize, J)>>,
+    helper: Option<Borrowed<'_>>,
+    mut work: impl FnMut(J) -> Result<(), Failure>,
+) -> Result<(), (usize, Failure)> {
+    loop {
+        let mut jobs = queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // its thread can be recalled while a helper waits for the queue, so check after that.
+        if helper.as_ref().is_some_and(|thread| thread.0.needed_back()) {
+            return Ok(());
+        }
+        let Some((index, job)) = jobs.next() else {
+            return Ok(());
+        };
+        drop(jobs);
+        work(job).map_err(|failure| (index, failure))?;
+    }
 }
 
 struct Trained {
@@ -684,6 +716,81 @@ struct Trained {
 }
 
 impl TreeTraining<'_> {
+    fn grower(&self) -> Grower {
+        let n = self.weights.values.len();
+        // admission allows a scalar tree this many nodes, and the last tree keeps the buffer. a
+        // probability tree has storage of its own.
+        let probabilities =
+            self.growth.forest && matches!(self.r.response_kind, ResponseKind::Categorical(_));
+        let nodes = if probabilities {
+            0
+        } else {
+            self.growth.max_nodes(self.draws)
+        };
+        Grower {
+            scratch: TreeScratch::default(),
+            terms: vec![Totals::default(); n],
+            counts: vec![0; if self.growth.forest { n } else { 0 }],
+            rows: Vec::with_capacity(self.draws),
+            tree: FlatTree::with_capacity(nodes),
+        }
+    }
+
+    /// Run independent jobs on this thread and on any idle ones it can borrow. A helper stops
+    /// between jobs when its thread is needed elsewhere. The jobs start in order, so the failure
+    /// returned is the one that a serial run would meet first.
+    fn run<J: Send>(
+        &self,
+        jobs: impl ExactSizeIterator<Item = J> + Send,
+        growers: &mut Vec<Grower>,
+        work: impl Fn(J, &mut Grower) -> Result<(), Failure> + Sync,
+    ) -> Result<(), Failure> {
+        // starting a thread costs about as much as scanning this many cells.
+        const MIN_CELLS: usize = 1 << 17;
+        let cells = self.positive.len() * self.r.features.names().len();
+        let wanted = if cells < MIN_CELLS {
+            0
+        } else {
+            self.helpers.min(jobs.len() - 1)
+        };
+        let mut borrowed = Vec::new();
+        if let Some(spare) = self.r.spare.filter(|_| wanted > 0) {
+            borrowed.extend((0..spare.reserve(wanted)).map(|_| Borrowed(spare)));
+        }
+        while growers.len() <= borrowed.len() {
+            growers.push(self.grower());
+        }
+        let queue = Mutex::new(jobs.enumerate());
+        let drain = |grower: &mut Grower, thread: Option<Borrowed<'_>>| {
+            drain(&queue, thread, |job| {
+                self.r.active()?;
+                work(job, grower)
+            })
+        };
+        let (own, others) = growers.split_first_mut().expect("this thread's grower");
+        thread::scope(|scope| {
+            let threads: Vec<_> = others
+                .iter_mut()
+                .zip(borrowed)
+                .filter_map(|(grower, thread)| {
+                    let drain = &drain;
+                    thread::Builder::new()
+                        .spawn_scoped(scope, move || drain(grower, Some(thread)))
+                        .ok()
+                })
+                .collect();
+            let mut first = drain(own, None).err();
+            for thread in threads {
+                match thread.join() {
+                    Ok(Err(e)) if first.as_ref().is_none_or(|f| e.0 < f.0) => first = Some(e),
+                    Ok(_) => (),
+                    Err(panic) => std::panic::resume_unwind(panic),
+                }
+            }
+            first.map_or(Ok(()), |(_, failure)| Err(failure))
+        })
+    }
+
     /// O(n) bootstrap multiplicity collapse: draws `self.draws` indices with replacement
     /// in ascending row order, storing per-row multiplicities in `counts` and emitting each
     /// unique drawn row once in `rows` (~37% fewer rows to scan and partition, zero quicksort).
@@ -703,6 +810,56 @@ impl TreeTraining<'_> {
         }
     }
 
+    /// Grow every tree of a forest. Each has its own random stream, so the trees do not depend
+    /// on one another. `set_terms` fills the terms of the rows drawn for one tree.
+    fn forest<T: Send>(
+        &self,
+        empty: impl Fn() -> T,
+        set_terms: impl Fn(&[usize], &[u32], &mut [Totals]) + Sync,
+        build: impl Fn(&mut TreeBuilder<'_>, &mut [usize], &mut FlatTree, bool) -> Result<T, Failure>
+            + Sync,
+    ) -> Result<Vec<T>, Failure> {
+        // idle threads can join at the start of each batch.
+        const BATCH: usize = 32;
+        let classes = matches!(self.r.response_kind, ResponseKind::Categorical(_));
+        let mut growers = Vec::new();
+        let mut trees = Vec::with_capacity(self.count);
+        while trees.len() < self.count {
+            let first = trees.len();
+            trees.resize_with(self.count.min(first + BATCH), &empty);
+            self.run(
+                trees[first..].iter_mut().enumerate(),
+                &mut growers,
+                |(offset, tree), grower| {
+                    let t = first + offset;
+                    let mut rng = SplitMix64::for_tree(self.r.random_stream, t);
+                    // sampling is uniform. case weights act once in the empirical split loss.
+                    // multiplicity collapse preserves exact draw counts and weighted sums in
+                    // ascending row order while cutting per-node scans by ~37%.
+                    self.bootstrap_collapsed(&mut grower.counts, &mut grower.rows, &mut rng);
+                    set_terms(&grower.rows, &grower.counts, &mut grower.terms);
+                    let mut builder = TreeBuilder {
+                        scratch: &mut grower.scratch,
+                        bins: self.binner,
+                        terms: &grower.terms,
+                        classes: classes.then_some(self.classes),
+                        growth: &self.growth,
+                        rng: &mut rng,
+                        request: self.r,
+                    };
+                    *tree = build(
+                        &mut builder,
+                        &mut grower.rows,
+                        &mut grower.tree,
+                        t + 1 == self.count,
+                    )?;
+                    Ok(())
+                },
+            )?;
+        }
+        Ok(trees)
+    }
+
     fn scalar(&self, settings: TreeSettings, binary: bool) -> Result<Trained, Failure> {
         let Self {
             r,
@@ -712,7 +869,7 @@ impl TreeTraining<'_> {
             binner,
             growth,
             count,
-            draws,
+            ..
         } = *self;
         let n = r.features.rows();
         let (y_anchor, y_delta_mean) = if binary {
@@ -750,40 +907,52 @@ impl TreeTraining<'_> {
         } else {
             Vec::new()
         };
-        let mut terms = vec![Totals::default(); n];
-        let mut trees = Vec::with_capacity(count);
-        let mut tree = FlatTree::with_capacity(growth.max_nodes(draws));
-        let mut rows = Vec::with_capacity(draws);
-        let mut counts = if growth.forest {
-            vec![0u32; n]
-        } else {
-            Vec::new()
-        };
-        let mut scratch = TreeScratch::default();
-        for t in 0..count {
-            r.active()?;
-            let mut rng = SplitMix64::for_tree(r.random_stream, t);
-            if growth.forest {
-                // Sampling is uniform. Case weights act once in the empirical split loss.
-                // Multiplicity collapse preserves exact draw counts and weighted sums in
-                // ascending row order while cutting per-node scans by ~37%.
-                self.bootstrap_collapsed(&mut counts, &mut rows, &mut rng);
-                let mass: f64 = rows
-                    .iter()
-                    .map(|&i| f64::from(counts[i]) * weights.values[i])
-                    .sum();
-                for &i in &rows {
-                    let mult = counts[i];
-                    let w = f64::from(mult) * weights.values[i] / mass;
-                    let y = if binary { r.response[i] } else { y_centred[i] };
-                    terms[i] = Totals::weighted_row(-w * y, w, mult as usize);
+        let response = |i: usize| if binary { r.response[i] } else { y_centred[i] };
+        let trees = if growth.forest {
+            let trees = self.forest(
+                || FlatTree::with_capacity(0),
+                |rows, counts, terms| {
+                    let mass: f64 = rows
+                        .iter()
+                        .map(|&i| f64::from(counts[i]) * weights.values[i])
+                        .sum();
+                    for &i in rows {
+                        let w = f64::from(counts[i]) * weights.values[i] / mass;
+                        terms[i] = Totals::weighted_row(-w * response(i), w, counts[i] as usize);
+                    }
+                },
+                |builder, rows, tree, last| {
+                    builder.build(rows, tree, |_, _| Ok(()))?;
+                    Ok(tree.retain_nodes(last))
+                },
+            )?;
+            if need_scores {
+                for tree in &trees {
+                    r.active()?;
+                    for &i in positive {
+                        scores[i] += tree.predict(r.features.row(i))?;
+                        super::finite(&[scores[i]])?;
+                    }
                 }
-            } else {
+            }
+            trees
+        } else {
+            let mut trees = Vec::with_capacity(count);
+            let Grower {
+                mut scratch,
+                mut terms,
+                mut rows,
+                mut tree,
+                ..
+            } = self.grower();
+            for t in 0..count {
+                r.active()?;
+                let mut rng = SplitMix64::for_tree(r.random_stream, t);
                 rows.clear();
                 rows.extend_from_slice(positive);
                 for &i in &rows {
                     let w = weights.values[i];
-                    let y = if binary { r.response[i] } else { y_centred[i] };
+                    let y = response(i);
                     terms[i] = if binary {
                         let (p, q) = link::probabilities(scores[i]);
                         Totals::row(w * if y == 1.0 { -q } else { p }, w * p * q)
@@ -791,42 +960,28 @@ impl TreeTraining<'_> {
                         Totals::row(w * (scores[i] - y), w)
                     };
                 }
-            }
-            let round_growth = if growth.forest {
-                growth
-            } else {
-                growth.relative_to_root(rows.iter().map(|&i| terms[i].h).sum())
-            };
-            let mut builder = TreeBuilder {
-                scratch: &mut scratch,
-                bins: binner,
-                terms: &terms,
-                classes: None,
-                growth: &round_growth,
-                rng: &mut rng,
-                request: r,
-            };
-            if need_scores {
-                let increment_score = |i: usize, increment: f64| {
-                    scores[i] += increment;
-                    if scores[i].is_finite() {
-                        Ok(())
-                    } else {
-                        Err(Failure::NumericalFailure)
-                    }
+                let round_growth = growth.relative_to_root(rows.iter().map(|&i| terms[i].h).sum());
+                let mut builder = TreeBuilder {
+                    scratch: &mut scratch,
+                    bins: binner,
+                    terms: &terms,
+                    classes: None,
+                    growth: &round_growth,
+                    rng: &mut rng,
+                    request: r,
                 };
-                builder.build_scored(
-                    &mut rows,
-                    &mut tree,
-                    positive,
-                    |v| aggregation.increment(v),
-                    increment_score,
-                )?;
-            } else {
-                builder.build(&mut rows, &mut tree, |_, _| Ok(()))?;
+                builder.build_from_all(&mut rows, &mut tree, |rows, value| {
+                    let step = aggregation.increment(value);
+                    for &i in rows {
+                        scores[i] += step;
+                        super::finite(&[scores[i]])?;
+                    }
+                    Ok(())
+                })?;
+                trees.push(tree.retain_nodes(t + 1 == count));
             }
-            trees.push(tree.retain_nodes(t + 1 == count));
-        }
+            trees
+        };
         let logistic = binary && !growth.forest;
         let mut loss = 0.0;
         let mut gradient = 0.0_f64;
@@ -871,36 +1026,10 @@ impl TreeTraining<'_> {
     }
 }
 
-impl TreeBuilder<'_> {
-    fn build_scored(
-        &mut self,
-        rows: &mut [usize],
-        tree: &mut FlatTree,
-        positive: &[usize],
-        increment: impl Fn(f64) -> f64,
-        mut add_score: impl FnMut(usize, f64) -> Result<(), Failure>,
-    ) -> Result<(), Failure> {
-        if self.growth.forest || !covers_positive_once(rows, positive) {
-            self.build(rows, tree, |_, _| Ok(()))?;
-            for &i in positive {
-                add_score(i, increment(tree.predict(self.request.features.row(i))?))?;
-            }
-            Ok(())
-        } else {
-            self.build(rows, tree, |leaf_rows, value| {
-                let step = increment(value);
-                for &i in leaf_rows {
-                    add_score(i, step)?;
-                }
-                Ok(())
-            })
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
     #[test]
     fn probability_leaf_sums_repeated_subnormal_draws_before_normalising() {
@@ -936,13 +1065,166 @@ mod tests {
         assert_eq!(prediction.values[0], [1.0, eps, 0.0]);
     }
 
+    #[derive(Default)]
+    struct Spare {
+        limit: usize,
+        lent: AtomicUsize,
+        most: AtomicUsize,
+        granted: AtomicUsize,
+        cancel: Option<AtomicBool>,
+        // helpers may take this many jobs before every thread is needed elsewhere.
+        jobs: Option<AtomicIsize>,
+        recalled: AtomicUsize,
+    }
+
+    impl SpareThreads for Spare {
+        fn reserve(&self, wanted: usize) -> usize {
+            if let Some(flag) = &self.cancel {
+                flag.store(true, Ordering::SeqCst);
+            }
+            let count = wanted.min(self.limit);
+            self.granted.fetch_add(count, Ordering::SeqCst);
+            let lent = self.lent.fetch_add(count, Ordering::SeqCst) + count;
+            self.most.fetch_max(lent, Ordering::SeqCst);
+            count
+        }
+        fn needed_back(&self) -> bool {
+            let jobs = self.jobs.as_ref();
+            let needed = jobs.is_some_and(|jobs| jobs.fetch_sub(1, Ordering::SeqCst) <= 0);
+            self.recalled.fetch_add(needed.into(), Ordering::SeqCst);
+            needed
+        }
+        fn release(&self, count: usize) {
+            assert_eq!(count, 1, "each helper returns its own thread");
+            self.lent.fetch_sub(count, Ordering::SeqCst);
+        }
+    }
+
+    fn trees(learner: &dyn Learner, request: FitRequest<'_>) -> String {
+        let crate::ModelForm::Trees(model) = learner.fit(request).unwrap().form else {
+            panic!("expected trees");
+        };
+        serde_json::to_string(&model).unwrap()
+    }
+
     #[test]
-    fn leaf_updates_require_one_visit_to_each_positive_row() {
-        let positive = [0, 2, 5];
-        assert!(covers_positive_once(&positive, &positive));
-        assert!(covers_positive_once(&[5, 0, 2], &positive));
-        for sample in [&[2, 5][..], &[2, 2, 5], &[0, 1, 5], &[0, 2, 5, 5]] {
-            assert!(!covers_positive_once(sample, &positive));
+    fn borrowed_threads_change_no_tree_and_are_always_returned() {
+        // just enough cells for a fit to ask for threads.
+        let (n, p) = (4096, 32);
+        let mut rng = SplitMix64::for_tree(5, 0);
+        let x = crate::DesignMatrix::new(
+            (0..n).map(|i| i.to_string()).collect(),
+            (0..p).map(|j| format!("x{j}")).collect(),
+            (0..n * p).map(|_| rng.uniform()).collect(),
+        )
+        .unwrap();
+        let score: Vec<_> = (0..n).map(|i| x.row(i)[0] + rng.uniform()).collect();
+        let class: Vec<_> = score.iter().map(|s| (s * 1.5).floor()).collect();
+        let weights = vec![1.0; n];
+        let categorical = ResponseKind::Categorical(vec![0, 1, 2]);
+        let forest = WeightedForestLearner {
+            config: ForestConfig {
+                n_trees: 9,
+                max_depth: 3,
+                ..Default::default()
+            },
+        };
+        let boosting = WeightedHistGbmLearner {
+            config: HistGbmConfig {
+                n_rounds: 3,
+                max_depth: 3,
+                ..Default::default()
+            },
+        };
+        let fits: [(&dyn Learner, &ResponseKind, &[f64]); 3] = [
+            (&forest, &ResponseKind::Real, &score),
+            (&forest, &categorical, &class),
+            (&boosting, &categorical, &class),
+        ];
+        for (learner, kind, y) in fits {
+            let request = FitRequest::unchecked_for_benchmark("spare", kind, &x, y, &weights);
+            let alone = trees(learner, request);
+            for limit in [0, 1, 6] {
+                let spare = Spare {
+                    limit,
+                    ..Default::default()
+                };
+                assert_eq!(trees(learner, request.with_spare_threads(&spare)), alone);
+                assert_eq!(spare.lent.load(Ordering::SeqCst), 0);
+                assert_eq!(spare.most.load(Ordering::SeqCst) > 0, limit > 0);
+            }
+            // helpers that must leave after a few jobs, or at once, also change nothing.
+            for jobs in [0, 1, 4] {
+                let spare = Spare {
+                    limit: 3,
+                    jobs: Some(AtomicIsize::new(jobs)),
+                    ..Default::default()
+                };
+                assert_eq!(trees(learner, request.with_spare_threads(&spare)), alone);
+                assert_eq!(spare.lent.load(Ordering::SeqCst), 0);
+                let [granted, recalled] =
+                    [&spare.granted, &spare.recalled].map(|n| n.load(Ordering::SeqCst));
+                assert!(granted > 0 && (jobs > 0 || recalled == granted));
+            }
+            // cancel once threads are borrowed, so that every worker stops early.
+            let spare = Spare {
+                limit: 2,
+                cancel: Some(AtomicBool::new(false)),
+                ..Default::default()
+            };
+            let request = request
+                .with_cancellation(spare.cancel.as_ref().unwrap())
+                .with_spare_threads(&spare);
+            assert_eq!(
+                learner.fit(request).unwrap_err().failure,
+                Failure::Cancelled
+            );
+            assert_eq!(spare.lent.load(Ordering::SeqCst), 0);
+            assert!(spare.most.load(Ordering::SeqCst) > 0);
+        }
+    }
+
+    #[test]
+    fn a_recalled_helper_takes_no_further_job() {
+        struct Recall<'a, I> {
+            queue: &'a Mutex<I>,
+            jobs: AtomicIsize,
+            lent: AtomicUsize,
+        }
+        impl<I: Send> SpareThreads for Recall<'_, I> {
+            fn reserve(&self, _: usize) -> usize {
+                0
+            }
+            fn needed_back(&self) -> bool {
+                // checked any earlier, it would miss a recall made while the helper waits.
+                assert!(self.queue.try_lock().is_err(), "the helper has yet to wait");
+                self.jobs.fetch_sub(1, Ordering::SeqCst) <= 0
+            }
+            fn release(&self, count: usize) {
+                self.lent.fetch_sub(count, Ordering::SeqCst);
+            }
+        }
+        for jobs in 0..4 {
+            let queue = Mutex::new((0..6).enumerate());
+            let spare = Recall {
+                queue: &queue,
+                jobs: AtomicIsize::new(jobs as isize),
+                lent: AtomicUsize::new(1),
+            };
+            let mut done = Vec::new();
+            let mut take = |helper| {
+                let result = drain(&queue, helper, |job| {
+                    done.push(job);
+                    Ok(())
+                });
+                result.unwrap();
+                done.len()
+            };
+            assert_eq!(take(Some(Borrowed(&spare))), jobs);
+            assert_eq!(spare.lent.load(Ordering::SeqCst), 0);
+            // the calling thread is never recalled, so it finishes the queue.
+            assert_eq!(take(None), 6);
+            assert_eq!(done, [0, 1, 2, 3, 4, 5]);
         }
     }
 

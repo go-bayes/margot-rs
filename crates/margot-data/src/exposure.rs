@@ -3,6 +3,7 @@ use crate::cohort::{check_transition, split, CanonicalColumn};
 use crate::multi_wave::{
     build_paired_ids, canonicalise_continuous_exposures, reserved_exposure_name, ExposurePrefix,
 };
+use crate::rows::SharedRows;
 use crate::*;
 use margot_core::encoding::ordered_digest;
 use serde::{Deserialize, Serialize};
@@ -145,6 +146,7 @@ pub struct ExposureCohort {
     canonical_rows: Vec<usize>,
     exposure_index: BTreeMap<String, usize>,
     paired_ids: [Vec<String>; 2],
+    shared_rows: SharedRows,
 }
 
 pub struct ExposureRow<'a> {
@@ -260,6 +262,7 @@ impl ExposureCohort {
             canonical_rows: Vec::new(),
             exposure_index: BTreeMap::new(),
             paired_ids,
+            shared_rows: SharedRows::default(),
         };
         (cohort.canonical_rows, cohort.exposure_index) = cohort.prefix().validate(false)?;
         Ok(cohort)
@@ -285,6 +288,7 @@ impl ExposureCohort {
             terminal_mask: c.final_mask.as_deref(),
             original_missingness: &c.original_missingness,
             observation_reason,
+            shared_rows: Some(&self.shared_rows),
         }
     }
 

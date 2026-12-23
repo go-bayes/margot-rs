@@ -1660,7 +1660,7 @@ print.margotrs_tree_eval <- function(x, ...) {
 #' only base `graphics` and `grDevices`.
 #'
 #' - `type = "tree"` renders a left-to-right unboxed orthogonal dendrogram
-#'   (branch thickness proportional to held-out weighted share) joined directly
+#'   (branch thickness increases with held-out weighted share) joined directly
 #'   in a single coordinate frame to an aligned leaf forest plot with pointwise
 #'   and simultaneous sup-t confidence intervals, treated-leaf shading, and
 #'   whole-rule net-value gains in the subtitle.

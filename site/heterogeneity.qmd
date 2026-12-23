@@ -377,9 +377,9 @@ On the independent evaluation split (`n = 1,200`, `300` clusters, `disjointness 
 A covariate chosen as a split (here `age_z` or `grp_mod`) predicts which subgroup experiences a larger treatment effect given the candidate covariates you offered to the tree. It does **not** establish a causal interaction with that covariate: intervening to change a splitting variable would not necessarily change the treatment effect, and offering a different set of baseline covariates can select different splitters.
 :::
 
-![Policy-tree plot from plot(tree_ev, type = "tree") joining a left-to-right dendrogram (branch width proportional to held-out share) to an aligned leaf forest plot with capped pointwise intervals and thin tails for the simultaneous sup-t bands.](assets/fig_het_policy_tree.png)
+![Policy-tree plot from plot(tree_ev, type = "tree") joining a left-to-right dendrogram (branch width increases with the weighted held-out share) to an aligned leaf forest plot with capped pointwise intervals and thin tails for the simultaneous sup-t bands.](assets/fig_het_policy_tree.png)
 
-![Two-dimensional policy partition from plot(tree_ev, type = "partition") showing shaded treated regions, white control regions, parent-clipped split boundaries, and held-out leaf contrasts with sample shares.](assets/fig_het_policy_partition.png)
+![Two-dimensional policy partition from plot(tree_ev, type = "partition") showing shaded treated regions, white control regions, parent-clipped split boundaries, and held-out leaf contrasts with weighted shares.](assets/fig_het_policy_partition.png)
 
 `plot(tree_ev, type = "partition")` adapts automatically to the tree's distinct splitting variables: a 1D step plot with an action strip below the axis (1 variable), a 2D grey-and-white rectangle partition with optional points or binned density squares (2 variables), or two conditional 1D step panels sharing a common y-axis (3 variables). Passing a raw `policy_tree` object directly to `margotrs_plot_policy_tree()` draws a rules-only schematic without estimates.
 

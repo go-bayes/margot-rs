@@ -48,7 +48,7 @@ only base \code{graphics} and \code{grDevices}.
 \details{
 \itemize{
 \item \code{type = "tree"} renders a left-to-right unboxed orthogonal dendrogram
-(branch thickness proportional to held-out weighted share) joined directly
+(branch thickness increases with held-out weighted share) joined directly
 in a single coordinate frame to an aligned leaf forest plot with pointwise
 and simultaneous sup-t confidence intervals, treated-leaf shading, and
 whole-rule net-value gains in the subtitle.

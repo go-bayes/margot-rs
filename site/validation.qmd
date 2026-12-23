@@ -20,7 +20,7 @@ To verify the sequentially doubly robust (SDR) recursion and cluster-robust vari
 
 ## 2. Monte Carlo calibration
 
-### Baseline policy heterogeneity and held-out targeting (`v0.11.0`) {#heterogeneity-calibration-011}
+### Baseline policy heterogeneity and held-out targeting {#heterogeneity-calibration-011}
 
 To test pointwise intervals, simultaneous sup-$t$ bands, omnibus tests, and cluster-disjoint held-out targeting across continuous and survival outcomes (with engine `0.10.0` and the development client `0.10.0.9000`), we ran a prespecified simulation script committed before execution (`ffe5a69`; reproducible source and summary tables in [`benchmarks/v0.11.0-het-calibration/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.11.0-het-calibration)). Every replicate used `five_fam_xbart` with `exposure_nonlinear` and `observation_nonlinear`, 5 outer folds, untrimmed weights (`trim = 1.0`), 5,000 multiplier draws for sup-$t$ bands, and 300 clusters of 5 participants ($N = 1{,}500$; 150 clusters per half in cluster-disjoint splits).
 

@@ -3,7 +3,7 @@ title: "margot-rs"
 subtitle: "Fast longitudinal causal inference for modified treatment policies"
 ---
 
-> **Current release:** [`v0.11.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.11.0) · [Release history](changelog.qmd) · [Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991) · Contact author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets, and R helpers may still evolve.
+> **Current release:** [`v0.11.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.11.0) · [Release history](changelog.qmd) · [Version DOI `10.5281/zenodo.25548739`](https://doi.org/10.5281/zenodo.25548739) ([Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)) · Contact author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets, and R helpers may still evolve.
 
 Suppose a survey measures exercise on a `0` to `3` scale across several waves, and then measures wellbeing at the end of the study. Suppose we ask: *if every person had exercised one level higher at each wave (without pushing anyone past `3`), and nobody had left the study early, how would average wellbeing differ from leaving everyone's exposure as it actually occurred, again with nobody leaving the study early?*
 

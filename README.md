@@ -1,6 +1,6 @@
 # `margot-rs`
 
-> **Release `v0.10.0` (Alpha):** Pure-Rust (`#![forbid(unsafe_code)]`, zero-FFI, MSRV 1.89) longitudinal modified treatment policy (LMTP) estimation engine and R client (`margotrs`). Contact author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)) · [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25380059.svg)](https://doi.org/10.5281/zenodo.25380059) (Concept DOI [`10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)). Input schemas, CLI options, learner presets and R helpers may still evolve before `1.0.0`.
+> **Release `v0.11.0` (Alpha):** Pure-Rust (`#![forbid(unsafe_code)]`, zero-FFI, MSRV 1.89) longitudinal modified treatment policy (LMTP) estimation engine and R client (`margotrs`). Contact author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)) · [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24764991.svg)](https://doi.org/10.5281/zenodo.24764991) (Concept DOI [`10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)). Input schemas, CLI options, learner presets and R helpers may still evolve before `1.0.0`.
 
 `margot-rs` is a pure-Rust companion engine for estimating causal effects under *longitudinal modified treatment policies (LMTPs)*, built directly on the methodological foundations of Iván Díaz, Nicholas Williams, Katherine Hoffman, and Edward Schenck and the open-source [`lmtp`](https://github.com/nt-williams/lmtp) R package by Nicholas Williams and Iván Díaz. **For most studies, start with CRAN `lmtp`**—it is the reference R implementation, supports both TMLE and SDR, accepts any `SuperLearner` library (including custom wrappers) and general custom shift functions, and is well validated for typical cohort sizes.
 
@@ -12,7 +12,7 @@
 
 A companion pure-R package (`margotrs`, `NeedsCompilation: no`) prepares cohorts, drives the compiled binary (`#![forbid(unsafe_code)]`, zero FFI), and converts results directly to `lmtp` / `ife` objects via `margotrs_as_lmtp()` (matching `lmtp::lmtp_contrast()` standard errors within $2 \times 10^{-17}$ in `v0.3.0` parity checks; see the [Technical Appendix](https://go-bayes.github.io/margot-rs/validation.html)).
 
-## Why use `margot-rs v0.10.0`
+## Why use `margot-rs v0.11.0`
 
 `margot-rs` compiles the numerical solvers, tree learners and causal estimation routines required for longitudinal modified treatment policies into a pure-Rust executable (21 locked `crates.io` dependencies). Applied R researchers and automated scripts at the command line run the same deterministic engine.
 
@@ -21,7 +21,7 @@ A companion pure-R package (`margotrs`, `NeedsCompilation: no`) prepares cohorts
 - **Discrete, continuous, survival, competing-risks, and nested target-trial scope:** 1 to 64 exposure occasions in both paired two-arm and schema-v2 single-arm modes (including one-occasion censoring-only *augmented inverse probability weighting (AIPW)* and retained held-out stage predictions), deterministic continuous-exposure LMTP density-ratio estimation (`exposure_type = "continuous"`), discrete-time survival and competing-risks LMTP curves (`margotrs_lmtp_survival_spec()`, `margotrs_lmtp_survival()`, `run-survival`, cause-specific cumulative incidence, right-endpoint RMTL/RMST, bounded monotone PAVA projection, and per-occasion/nested-fold nuisance reuse across horizons), stacked/nested target-trial clustered SDR (`margotrs_lmtp_nested_spec()`), time-varying covariates, monotone censoring, baseline weights, clustered cross-fitting, exogenous transition kernels and binary risk-ratio incremental propensity score interventions.
 - **Built-in pure-Rust learners:** weighted average, standardised ridge, lasso, elastic net, logistic, multinomial, proportional odds, random forest, histogram gradient boosting, *accelerated Bayesian additive regression trees (XBART)*, and opt-in screened zero-order *Highly Adaptive Lasso (HAL)* (`"hal"` and `"six_fam_hal"`), invariant across extreme covariate offsets (`1e16`) and response scales (`1e-8` to `1e8`).
 - **Honest support, leverage diagnostics, trimming scopes and degradation gates:** outcome-free `positivity` audits with shared `margotrs_lmtp_spec()`, optional terminal `final_mask` warming and paired contrast-weight leverage diagnostics (`paired_top_1pct_d2_share`, `paired_max_unit_d2_share`, `paired_n_var`, and realised `max_unit_contrast_variance_share` / `contrast_n_var`), `trim_scope` (`"pooled_all"`, `"pooled_positive"`, `"per_occasion_positive"`), fail-fast exposure and nuisance degradation gates, and explicit `interval_status` labels (`nominal`, `approximate_binding_trim`, `unavailable`).
-- **Baseline policy heterogeneity with simultaneous sup-$t$ bands and base-R diagnostic plots:** compact participant-score retention (`report_detail = "scores"`, `margotrs_scores()` across paired, single-arm, and discrete-time survival/competing-risks horizon & RMTL/RMST fits), prespecified subgroup (`margotrs_subgroups()`) and spline/hinge/linear CATE curves (`margotrs_curve()`), cluster-disjoint splitting (`margotrs_split_clusters()`), held-out Qini/TOC/BLP/MSPE targeting (`margotrs_targeting()`), held-out policy-value gain decomposition (`margotrs_policy_value()`), within-family simultaneous Gaussian sup-$t$ bands, and six zero-dependency base-R `plot()` methods (`plot(fit)` for LMTP and survival fits plus heterogeneity plots; see [Baseline Policy Heterogeneity](https://go-bayes.github.io/margot-rs/heterogeneity.html)).
+- **Baseline policy heterogeneity with simultaneous sup-$t$ bands and base-R diagnostic plots:** compact participant-score retention (`report_detail = "scores"`, `margotrs_scores()` across paired, single-arm, and discrete-time survival/competing-risks horizon & RMTL/RMST fits), prespecified subgroup (`margotrs_subgroups()`) and spline/hinge/linear CATE curves (`margotrs_curve()`), cluster-disjoint splitting (`margotrs_split_clusters()`), held-out Qini/TOC/BLP/MSPE targeting (`margotrs_targeting()`), held-out policy-value gain decomposition (`margotrs_policy_value()`), within-family simultaneous Gaussian sup-$t$ bands, and eight zero-dependency base-R `plot()` methods (`plot(fit)` for LMTP and survival fits, plus positivity, heterogeneity and policy-tree plots; see [Baseline Policy Heterogeneity](https://go-bayes.github.io/margot-rs/heterogeneity.html)).
 
 **How often do the intervals include the population difference?** In a two-wave simulation with nonlinear confounding, we used version 0.9.0 with `trees_4fam` and five outer folds. With milder loss to follow-up, the untrimmed 95% confidence interval for a continuous outcome included the true difference in only 40 of 100 studies. Even if the software labels an interval `nominal`, a biased estimate can put the population difference outside the interval. See the [results for each outcome](https://go-bayes.github.io/margot-rs/validation.html#coverage-090) and [joint coverage with ten outer folds and `five_fam_xbart`](https://go-bayes.github.io/margot-rs/validation.html#do-both-intervals-include-their-targets-in-the-same-study).
 
@@ -36,10 +36,12 @@ margotrs::margotrs_install_engine()
 margotrs::margotrs_version(include_source_digest = TRUE)
 ```
 
-Or build `v0.10.0` from source with Rust 1.89 or later:
+To replace an engine installed this way earlier, run `margotrs::margotrs_install_engine(overwrite = TRUE)`.
+
+Or build `v0.11.0` from source with Rust 1.89 or later:
 
 ```sh
-git clone --branch v0.10.0 --depth 1 https://github.com/go-bayes/margot-rs.git
+git clone --branch v0.11.0 --depth 1 https://github.com/go-bayes/margot-rs.git
 cd margot-rs
 cargo build --release --locked --bin margot-rs
 export MARGOT_RS_BIN="$PWD/target/release/margot-rs"

@@ -3,7 +3,7 @@ title: "Technical Appendix: Validation, Performance & Development"
 subtitle: "Estimator parity, Monte Carlo interval coverage, workstation footprint, and cross-checks with CRAN lmtp"
 ---
 
-How often do confidence intervals include the true effect? With `margot-rs` 0.9.0, we examined [coverage for each outcome](#coverage-090) and [coverage for both outcomes together](#do-both-intervals-include-their-targets-in-the-same-study). We also report [heterogeneity calibration simulations](#heterogeneity-calibration-011) prepared on the development branch heading into `v0.11.0`, and [earlier simulations with 0.3.0](#earlier-simulations-with-version-0.3.0). The simulations used different designs and learners. We therefore cannot attribute changes in coverage to the software version alone.
+How often do confidence intervals include the true effect? With `margot-rs` 0.9.0, we examined [coverage for each outcome](#coverage-090) and [coverage for both outcomes together](#do-both-intervals-include-their-targets-in-the-same-study). We also report [heterogeneity calibration simulations](#heterogeneity-calibration-011) run while preparing `v0.11.0`, and [earlier simulations with 0.3.0](#earlier-simulations-with-version-0.3.0). The simulations used different designs and learners. We therefore cannot attribute changes in coverage to the software version alone.
 
 We also report a [multi-regime `v0.9.1` concordance and resource cross-check with CRAN `lmtp` 1.5.4](#multi-regime-comparison-with-r-lmtp-1.5.4-v0.9.1) across discrete, wide, multi-outcome, continuous-shift, survival, and nested target-trial clustered designs, together with the [archived `v0.5.0` learner-stack calibration and workstation scaling cross-check](#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0). We measured speed and memory use on 10-core and 16-core Apple Silicon workstations (`arm64` macOS, Rust `1.94`–`1.96`, R `4.6.2`, `lmtp 1.5.4`, `ife 0.2.5`). We have yet to measure throughput on x86-64 Linux.
 
@@ -20,9 +20,9 @@ To verify the sequentially doubly robust (SDR) recursion and cluster-robust vari
 
 ## 2. Monte Carlo calibration
 
-### Baseline policy heterogeneity and held-out targeting (forthcoming `v0.11.0`) {#heterogeneity-calibration-011}
+### Baseline policy heterogeneity and held-out targeting (`v0.11.0`) {#heterogeneity-calibration-011}
 
-To test pointwise intervals, simultaneous sup-$t$ bands, omnibus tests, and cluster-disjoint held-out targeting across continuous and survival outcomes (implemented on `main` after the `v0.10.0` release, heading into `v0.11.0`), we ran a prespecified simulation script committed before execution (`ffe5a69`; reproducible source and summary tables in [`benchmarks/v0.11.0-het-calibration/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.11.0-het-calibration)). Every replicate used `five_fam_xbart` with `exposure_nonlinear` and `observation_nonlinear`, 5 outer folds, untrimmed weights (`trim = 1.0`), 5,000 multiplier draws for sup-$t$ bands, and 300 clusters of 5 participants ($N = 1{,}500$; 150 clusters per half in cluster-disjoint splits).
+To test pointwise intervals, simultaneous sup-$t$ bands, omnibus tests, and cluster-disjoint held-out targeting across continuous and survival outcomes (released in `v0.11.0`; these simulations used engine `0.10.0`), we ran a prespecified simulation script committed before execution (`ffe5a69`; reproducible source and summary tables in [`benchmarks/v0.11.0-het-calibration/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.11.0-het-calibration)). Every replicate used `five_fam_xbart` with `exposure_nonlinear` and `observation_nonlinear`, 5 outer folds, untrimmed weights (`trim = 1.0`), 5,000 multiplier draws for sup-$t$ bands, and 300 clusters of 5 participants ($N = 1{,}500$; 150 clusters per half in cluster-disjoint splits).
 
 Reference target values are large-sample Monte Carlo population approximations computed from $N = 1{,}000{,}000$ independent counterfactual draws (integrating over longitudinal confounders and cluster correlation). Spline targets are population weighted projections onto the fixed natural cubic spline basis across the nine grid points. Held-out targeting and policy-value targets condition on each replicate's finalised development rule over an independent sample of $200{,}000$ counterfactual draws.
 
@@ -197,6 +197,24 @@ Measured head-to-head against `v0.9.0` on a 10-core Apple Silicon workstation (`
 
 In `v0.10.0`, compacting HAL basis storage onto positive-weight rows and redesigning the binary logistic HAL solver made standalone binary HAL fits **4× to 6× faster** (`3.98×` to `6.34×`) and lifted convergence across small-penalty paths from `8/16` to `16/16` (matching shared-penalty objectives to 9 digits; low-level solver details appear in the [Release history](changelog.qmd)). On full 6-learner `six_fam_hal` paired LMTP benchmarks (5 outer folds, 3 inner folds, 10 threads on Apple Silicon), wall time fell by **1.50×** on continuous outcomes (`56.70 s` to `37.80 s`, `|Δest| = 2.91e-9`), **3.81×** on binary outcomes (`150.38 s` to `39.52 s`), and **6.03×** on combined continuous and binary outcomes (`885.48 s` to `146.90 s`).
 
+### Faster fits with less memory in `v0.11.0`
+
+On nine synthetic workloads, `v0.11.0` cut wall time by 16% to 38% and peak memory by 8% to 38%. We ran each workload twice per engine, at 16 threads on an Apple M1 Ultra, and compared the better runs. The earlier engine was the development code just before the change, which fits models exactly as `v0.10.0` does. Apart from the engine version, every report matched byte for byte. Workloads use `five_fam_xbart` unless named otherwise:
+
+| Workload | Wall time, s | Change | Peak memory, MiB | Change |
+|:--|--:|--:|--:|--:|
+| 2,000 people, 30 covariates | 6.13 → 4.19 | −31.65% | 137.80 → 107.50 | −21.99% |
+| 20,000 people, 50 covariates, `trees_4fam` | 31.60 → 22.53 | −28.70% | 694.20 → 588.10 | −15.28% |
+| 20,000 people, 50 covariates | 41.03 → 28.05 | −31.64% | 728.50 → 555.70 | −23.72% |
+| 20,000 people, 250 covariates | 87.85 → 54.51 | −37.95% | 1134.20 → 702.20 | −38.09% |
+| 5,000 people, 10 outcomes, two policies | 52.53 → 34.48 | −34.36% | 426.40 → 327.60 | −23.17% |
+| 10,000 people, continuous exposure | 8.41 → 6.56 | −22.00% | 325.90 → 226.50 | −30.50% |
+| 10,000 people, survival over 6 occasions | 49.39 → 34.10 | −30.96% | 569.20 → 525.00 | −7.77% |
+| 3,000 people, `six_fam_hal` | 200.95 → 169.28 | −15.76% | 510.50 → 440.90 | −13.63% |
+| 40,000 people, 120 survey items | 55.39 → 36.80 | −33.56% | 1297.80 → 966.50 | −25.53% |
+
+XBART now computes its split scores with faster arithmetic that rounds differently, so on rare occasions it could draw a different split from `v0.10.0`. The [Release history](changelog.qmd) gives the estimated chances and our advice on updating. [Pull request 46](https://github.com/go-bayes/margot-rs/pull/46) describes the checks.
+
 ## 6. Archived learner-stack calibration and workstation scaling cross-check (`v0.5.0`) {#head-to-head-comparison-with-r-lmtp-1.5.4-v0.5.0}
 
 In an earlier `v0.5.0` comparison, we ran `margotrs 0.5.0` (`margot-rs 0.5.0`, `exposure_nonlinear` and `observation_nonlinear`, with both `trees_4fam` and `five_fam_xbart`) beside CRAN `lmtp 1.5.4` (`SuperLearner 2.0.42` with `SL.mean`, `SL.glmnet 5.2`, `SL.ranger 0.18.0`, and `SL.xgboost 3.2.1.1`) on identical synthetic cohorts under R `4.6.2` on Apple Silicon (`arm64` macOS). Both tools used 5 outer folds, 5 inner folds, and untrimmed weights (`trim = 1.0`). R `lmtp` ran with 5 `future::multisession` workers and single-threaded learners (`R_RANGER_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `VECLIB_MAXIMUM_THREADS=1`, `MKL_NUM_THREADS=1`, `RCPP_PARALLEL_NUM_THREADS=1`), with weighted centred influence-function intervals for consistent finite-sample weighting. Scripts and CSVs live in [`benchmarks/v0.5.0-vs-lmtp/`](https://github.com/go-bayes/margot-rs/tree/main/benchmarks/v0.5.0-vs-lmtp).
@@ -242,4 +260,4 @@ Two design differences explain these numbers. First, `margot-rs` shares one read
 
 `margot-rs` was conceived and directed by Joseph Bulbulia to make outcome-wide longitudinal causal inference practical on local research workstations without compromising Robins–Hernán identification rules or `lmtp` interoperability.
 
-The Rust engine, R client, and test suites were developed and refined from `v0.1.0` through `v0.10.0` through an iterative multi-model engineering workflow combining frontier models from Google (Gemini), Anthropic (Claude), and OpenAI (GPT / Codex families). Across structured review iterations, independent reviewers audited source code, numerical stability, concurrency, crash recovery, and benchmark evidence, and proposed targeted simplifications to remove unnecessary complexity. Every methodological, numerical, and performance claim reported in this documentation rests on executable Rust and R regression suites, independent reference implementations, and Monte Carlo simulations.
+The Rust engine, R client, and test suites were developed and refined from `v0.1.0` through `v0.11.0` through an iterative multi-model engineering workflow combining frontier models from Google (Gemini), Anthropic (Claude), and OpenAI (GPT / Codex families). Across structured review iterations, independent reviewers audited source code, numerical stability, concurrency, crash recovery, and benchmark evidence, and proposed targeted simplifications to remove unnecessary complexity. Every methodological, numerical, and performance claim reported in this documentation rests on executable Rust and R regression suites, independent reference implementations, and Monte Carlo simulations.

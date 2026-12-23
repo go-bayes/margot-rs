@@ -4,19 +4,18 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
-## [Unreleased]
+## [0.11.0] - 2026-12-23
 
 ### Added
 
 - Paired and single-arm report summaries now include the cohort and fold digests when the run records them.
-- The development R client can evaluate externally fitted policy trees on held-out data and plot the results in base R. Use `threshold_source` to record how you chose the threshold.
+- The R client can evaluate externally fitted policy trees on held-out data and plot the results in base R. Use `threshold_source` to record how you chose the threshold.
 - Added `plot.margotrs_positivity()` to inspect exposure-only and retention-adjusted ESS ratios across occasions in base R (bringing the R client to 8 base-R `plot()` methods with zero external plotting dependencies).
 
 ### Changed
 
 - `cargo run -p margot-engine` now selects the `margot-rs` executable.
-- The development R client requires engine 0.10.0 or later. The default outcome learner preset is `five_fam_xbart`. See the [R package NEWS](https://github.com/go-bayes/margot-rs/blob/main/r/margotrs/NEWS.md) for changes to argument order and survival output columns.
-- The engine version is now `0.11.0`, so a report shows whether this engine or `v0.10.0` produced it.
+- The R client requires engine 0.10.0 or later. Its default outcome learner preset is now `five_fam_xbart` instead of `trees_4fam`, so calls that rely on the default will give different estimates. See the [R package NEWS](https://github.com/go-bayes/margot-rs/blob/main/r/margotrs/NEWS.md) for changes to argument order and survival output columns.
 - Estimation is faster and uses less memory. On nine synthetic workloads, each run twice with 16 threads on an Apple M1 Ultra, the better wall time fell by 16% to 38% and the better peak memory by 8% to 38%. Apart from the engine version, the reports are byte-identical.
   - Folds of one cohort share a single copy of its predictors.
   - Forests and categorical boosting use threads that other fits leave idle. The number of threads does not change the result.

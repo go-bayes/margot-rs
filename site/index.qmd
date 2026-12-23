@@ -3,7 +3,7 @@ title: "margot-rs"
 subtitle: "Fast longitudinal causal inference for modified treatment policies"
 ---
 
-> **Current release:** [`v0.10.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.10.0) · [Release history](changelog.qmd) · [Version DOI `10.5281/zenodo.25380059`](https://doi.org/10.5281/zenodo.25380059) ([Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991)) · Contact author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets, and R helpers may still evolve.
+> **Current release:** [`v0.11.0` (Alpha)](https://github.com/go-bayes/margot-rs/releases/tag/v0.11.0) · [Release history](changelog.qmd) · [Concept DOI `10.5281/zenodo.24764991`](https://doi.org/10.5281/zenodo.24764991) · Contact author: Joseph A. Bulbulia ([ORCID `0000-0002-5861-2056`](https://orcid.org/0000-0002-5861-2056)). Pre-`1.0.0` schemas, CLI options, learner presets, and R helpers may still evolve.
 
 Suppose a survey measures exercise on a `0` to `3` scale across several waves, and then measures wellbeing at the end of the study. Suppose we ask: *if every person had exercised one level higher at each wave (without pushing anyone past `3`), and nobody had left the study early, how would average wellbeing differ from leaving everyone's exposure as it actually occurred, again with nobody leaving the study early?*
 
@@ -60,13 +60,13 @@ margotrs::margotrs_install_engine()
 margotrs::margotrs_version(include_source_digest = TRUE)
 ```
 
-`margotrs_install_engine()` checks the download against `SHA256SUMS.txt`, runs `margot-rs --version`, and places the executable in `tools::R_user_dir("margotrs", "cache")/bin`, where future R sessions find it automatically.
+`margotrs_install_engine()` checks the download against `SHA256SUMS.txt`, runs `margot-rs --version`, and places the executable in `tools::R_user_dir("margotrs", "cache")/bin`, where future R sessions find it, unless you have set `MARGOT_RS_BIN` or have another engine on your `PATH`. To replace an engine installed this way earlier, pass `overwrite = TRUE`. In a new R session, `margotrs::margotrs_version()` shows which engine R uses.
 
 ::: {.callout-note title="Building the Rust engine from source (optional)" collapse="true"}
-If you prefer to compile the `v0.10.0` engine yourself (requires Rust 1.89 or later):
+If you prefer to compile the `v0.11.0` engine yourself (requires Rust 1.89 or later):
 
 ```sh
-git clone --branch v0.10.0 --depth 1 https://github.com/go-bayes/margot-rs.git
+git clone --branch v0.11.0 --depth 1 https://github.com/go-bayes/margot-rs.git
 cd margot-rs
 cargo build --release --locked --bin margot-rs
 export MARGOT_RS_BIN="$PWD/target/release/margot-rs"
@@ -77,7 +77,7 @@ Check that the shell binary and R point to the same build:
 
 ```sh
 "$MARGOT_RS_BIN" --version
-# margot-rs 0.10.0 (schema 1)
+# margot-rs 0.11.0 (schema 1)
 "$MARGOT_RS_BIN" --source-digest
 ```
 
@@ -217,7 +217,7 @@ margotrs_diagnostics(fit)$summary[, c("policy", "status", "failed_candidate_coun
 
 ### Reading the output
 
-With `margot-rs 0.9.0` (and identical for `five_fam_xbart` in `v0.10.0`), the contrast table prints:
+With `margot-rs 0.11.0`, the contrast table prints the lines below. Versions `0.9.0` and `0.10.0` print the same:
 
 ```text
   outcome   policy  estimate  std_error     ci_low   ci_high interval_status
@@ -248,7 +248,7 @@ Three design choices keep memory low and multi-outcome studies quick:
 2. **Shared-memory threading:** `margot-rs` holds one read-only copy of the dataset in memory and distributes folds and learners across threads inside one executable, keeping peak RAM around `0.3` to `2.5` GB even on 20,000–40,000-person studies.
 3. **Streaming transport and compact results:** `margotrs` streams wide tables from R to Rust column by column, writes compact `< 5 MB` disk-backed `margotrs_fit` objects, and loads individual influence functions (`unit_d`) lazily through `margotrs_eif()` only when requested.
 
-For timing, memory, and simulation-coverage tables across `v0.5.0` through `v0.10.0` (plus forthcoming `v0.11.0` heterogeneity calibration), see the [Technical Appendix](validation.qmd).
+For timing, memory, and simulation-coverage tables from `v0.5.0` through `v0.11.0`, see the [Technical Appendix](validation.qmd).
 
 ## Where to go next
 
@@ -260,4 +260,4 @@ For timing, memory, and simulation-coverage tables across `v0.5.0` through `v0.1
 - **[Statistical Contract, Trimming & Diagnostics](methods-and-diagnostics.qmd):** target causal and statistical estimands, sequentially doubly robust estimation, wave-level weight trimming, interval labels, and reading `margotrs_diagnostics()`.
 - **[Technical Appendix: Validation & Performance](validation.qmd):** Monte Carlo interval coverage, concordance and workstation scaling with CRAN `lmtp`, and numerical stress checks.
 - **[CLI, Schema v2 & R Reference](reference.qmd):** lookup tables for all CLI commands, exit codes, report tiers, and all 37 exported `margotrs_*` R functions (plus 8 base-R `plot()` methods).
-- **[For coding agents](https://raw.githubusercontent.com/go-bayes/margot-rs/v0.10.0/skills/margot-rs/SKILL.md):** installable `SKILL.md` operating manual and plain-text [`llms.txt`](llms.txt) index.
+- **[For coding agents](https://raw.githubusercontent.com/go-bayes/margot-rs/v0.11.0/skills/margot-rs/SKILL.md):** installable `SKILL.md` operating manual and plain-text [`llms.txt`](llms.txt) index.

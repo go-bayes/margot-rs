@@ -2,13 +2,10 @@ cff-version: 1.2.0
 title: "margot-rs: Pure-Rust Longitudinal Modified Treatment Policy (LMTP) Estimation Engine"
 message: "If you use this software, please cite it using the metadata in this file."
 type: software
-version: "0.10.0"
-date-released: "2026-12-18"
-doi: "10.5281/zenodo.25380059"
+version: "0.11.0"
+date-released: "2026-12-23"
+doi: "10.5281/zenodo.24764991"
 identifiers:
-  - type: doi
-    value: "10.5281/zenodo.25380059"
-    description: "Version DOI for margot-rs v0.10.0"
   - type: doi
     value: "10.5281/zenodo.24764991"
     description: "Concept DOI representing all versions of margot-rs"

@@ -1,7 +1,7 @@
 #!/usr/bin/env Rscript
 # Generate clarifying tutorial and diagnostic figures for the margot-rs Quarto site.
-# All datasets are strictly synthetic with fixed seeds. Requires margotrs >= 0.9.0,
-# ggplot2, patchwork, scales, and a compiled margot-rs 0.9.0 executable (via MARGOT_RS_BIN).
+# All datasets are strictly synthetic with fixed seeds. Requires margotrs,
+# ggplot2, patchwork, scales, and a margot-rs executable >= 0.10.0 (via MARGOT_RS_BIN).
 
 suppressPackageStartupMessages({
   library(margotrs)

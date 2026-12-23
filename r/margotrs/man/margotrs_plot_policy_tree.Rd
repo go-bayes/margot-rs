@@ -2,7 +2,7 @@
 % Please edit documentation in R/policy_tree.R
 \name{margotrs_plot_policy_tree}
 \alias{margotrs_plot_policy_tree}
-\title{Plot a policy tree in minimal black-and-white Tufte style}
+\title{Plot a policy tree}
 \usage{
 margotrs_plot_policy_tree(
   x,

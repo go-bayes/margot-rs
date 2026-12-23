@@ -4,20 +4,19 @@ All notable changes to `margot-rs` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `margot-rs` uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html). While the version remains below `1.0.0`, input schemas, CLI options, learner presets and R helpers may change between releases.
 
-## [Unreleased]
+## [0.11.0] - 2026-12-23
 
 ### Added
 
 - Paired and single-arm report summaries now include the cohort and fold digests when the run records them.
-- The development R client can evaluate externally fitted policy trees on held-out data and plot the results in base R. Use `threshold_source` to record how you chose the threshold.
+- The R client can evaluate externally fitted policy trees on held-out data and plot the results in base R. Use `threshold_source` to record how you chose the threshold.
 - Added `plot.margotrs_positivity()` to inspect exposure-only and retention-adjusted ESS ratios across occasions in base R (bringing the R client to 8 base-R `plot()` methods with zero external plotting dependencies).
 
 ### Changed
 
 - `cargo run -p margot-engine` now selects the `margot-rs` executable.
-- The development R client requires engine 0.10.0 or later. The default outcome learner preset is `five_fam_xbart`. See the [R package NEWS](https://github.com/go-bayes/margot-rs/blob/main/r/margotrs/NEWS.md) for changes to argument order and survival output columns.
-- The engine version is now `0.11.0`, so a report shows whether this engine or `v0.10.0` produced it.
-- Estimation is faster and uses less memory. On nine synthetic workloads, each run twice with 16 threads on an Apple M1 Ultra, the better wall time fell by 16% to 38% and the better peak memory by 8% to 38%. Apart from the engine version, the reports are byte-identical.
+- The R client requires engine 0.10.0 or later. Its default outcome learner preset is now `five_fam_xbart` instead of `trees_4fam`, so calls that rely on the default will give different estimates. See the [R package NEWS](https://github.com/go-bayes/margot-rs/blob/main/r/margotrs/NEWS.md) for changes to argument order and survival output columns.
+- Estimation is faster and uses less memory. On nine synthetic workloads, each run twice with 16 threads on an Apple M1 Ultra, the better wall time fell by 16% to 38% and the better peak memory by 8% to 38%. One extreme test used more memory: with a survival cohort that shrank from 50,000 people to 491, this version needed 12% more, in about the same time. Apart from the engine version, the reports are byte-identical.
   - Folds of one cohort share a single copy of its predictors.
   - Forests and categorical boosting use threads that other fits leave idle. The number of threads does not change the result.
   - Histograms, split searches, regressions and HAL updates process several values at once in the original order of operations.
@@ -193,6 +192,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - Outcome-wide batch estimation (`run-batch`) sharing cross-fitted exposure and pre-outcome observation laws across outcomes, with checkpoint recovery and deterministic multithreading (`--threads N`).
 - Pure-R companion package `r/margotrs` (`NeedsCompilation: no`) providing input builders, validated learner presets, execution wrappers and CSV table importers.
 
+[0.11.0]: https://github.com/go-bayes/margot-rs/releases/tag/v0.11.0
+[0.10.0]: https://github.com/go-bayes/margot-rs/releases/tag/v0.10.0
+[0.9.1]: https://github.com/go-bayes/margot-rs/releases/tag/v0.9.1
+[0.9.0]: https://github.com/go-bayes/margot-rs/releases/tag/v0.9.0
+[0.8.0]: https://github.com/go-bayes/margot-rs/releases/tag/v0.8.0
+[0.7.0]: https://github.com/go-bayes/margot-rs/releases/tag/v0.7.0
+[0.6.0]: https://github.com/go-bayes/margot-rs/releases/tag/v0.6.0
+[0.5.0]: https://github.com/go-bayes/margot-rs/releases/tag/v0.5.0
 [0.4.1]: https://github.com/go-bayes/margot-rs/releases/tag/v0.4.1
 [0.4.0]: https://github.com/go-bayes/margot-rs/releases/tag/v0.4.0
 [0.3.0]: https://github.com/go-bayes/margot-rs/releases/tag/v0.3.0

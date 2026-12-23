@@ -72,7 +72,7 @@ disables trimming).}
 
 \item{combiner}{\code{"simplex"} or \code{"normalised_nnls"}.}
 
-\item{seed}{Positive integer seed.}
+\item{seed}{Explicit non-negative integer seed.}
 
 \item{threads}{Optional positive integer thread count.}
 

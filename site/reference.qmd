@@ -3,7 +3,7 @@ title: "CLI, Schema v2 & R Reference"
 subtitle: "Lookup tables for margot-rs commands, exit codes, report tiers, and R functions"
 ---
 
-Use this page as a compact reference for `margot-rs` (`v0.10.0` release plus forthcoming `v0.11.0` policy-tree and positivity-plot helpers on `main`), covering all CLI commands, options, exported tables, and all 37 exported `margotrs_*` R functions (plus 8 base-R S3 `plot()` methods). In R, run `?margotrs_install_engine`, `?margotrs_lmtp_spec`, `?margotrs_lmtp_survival_spec`, `?margotrs_lmtp_nested_spec`, `?margotrs_lmtp_paired`, `?margotrs_lmtp_survival`, `?margotrs_lmtp_policy_mean`, `?margotrs_contrast`, `?margotrs_subgroups`, `?margotrs_curve`, `?margotrs_targeting`, `?margotrs_policy_value`, `?margotrs_tree_evaluate`, or `?margotrs_plot_policy_tree` for full argument details.
+Use this page as a compact reference for `margot-rs` `v0.11.0`, covering all CLI commands, options, exported tables, and all 37 exported `margotrs_*` R functions (plus 8 base-R S3 `plot()` methods). In R, run `?margotrs_install_engine`, `?margotrs_lmtp_spec`, `?margotrs_lmtp_survival_spec`, `?margotrs_lmtp_nested_spec`, `?margotrs_lmtp_paired`, `?margotrs_lmtp_survival`, `?margotrs_lmtp_policy_mean`, `?margotrs_contrast`, `?margotrs_subgroups`, `?margotrs_curve`, `?margotrs_targeting`, `?margotrs_policy_value`, `?margotrs_tree_evaluate`, or `?margotrs_plot_policy_tree` for full argument details.
 
 ## 1. CLI subcommands
 
@@ -56,7 +56,7 @@ Use `margot-rs --source-digest` or `margotrs_version(include_source_digest = TRU
 
 ## 4. Exported R functions (37 exports + 8 base-R `plot()` methods)
 
-All 35 functions from `v0.10.0` plus the two policy-tree helpers (`margotrs_tree_evaluate()` and `margotrs_plot_policy_tree()`, marked *dev / `v0.11.0`* below) are exported on `main`. Base-R `plot()` methods are registered for `margotrs_positivity`, `margotrs_fit`, `margotrs_lmtp_survival_fit`, `margotrs_subgroups`, `margotrs_curve`, `margotrs_targeting`, `margotrs_policy_value`, and `margotrs_tree_eval`.
+`margotrs` exports 37 functions. `margotrs_tree_evaluate()` and `margotrs_plot_policy_tree()` are new in `v0.11.0`. Base-R `plot()` methods are registered for `margotrs_positivity`, `margotrs_fit`, `margotrs_lmtp_survival_fit`, `margotrs_subgroups`, `margotrs_curve`, `margotrs_targeting`, `margotrs_policy_value`, and `margotrs_tree_eval`.
 
 | Group | Function | Role |
 |---|---|---|
@@ -91,8 +91,8 @@ All 35 functions from `v0.10.0` plus the two policy-tree helpers (`margotrs_tree
 | Heterogeneity | `margotrs_split_clusters()` | Deterministic cluster-disjoint development/evaluation splitter leaving the caller's R random seed unchanged. |
 | Heterogeneity | `margotrs_policy_value()` | Held-out fixed binary policy-value evaluation with exact `heterogeneity_component` + `threshold_gap_component` gain decomposition, disjointness check, and base-R `plot()`. |
 | Heterogeneity | `margotrs_targeting()` | Held-out prioritisation evaluation: tie-safe Qini targeting area, TOC and Qini curves (with simultaneous sup-$t$ bands for fixed/development cutpoints), BLP calibration, MSPE reduction, and base-R `plot()`. |
-| Heterogeneity *(dev / `v0.11.0`)* | `margotrs_tree_evaluate()` | Zero-dependency held-out evaluation of an externally fitted depth-0/1/2 `policy_tree` (or canonical list), composing leaf-level `margotrs_subgroups()` contrasts and whole-rule `margotrs_policy_value()` gains with verified disjointness and signed `threshold` / `threshold_source`. |
-| Heterogeneity *(dev / `v0.11.0`)* | `margotrs_plot_policy_tree()` | Monochrome Tufte base-R policy-tree plotting (`type = "tree"`, `"partition"`, or `"both"`) for `"margotrs_tree_eval"` objects (dendrogram + aligned forest plot and 1D/2D/conditional-1D partitions) or rules-only raw `policy_tree` schematics. |
+| Heterogeneity | `margotrs_tree_evaluate()` | Zero-dependency held-out evaluation of an externally fitted depth-0/1/2 `policy_tree` (or canonical list), composing leaf-level `margotrs_subgroups()` contrasts and whole-rule `margotrs_policy_value()` gains with verified disjointness and signed `threshold` / `threshold_source`. |
+| Heterogeneity | `margotrs_plot_policy_tree()` | Base-R policy-tree plotting (`type = "tree"`, `"partition"`, or `"both"`) for `"margotrs_tree_eval"` objects (dendrogram + aligned forest plot and 1D/2D/conditional-1D partitions) or rules-only raw `policy_tree` schematics. |
 | Adapters | `margotrs_as_lmtp()` | Convert one outcome and arm to an `"lmtp"` / `ife` object reproducing `margot-rs` SEs to machine precision (`< 3e-17`). |
 | Adapters | `margotrs_as_lmtp_contrast()` | Convert one single-outcome contrast to an `"lmtp_contrast"` S3 object. |
 | Ops | `margotrs_version()` | Locate `margot-rs`, run `--version`, and return package, engine, and schema version metadata. |
